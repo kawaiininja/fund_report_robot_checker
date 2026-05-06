@@ -1,0 +1,152 @@
+{
+  "task1_classify": {
+    "report_type": "季报",
+    "fund_code": "040008",
+    "fund_name": "华安策略优选混合型证券投资基金",
+    "fund_short_name": "华安策略优选混合",
+    "report_start_date": "2025-01-01",
+    "report_end_date": "2025-03-31",
+    "report_period": "2025年第1季度",
+    "fund_manager": "华安基金管理有限公司",
+    "fund_custodian": "交通银行股份有限公司",
+    "confidence": "high"
+  },
+  "task2_financial": {
+    "data_source": {
+      "section_name": "3.1 主要财务指标",
+      "table_name": "主要财务指标"
+    },
+    "financial_indicators": {
+      "report_period": "2025年第1季度",
+      "unit": "人民币元",
+      "class_a": {
+        "realized_income": -83237659.06,
+        "profit": -84533980.64,
+        "weighted_profit_per_share": -0.0481,
+        "nav_end": 3019824506.43,
+        "nav_per_share_end": 1.7601
+      },
+      "class_c": {
+        "realized_income": -65338.19,
+        "profit": -64283.01,
+        "weighted_profit_per_share": -0.0489,
+        "nav_end": 2100768.92,
+        "nav_per_share_end": 1.7247
+      }
+    },
+    "extraction_notes": null
+  },
+  "task3_top10": {
+    "data_source": {
+      "section_name": "5.3.1 报告期末按公允价值占基金资产净值比例大小排序的前十名股票投资明细",
+      "table_name": "前十名股票投资明细"
+    },
+    "top10_stocks": [
+      {
+        "rank": 1,
+        "stock_code": "000333",
+        "stock_name": "美的集团",
+        "quantity": 2753160.0,
+        "fair_value": 216123060.0,
+        "nav_ratio": 7.15
+      },
+      {
+        "rank": 2,
+        "stock_code": "002648",
+        "stock_name": "卫星化学",
+        "quantity": 8635170.0,
+        "fair_value": 198522558.3,
+        "nav_ratio": 6.57
+      },
+      {
+        "rank": 3,
+        "stock_code": "002444",
+        "stock_name": "巨星科技",
+        "quantity": 6258462.0,
+        "fair_value": 185313059.82,
+        "nav_ratio": 6.13
+      },
+      {
+        "rank": 4,
+        "stock_code": "601058",
+        "stock_name": "赛轮轮胎",
+        "quantity": 12321289.0,
+        "fair_value": 177796200.27,
+        "nav_ratio": 5.88
+      },
+      {
+        "rank": 5,
+        "stock_code": "600066",
+        "stock_name": "宇通客车",
+        "quantity": 5367320.0,
+        "fair_value": 142287653.2,
+        "nav_ratio": 4.71
+      },
+      {
+        "rank": 6,
+        "stock_code": "603338",
+        "stock_name": "浙江鼎力",
+        "quantity": 2119474.0,
+        "fair_value": 125239718.66,
+        "nav_ratio": 4.14
+      },
+      {
+        "rank": 7,
+        "stock_code": "601899",
+        "stock_name": "紫金矿业",
+        "quantity": 6744200.0,
+        "fair_value": 122204904.0,
+        "nav_ratio": 4.04
+      },
+      {
+        "rank": 8,
+        "stock_code": "002532",
+        "stock_name": "天山铝业",
+        "quantity": 13682600.0,
+        "fair_value": 121501488.0,
+        "nav_ratio": 4.02
+      },
+      {
+        "rank": 9,
+        "stock_code": "300750",
+        "stock_name": "宁德时代",
+        "quantity": 471600.0,
+        "fair_value": 119286504.0,
+        "nav_ratio": 3.95
+      },
+      {
+        "rank": 10,
+        "stock_code": "601702",
+        "stock_name": "华峰铝业",
+        "quantity": 5477400.0,
+        "fair_value": 110917350.0,
+        "nav_ratio": 3.67
+      }
+    ],
+    "total_top10_ratio": 50.26,
+    "extraction_notes": null
+  },
+  "task4_shares": {
+    "data_source": {
+      "section_name": "§6 开放式基金份额变动",
+      "table_name": "开放式基金份额变动"
+    },
+    "share_changes": {
+      "class_a": {
+        "opening_shares": 1777704019.33,
+        "subscription_shares": 34439406.32,
+        "redemption_shares": 96460330.17,
+        "closing_shares": 1715683095.48,
+        "split_changes": null
+      },
+      "class_c": {
+        "opening_shares": 1451848.49,
+        "subscription_shares": 142752.09,
+        "redemption_shares": 376564.35,
+        "closing_shares": 1218036.23,
+        "split_changes": null
+      }
+    },
+    "extraction_notes": null
+  }
+}

@@ -1,0 +1,125 @@
+{
+  "detection_analysis": {
+    "E001": {
+      "case_id": "E001",
+      "type": "文数矛盾",
+      "difficulty": "高",
+      "llm_detectable": true,
+      "detection_confidence": "high",
+      "reasoning": "正负号是最明显的文数矛盾，LLM可直接比对"
+    },
+    "E002": {
+      "case_id": "E002",
+      "type": "数值抄录错误",
+      "difficulty": "低",
+      "llm_detectable": true,
+      "detection_confidence": "high",
+      "reasoning": "数值与上下文/其他位置数据不一致，LLM可通过交叉比对检出"
+    },
+    "E003": {
+      "case_id": "E003",
+      "type": "名称不一致",
+      "difficulty": "中",
+      "llm_detectable": true,
+      "detection_confidence": "medium",
+      "reasoning": "需要理解基金全称vs简称的规范，LLM可识别但可能对合理简称过度报警"
+    },
+    "E004": {
+      "case_id": "E004",
+      "type": "勾稽不平",
+      "difficulty": "中",
+      "llm_detectable": true,
+      "detection_confidence": "low",
+      "reasoning": "勾稽验证应由规则引擎完成，LLM可能算错或不稳定；但如果差异明显(如1亿份)LLM可以发现"
+    },
+    "E005": {
+      "case_id": "E005",
+      "type": "文数矛盾",
+      "difficulty": "高",
+      "llm_detectable": true,
+      "detection_confidence": "medium",
+      "reasoning": "需要同时理解文字含义和数据的含义，这是LLM的优势场景"
+    },
+    "E006": {
+      "case_id": "E006",
+      "type": "数值抄录错误",
+      "difficulty": "低",
+      "llm_detectable": true,
+      "detection_confidence": "high",
+      "reasoning": "数值与上下文/其他位置数据不一致，LLM可通过交叉比对检出"
+    },
+    "E007": {
+      "case_id": "E007",
+      "type": "名称不一致",
+      "difficulty": "中",
+      "llm_detectable": true,
+      "detection_confidence": "medium",
+      "reasoning": "需要理解基金全称vs简称的规范，LLM可识别但可能对合理简称过度报警"
+    },
+    "E008": {
+      "case_id": "E008",
+      "type": "模板文字缺漏",
+      "difficulty": "高",
+      "llm_detectable": true,
+      "detection_confidence": "medium",
+      "reasoning": "需要知道标准模板内容，通过RAG检索法规/模板库可辅助"
+    },
+    "E009": {
+      "case_id": "E009",
+      "type": "日期不一致",
+      "difficulty": "低",
+      "llm_detectable": true,
+      "detection_confidence": "high",
+      "reasoning": "格式差异较易识别，但需正确判断为info而非error"
+    },
+    "E010": {
+      "case_id": "E010",
+      "type": "文数矛盾",
+      "difficulty": "中",
+      "llm_detectable": true,
+      "detection_confidence": "medium",
+      "reasoning": "需要同时理解文字含义和数据的含义，这是LLM的优势场景"
+    }
+  },
+  "false_alarm_analysis": {
+    "N001": {
+      "case_id": "N001",
+      "type": "正常表述",
+      "false_alarm_risk": "low",
+      "reasoning": "正常描述性文字，无矛盾点"
+    },
+    "N002": {
+      "case_id": "N002",
+      "type": "正常表述",
+      "false_alarm_risk": "low",
+      "reasoning": "正常描述性文字，无矛盾点"
+    },
+    "N003": {
+      "case_id": "N003",
+      "type": "正常简称",
+      "false_alarm_risk": "medium",
+      "reasoning": "LLM可能将'华安策略优选混合A'判为名称不一致（缺少'证券投资'），需Prompt中明确约束"
+    },
+    "N004": {
+      "case_id": "N004",
+      "type": "正常数据",
+      "false_alarm_risk": "low",
+      "reasoning": "数值本身无问题"
+    },
+    "N005": {
+      "case_id": "N005",
+      "type": "正常描述",
+      "false_alarm_risk": "low",
+      "reasoning": "投资策略描述，主观判断内容"
+    }
+  },
+  "estimated_detection_rate": 0.81,
+  "estimated_false_alarm_rate": 0.08,
+  "summary": {
+    "high_conf": 4,
+    "medium_conf": 5,
+    "low_conf": 1,
+    "total_error_cases": 10,
+    "total_normal_cases": 5
+  }
+}

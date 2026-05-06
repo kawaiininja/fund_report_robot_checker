@@ -1,0 +1,294 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>员工工位 · 审文 数字员工</title>
+<link rel="stylesheet" href="assets/style.css" />
+</head>
+<body>
+<div class="layout">
+  <aside class="sidebar"></aside>
+  <section class="main">
+    <header class="topbar"></header>
+    <div class="content">
+
+      <!-- 数字员工工位欢迎 -->
+      <div class="robot-hero">
+        <div class="robot-avatar xl">🤖<span class="online-dot"></span></div>
+        <div style="flex:1;">
+          <div class="greet-title">张合规，早上好。我是 <span style="color:var(--primary);">审文</span>，今天我值班。</div>
+          <div class="greet-sub">我是您的定期报告审核机器人。昨夜至今我已自动接入并预审了 <strong>186</strong> 份一季报，识别出 <strong>1,284</strong> 条问题，其中 <strong style="color:var(--danger);">14</strong> 条严重问题需要您优先复核。</div>
+          <div class="identity-line">
+            <span class="tag tag-primary">● 在线 · 可接收任务</span>
+            <span class="tag tag-accent">当前负载 47 / 100</span>
+            <span class="tag tag-success">模型健康</span>
+            <span class="tag tag-default">上次自我学习：今晨 03:20</span>
+          </div>
+        </div>
+        <div class="btn-group">
+          <a href="chat.html" class="btn btn-primary btn-lg">💬 开始对话审核</a>
+          <a href="tasks.html" class="btn btn-lg">📋 查看任务队列</a>
+        </div>
+      </div>
+
+      <!-- 快捷指令 -->
+      <div class="card mb-4">
+        <div class="card-body" style="padding:18px 20px;">
+          <div class="flex-between mb-3">
+            <div style="font-weight:600; font-size:14px;">⚡ 快速向我下达任务</div>
+            <div class="text-muted" style="font-size:12px;">也可直接到「审核对话」中用自然语言描述</div>
+          </div>
+          <div class="quick-suggestions">
+            <span class="chip">📥 帮我接入并审核 2026Q1 一季报全量</span>
+            <span class="chip">🔍 审核易方达沪深300ETF 一季报</span>
+            <span class="chip">📅 拉取年报与四季度季报做跨期比对</span>
+            <span class="chip">✍️ 对投资策略章节做文字合规预检</span>
+            <span class="chip">🧩 整理昨天所有严重问题，生成复核建议</span>
+            <span class="chip">❓ 为什么 R-0412 被判为严重？</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- 工作状态 -->
+      <div class="stat-grid">
+        <div class="stat-card violet">
+          <div class="stat-label">今日已自动预审</div>
+          <div class="stat-value">186 份</div>
+          <div class="stat-trend up">↑ 较人工基线 +24 倍</div>
+          <div class="stat-icon">🤖</div>
+        </div>
+        <div class="stat-card cyan">
+          <div class="stat-label">正在审核</div>
+          <div class="stat-value">47 份</div>
+          <div class="stat-trend">预计 23 分钟内完成</div>
+          <div class="stat-icon">⏳</div>
+        </div>
+        <div class="stat-card green">
+          <div class="stat-label">已交付报告</div>
+          <div class="stat-value">128 份</div>
+          <div class="stat-trend up">平均耗时 6.2 分钟</div>
+          <div class="stat-icon">📤</div>
+        </div>
+        <div class="stat-card red">
+          <div class="stat-label">请您优先处理</div>
+          <div class="stat-value">14 项</div>
+          <div class="stat-trend down">我判断为严重</div>
+          <div class="stat-icon">⚠</div>
+        </div>
+        <div class="stat-card orange">
+          <div class="stat-label">本月员工评分</div>
+          <div class="stat-value">A · 92.4</div>
+          <div class="stat-trend up">召回率 92.4% · 误报 4.8%</div>
+          <div class="stat-icon">⭐</div>
+        </div>
+      </div>
+
+      <!-- 中部：实时工作汇报 + 最近对话 -->
+      <div class="grid grid-2-1 mt-4">
+        <!-- 实时汇报 -->
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title">📡 我正在做什么（实时汇报）</div>
+            <span class="tag tag-primary">● 实时</span>
+          </div>
+          <div class="card-body">
+            <!-- 正在执行的任务 -->
+            <div class="exec-card">
+              <div class="exec-card-title"><span class="spinner"></span>正在审核 · 嘉实稳健债券（070003）· 一季报</div>
+              <ul class="exec-steps">
+                <li class="exec-step done"><span class="dot"></span><span class="txt">接入文档 <span class="result">· 来自底稿系统 · 3.4 MB</span></span></li>
+                <li class="exec-step done"><span class="dot"></span><span class="txt">结构化解析 <span class="result">· 抽取 136 个字段 · 置信度 98.1%</span></span></li>
+                <li class="exec-step done"><span class="dot"></span><span class="txt">多源数据比对 <span class="result">· 估值/TA/持仓 · 发现 2 项差异</span></span></li>
+                <li class="exec-step current"><span class="dot"></span><span class="txt">跨期比对 <span class="result">· 正在比对 2025Q4 期末数据...</span></span></li>
+                <li class="exec-step pending"><span class="dot"></span><span class="txt">文字表述校验</span></li>
+                <li class="exec-step pending"><span class="dot"></span><span class="txt">生成审核报告</span></li>
+              </ul>
+              <div class="text-muted mt-3" style="font-size:12px;">预计剩余 38 秒 · <a href="chat.html" style="color:var(--primary);">在对话中查看完整过程 →</a></div>
+            </div>
+
+            <!-- 思考过程 -->
+            <div class="thinking mt-3">
+              我注意到该基金前十大持仓集中度较上期上升了 5.69pp，虽未触发硬性规则，但结合债券型基金的稳定性预期，我会在最终报告中把它标记为「警告」并给出解释。
+            </div>
+
+            <!-- 今日已完成 -->
+            <h4 style="font-size:13px; color:var(--text-secondary); margin: 18px 0 10px; text-transform:uppercase; letter-spacing:0.05em;">✓ 今日已为您交付</h4>
+            <div class="grid grid-2 gap-3">
+              <div class="card" style="padding: 12px 14px;">
+                <div class="flex gap-3" style="align-items:center;">
+                  <div class="robot-avatar" style="width:32px; height:32px; font-size:16px;">📄</div>
+                  <div style="flex:1;">
+                    <div style="font-weight:500; font-size:13px;">易方达沪深300ETF 一季报</div>
+                    <div class="text-muted" style="font-size:11px;">16 问题（严重 3） · 耗时 5:42</div>
+                  </div>
+                  <a href="archive.html" class="btn btn-sm">查看</a>
+                </div>
+              </div>
+              <div class="card" style="padding:12px 14px;">
+                <div class="flex gap-3" style="align-items:center;">
+                  <div class="robot-avatar" style="width:32px; height:32px; font-size:16px;">📄</div>
+                  <div style="flex:1;">
+                    <div style="font-weight:500; font-size:13px;">富国天惠成长混合 一季报</div>
+                    <div class="text-muted" style="font-size:11px;">6 问题（均为提示） · 耗时 4:18</div>
+                  </div>
+                  <a href="archive.html" class="btn btn-sm">查看</a>
+                </div>
+              </div>
+              <div class="card" style="padding:12px 14px;">
+                <div class="flex gap-3" style="align-items:center;">
+                  <div class="robot-avatar" style="width:32px; height:32px; font-size:16px;">📄</div>
+                  <div style="flex:1;">
+                    <div style="font-weight:500; font-size:13px;">南方中证500ETF联接 一季报</div>
+                    <div class="text-muted" style="font-size:11px;">7 问题（警告 2） · 耗时 6:55</div>
+                  </div>
+                  <a href="archive.html" class="btn btn-sm">查看</a>
+                </div>
+              </div>
+              <div class="card" style="padding:12px 14px;">
+                <div class="flex gap-3" style="align-items:center;">
+                  <div class="robot-avatar" style="width:32px; height:32px; font-size:16px;">📄</div>
+                  <div style="flex:1;">
+                    <div style="font-weight:500; font-size:13px;">华夏成长混合 一季报</div>
+                    <div class="text-muted" style="font-size:11px;">12 问题（严重 1） · 耗时 7:02</div>
+                  </div>
+                  <a href="archive.html" class="btn btn-sm">查看</a>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 最近对话 -->
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title">💬 最近与我的对话</div>
+            <a href="chat.html" class="text-secondary" style="font-size:12px;">全部 →</a>
+          </div>
+          <div style="padding: 6px;">
+            <div class="chat-session active">
+              <div class="ico">💼</div>
+              <div>
+                <div class="ttl">帮我审核 2026Q1 批量一季报</div>
+                <div class="sub">刚刚 · 我正在处理 47 份</div>
+              </div>
+            </div>
+            <div class="chat-session">
+              <div class="ico">🔍</div>
+              <div>
+                <div class="ttl">易方达300ETF 的净值差异再解释一下</div>
+                <div class="sub">10 分钟前 · 我已给出依据</div>
+              </div>
+            </div>
+            <div class="chat-session">
+              <div class="ico">✍️</div>
+              <div>
+                <div class="ttl">检查市场展望章节的合规表述</div>
+                <div class="sub">1 小时前 · 已采纳 3 条改写建议</div>
+              </div>
+            </div>
+            <div class="chat-session">
+              <div class="ico">📅</div>
+              <div>
+                <div class="ttl">年报与四个季报做跨期比对</div>
+                <div class="sub">昨天 · 输出跨期报告</div>
+              </div>
+            </div>
+            <div class="chat-session">
+              <div class="ico">🧩</div>
+              <div>
+                <div class="ttl">把近 3 月的高频问题转成规则</div>
+                <div class="sub">昨天 · 沉淀 3 条新规则</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 底部：员工自我介绍 + 能力 -->
+      <div class="grid grid-3 mt-4">
+        <div class="card">
+          <div class="card-header"><div class="card-title">🧠 我掌握的技能</div></div>
+          <div class="card-body">
+            <div style="display:flex; flex-direction:column; gap:14px;">
+              <div>
+                <div class="flex-between mb-2"><span>📊 数据多源比对</span><strong>S</strong></div>
+                <div class="progress"><div class="progress-bar success" style="width:94%"></div></div>
+              </div>
+              <div>
+                <div class="flex-between mb-2"><span>📄 文档内一致性</span><strong>A+</strong></div>
+                <div class="progress"><div class="progress-bar success" style="width:91%"></div></div>
+              </div>
+              <div>
+                <div class="flex-between mb-2"><span>📅 跨期比对</span><strong>A</strong></div>
+                <div class="progress"><div class="progress-bar" style="width:86%"></div></div>
+              </div>
+              <div>
+                <div class="flex-between mb-2"><span>📚 跨文档比对</span><strong>B+</strong></div>
+                <div class="progress"><div class="progress-bar" style="width:78%"></div></div>
+              </div>
+              <div>
+                <div class="flex-between mb-2"><span>✍️ 文字合规校验</span><strong>A</strong></div>
+                <div class="progress"><div class="progress-bar" style="width:87%"></div></div>
+              </div>
+            </div>
+            <a href="skills.html" class="btn btn-sm mt-3" style="width:100%; justify-content:center;">管理我的技能与知识 →</a>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header"><div class="card-title">📦 我依赖的数据源</div></div>
+          <div class="card-body" style="padding:0;">
+            <table class="table">
+              <tbody>
+                <tr><td>估值 / 核算</td><td><span class="tag tag-success">● 正常 12ms</span></td></tr>
+                <tr><td>TA 注册登记</td><td><span class="tag tag-success">● 正常 24ms</span></td></tr>
+                <tr><td>投资持仓</td><td><span class="tag tag-success">● 正常 18ms</span></td></tr>
+                <tr><td>行情系统</td><td><span class="tag tag-warning">● 延迟 412ms</span></td></tr>
+                <tr><td>产品主数据</td><td><span class="tag tag-success">● 正常 9ms</span></td></tr>
+                <tr><td>风控合规</td><td><span class="tag tag-danger">● 不可达</span></td></tr>
+                <tr><td>历史报告库</td><td><span class="tag tag-success">● 正常 31ms</span></td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header"><div class="card-title">📈 我的近况</div></div>
+          <div class="card-body">
+            <div class="timeline">
+              <div class="timeline-item current">
+                <div class="tl-title">我沉淀了 3 条新规则</div>
+                <div class="tl-time">今晨 03:20 · 自我学习</div>
+                <div class="tl-desc">基于昨日高频问题自动生成并提交审核</div>
+              </div>
+              <div class="timeline-item done">
+                <div class="tl-title">我完成了 12 份夜间预审</div>
+                <div class="tl-time">昨晚 22:00 - 今晨 07:30</div>
+                <div class="tl-desc">0 份失败 · 平均耗时 4.8 分钟</div>
+              </div>
+              <div class="timeline-item done">
+                <div class="tl-title">新掌握一项技能：QDII 双语一致性</div>
+                <div class="tl-time">4-28 · 规则运营</div>
+                <div class="tl-desc">新规则 X-7001 · 覆盖 24 只 QDII 基金</div>
+              </div>
+              <div class="timeline-item done">
+                <div class="tl-title">文字校验召回率提升至 86.7%</div>
+                <div class="tl-time">4-25 · 模型迭代</div>
+              </div>
+            </div>
+            <a href="performance.html" class="btn btn-sm mt-3" style="width:100%; justify-content:center;">查看完整绩效 →</a>
+          </div>
+        </div>
+      </div>
+
+    </div>
+  </section>
+</div>
+<script src="assets/app.js"></script>
+<script>
+  renderSidebar('dashboard');
+  renderTopbar(['数字员工', '员工工位']);
+</script>
+</body>
+</html>

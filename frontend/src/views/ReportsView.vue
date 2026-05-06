@@ -1,0 +1,662 @@
+<script setup lang="ts">
+/**
+ * 报告中心
+ * 增强版：完整筛选栏 + 表格多列 + 分页 + 批量上传弹窗（含拖拽+上传队列+进度）
+ * 已对接真实 API
+ */
+import { ref, onMounted, watch } from 'vue'
+import { useRouter } from 'vue-router'
+import { listReports, uploadReports, exportReports, downloadReport } from '@/api/report'
+import { inject } from 'vue'
+
+const router = useRouter()
+const toast: any = inject('toast')
+
+const showUploadModal = ref(false)
+const currentPage = ref(1)
+const pageSize = ref(10)
+const loading = ref(false)
+
+const filters = ref({
+  type: '',
+  status: '',
+  fundCode: '',
+  period: '',
+  fundType: '',
+  issueLevel: '',
+})
+
+const reports = ref<any[]>([])
+const total = ref(0)
+
+const selectAll = ref(false)
+
+// 版本链展示
+const versionChain = ref<any[]>([])
+
+function toggleVersionChain(reportId: string) {
+  if (versionChain.value.includes(reportId)) {
+    versionChain.value = versionChain.value.filter(id => id !== reportId)
+  } else {
+    versionChain.value.push(reportId)
+  }
+}
+
+function toggleSelectAll() {
+  reports.value.forEach(r => r.selected = selectAll.value)
+}
+
+const selectedCount = ref(0)
+function checkSelection() {
+  selectedCount.value = reports.value.filter(r => r.selected).length
+}
+
+function statusClass(status: string) {
+  const map: Record<string, string> = {
+    '待审核': 'tag-info',
+    '审核中': 'tag-warning',
+    '审核完成': 'tag-success',
+    '已完成': 'tag-success',
+    '已归档': 'tag-skip',
+  }
+  return map[status] || 'tag-skip'
+}
+
+function versionClass(version: string) {
+  const map: Record<string, string> = {
+    '初稿': 'tag-info',
+    '修改稿': 'tag-warning',
+    '终稿': 'tag-success',
+  }
+  return map[version] || 'tag-skip'
+}
+
+async function loadReports() {
+  loading.value = true
+  try {
+    const params: any = {
+      page: currentPage.value,
+      pageSize: pageSize.value,
+    }
+    if (filters.value.status) params.status = filters.value.status
+    if (filters.value.type) params.report_type = filters.value.type
+    if (filters.value.fundCode) params.fund_code = filters.value.fundCode
+    const data = await listReports(params)
+    reports.value = data.items.map(r => ({
+      ...r,
+      fundName: r.fund?.name || '未知基金',
+      fundCode: r.fund?.code || '—',
+      issues: r.issueSummary || { danger: 0, warning: 0, info: 0 },
+      progress: r.status === '审核完成' || r.status === '已完成' ? 100 : r.status === '审核中' ? 50 : 0,
+      handler: r.handler || '—',
+      selected: false,
+    }))
+    total.value = data.total
+  } catch (e) {
+    console.error('加载报告列表失败', e)
+  } finally {
+    loading.value = false
+  }
+}
+
+onMounted(() => {
+  loadReports()
+})
+
+watch(() => [filters.value.status, filters.value.type], () => {
+  currentPage.value = 1
+  loadReports()
+})
+
+function goToAudit(reportId: string) {
+  router.push(`/audit?reportId=${reportId}`)
+}
+
+function changePage(page: number) {
+  if (page < 1 || page > Math.ceil(total.value / pageSize.value)) return
+  currentPage.value = page
+  loadReports()
+}
+
+// ---- 上传功能 ----
+interface UploadItem {
+  file: File
+  status: 'pending' | '上传中' | '识别成功' | '识别失败'
+}
+
+const uploadQueue = ref<UploadItem[]>([])
+const uploading = ref(false)
+const fileInputRef = ref<HTMLInputElement | null>(null)
+
+function handleFileDrop(e: DragEvent) {
+  e.preventDefault()
+  const files = e.dataTransfer?.files
+  if (files) addFilesToQueue(files)
+}
+
+function handleFileSelect(e: Event) {
+  const input = e.target as HTMLInputElement
+  if (input.files) addFilesToQueue(input.files)
+  input.value = ''
+}
+
+function addFilesToQueue(fileList: FileList) {
+  for (let i = 0; i < fileList.length; i++) {
+    const file = fileList[i]
+    if (file.size > 50 * 1024 * 1024) {
+      toast?.error?.(`${file.name} 超过50MB限制`)
+      continue
+    }
+    if (!file.name.endsWith('.pdf') && !file.name.endsWith('.docx') && !file.name.endsWith('.xlsx')) {
+      toast?.error?.(`${file.name} 格式不支持，仅支持 PDF/DOCX/XLSX`)
+      continue
+    }
+    if (uploadQueue.value.some(u => u.file.name === file.name)) continue
+    uploadQueue.value.push({ file, status: 'pending' })
+  }
+}
+
+function removeFromQueue(index: number) {
+  uploadQueue.value.splice(index, 1)
+}
+
+async function startUpload() {
+  if (uploadQueue.value.length === 0) return
+  uploading.value = true
+  try {
+    const files = uploadQueue.value.map(u => u.file)
+    await uploadReports(files, (fileName, status) => {
+      const item = uploadQueue.value.find(u => u.file.name === fileName)
+      if (item) item.status = status as any
+    })
+    const successCount = uploadQueue.value.filter(u => u.status === '识别成功').length
+    const failCount = uploadQueue.value.filter(u => u.status === '识别失败').length
+    if (successCount > 0) toast?.success?.(`成功上传 ${successCount} 份报告`)
+    if (failCount > 0) toast?.error?.(`${failCount} 份报告上传失败`)
+    uploadQueue.value = []
+    showUploadModal.value = false
+    loadReports()
+  } catch (e) {
+    toast?.error?.('上传失败，请重试')
+  } finally {
+    uploading.value = false
+  }
+}
+
+// ---- 导出功能 ----
+const exporting = ref(false)
+async function handleExport() {
+  exporting.value = true
+  try {
+    const blob = await exportReports({
+      status: filters.value.status || undefined,
+      format: 'xlsx',
+    })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `报告列表_${new Date().toISOString().slice(0, 10)}.xlsx`
+    a.click()
+    URL.revokeObjectURL(url)
+    toast?.success?.('导出成功')
+  } catch (e) {
+    toast?.error?.('导出失败')
+  } finally {
+    exporting.value = false
+  }
+}
+
+// ---- 下载单个报告 ----
+const downloadingId = ref('')
+async function handleDownload(reportId: string, fundName: string) {
+  downloadingId.value = reportId
+  try {
+    const blob = await downloadReport(reportId)
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `${fundName}_审核报告.pdf`
+    a.click()
+    URL.revokeObjectURL(url)
+    toast?.success?.('下载已开始')
+  } catch (e) {
+    toast?.error?.('下载失败，请稍后重试')
+  } finally {
+    downloadingId.value = ''
+  }
+}
+</script>
+
+<template>
+  <div class="reports-page">
+    <div class="card">
+      <div class="card-header">
+        <span class="card-title">报告列表</span>
+        <div class="action-btns">
+          <button class="btn" :disabled="exporting" @click="handleExport">{{ exporting ? '导出中...' : '📊 导出列表' }}</button>
+          <button class="btn btn-primary" @click="showUploadModal = true">📥 批量上传</button>
+        </div>
+      </div>
+
+      <div class="filter-bar">
+        <input v-model="filters.fundCode" type="text" placeholder="搜索基金代码/名称..." class="filter-input" @keyup.enter="loadReports" />
+        <select v-model="filters.type" @change="loadReports">
+          <option value="">全部类型</option>
+          <option>季报</option>
+          <option>半年报</option>
+          <option>年报</option>
+        </select>
+        <select v-model="filters.fundType">
+          <option value="">全部基金类型</option>
+          <option>主动权益</option><option>债券型</option><option>被动指数</option><option>货币型</option><option>QDII</option><option>FOF</option>
+        </select>
+        <select v-model="filters.status">
+          <option value="">全部状态</option>
+          <option>待审核</option>
+          <option>审核中</option>
+          <option>审核完成</option>
+          <option>已完成</option>
+          <option>已归档</option>
+        </select>
+        <select v-model="filters.issueLevel">
+          <option value="">全部问题等级</option>
+          <option>严重</option><option>警告</option><option>提示</option><option>无问题</option>
+        </select>
+        <select v-model="filters.period" @change="loadReports">
+          <option value="">全部报告期</option>
+          <option>2026Q1</option>
+          <option>2025Q4</option>
+          <option>2025年中</option>
+        </select>
+        <button class="btn btn-sm btn-primary" @click="loadReports">查询</button>
+        <button class="btn btn-sm" @click="filters = { type: '', status: '', fundCode: '', period: '', fundType: '', issueLevel: '' }; loadReports()">↺ 重置</button>
+      </div>
+
+      <div v-if="loading" style="text-align: center; padding: 40px; color: var(--text-sub);">加载中...</div>
+      <div v-else class="table-container">
+        <table>
+          <thead>
+            <tr>
+              <th><input type="checkbox" v-model="selectAll" @change="toggleSelectAll" /></th>
+              <th>基金名称</th>
+              <th>基金代码</th>
+              <th>报告类型</th>
+              <th>报告期</th>
+              <th>版本</th>
+              <th>审核进度</th>
+              <th>状态</th>
+              <th>问题统计</th>
+              <th>处理人</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-if="reports.length === 0">
+              <td colspan="11" style="text-align: center; color: var(--text-sub); padding: 40px;">暂无报告数据</td>
+            </tr>
+            <tr v-for="r in reports" :key="r.id" :class="{ 'row-selected': r.selected }">
+              <td><input type="checkbox" v-model="r.selected" @change="checkSelection" /></td>
+              <td>{{ r.fundName }}</td>
+              <td><span class="mono">{{ r.fundCode }}</span></td>
+              <td>{{ r.reportType }}</td>
+              <td>{{ r.periodEnd }}</td>
+              <td>
+                <span class="version-tag" :class="versionClass(r.version)" @click="toggleVersionChain(r.id)">
+                  {{ r.version || '初稿' }}
+                  <span v-if="r.version !== '终稿'" class="version-chain-icon">🔗</span>
+                </span>
+                <div v-if="versionChain.includes(r.id)" class="version-chain">
+                  <div class="vc-item" :class="r.version === '初稿' ? 'vc-current' : ''">
+                    <span class="vc-dot" :class="r.version === '初稿' ? 'vc-dot-info' : 'vc-dot-success'"></span>
+                    <span class="vc-label">初稿</span>
+                  </div>
+                  <div class="vc-line"></div>
+                  <div class="vc-item" :class="r.version === '修改稿' ? 'vc-current' : ''">
+                    <span class="vc-dot" :class="r.version === '修改稿' ? 'vc-dot-warning' : (r.version === '终稿' ? 'vc-dot-success' : 'vc-dot-pending')"></span>
+                    <span class="vc-label">修改稿</span>
+                  </div>
+                  <div class="vc-line"></div>
+                  <div class="vc-item" :class="r.version === '终稿' ? 'vc-current' : ''">
+                    <span class="vc-dot" :class="r.version === '终稿' ? 'vc-dot-success' : 'vc-dot-pending'"></span>
+                    <span class="vc-label">终稿</span>
+                  </div>
+                </div>
+              </td>
+              <td>
+                <div class="progress-cell">
+                  <div class="progress-bar">
+                    <div class="progress-fill" :style="{ width: r.progress + '%' }" :class="{ 'fill-success': r.progress === 100 }"></div>
+                  </div>
+                  <span class="progress-text">{{ r.progress }}%</span>
+                </div>
+              </td>
+              <td><span class="tag" :class="statusClass(r.status)">{{ r.status }}</span></td>
+              <td>
+                <span class="issue-tags">
+                  <span v-if="r.issues.danger" class="tag tag-danger">{{ r.issues.danger }} 严重</span>
+                  <span v-if="r.issues.warning" class="tag tag-warning">{{ r.issues.warning }} 警告</span>
+                  <span v-if="r.issues.info" class="tag tag-info">{{ r.issues.info }} 提示</span>
+                  <span v-if="!r.issues.danger && !r.issues.warning && !r.issues.info" style="color: var(--text-sub);">—</span>
+                </span>
+              </td>
+              <td>{{ r.handler || '—' }}</td>
+              <td>
+                <div class="action-btns">
+                  <button class="btn btn-sm" @click="goToAudit(r.id)">{{ r.status === '审核完成' || r.status === '已完成' || r.status === '已归档' ? '查看' : '进入审核' }}</button>
+                  <button v-if="r.status === '审核完成' || r.status === '已完成' || r.status === '已归档'" class="btn btn-sm" :disabled="downloadingId === r.id" @click="handleDownload(r.id, r.fundName)">{{ downloadingId === r.id ? '下载中...' : '📥 下载' }}</button>
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <!-- 分页 -->
+      <div class="pagination">
+        <div class="page-info">共 {{ total }} 条，第 {{ currentPage }} / {{ Math.ceil(total / pageSize) || 1 }} 页</div>
+        <div class="page-btns">
+          <button class="btn btn-sm" :disabled="currentPage <= 1" @click="changePage(currentPage - 1)">上一页</button>
+          <button class="btn btn-sm active">{{ currentPage }}</button>
+          <button class="btn btn-sm" :disabled="currentPage >= Math.ceil(total / pageSize)" @click="changePage(currentPage + 1)">下一页</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 批量上传弹窗 -->
+    <div v-if="showUploadModal" class="modal-overlay active" @click.self="!uploading && (showUploadModal = false)">
+      <div class="modal" style="width: 640px;">
+        <div class="modal-header">📥 批量上传报告</div>
+        <div class="modal-body">
+          <!-- 拖拽上传区 -->
+          <div
+            class="upload-zone"
+            :class="{ 'upload-zone-active': uploading }"
+            @dragover.prevent
+            @drop="handleFileDrop"
+            @click="!uploading && fileInputRef?.click()"
+          >
+            <input ref="fileInputRef" type="file" multiple accept=".pdf,.docx,.xlsx" style="display: none;" @change="handleFileSelect" />
+            <div class="upload-zone-icon">📄</div>
+            <div>拖拽文件到此处，或 <span class="link">点击选择文件</span></div>
+            <div style="font-size: 12px; color: var(--text-sub); margin-top: 4px;">支持 PDF / DOCX / XLSX 格式，单文件不超过 50MB</div>
+          </div>
+
+          <!-- 上传队列 -->
+          <div v-if="uploadQueue.length > 0" class="upload-queue">
+            <div class="upload-queue-header">上传队列 ({{ uploadQueue.length }})</div>
+            <div v-for="(item, index) in uploadQueue" :key="item.file.name" class="upload-queue-item">
+              <span class="uq-icon">📄</span>
+              <span class="uq-name">{{ item.file.name }}</span>
+              <span class="uq-size">{{ (item.file.size / 1024 / 1024).toFixed(1) }} MB</span>
+              <span class="uq-status" :class="'status-' + item.status">
+                <template v-if="item.status === 'pending'">等待上传</template>
+                <template v-if="item.status === '上传中'"><span class="spinner"></span> 上传中</template>
+                <template v-if="item.status === '识别成功'">✓ 识别成功</template>
+                <template v-if="item.status === '识别失败'">✗ 识别失败</template>
+              </span>
+              <button v-if="item.status === 'pending' && !uploading" class="btn btn-sm" @click="removeFromQueue(index)">✕</button>
+            </div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button class="btn" :disabled="uploading" @click="showUploadModal = false">取消</button>
+          <button class="btn btn-primary" :disabled="uploadQueue.length === 0 || uploading" @click="startUpload">
+            {{ uploading ? '上传中...' : `确认上传 (${uploadQueue.length})` }}
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.action-btns {
+  display: flex;
+  gap: 8px;
+}
+
+.filter-input {
+  width: 160px;
+}
+
+.mono {
+  font-family: 'SF Mono', 'Menlo', monospace;
+  font-size: 12px;
+}
+
+.progress-cell {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.progress-fill.fill-success {
+  background: var(--success);
+}
+
+.progress-text {
+  font-size: 11px;
+  color: var(--text-sub);
+}
+
+.issue-tags {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.issue-tags .tag {
+  font-size: 11px;
+  padding: 0 5px;
+}
+
+.row-selected {
+  background: #EFF6FF !important;
+}
+
+/* 版本标签 */
+.version-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  padding: 2px 8px;
+  border-radius: 4px;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.version-tag.tag-info {
+  background: #EFF6FF;
+  color: #1D4ED8;
+}
+
+.version-tag.tag-warning {
+  background: #FFF7ED;
+  color: #C2410C;
+}
+
+.version-tag.tag-success {
+  background: #F0FDF4;
+  color: #15803D;
+}
+
+.version-chain-icon {
+  font-size: 10px;
+  opacity: 0.6;
+}
+
+/* 版本链 */
+.version-chain {
+  display: flex;
+  align-items: center;
+  gap: 0;
+  margin-top: 6px;
+  padding: 4px 0;
+}
+
+.vc-item {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+}
+
+.vc-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  border: 2px solid;
+}
+
+.vc-dot-info { background: #DBEAFE; border-color: #3B82F6; }
+.vc-dot-warning { background: #FED7AA; border-color: #F97316; }
+.vc-dot-success { background: #BBF7D0; border-color: #22C55E; }
+.vc-dot-pending { background: #F3F4F6; border-color: #D1D5DB; }
+
+.vc-line {
+  width: 16px;
+  height: 2px;
+  background: #D1D5DB;
+  margin: 0 2px;
+  align-self: flex-start;
+  margin-top: 3px;
+}
+
+.vc-item.vc-current .vc-label {
+  font-weight: 700;
+  color: var(--text-main);
+}
+
+.vc-label {
+  font-size: 10px;
+  color: var(--text-sub);
+  white-space: nowrap;
+}
+
+.pagination {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 12px 0 0;
+  margin-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.page-info {
+  font-size: 12px;
+  color: var(--text-sub);
+}
+
+.page-btns {
+  display: flex;
+  gap: 4px;
+}
+
+.page-btns .btn.active {
+  background: var(--primary);
+  color: white;
+  border-color: var(--primary);
+}
+
+.upload-zone {
+  border: 2px dashed var(--border);
+  border-radius: 8px;
+  padding: 32px;
+  text-align: center;
+  cursor: pointer;
+  margin-bottom: 16px;
+  transition: border-color 0.2s, background 0.2s;
+}
+
+.upload-zone:hover {
+  border-color: var(--primary);
+  background: #F8FAFC;
+}
+
+.upload-zone-active {
+  pointer-events: none;
+  opacity: 0.7;
+}
+
+.upload-zone-icon {
+  font-size: 36px;
+  margin-bottom: 8px;
+}
+
+.link {
+  color: var(--primary);
+  cursor: pointer;
+  text-decoration: underline;
+}
+
+/* 上传队列 */
+.upload-queue {
+  max-height: 200px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.upload-queue-header {
+  padding: 8px 12px;
+  background: var(--bg-base);
+  font-size: 12px;
+  font-weight: 600;
+  border-bottom: 1px solid var(--border);
+}
+
+.upload-queue-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  font-size: 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.upload-queue-item:last-child {
+  border-bottom: none;
+}
+
+.uq-icon {
+  flex-shrink: 0;
+}
+
+.uq-name {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.uq-size {
+  color: var(--text-sub);
+  flex-shrink: 0;
+}
+
+.uq-status {
+  flex-shrink: 0;
+  font-weight: 500;
+}
+
+.uq-status.status-pending { color: var(--text-sub); }
+.uq-status.status-上传中 { color: var(--primary); }
+.uq-status.status-识别成功 { color: var(--success); }
+.uq-status.status-识别失败 { color: var(--danger); }
+
+.spinner {
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  border: 2px solid var(--border);
+  border-top-color: var(--primary);
+  border-radius: 50%;
+  animation: spin 0.6s linear infinite;
+  vertical-align: middle;
+}
+
+@keyframes spin {
+  to { transform: rotate(360deg); }
+}
+</style>

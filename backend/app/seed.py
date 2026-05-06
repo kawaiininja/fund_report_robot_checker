@@ -1,0 +1,98 @@
+"""种子数据脚本 — 插入初始测试数据"""
+
+import uuid
+from app.core.database import SessionLocal
+from app.models.models import User, Fund, Report, AuditIssue, Rule
+from app.core.security import get_password_hash
+
+
+def seed():
+    db = SessionLocal()
+    try:
+        # 用户
+        users = [
+            User(id=uuid.UUID("00000000-0000-0000-0000-000000000001"), username="admin", display_name="系统管理员", role="admin", password_hash=get_password_hash("admin123"), is_active=True),
+            User(id=uuid.UUID("00000000-0000-0000-0000-000000000002"), username="reviewer1", display_name="张审核", role="reviewer", password_hash=get_password_hash("pass123")),
+        ]
+        db.add_all(users)
+
+        # 基金
+        funds = [
+            Fund(id=uuid.UUID("10000000-0000-0000-0000-000000000001"), code="000001", name="华夏成长混合", type="混合型", manager="王经理"),
+            Fund(id=uuid.UUID("10000000-0000-0000-0000-000000000002"), code="000002", name="南方稳健债券", type="债券型", manager="李经理"),
+        ]
+        db.add_all(funds)
+
+        # 报告
+        reports = [
+            Report(
+                id=uuid.UUID("20000000-0000-0000-0000-000000000001"),
+                fund_id=funds[0].id, report_type="季报", period_end="2026-03-31",
+                version="初稿", status="审核完成",
+                parsed_structure={
+                    "document_tree": [
+                        {"id": "s1", "title": "基金简介", "children": []},
+                        {"id": "s2", "title": "主要财务指标", "children": []},
+                        {"id": "s3", "title": "基金净值表现", "children": []},
+                        {"id": "s4", "title": "投资组合报告", "children": []},
+                    ],
+                    "content_html": '<div data-node-id="s1"><h2>基金简介</h2><p>华夏成长混合证券投资基金（代码：000001）</p></div><div data-node-id="s2"><h2>主要财务指标</h2><p>本期利润：<span class="highlight-danger">1,234,567.89</span> 元</p></div><div data-node-id="s3"><h2>基金净值表现</h2><p>份额净值为 <span class="highlight-warning">1.2345</span> 元</p></div><div data-node-id="s4"><h2>投资组合报告</h2><p>前十大重仓股占比合计超 60%</p></div>',
+                    "total_chars": 500,
+                },
+            ),
+            Report(
+                id=uuid.UUID("20000000-0000-0000-0000-000000000002"),
+                fund_id=funds[1].id, report_type="半年报", period_end="2026-06-30",
+                version="初稿", status="待审核",
+            ),
+        ]
+        db.add_all(reports)
+
+        # 规则
+        rules = [
+            Rule(id=uuid.UUID("30000000-0000-0000-0000-000000000001"), category="净值校验", code="R-0412", name="期末净值偏差超过20%", severity="danger", enabled=True),
+            Rule(id=uuid.UUID("30000000-0000-0000-0000-000000000002"), category="持仓校验", code="R-0420", name="前十大重仓股占比合计超60%", severity="warning", enabled=True),
+            Rule(id=uuid.UUID("30000000-0000-0000-0000-000000000003"), category="披露合规", code="R-0501", name="基金经理变更未在重大事项中体现", severity="info", enabled=True),
+        ]
+        db.add_all(rules)
+
+        # 问题
+        issues = [
+            AuditIssue(
+                id=uuid.UUID("40000000-0000-0000-0000-000000000001"),
+                report_id=reports[0].id, severity="danger", section="s2", section_title="主要财务指标",
+                title="期末净值偏差超过 20%", rule_id=rules[0].id,
+                description="本期期末基金份额净值 0.9876 元，上期 1.2345 元，偏差 20.0%",
+                highlight_pos={"type": "text", "nodeId": "s2", "startOffset": 5, "endOffset": 18},
+                diff_value="偏差: 20.0%",
+                ai_suggestion="建议核实净值计算方法，确认是否存在分红除权导致的净值跳变，并在报告中补充说明。",
+                status="待处理",
+            ),
+            AuditIssue(
+                id=uuid.UUID("40000000-0000-0000-0000-000000000002"),
+                report_id=reports[0].id, severity="warning", section="s4", section_title="投资组合报告",
+                title="前十大重仓股占比合计超 60%", rule_id=rules[1].id,
+                description="前十大重仓股公允价值占基金资产净值比例合计 65.32%",
+                highlight_pos={"type": "text", "nodeId": "s4", "startOffset": 0, "endOffset": 15},
+                diff_value="合计: 65.32%", status="已确认", handler=users[0].id,
+            ),
+            AuditIssue(
+                id=uuid.UUID("40000000-0000-0000-0000-000000000003"),
+                report_id=reports[0].id, severity="info", section="s3", section_title="基金净值表现",
+                title="净值增长率与同类平均偏离较大",
+                description="本期净值增长率为 -2.3%，同类平均为 1.5%，偏离度较大",
+                highlight_pos={"type": "text", "nodeId": "s3", "startOffset": 7, "endOffset": 13},
+                status="待处理",
+            ),
+        ]
+        db.add_all(issues)
+
+        db.commit()
+        print("Seed data inserted!")
+        print(f"  Users: {db.query(User).count()}, Funds: {db.query(Fund).count()}, Reports: {db.query(Report).count()}, Rules: {db.query(Rule).count()}, Issues: {db.query(AuditIssue).count()}")
+    finally:
+        db.close()
+
+
+if __name__ == "__main__":
+    seed()

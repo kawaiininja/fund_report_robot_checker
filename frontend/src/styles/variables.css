@@ -1,0 +1,52 @@
+/* ========================================
+   定期报告数字员工 - CSS 变量系统
+   从原型 HTML :root 提取，保持视觉一致性
+   ======================================== */
+
+:root {
+  /* 主色调 */
+  --primary: #1E5BB5;
+  --primary-light: #3B82F6;
+
+  /* 背景与表面 */
+  --bg-base: #F5F7FA;
+  --surface: #FFFFFF;
+  --border: #E2E8F0;
+
+  /* 文字 */
+  --text-main: #1E293B;
+  --text-sub: #64748B;
+
+  /* 语义色 */
+  --danger: #DC2626;
+  --warning: #EA580C;
+  --info: #F59E0B;
+  --skip: #6B7280;
+  --success: #16A34A;
+
+  /* 布局 */
+  --sidebar-width: 220px;
+  --header-height: 56px;
+
+  /* 审文（数字员工）色系 */
+  --robot: #6366F1;
+  --robot-2: #06B6D4;
+  --robot-light: #EEF2FF;
+
+  /* 圆角 */
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  --radius-xl: 12px;
+  --radius-full: 9999px;
+
+  /* 阴影 */
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.05);
+  --shadow-md: 0 2px 8px rgba(0, 0, 0, 0.08);
+  --shadow-lg: 0 4px 12px rgba(0, 0, 0, 0.15);
+  --shadow-xl: 0 20px 50px rgba(0, 0, 0, 0.2);
+
+  /* 过渡 */
+  --transition-fast: 0.15s ease;
+  --transition-normal: 0.2s ease;
+}

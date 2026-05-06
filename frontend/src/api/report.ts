@@ -1,0 +1,317 @@
+/**
+ * 报告相关接口
+ */
+import client from './client'
+
+export interface DocNode {
+  id: string
+  title: string
+  level: number
+  pageNumber: number
+  children: DocNode[]
+}
+
+export interface Report {
+  id: string
+  fund: {
+    id: string
+    code: string
+    name: string
+    type: string | null
+    manager: string | null
+  } | null
+  reportType: string
+  periodEnd: string
+  status: string
+  version: string
+  fileUrl: string | null
+  documentTree: DocNode[]
+  issueSummary: {
+    danger: number
+    warning: number
+    info: number
+    skip: number
+  }
+  createdAt: string | null
+}
+
+export interface Issue {
+  id: string
+  reportId: string
+  severity: 'danger' | 'warning' | 'info' | 'skip'
+  section: string
+  sectionTitle: string
+  title: string
+  description: string
+  ruleId: string | null
+  highlightPos: {
+    type: string
+    nodeId: string
+    pageNumber?: number
+    startOffset?: number
+    endOffset?: number
+  } | null
+  status: string
+  handler: string | null
+  handledAt: string | null
+  createdAt: string | null
+  diffValue?: string | null
+  aiSuggestion?: string | null
+}
+
+export interface IssueListResponse {
+  total: number
+  page: number
+  pageSize: number
+  items: Issue[]
+}
+
+export interface ReportContent {
+  reportId: string
+  sectionId: string | null
+  contentHtml: string
+  totalSections: number
+  totalChars: number
+}
+
+export interface ReportListResponse {
+  total: number
+  page: number
+  pageSize: number
+  items: Report[]
+}
+
+// 转换后端 snake_case 为前端 camelCase
+function mapReport(data: any): Report {
+  return {
+    id: data.id,
+    fund: data.fund,
+    reportType: data.report_type,
+    periodEnd: data.period_end,
+    status: data.status,
+    version: data.version,
+    fileUrl: data.file_url ?? null,
+    documentTree: data.document_tree || [],
+    issueSummary: data.issue_summary || { danger: 0, warning: 0, info: 0, skip: 0 },
+    createdAt: data.created_at,
+  }
+}
+
+function mapIssue(data: any): Issue {
+  return {
+    id: data.id,
+    reportId: data.report_id,
+    severity: data.severity,
+    section: data.section,
+    sectionTitle: data.section_title || data.section,
+    title: data.title,
+    description: data.description,
+    ruleId: data.rule_id,
+    highlightPos: data.highlight_pos,
+    status: data.status,
+    handler: data.handler,
+    handledAt: data.handled_at,
+    createdAt: data.created_at,
+    diffValue: data.diff_value,
+    aiSuggestion: data.ai_suggestion,
+  }
+}
+
+// ---- 报告列表 ----
+export async function listReports(params?: {
+  status?: string
+  fundId?: string
+  fundCode?: string
+  page?: number
+  pageSize?: number
+}): Promise<ReportListResponse> {
+  const queryParams: any = {}
+  if (params?.status) queryParams.status = params.status
+  if (params?.fundId) queryParams.fund_id = params.fundId
+  if (params?.fundCode) queryParams.fund_code = params.fundCode
+  if (params?.page) queryParams.page = params.page
+  if (params?.pageSize) queryParams.page_size = params.pageSize
+
+  const res = await client.get('/reports', { params: queryParams })
+  return {
+    total: res.data.total,
+    page: res.data.page,
+    pageSize: res.data.page_size,
+    items: (res.data.items || []).map(mapReport),
+  }
+}
+
+export async function getReport(id: string): Promise<Report> {
+  const res = await client.get(`/reports/${id}`)
+  return mapReport(res.data)
+}
+
+export async function getReportContent(id: string, sectionId?: string): Promise<ReportContent> {
+  const params: any = {}
+  if (sectionId) params.section_id = sectionId
+  const res = await client.get(`/reports/${id}/content`, { params })
+  return {
+    reportId: res.data.report_id,
+    sectionId: res.data.section_id,
+    contentHtml: res.data.content_html,
+    totalSections: res.data.total_sections,
+    totalChars: res.data.total_chars,
+  }
+}
+
+export async function getIssues(reportId: string, params?: {
+  severity?: string
+  status?: string
+  sectionId?: string
+  page?: number
+  pageSize?: number
+}): Promise<IssueListResponse> {
+  const queryParams: any = {}
+  if (params?.severity) queryParams.severity = params.severity
+  if (params?.status) queryParams.status = params.status
+  if (params?.sectionId) queryParams.section_id = params.sectionId
+  if (params?.page) queryParams.page = params.page
+  if (params?.pageSize) queryParams.page_size = params.pageSize
+
+  const res = await client.get(`/reports/${reportId}/issues`, { params: queryParams })
+  return {
+    total: res.data.total,
+    page: res.data.page,
+    pageSize: res.data.page_size,
+    items: (res.data.items || []).map(mapIssue),
+  }
+}
+
+export async function triggerAudit(reportId: string, options?: {
+  forceRerun?: boolean
+  ruleScope?: string[]
+  llmReview?: boolean
+}) {
+  const body: any = {}
+  if (options?.forceRerun !== undefined) body.force_rerun = options.forceRerun
+  if (options?.ruleScope) body.rule_scope = options.ruleScope
+  if (options?.llmReview !== undefined) body.llm_review = options.llmReview
+  const res = await client.post(`/reports/${reportId}/audit`, body)
+  return res.data
+}
+
+export async function getTaskProgress(taskId: string) {
+  const res = await client.get(`/tasks/${taskId}/progress`)
+  return res.data
+}
+
+// ---- 报告上传 ----
+
+export interface UploadMeta {
+  fundId?: string
+  fundCode?: string
+  reportType?: string  // annual / semi / q1-q4
+  periodEnd?: string   // YYYY-MM-DD
+}
+
+export interface UploadItem {
+  file: File
+  meta?: UploadMeta
+}
+
+// 从文件名推断元数据，与后端 _parse_upload_filename 保持一致
+const FILENAME_RE = /^(\d{4,8})_(annual|semi|q[1-4])_(.*?)\.pdf$/i
+const PERIOD_END_MAP: Record<string, string> = {
+  annual: '12-31', semi: '06-30', q1: '03-31', q2: '06-30', q3: '09-30', q4: '12-31',
+}
+function inferMetaFromFilename(filename: string): UploadMeta {
+  const m = (filename || '').match(FILENAME_RE)
+  if (!m) return {}
+  const [, code, rtypeRaw, rest] = m
+  const rtype = rtypeRaw.toLowerCase()
+  const yearMatch = rest.match(/(20\d{2})/)
+  const year = yearMatch ? yearMatch[1] : String(new Date().getFullYear())
+  return {
+    fundCode: code,
+    reportType: rtype,
+    periodEnd: `${year}-${PERIOD_END_MAP[rtype] || '12-31'}`,
+  }
+}
+
+/**
+ * 上传报告。每个文件可传入元数据（fundId/fundCode/reportType/periodEnd），
+ * 未传时会尝试从文件名《{fund_code}_{report_type}_*.pdf》推断。
+ *
+ * 后端要求必填三字段：fund_id（或 fund_code）、report_type、period_end。
+ */
+export async function uploadReports(
+  files: File[] | UploadItem[],
+  onProgress?: (file: string, status: string) => void,
+): Promise<{ success: number; failed: number }> {
+  let success = 0
+  let failed = 0
+  for (const item of files) {
+    const file: File = (item as UploadItem).file ?? (item as File)
+    const meta: UploadMeta = (item as UploadItem).meta ?? {}
+    try {
+      onProgress?.(file.name, '上传中')
+      const formData = new FormData()
+      formData.append('file', file)
+
+      // 补全元数据：优先 meta，其次从文件名推断
+      const inferred = inferMetaFromFilename(file.name)
+      const fundId = meta.fundId
+      const fundCode = meta.fundCode || inferred.fundCode
+      const reportType = meta.reportType || inferred.reportType
+      const periodEnd = meta.periodEnd || inferred.periodEnd
+      if (fundId) formData.append('fund_id', fundId)
+      if (fundCode) formData.append('fund_code', fundCode)
+      if (reportType) formData.append('report_type', reportType)
+      if (periodEnd) formData.append('period_end', periodEnd)
+
+      await client.post('/reports/upload', formData, {
+        headers: { 'Content-Type': 'multipart/form-data' },
+        timeout: 120000,
+      })
+      onProgress?.(file.name, '识别成功')
+      success++
+    } catch (e) {
+      onProgress?.(file.name, '识别失败')
+      failed++
+    }
+  }
+  return { success, failed }
+}
+
+// ---- 提交复核 ----
+export async function submitReview(reportId: string, data: {
+  reviewer: string
+  conclusion: string
+  comment?: string
+}): Promise<void> {
+  await client.post(`/reports/${reportId}/submit-review`, data)
+}
+
+// ---- 导出报告列表 ----
+export async function exportReports(params?: { status?: string; format?: string }): Promise<Blob> {
+  const res = await client.get('/reports/export', {
+    params: { status: params?.status, format: params?.format || 'xlsx' },
+    responseType: 'blob',
+  })
+  return res.data
+}
+
+// ---- 下载单个报告文件 ----
+export async function downloadReport(reportId: string): Promise<Blob> {
+  const res = await client.get(`/reports/${reportId}/download`, {
+    responseType: 'blob',
+  })
+  return res.data
+}
+
+// ---- 批量导出文档 ----
+export async function batchExportDocs(params?: { tab?: string; ids?: string[]; format?: string }): Promise<Blob> {
+  const res = await client.post('/reports/batch-export', {
+    tab: params?.tab || 'periodic',
+    ids: params?.ids || [],
+    format: params?.format || 'xlsx',
+  }, {
+    responseType: 'blob',
+  })
+  return res.data
+}

@@ -1,0 +1,315 @@
+"""
+通用 LLM 客户端 — 封装 OpenAI 兼容 API 调用
+支持：重试、JSON 输出解析、token 估算、流式响应
+"""
+
+import json
+import logging
+import re
+import asyncio
+from typing import Any, AsyncIterator
+
+import httpx
+
+from .config import settings
+
+logger = logging.getLogger(__name__)
+
+
+class LLMClientError(Exception):
+    """LLM 调用异常"""
+    def __init__(self, message: str, status_code: int | None = None, retry_after: float | None = None):
+        super().__init__(message)
+        self.status_code = status_code
+        self.retry_after = retry_after
+
+
+class LLMClient:
+    """
+    通用 LLM 客户端，封装 OpenAI 兼容 API 调用
+
+    特性：
+    - 自动重试（指数退避）
+    - JSON 输出提取与修复
+    - Token 用量统计
+    - 流式响应支持
+    """
+
+    def __init__(
+        self,
+        api_key: str | None = None,
+        api_base: str | None = None,
+        model: str | None = None,
+        max_retries: int = 3,
+        default_timeout: float = 60.0,
+    ):
+        self.api_key = api_key or settings.LLM_API_KEY
+        self.api_base = (api_base or settings.LLM_API_BASE).rstrip("/")
+        self.model = model or settings.LLM_MODEL
+        self.max_retries = max_retries
+        self.default_timeout = default_timeout
+
+    async def chat(
+        self,
+        messages: list[dict],
+        *,
+        model: str | None = None,
+        temperature: float = 0.1,
+        max_tokens: int = 4096,
+        response_format: dict | None = None,
+        timeout: float | None = None,
+    ) -> dict:
+        """
+        非流式聊天接口
+
+        Returns:
+            {
+                "content": str,           # 原始回复文本
+                "model": str,             # 实际使用的模型
+                "usage": {                # Token 用量
+                    "prompt_tokens": int,
+                    "completion_tokens": int,
+                    "total_tokens": int,
+                },
+                "finish_reason": str,     # 停止原因
+            }
+        """
+        use_model = model or self.model
+        body: dict[str, Any] = {
+            "model": use_model,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        }
+        if response_format:
+            body["response_format"] = response_format
+
+        last_error = None
+        for attempt in range(self.max_retries):
+            try:
+                result = await self._request("/chat/completions", body, timeout=timeout or self.default_timeout)
+                choice = result["choices"][0]
+                return {
+                    "content": choice["message"]["content"],
+                    "model": result.get("model", use_model),
+                    "usage": result.get("usage", {}),
+                    "finish_reason": choice.get("finish_reason", "stop"),
+                }
+            except LLMClientError as e:
+                last_error = e
+                # 429 / 5xx 重试
+                if e.status_code and (e.status_code == 429 or e.status_code >= 500):
+                    wait = e.retry_after or (2 ** attempt)
+                    logger.warning(f"LLM 请求失败 (attempt {attempt + 1}/{self.max_retries}), "
+                                   f"status={e.status_code}, 等待 {wait:.1f}s: {e}")
+                    await asyncio.sleep(wait)
+                    continue
+                # 其他错误直接抛出
+                raise
+            except (httpx.TimeoutException, httpx.ConnectError) as e:
+                last_error = LLMClientError(f"网络错误: {e}")
+                wait = 2 ** attempt
+                logger.warning(f"LLM 网络错误 (attempt {attempt + 1}/{self.max_retries}), 等待 {wait:.1f}s: {e}")
+                await asyncio.sleep(wait)
+                continue
+
+        raise last_error or LLMClientError("LLM 调用失败，已达最大重试次数")
+
+    async def chat_json(
+        self,
+        messages: list[dict],
+        *,
+        model: str | None = None,
+        temperature: float = 0.1,
+        max_tokens: int = 4096,
+        timeout: float | None = None,
+    ) -> dict:
+        """
+        聊天接口 + JSON 输出解析
+
+        自动从 LLM 回复中提取 JSON，支持：
+        - 纯 JSON 输出
+        - ```json ... ``` 包裹的输出
+        - 尝试 json-repair 修复
+
+        Returns:
+            {
+                "data": dict,             # 解析后的 JSON 数据
+                "raw_content": str,       # 原始 LLM 输出
+                "usage": dict,            # Token 用量
+                "model": str,             # 使用的模型
+            }
+        """
+        # 尝试使用 response_format: json_object
+        try:
+            result = await self.chat(
+                messages,
+                model=model,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                response_format={"type": "json_object"},
+                timeout=timeout,
+            )
+        except LLMClientError:
+            # 如果不支持 json_object，回退到普通调用
+            result = await self.chat(
+                messages,
+                model=model,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                timeout=timeout,
+            )
+
+        content = result["content"]
+        parsed = self._extract_json(content)
+
+        return {
+            "data": parsed,
+            "raw_content": content,
+            "usage": result.get("usage", {}),
+            "model": result.get("model", model or self.model),
+        }
+
+    async def chat_stream(
+        self,
+        messages: list[dict],
+        *,
+        model: str | None = None,
+        temperature: float = 0.1,
+        max_tokens: int = 4096,
+        timeout: float | None = None,
+    ) -> AsyncIterator[str]:
+        """流式聊天接口，逐 chunk 返回文本"""
+        use_model = model or self.model
+        body = {
+            "model": use_model,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "stream": True,
+        }
+
+        async with httpx.AsyncClient(timeout=timeout or self.default_timeout) as client:
+            async with client.stream(
+                "POST",
+                f"{self.api_base}/chat/completions",
+                headers=self._headers(),
+                json=body,
+            ) as response:
+                if response.status_code != 200:
+                    error_body = await response.aread()
+                    raise LLMClientError(
+                        f"LLM API 返回 {response.status_code}: {error_body.decode()}",
+                        status_code=response.status_code,
+                    )
+                async for line in response.aiter_lines():
+                    if not line.startswith("data: "):
+                        continue
+                    data = line[6:].strip()
+                    if data == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(data)
+                        delta = chunk["choices"][0].get("delta", {})
+                        if "content" in delta:
+                            yield delta["content"]
+                    except (json.JSONDecodeError, KeyError, IndexError):
+                        continue
+
+    # ---- 内部方法 ----
+
+    async def _request(self, path: str, body: dict, timeout: float) -> dict:
+        """发送 HTTP 请求"""
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            response = await client.post(
+                f"{self.api_base}{path}",
+                headers=self._headers(),
+                json=body,
+            )
+
+        if response.status_code != 200:
+            retry_after = None
+            if response.status_code == 429:
+                ra = response.headers.get("retry-after")
+                if ra:
+                    try:
+                        retry_after = float(ra)
+                    except ValueError:
+                        retry_after = 5.0
+            raise LLMClientError(
+                f"LLM API 返回 {response.status_code}: {response.text[:500]}",
+                status_code=response.status_code,
+                retry_after=retry_after,
+            )
+
+        return response.json()
+
+    def _headers(self) -> dict:
+        return {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+
+    @staticmethod
+    def _extract_json(content: str) -> dict:
+        """从 LLM 输出中提取 JSON"""
+        # 1. 尝试直接解析
+        content = content.strip()
+        try:
+            return json.loads(content)
+        except json.JSONDecodeError:
+            pass
+
+        # 2. 提取 ```json ... ``` 包裹的内容
+        json_match = re.search(r"```(?:json)?\s*\n?(.*?)\n?\s*```", content, re.DOTALL)
+        if json_match:
+            try:
+                return json.loads(json_match.group(1).strip())
+            except json.JSONDecodeError:
+                pass
+
+        # 3. 尝试提取第一个 { ... } 块
+        brace_match = re.search(r"\{.*\}", content, re.DOTALL)
+        if brace_match:
+            json_str = brace_match.group(0)
+            try:
+                return json.loads(json_str)
+            except json.JSONDecodeError:
+                pass
+
+            # 4. 尝试修复常见 JSON 问题
+            # 去除尾部逗号
+            fixed = re.sub(r",\s*([}\]])", r"\1", json_str)
+            try:
+                return json.loads(fixed)
+            except json.JSONDecodeError:
+                pass
+
+            # 修复未闭合的引号
+            fixed = re.sub(r'(?<=[\[{,])\s*([^"\s:]+)\s*:', r'"\1":', fixed)
+            try:
+                return json.loads(fixed)
+            except json.JSONDecodeError:
+                pass
+
+        # 5. 全部失败，抛出异常
+        raise LLMClientError(f"无法从 LLM 输出中提取有效 JSON，原始输出前 500 字符: {content[:500]}")
+
+    @staticmethod
+    def estimate_tokens(text: str) -> int:
+        """粗略估算 token 数量（中文约 1.5 token/字，英文约 0.75 token/word）"""
+        chinese_chars = len(re.findall(r"[\u4e00-\u9fff]", text))
+        other_chars = len(text) - chinese_chars
+        return int(chinese_chars * 1.5 + other_chars * 0.5)
+
+
+# 全局单例
+_llm_client: LLMClient | None = None
+
+
+def get_llm_client() -> LLMClient:
+    """获取 LLM 客户端单例"""
+    global _llm_client
+    if _llm_client is None:
+        _llm_client = LLMClient()
+    return _llm_client

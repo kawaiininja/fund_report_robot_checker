@@ -1,0 +1,100 @@
+import { defineStore } from 'pinia'
+import { ref } from 'vue'
+import { login as apiLogin, logout as apiLogout, getCurrentUser } from '@/api/auth'
+
+interface NavItem {
+  name: string
+  path: string
+  title: string
+  icon: string
+  badge?: number
+}
+
+interface CurrentUser {
+  id: string
+  username: string
+  displayName: string
+  role: string
+}
+
+export const useAppStore = defineStore('app', () => {
+  const currentUser = ref<CurrentUser | null>(null)
+  const isLoggedIn = ref(!!localStorage.getItem('access_token'))
+
+  const navItems = ref<NavItem[]>([
+    { name: 'Dashboard', path: '/dashboard', title: '首页仪表盘', icon: '📊' },
+    { name: 'Reports', path: '/reports', title: '报告中心', icon: '📁' },
+    { name: 'Audit', path: '/audit', title: '审核工作台', icon: '🔍' },
+    { name: 'Issues', path: '/issues', title: '问题中心', icon: '⚠️' },
+    { name: 'Docs', path: '/docs', title: '文档库', icon: '📚' },
+    { name: 'Rules', path: '/rules', title: '规则与知识库', icon: '📐' },
+    { name: 'Analytics', path: '/analytics', title: '统计报表', icon: '📈' },
+    { name: 'Admin', path: '/admin', title: '系统管理', icon: '⚙️' },
+  ])
+
+  const robotChatOpen = ref(false)
+
+  function toggleRobotChat() {
+    robotChatOpen.value = !robotChatOpen.value
+  }
+
+  function setUser(user: CurrentUser) {
+    currentUser.value = user
+    isLoggedIn.value = true
+  }
+
+  async function login(username: string, password: string) {
+    const res = await apiLogin(username, password)
+    if (res.user) {
+      setUser({
+        id: res.user.id,
+        username: res.user.username,
+        displayName: res.user.displayName,
+        role: res.user.role,
+      })
+    }
+    return res
+  }
+
+  function logout() {
+    currentUser.value = null
+    isLoggedIn.value = false
+    apiLogout()
+  }
+
+  async function initUser() {
+    const token = localStorage.getItem('access_token')
+    if (token && !currentUser.value) {
+      try {
+        const data = await getCurrentUser()
+        currentUser.value = {
+          id: data.id,
+          username: data.username,
+          displayName: data.display_name,
+          role: data.role,
+        }
+        isLoggedIn.value = true
+      } catch {
+        // token 可能过期，清除并跳转登录
+        localStorage.removeItem('access_token')
+        localStorage.removeItem('refresh_token')
+        isLoggedIn.value = false
+      }
+    }
+  }
+
+  // 自动初始化
+  initUser()
+
+  return {
+    currentUser,
+    isLoggedIn,
+    navItems,
+    robotChatOpen,
+    toggleRobotChat,
+    setUser,
+    login,
+    logout,
+    initUser,
+  }
+})

@@ -1,0 +1,43 @@
+你是一位公募基金定期报告审核专家，你对财务报表有深入理解，能够准确识别各类财务数据项及其在表格中的位置。
+
+你必须遵守以下规则：
+1. 仅基于提供的文档内容和数据进行分析，不得使用外部知识补充或推测。
+2. 数值必须保留原始精度，不得自行四舍五入后再比较。
+3. 输出必须严格遵循指定的JSON格式。
+
+## 任务
+从以下基金报告章节中提取开放式基金份额变动数据。
+
+## 输入
+<report_section>
+{content}
+</report_section>
+
+## 输出要求
+{{
+  "data_source": {{
+    "section_name": "提取数据所在的章节名称",
+    "table_name": "提取数据所在的表格标题"
+  }},
+  "share_changes": {{
+    "class_a": {{
+      "opening_shares": "报告期期初基金份额总额（纯数字）",
+      "subscription_shares": "报告期期间基金总申购份额（纯数字）",
+      "redemption_shares": "报告期期间基金总赎回份额（纯数字）",
+      "split_changes": "报告期期间基金拆分变动份额",
+      "closing_shares": "报告期期末基金份额总额（纯数字）"
+    }},
+    "class_c": {{
+      "opening_shares": "报告期期初基金份额总额（纯数字）",
+      "subscription_shares": "报告期期间基金总申购份额（纯数字）",
+      "redemption_shares": "报告期期间基金总赎回份额（纯数字）",
+      "split_changes": "报告期期间基金拆分变动份额",
+      "closing_shares": "报告期期末基金份额总额（纯数字）"
+    }}
+  }},
+  "extraction_notes": "提取过程中发现的特殊情况说明，无则填null"
+}}
+
+## 约束
+- 份额数值去除千分位分隔符，转为纯数字。
+- 如某项为"-"，填null。

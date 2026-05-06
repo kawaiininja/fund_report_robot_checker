@@ -1,0 +1,37 @@
+{
+  "total": 3,
+  "page": 1,
+  "page_size": 50,
+  "items": [
+    {
+      "id": "ISS-001",
+      "severity": "danger",
+      "section": "sec3.2",
+      "sectionTitle": "3.2 投资组合",
+      "title": "期末净值偏差超过 20%",
+      "description": "本期期末基金份额净值 1.234 元，上期 0.987 元，偏差 25.03%",
+      "status": "待处理",
+      "highlightPos": { "type": "paragraph", "nodeId": "sec3.2.p5" }
+    },
+    {
+      "id": "ISS-002",
+      "severity": "warning",
+      "section": "sec3.3",
+      "sectionTitle": "3.3 持仓明细",
+      "title": "前十大重仓股占比合计超 60%",
+      "description": "前十大重仓股公允价值占基金资产净值比例合计 62.35%",
+      "status": "待处理",
+      "highlightPos": { "type": "table-cell", "nodeId": "sec3.3.t1" }
+    },
+    {
+      "id": "ISS-003",
+      "severity": "info",
+      "section": "sec1",
+      "sectionTitle": "重要提示",
+      "title": "基金经理变更未在重大事项中体现",
+      "description": "据公开信息，基金经理于 2026-02-15 变更，但报告未提及",
+      "status": "待处理",
+      "highlightPos": { "type": "paragraph", "nodeId": "sec1.p3" }
+    }
+  ]
+}

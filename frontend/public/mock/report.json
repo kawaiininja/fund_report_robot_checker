@@ -1,0 +1,14 @@
+{
+  "id": "550e8400-e29b-41d4-a716-446655440000",
+  "fundName": "华夏成长混合",
+  "fundCode": "000001",
+  "reportType": "季报",
+  "periodEnd": "2026-03-31",
+  "status": "审核中",
+  "version": "初稿",
+  "issueSummary": {
+    "danger": 2,
+    "warning": 5,
+    "info": 3
+  }
+}

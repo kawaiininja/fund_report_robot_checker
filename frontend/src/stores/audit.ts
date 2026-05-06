@@ -1,0 +1,261 @@
+import { defineStore } from 'pinia'
+import { ref } from 'vue'
+import {
+  getReport,
+  getReportContent,
+  getIssues,
+  triggerAudit,
+  getTaskProgress,
+  type Report,
+  type DocNode,
+  type Issue,
+} from '@/api/report'
+import { updateIssueStatus } from '@/api/issue'
+import { sendRobotMessage, type RobotChatEvent } from '@/api/robot'
+
+interface ChatMessage {
+  role: 'user' | 'assistant'
+  content: string
+  thinking?: boolean
+}
+
+interface AuditStage {
+  name: string
+  label: string
+  status: 'pending' | 'running' | 'completed' | 'failed'
+  progress: number
+}
+
+export const useAuditStore = defineStore('audit', () => {
+  // 报告数据
+  const report = ref<Report | null>(null)
+  const documentTree = ref<DocNode[]>([])
+  const selectedSectionId = ref<string | null>(null)
+  const contentHtml = ref('')
+  const contentTotalSections = ref(0)
+  const contentTotalChars = ref(0)
+
+  // 问题数据
+  const issues = ref<Issue[]>([])
+  const selectedIssueId = ref<string | null>(null)
+  const issuesTotal = ref(0)
+
+  // 审核任务
+  const auditRunning = ref(false)
+  const auditTaskId = ref<string | null>(null)
+  const auditStages = ref<AuditStage[]>([])
+  const auditProgress = ref(0)
+
+  // 审文对话
+  const robotSessionId = ref<string | null>(null)
+  const robotMessages = ref<ChatMessage[]>([])
+  const robotLoading = ref(false)
+
+  // 加载状态
+  const loading = ref(false)
+  const error = ref<string | null>(null)
+
+  // ---- Actions ----
+
+  async function loadReport(reportId: string) {
+    loading.value = true
+    error.value = null
+    try {
+      const data = await getReport(reportId)
+      report.value = data
+      documentTree.value = data.documentTree
+    } catch (e: any) {
+      error.value = e.message || '加载报告失败'
+    } finally {
+      loading.value = false
+    }
+  }
+
+  async function loadContent(reportId: string, sectionId?: string) {
+    try {
+      const data = await getReportContent(reportId, sectionId)
+      contentHtml.value = data.contentHtml
+      contentTotalSections.value = data.totalSections
+      contentTotalChars.value = data.totalChars
+    } catch (e: any) {
+      error.value = e.message || '加载正文失败'
+    }
+  }
+
+  async function loadIssues(reportId: string, filters?: {
+    severity?: string
+    status?: string
+    sectionId?: string
+  }) {
+    try {
+      const data = await getIssues(reportId, {
+        ...filters,
+        page: 1,
+        pageSize: 100,
+      })
+      issues.value = data.items
+      issuesTotal.value = data.total
+    } catch (e: any) {
+      error.value = e.message || '加载问题列表失败'
+    }
+  }
+
+  async function startAudit(reportId: string) {
+    auditRunning.value = true
+    auditProgress.value = 0
+    auditStages.value = [
+      { name: 'pdf_parse', label: 'PDF 解析', status: 'pending', progress: 0 },
+      { name: 'preprocess', label: '文本预处理', status: 'pending', progress: 0 },
+      { name: 'rules_engine', label: '规则引擎', status: 'pending', progress: 0 },
+      { name: 'llm_review', label: 'LLM 复核', status: 'pending', progress: 0 },
+    ]
+
+    try {
+      const result = await triggerAudit(reportId)
+      auditTaskId.value = result.task_id
+
+      // 开始轮询进度
+      _pollProgress(reportId)
+    } catch (e: any) {
+      error.value = e.message || '触发审核失败'
+      auditRunning.value = false
+    }
+  }
+
+  async function _pollProgress(reportId: string) {
+    if (!auditTaskId.value) return
+
+    const poll = async () => {
+      try {
+        const data = await getTaskProgress(auditTaskId.value!)
+        auditProgress.value = data.stages
+          ? data.stages.reduce((sum: number, s: any) => sum + (s.progress || 0), 0) / data.stages.length
+          : 0
+
+        if (data.status === 'completed') {
+          auditRunning.value = false
+          await loadIssues(reportId)
+          await loadContent(reportId)
+          return
+        } else if (data.status === 'failed') {
+          auditRunning.value = false
+          error.value = data.error || '审核失败'
+          return
+        }
+
+        // 继续轮询
+        setTimeout(poll, 3000)
+      } catch {
+        setTimeout(poll, 5000)
+      }
+    }
+
+    poll()
+  }
+
+  async function handleIssue(issueId: string, status: string) {
+    try {
+      await updateIssueStatus(issueId, status)
+      // 更新本地状态
+      const issue = issues.value.find((i) => i.id === issueId)
+      if (issue) {
+        issue.status = status
+      }
+    } catch (e: any) {
+      error.value = e.message || '处理问题失败'
+    }
+  }
+
+  async function sendRobotChat(message: string) {
+    robotMessages.value.push({ role: 'user', content: message })
+    robotLoading.value = true
+
+    let fullReply = ''
+
+    try {
+      await sendRobotMessage(
+        robotSessionId.value,
+        report.value?.id || null,
+        message,
+        (event: RobotChatEvent) => {
+          switch (event.type) {
+            case 'session':
+              robotSessionId.value = event.data.session_id
+              break
+            case 'thinking':
+              robotMessages.value.push({
+                role: 'assistant',
+                content: `🔍 ${event.data.label}: ${event.data.content}`,
+                thinking: true,
+              })
+              break
+            case 'chunk':
+              fullReply += event.data.content
+              // 更新最后一条非 thinking 消息，或追加新消息
+              const lastMsg = robotMessages.value[robotMessages.value.length - 1]
+              if (lastMsg && lastMsg.role === 'assistant' && !lastMsg.thinking) {
+                lastMsg.content = fullReply
+              } else {
+                robotMessages.value.push({ role: 'assistant', content: fullReply })
+              }
+              break
+            case 'done':
+              robotLoading.value = false
+              break
+          }
+        },
+      )
+    } catch (e: any) {
+      robotMessages.value.push({
+        role: 'assistant',
+        content: `❌ 请求失败: ${e.message}`,
+      })
+      robotLoading.value = false
+    }
+  }
+
+  function selectSection(sectionId: string) {
+    selectedSectionId.value = sectionId
+  }
+
+  function selectIssue(issueId: string) {
+    selectedIssueId.value = issueId
+  }
+
+  function clearError() {
+    error.value = null
+  }
+
+  return {
+    // state
+    report,
+    documentTree,
+    selectedSectionId,
+    contentHtml,
+    contentTotalSections,
+    contentTotalChars,
+    issues,
+    selectedIssueId,
+    issuesTotal,
+    auditRunning,
+    auditTaskId,
+    auditStages,
+    auditProgress,
+    robotSessionId,
+    robotMessages,
+    robotLoading,
+    loading,
+    error,
+
+    // actions
+    loadReport,
+    loadContent,
+    loadIssues,
+    startAudit,
+    handleIssue,
+    sendRobotChat,
+    selectSection,
+    selectIssue,
+    clearError,
+  }
+})

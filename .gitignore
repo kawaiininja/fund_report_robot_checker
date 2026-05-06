@@ -1,0 +1,97 @@
+# ===== 系统文件 =====
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+
+# ===== IDE / 编辑器 =====
+.idea/
+.vscode/
+!frontend/.vscode/extensions.json
+*.iml
+.codebuddy/
+
+# ===== Python (backend) =====
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg
+*.egg-info/
+.eggs/
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+.installed.cfg
+MANIFEST
+
+# 虚拟环境
+venv/
+env/
+ENV/
+.venv/
+virtual_env/
+
+# 测试 / 覆盖率
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.nox/
+coverage.xml
+*.cover
+.hypothesis/
+
+# mypy / ruff
+.mypy_cache/
+.ruff_cache/
+
+# ===== 环境变量 =====
+.env
+.env.local
+.env.*.local
+!.env.example
+
+# ===== Node / 前端 =====
+node_modules/
+frontend/dist/
+frontend/dist-ssr/
+*.local
+.npm
+.eslintcache
+.parcel-cache/
+
+# 前端日志
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# ===== 日志 / 临时文件 =====
+*.log
+logs/
+tmp/
+temp/
+
+# ===== 数据库 / 缓存 =====
+*.sqlite
+*.sqlite3
+*.db
+dump.rdb
+
+# ===== 项目运行输出 =====
+output/
+
+# ===== Alembic 生成缓存 =====
+backend/alembic/__pycache__/
+backend/alembic/versions/__pycache__/
