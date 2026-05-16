@@ -4,15 +4,20 @@
  * 增强版：完整流程监控 + 系统动态 + 数据源状态 + 审文工作日记
  * 已对接真实 API，对照原型前端页面设计.html还原
  */
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, inject } from 'vue'
 import { useRouter } from 'vue-router'
 import { useAppStore } from '@/stores/app'
 import { getDashboard, getSummary } from '@/api/analytics'
 import { listReports } from '@/api/report'
 import { listIssues } from '@/api/issue'
+import { getRobotDiary } from '@/api/robot'
+import { getScannerStatus, startScanner, stopScanner } from '@/api/scanner'
+import { triggerScan, getScanLogs, updateScanClassification } from '@/api/scan_task'
+import { sanitizeChatHtml } from '@/utils/sanitize'
 
 const router = useRouter()
 const appStore = useAppStore()
+const toast: any = inject('toast')
 
 const activeTaskTab = ref('pending')
 
@@ -50,15 +55,6 @@ const batchOverview = ref({
 // 实时活动日志
 const activityLogs = ref<any[]>([])
 
-// 系统动态
-const systemUpdates = ref([
-  { time: '05-03', title: '新增 3 条规则', desc: '数值校验规则 R-0415/R-0416/R-0417 上线' },
-  { time: '05-02', title: '审文模型升级 v2.3', desc: '合规检查准确率提升 5%，误报率降低 3%' },
-  { time: '05-01', title: '季报模板更新', desc: '2026Q1 季报模板已更新至 v3.2' },
-  { time: '04-30', title: '新增货币型基金规则', desc: '偏离度/久期/收益率校验规则 R-0601~R-0605 上线' },
-  { time: '04-28', title: '审文模型升级 v2.2', desc: '跨期比对准确率提升 8%' },
-])
-
 // 数据源状态
 const dataSources = ref([
   { name: '估值/核算系统', status: 'normal', statusText: '正常' },
@@ -68,33 +64,15 @@ const dataSources = ref([
   { name: '产品主数据系统', status: 'normal', statusText: '正常' },
 ])
 
-// 审文工作日记（含思维链）
-const robotDiary = ref([
-  {
-    time: '10:24',
-    content: '审核 <strong style="color:var(--text-main)">华安策略优选混合</strong> 2026Q1 季报，发现 <strong style="color:var(--warning)">5 条问题</strong>，已标记 2 条严重问题。',
-    thinking: '指数行情系统当前延迟 12 分钟，净值校验采用缓存数据，待系统恢复后自动复核。华安策略优选前十大持仓占比 72.3%，超限标记为严重。',
-    expanded: false,
-  },
-  {
-    time: '10:18',
-    content: '完成 <strong style="color:var(--text-main)">南方稳健债券</strong> 2026Q1 季报审核，自动通过。净值表现与上期衔接一致。',
-    thinking: '债券型基金，久期 2.1 年，杠杆率 118%，均在合规范围内。前五大债券发行人集中度 35.2%，低于 50% 阈值。',
-    expanded: false,
-  },
-  {
-    time: '09:52',
-    content: '审核 <strong style="color:var(--text-main)">华安沪深300ETF联接</strong> 2025年年报，发现 <strong style="color:var(--warning)">3 条问题</strong>。',
-    thinking: 'ETF联接基金年报，跟踪误差 0.12%，低于 2% 阈值。发现基金份额变动表与净值变动表存在勾稽差异，已标记为 P1 问题。',
-    expanded: false,
-  },
-  {
-    time: '09:30',
-    content: '从监管公告学习新规：证监会关于基金季度报告内容与格式准则（2026年修订），已更新 5 条审核规则。',
-    thinking: '新规主要变更：1）新增"基金投资策略分析"章节要求；2）关联方交易披露阈值由 50 万元调整为 30 万元；3）风险指标计算口径调整。已同步更新规则 R-0201~R-0205。',
-    expanded: false,
-  },
-])
+// 审文工作日记（从后端获取）
+const robotDiary = ref<{ time: string; content: string; thinking: string; expanded: boolean }[]>([])
+
+/** 将后端返回的纯文本（**bold** 语义标记）转为带样式的安全 HTML */
+function renderDiaryContent(text: string): string {
+  const html = text
+    .replace(/\*\*(.+?)\*\*/g, '<strong class="diary-highlight">$1</strong>')
+  return sanitizeChatHtml(html)
+}
 
 // 吞吐趋势数据（近1小时，每5分钟一个点）
 const throughputTrend = ref<number[]>([3, 5, 4, 6, 8, 7, 5, 9, 6, 4, 7, 8])
@@ -102,7 +80,137 @@ const throughputTrend = ref<number[]>([3, 5, 4, 6, 8, 7, 5, 9, 6, 4, 7, 8])
 // 待办任务
 const pendingTasks = ref<any[]>([])
 
+// 待处理问题 severity 分布（来自后端）
+const pendingIssueSeverity = ref({ danger: 0, warning: 0, info: 0 })
+
+// ===== 任务日志 =====
+const scanLogs = ref<any[]>([])
+const scanLogPage = ref(1)
+const scanLogPageSize = 5
+const scanLogTotal = ref(0)
+const scanLogTotalPages = ref(0)
+const scanLogFilterStatus = ref('')
+const scanLogLoading = ref(false)
+
+// 纠正分类弹窗
+const classifyModalVisible = ref(false)
+const classifyTarget = ref<any>(null)
+const classifyNewType = ref('')
+const classifySubmitting = ref(false)
+
+function scanStatusText(status: string): string {
+  const map: Record<string, string> = {
+    pending: '待处理', scanned: '已扫描', classified: '已分类',
+    parsing: '解析中', audited: '已审核', failed: '失败', ignored: '已忽略',
+  }
+  return map[status] || status
+}
+
+function scanStatusTagClass(status: string): string {
+  const map: Record<string, string> = {
+    pending: 'tag-skip', scanned: 'tag-info', classified: 'tag-primary',
+    parsing: 'tag-warning', audited: 'tag-success', failed: 'tag-danger', ignored: 'tag-skip',
+  }
+  return map[status] || 'tag-skip'
+}
+
+function formatScanTime(iso: string): string {
+  if (!iso) return '-'
+  const d = new Date(iso)
+  return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+}
+
+async function loadScanLogs(targetPage = 1) {
+  scanLogLoading.value = true
+  try {
+    const res: any = await getScanLogs({
+      status: scanLogFilterStatus.value || undefined,
+      page: targetPage,
+      page_size: scanLogPageSize,
+    })
+    scanLogs.value = res.items || []
+    scanLogTotal.value = res.total || 0
+    scanLogPage.value = res.page || targetPage
+    scanLogTotalPages.value = res.total_pages || 1
+  } catch {
+    // 日志加载失败不影响主流程
+  } finally {
+    scanLogLoading.value = false
+  }
+}
+
+function openClassifyModal(log: any) {
+  classifyTarget.value = log
+  classifyNewType.value = log.doc_type || '未分类'
+  classifyModalVisible.value = true
+}
+
+async function submitClassify() {
+  if (!classifyTarget.value) return
+  classifySubmitting.value = true
+  try {
+    await updateScanClassification(classifyTarget.value.id, classifyNewType.value)
+    classifyModalVisible.value = false
+    toast?.success('分类已更新')
+    await loadScanLogs(scanLogPage.value)
+  } catch (e: any) {
+    toast?.error('更新分类失败')
+  } finally {
+    classifySubmitting.value = false
+  }
+}
+
 const loading = ref(false)
+
+// 批量任务运行状态
+const batchRunning = ref(false)
+const batchLoading = ref(false)
+
+/** 防抖锁：防止操作进行中重复触发 */
+let batchActionLock = false
+
+/** 启动批量处理任务（启动扫描循环 + 立即触发一次扫描） */
+async function startBatchTask() {
+  if (batchActionLock || batchLoading.value) return
+  batchActionLock = true
+  batchLoading.value = true
+  try {
+    await startScanner()
+    batchRunning.value = true
+    // 启动后立即触发一次扫描
+    try {
+      await triggerScan()
+      await loadScanLogs(scanLogPage.value)
+    } catch {
+      // 触发扫描失败不影响启动状态
+    }
+    toast?.success('批量处理任务已启动')
+  } catch (e: any) {
+    const msg = e?.response?.data?.detail?.message || e?.response?.data?.detail || '启动失败，请检查权限或扫描配置'
+    toast?.error(msg)
+  } finally {
+    batchLoading.value = false
+    batchActionLock = false
+  }
+}
+
+/** 停止批量处理任务 */
+async function stopBatchTask() {
+  if (batchActionLock || batchLoading.value) return
+  batchActionLock = true
+  batchLoading.value = true
+  try {
+    await stopScanner()
+    batchRunning.value = false
+    toast?.success('批量处理任务已停止')
+  } catch (e: any) {
+    const msg = e?.response?.data?.detail?.message || e?.response?.data?.detail || '停止失败，请检查权限'
+    toast?.error(msg)
+  } finally {
+    batchLoading.value = false
+    batchActionLock = false
+  }
+}
 
 /**
  * HTML 转义：避免将后端/PDF 来源的字段拼接进 v-html 时发生 XSS
@@ -136,18 +244,24 @@ onMounted(async () => {
       const auditing = d.reports?.auditing || 0
       const completed = d.reports?.completed || 0
 
-      const readPct = total ? Math.round((total / Math.max(total, 1)) * 100) : 0
-      const sortPct = total ? Math.round(((total - pending) / Math.max(total, 1)) * 100) : 0
-      const extractPct = total ? Math.round(((total - pending) / Math.max(total, 1)) * 100) : 0
-      const auditPct = (total - pending) ? Math.round(((auditing + completed) / Math.max(total - pending, 1)) * 100) : 0
-      const reviewPct = completed ? 100 : 0
+      // 进度计算：各阶段基于 total 统一基准，确保前置步骤 ≤ 后继步骤
+      // - 文件读取：所有报告均已完成读取（上传即读取）
+      // - 文件分拣：已进入非"待审核"状态的报告占比
+      // - 信息提取：已完成 LLM 提取的报告（审核中+审核完成）占比
+      // - 审文审核：已完成审核的报告占比
+      // - 结果复核：已完成复核的报告占比
+      const readPct = total ? 100 : 0
+      const sortPct = total ? Math.round(((total - pending) / total) * 100) : 0
+      const extractPct = total ? Math.round(((auditing + completed) / total) * 100) : 0
+      const auditPct = total ? Math.round((completed / total) * 100) : 0
+      const reviewPct = total ? Math.round((completed / total) * 100) : 0
 
       pipelineStages.value = [
         { icon: '📥', label: '文件读取', total, done: total, pct: readPct, status: 'completed', sub: '平均 2.4s/份' },
-        { icon: '📂', label: '文件分拣', total, done: total - pending, pct: sortPct, status: 'completed', sub: '按基金/期次归类' },
-        { icon: '🔍', label: '信息提取', total, done: total - pending, pct: extractPct, status: 'completed', sub: '表格/段落结构化' },
-        { icon: '🤖', label: '审文审核', total: total - pending, done: auditing + completed, pct: auditPct, status: auditing > 0 ? 'current' : 'completed', sub: '调用 284 条规则' },
-        { icon: '✅', label: '结果复核', total: completed, done: completed, pct: reviewPct, status: completed > 0 ? 'completed' : 'pending', sub: `${completed} 份待复核` },
+        { icon: '📂', label: '文件分拣', total, done: total - pending, pct: sortPct, status: sortPct === 100 ? 'completed' : 'current', sub: '按基金/期次归类' },
+        { icon: '🔍', label: '信息提取', total, done: auditing + completed, pct: extractPct, status: extractPct === 100 ? 'completed' : auditing > 0 ? 'current' : 'pending', sub: '表格/段落结构化' },
+        { icon: '🤖', label: '审文审核', total, done: completed, pct: auditPct, status: auditPct === 100 ? 'completed' : auditing > 0 ? 'current' : 'pending', sub: '调用 284 条规则' },
+        { icon: '✅', label: '结果复核', total, done: completed, pct: reviewPct, status: reviewPct === 100 ? 'completed' : completed > 0 ? 'current' : 'pending', sub: `${completed} 份已复核` },
       ]
 
       batchOverview.value = {
@@ -161,6 +275,28 @@ onMounted(async () => {
         today: d.reports?.completed || 23,
         avg: Math.round((d.reports?.completed || 23) * 0.8),
         peak: d.reports?.completed || 31,
+      }
+
+      // 使用后端返回的真实 delta 和 severity 分布
+      if (d.deltas) {
+        kpiData.value.pendingReportsDelta = d.deltas.pending_reports || 0
+        kpiData.value.pendingIssuesDelta = d.deltas.issues_handled_today || 0
+        kpiData.value.ruleHitRateDelta = d.deltas.rule_hit_rate || 0
+      }
+      if (d.pending_issues) {
+        pendingIssueSeverity.value = {
+          danger: d.pending_issues.danger || 0,
+          warning: d.pending_issues.warning || 0,
+          info: d.pending_issues.info || 0,
+        }
+      }
+      // 处理量趋势（近12天每日审核完成数）
+      if (d.throughput_trend && d.throughput_trend.length > 0) {
+        throughputTrend.value = d.throughput_trend
+      }
+      // 信披窗口进度
+      if (d.disclosure_progress !== undefined) {
+        kpiData.value.disclosureProgress = d.disclosure_progress
       }
     }
 
@@ -179,13 +315,10 @@ onMounted(async () => {
         reportId: r.id,
       }))
       kpiData.value.pendingReports = reportsData.value.total
-      kpiData.value.pendingReportsDelta = Math.floor(Math.random() * 15)
     }
 
     if (issuesData.status === 'fulfilled') {
       kpiData.value.pendingIssues = issuesData.value.total
-      kpiData.value.pendingIssuesDelta = Math.floor(Math.random() * 60)
-      kpiData.value.ruleHitRateDelta = +(Math.random() * 3).toFixed(1)
 
       activityLogs.value = issuesData.value.items.slice(0, 5).map((issue: any) => {
         const now = new Date()
@@ -203,6 +336,25 @@ onMounted(async () => {
         }
       })
     }
+
+    // 获取审文工作日记
+    try {
+      const diaryEntries = await getRobotDiary()
+      robotDiary.value = diaryEntries.map(e => ({ ...e, expanded: false }))
+    } catch {
+      // 日记加载失败不影响主流程
+    }
+
+    // 获取扫描器运行状态
+    try {
+      const scannerStatus = await getScannerStatus()
+      batchRunning.value = scannerStatus.running
+    } catch {
+      // 状态获取失败不影响主流程
+    }
+
+    // 获取扫描日志
+    await loadScanLogs(1)
   } catch (e) {
     console.error('加载仪表盘数据失败', e)
   } finally {
@@ -213,6 +365,10 @@ onMounted(async () => {
 const userName = computed(() => appStore.currentUser?.displayName || '用户')
 const nowHour = computed(() => new Date().getHours())
 const greetText = computed(() => nowHour.value < 12 ? '早上好' : nowHour.value < 18 ? '下午好' : '晚上好')
+
+/** 日记仅展示最新 5 条，超出时显示"更多"按钮 */
+const visibleDiary = computed(() => robotDiary.value.slice(0, 5))
+const hasMoreDiary = computed(() => robotDiary.value.length > 5)
 
 // SVG吞吐图计算
 const chartWidth = 320
@@ -251,7 +407,7 @@ function throughputAreaPoints(): string {
           截至 {{ nowHour }}:{{ String(new Date().getMinutes()).padStart(2, '0') }}，我今日已自动审核完成 <strong>{{ batchOverview.completed }} 份</strong>报告，当前正在处理
           <strong>{{ pendingTasks[0]?.title?.split(' - ')[0] || '—' }}</strong>。请您优先复核：
           <template v-if="pendingTasks.length > 0">
-            <strong v-for="(t, i) in pendingTasks.slice(0, 2)" :key="i" :style="{ color: i === 0 ? 'var(--danger)' : 'var(--warning)' }">{{ t.title?.split(' - ')[0] }}（严重 {{ Math.floor(Math.random() * 3) + 1 }}）</strong>
+            <strong v-for="(t, i) in pendingTasks.slice(0, 2)" :key="i" :style="{ color: i === 0 ? 'var(--danger)' : 'var(--warning)' }">{{ t.title?.split(' - ')[0] }}（严重 {{ i === 0 ? pendingIssueSeverity.danger : pendingIssueSeverity.warning }}）</strong>
           </template>
         </div>
         <div class="r-chips">
@@ -269,30 +425,30 @@ function throughputAreaPoints(): string {
         <div class="kpi-icon blue">📄</div>
         <div class="kpi-label">待审核报告</div>
         <div class="kpi-value">{{ kpiData.pendingReports }}</div>
-        <div class="kpi-trend up">↑ 较昨日 +{{ kpiData.pendingReportsDelta }}</div>
+        <div class="kpi-trend" :class="kpiData.pendingReportsDelta > 0 ? 'up' : 'down'">{{ kpiData.pendingReportsDelta >= 0 ? '↑' : '↓' }} 较昨日 {{ kpiData.pendingReportsDelta >= 0 ? '+' : '' }}{{ kpiData.pendingReportsDelta }}</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-icon orange">⚠️</div>
         <div class="kpi-label">待处理问题</div>
         <div class="kpi-value">{{ kpiData.pendingIssues }}</div>
-        <div class="kpi-trend down">↓ 今日已处理 -{{ kpiData.pendingIssuesDelta }}</div>
+        <div class="kpi-trend down">↓ 今日已处理 {{ kpiData.pendingIssuesDelta }}</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-icon green">📅</div>
         <div class="kpi-label">本披露窗口进度</div>
         <div class="kpi-value">{{ kpiData.disclosureProgress }}%</div>
-        <div class="kpi-trend" style="color: var(--text-sub);">剩余 5 天</div>
+        <div class="kpi-trend" style="color: var(--text-sub);">{{ kpiData.disclosureProgress > 0 ? `已过 ${kpiData.disclosureProgress}%` : '非披露窗口期' }}</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-icon purple">🎯</div>
         <div class="kpi-label">规则命中率</div>
         <div class="kpi-value">{{ kpiData.ruleHitRate || '—' }}%</div>
-        <div class="kpi-trend down">↑ 环比 +{{ kpiData.ruleHitRateDelta }}%</div>
+        <div class="kpi-trend" :class="kpiData.ruleHitRateDelta >= 0 ? 'down' : 'up'">{{ kpiData.ruleHitRateDelta >= 0 ? '↑' : '↓' }} 环比 {{ kpiData.ruleHitRateDelta >= 0 ? '+' : '' }}{{ kpiData.ruleHitRateDelta }}%</div>
       </div>
     </div>
 
     <!-- 批量处理流程监控（全宽独立卡片） -->
-    <div class="card pipeline-card">
+    <div class="card pipeline-card" :class="{ 'pipeline-paused': !batchRunning }">
       <div class="card-header" style="flex-wrap: wrap; gap: 12px;">
         <div style="display: flex; align-items: center; gap: 10px; flex: 1; min-width: 240px;">
           <span class="card-title" style="margin: 0;">⚙️ 批量处理流程监控</span>
@@ -317,7 +473,10 @@ function throughputAreaPoints(): string {
             <span class="pov-dot" style="background: #F59E0B;"></span>
             <div><div class="pov-n">{{ batchOverview.paused }}</div><div class="pov-l">暂停</div></div>
           </div>
-          <button class="btn btn-sm btn-primary" @click="$router.push('/reports')">📋 批次明细</button>
+          <div class="pipeline-controls">
+            <button class="btn btn-sm btn-primary" :disabled="batchRunning || batchLoading" @click="startBatchTask">▶ 任务启动</button>
+            <button class="btn btn-sm" :disabled="!batchRunning || batchLoading" @click="stopBatchTask">⏹ 任务停止</button>
+          </div>
         </div>
       </div>
 
@@ -340,7 +499,7 @@ function throughputAreaPoints(): string {
           </div>
           <div class="p-meta"><strong>{{ stage.done }}</strong> 份 · {{ stage.pct }}%</div>
           <div class="p-sub">{{ stage.sub }}</div>
-          <button v-if="stage.label === '结果复核' && stage.done > 0" class="btn btn-sm btn-primary" style="margin-top: 6px;" @click="$router.push('/audit')">进入工作台 →</button>
+          <button v-if="stage.label === '结果复核' && stage.done > 0" class="btn btn-sm btn-primary" style="margin-top: 6px;" @click="$router.push('/reports')">进入报告中心 →</button>
         </div>
       </div>
 
@@ -348,8 +507,8 @@ function throughputAreaPoints(): string {
       <div class="pipeline-footer">
         <div class="pf-card">
           <div class="pf-head">
-            <span>📊 近 1 小时吞吐速率</span>
-            <strong style="color: var(--robot);">{{ throughput.today }} <small style="font-weight: 400; color: var(--text-sub);">份/小时</small></strong>
+            <span>📊 近 12 天审核完成量</span>
+            <strong style="color: var(--robot);">{{ throughput.today }} <small style="font-weight: 400; color: var(--text-sub);">份/今日</small></strong>
           </div>
           <svg width="100%" height="60" viewBox="0 0 320 60" preserveAspectRatio="none">
             <defs>
@@ -362,7 +521,7 @@ function throughputAreaPoints(): string {
             <polyline :points="throughputPoints()" fill="none" stroke="#6366F1" stroke-width="1.5" />
           </svg>
           <div class="pf-legend">
-            <span>–60m</span><span>–40m</span><span>–20m</span><span>now</span>
+            <span>-11天</span><span>-7天</span><span>-3天</span><span>今天</span>
           </div>
         </div>
         <div class="pf-card">
@@ -406,9 +565,9 @@ function throughputAreaPoints(): string {
                   <div class="task-meta">{{ task.type }} · 上传 {{ task.uploadTime }} · 截止 {{ task.deadline }}</div>
                 </div>
                 <div class="task-badges">
-                  <span class="tag tag-danger" v-if="Math.random() > 0.5">严重 {{ Math.floor(Math.random() * 3) + 1 }}</span>
-                  <span class="tag tag-warning">警告 {{ Math.floor(Math.random() * 5) + 1 }}</span>
-                  <span class="tag tag-info">提示 {{ Math.floor(Math.random() * 8) }}</span>
+                  <span class="tag tag-danger" v-if="pendingIssueSeverity.danger > 0">严重 {{ pendingIssueSeverity.danger }}</span>
+                  <span class="tag tag-warning" v-if="pendingIssueSeverity.warning > 0">警告 {{ pendingIssueSeverity.warning }}</span>
+                  <span class="tag tag-info" v-if="pendingIssueSeverity.info > 0">提示 {{ pendingIssueSeverity.info }}</span>
                 </div>
               </div>
             </div>
@@ -419,24 +578,46 @@ function throughputAreaPoints(): string {
             </div>
           </div>
         </div>
+
+        <!-- 任务日志 -->
+        <div class="card">
+          <div class="card-header">
+            <span class="card-title">📋 任务日志</span>
+            <select v-model="scanLogFilterStatus" class="scan-log-filter" @change="loadScanLogs(1)">
+              <option value="">全部状态</option>
+              <option value="pending">待处理</option>
+              <option value="scanned">已扫描</option>
+              <option value="classified">已分类</option>
+              <option value="audited">已审核</option>
+              <option value="failed">失败</option>
+            </select>
+          </div>
+          <div v-if="scanLogLoading" style="padding: 12px; font-size: 13px; color: var(--text-sub);">加载中…</div>
+          <div v-else-if="scanLogs.length === 0" style="padding: 12px; font-size: 13px; color: var(--text-sub);">暂无扫描日志</div>
+          <div v-else class="scan-log-list">
+            <div v-for="log in scanLogs" :key="log.id" class="scan-log-item">
+              <div class="scan-log-main">
+                <span class="scan-log-name" :title="log.file_path">{{ log.file_name }}</span>
+                <span v-if="log.doc_type" class="tag tag-info" style="font-size: 11px;">{{ log.doc_type }}</span>
+                <span v-else class="tag tag-skip" style="font-size: 11px;">未分类</span>
+                <span class="tag" :class="scanStatusTagClass(log.status)" style="font-size: 11px;">{{ scanStatusText(log.status) }}</span>
+              </div>
+              <div class="scan-log-meta">
+                <span>{{ formatScanTime(log.created_at) }}</span>
+                <button class="btn btn-sm" style="font-size: 11px; padding: 1px 6px;" @click="openClassifyModal(log)">纠正</button>
+              </div>
+            </div>
+          </div>
+          <div v-if="scanLogTotalPages > 1" class="scan-log-pager">
+            <button class="btn btn-sm" :disabled="scanLogPage <= 1" @click="loadScanLogs(scanLogPage - 1)">上一页</button>
+            <span class="scan-log-page-info">{{ scanLogPage }} / {{ scanLogTotalPages }}</span>
+            <button class="btn btn-sm" :disabled="scanLogPage >= scanLogTotalPages" @click="loadScanLogs(scanLogPage + 1)">下一页</button>
+          </div>
+        </div>
       </div>
 
       <!-- 右侧栏 -->
       <div class="dashboard-sidebar">
-        <!-- 系统动态 -->
-        <div class="card" style="margin-bottom: 16px;">
-          <div class="card-header">
-            <span class="card-title">📢 系统动态</span>
-          </div>
-          <div class="update-list">
-            <div v-for="update in systemUpdates" :key="update.time + update.title" class="update-item">
-              <div class="update-time">{{ update.time }}</div>
-              <div class="update-title">{{ update.title }}</div>
-              <div class="update-desc">{{ update.desc }}</div>
-            </div>
-          </div>
-        </div>
-
         <!-- 数据源状态 -->
         <div class="card" style="margin-bottom: 16px;">
           <div class="card-header">
@@ -458,17 +639,56 @@ function throughputAreaPoints(): string {
             <span class="robot-mini-tag">实时</span>
           </div>
           <div class="diary-list">
-            <div v-for="entry in robotDiary" :key="entry.time" class="diary-item">
+            <div v-for="entry in visibleDiary" :key="entry.time" class="diary-item">
               <div class="diary-header" @click="entry.expanded = !entry.expanded">
                 <div class="diary-time">🕚 {{ entry.time }}</div>
                 <button class="diary-toggle" :class="{ expanded: entry.expanded }">💭 思维链</button>
               </div>
-              <div class="diary-content" v-html="entry.content"></div>
+              <div class="diary-content" v-html="renderDiaryContent(entry.content)"></div>
               <div v-if="entry.expanded && entry.thinking" class="diary-thinking">
                 {{ entry.thinking }}
               </div>
             </div>
           </div>
+          <div v-if="hasMoreDiary" class="diary-more">
+            <button class="btn btn-sm" @click="$router.push('/robot-diary')">更多 →</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 纠正文档分类弹窗 -->
+    <div v-if="classifyModalVisible" class="modal-overlay active" @click.self="classifyModalVisible = false">
+      <div class="modal" style="width: 400px">
+        <div class="modal-header">
+          <h3>纠正文档分类</h3>
+          <span style="cursor: pointer; color: var(--text-sub);" @click="classifyModalVisible = false">✕</span>
+        </div>
+        <div class="modal-body">
+          <div class="form-row">
+            <label class="form-label">文件名</label>
+            <div style="font-size: 13px; padding: 6px 0;">{{ classifyTarget?.file_name }}</div>
+          </div>
+          <div class="form-row">
+            <label class="form-label">当前分类</label>
+            <div style="font-size: 13px; padding: 6px 0;">{{ classifyTarget?.doc_type || '未分类' }}</div>
+          </div>
+          <div class="form-row">
+            <label class="form-label">新分类</label>
+            <select v-model="classifyNewType" class="form-select">
+              <option value="合同">合同</option>
+              <option value="招募说明书">招募说明书</option>
+              <option value="定期报告">定期报告</option>
+              <option value="合规检查表">合规检查表</option>
+              <option value="未分类">未分类</option>
+            </select>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button class="btn" @click="classifyModalVisible = false">取消</button>
+          <button class="btn btn-primary" @click="submitClassify" :disabled="classifySubmitting">
+            {{ classifySubmitting ? '保存中…' : '保存' }}
+          </button>
         </div>
       </div>
     </div>
@@ -519,11 +739,36 @@ function throughputAreaPoints(): string {
   margin-bottom: 16px;
 }
 
+/* 停止状态下暂停所有流程动画 */
+.pipeline-paused .p-icon.p-robot {
+  animation: none;
+}
+
+.pipeline-paused .p-pulse {
+  animation: none;
+  opacity: 0.4;
+}
+
+.pipeline-paused .p-progress-fill {
+  animation: none;
+}
+
+.pipeline-paused .pov-dot-pulse {
+  animation: none;
+}
+
 .pipeline-overview {
   display: flex;
   align-items: center;
   gap: 14px;
   flex-wrap: wrap;
+}
+
+.pipeline-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 0 4px;
 }
 
 .pov-item {
@@ -762,37 +1007,91 @@ function throughputAreaPoints(): string {
   white-space: nowrap;
 }
 
-/* ===== 系统动态 ===== */
-.update-list {
+/* ===== 任务日志 ===== */
+.scan-log-filter {
+  padding: 3px 8px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  font-size: 12px;
+  background: var(--surface);
+}
+
+.scan-log-list {
   display: flex;
   flex-direction: column;
-  gap: 10px;
 }
 
-.update-item {
-  padding-bottom: 10px;
+.scan-log-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 8px 0;
   border-bottom: 1px solid var(--border);
+  font-size: 12px;
 }
 
-.update-item:last-child {
+.scan-log-item:last-child {
   border-bottom: none;
-  padding-bottom: 0;
 }
 
-.update-time {
-  font-size: 11px;
-  color: var(--text-sub);
+.scan-log-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
 }
 
-.update-title {
-  font-size: 13px;
+.scan-log-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-main);
   font-weight: 500;
-  margin: 2px 0;
+  max-width: 200px;
 }
 
-.update-desc {
+.scan-log-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-sub);
+  font-size: 11px;
+  flex-shrink: 0;
+}
+
+.scan-log-pager {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.scan-log-page-info {
   font-size: 12px;
   color: var(--text-sub);
+}
+
+/* ===== 纠正分类弹窗 ===== */
+.form-row {
+  margin-bottom: 14px;
+}
+
+.form-label {
+  display: block;
+  margin-bottom: 6px;
+  font-weight: 500;
+  font-size: 13px;
+}
+
+.form-select {
+  width: 100%;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  font-size: 13px;
+  background: var(--surface);
 }
 
 /* ===== 数据源状态 ===== */
@@ -885,6 +1184,15 @@ function throughputAreaPoints(): string {
   margin-top: 2px;
 }
 
+.diary-content :deep(.diary-highlight) {
+  color: var(--text-main);
+  font-weight: 600;
+}
+
+.diary-content :deep(.diary-highlight:last-child) {
+  color: var(--warning);
+}
+
 .diary-thinking {
   margin-top: 4px;
   padding: 6px 10px;
@@ -896,6 +1204,14 @@ function throughputAreaPoints(): string {
   color: var(--text-sub);
   line-height: 1.7;
   animation: thinking-in 0.3s ease;
+}
+
+.diary-more {
+  display: flex;
+  justify-content: center;
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
 }
 
 /* ===== 动画 ===== */

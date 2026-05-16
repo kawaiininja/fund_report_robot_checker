@@ -14,8 +14,9 @@ from ..core.security import (
     get_current_user,
     require_role,
 )
+from ..core.rate_limiter import limiter, get_client_ip
 from ..models.models import User
-from ..schemas.auth import LoginRequest, RefreshRequest, RegisterRequest, TokenResponse, UserOut
+from ..schemas.auth import LoginRequest, RefreshRequest, RegisterRequest, ChangePasswordRequest, TokenResponse, UserOut
 from ..services.audit_logger import log_action
 
 router = APIRouter()
@@ -23,12 +24,26 @@ router = APIRouter()
 
 @router.post("/auth/login", response_model=TokenResponse)
 async def login(body: LoginRequest, request: Request, db: Session = Depends(get_db)):
-    """登录接口 — 签发 JWT"""
+    """登录接口 — 签发 JWT（含限流保护）"""
+    # IP 限流：同一 IP 每分钟最多 10 次登录
+    client_ip = get_client_ip(request)
+    limiter.hit(client_ip, "login_ip", max_requests=10, window_seconds=60)
+
+    # 用户名失败限流：同一用户名 5 分钟内最多 5 次失败
+    try:
+        limiter.hit(body.username, "login_fail", max_requests=5, window_seconds=300)
+    except HTTPException:
+        raise HTTPException(status_code=429, detail={"code": "TOO_MANY_ATTEMPTS", "message": "登录尝试过于频繁，请稍后再试"})
+
     user = db.query(User).filter(User.username == body.username).first()
     if not user or not verify_password(body.password, user.password_hash):
+        # 登录失败不清除计数，保持限流效果
         raise HTTPException(status_code=401, detail={"code": "INVALID_CREDENTIALS", "message": "用户名或密码错误"})
     if not user.is_active:
         raise HTTPException(status_code=403, detail={"code": "USER_INACTIVE", "message": "账号已停用"})
+
+    # 登录成功，清除该用户名的失败限流计数
+    limiter.clear(body.username, "login_fail")
 
     token_data = {"sub": str(user.id), "role": user.role}
     access_token = create_access_token(token_data)
@@ -131,3 +146,24 @@ async def get_me(current_user: User = Depends(get_current_user)):
         role=current_user.role,
         is_active=current_user.is_active,
     )
+
+
+@router.post("/auth/change-password")
+async def change_password(
+    body: ChangePasswordRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """修改当前用户密码"""
+    if not verify_password(body.old_password, current_user.password_hash):
+        raise HTTPException(status_code=400, detail={"code": "WRONG_PASSWORD", "message": "原密码错误"})
+
+    current_user.password_hash = get_password_hash(body.new_password)
+    db.commit()
+
+    log_action(db, user_id=current_user.id, action="change_password", target_type="user",
+               target_id=str(current_user.id),
+               ip_address=request.client.host if request.client else None)
+
+    return {"success": True, "message": "密码修改成功"}

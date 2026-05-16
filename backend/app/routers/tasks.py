@@ -129,6 +129,9 @@ async def task_events(
         try:
             active = db.query(AuditSession).filter(AuditSession.completed_at.is_(None)).count()
             yield f"event: status\ndata: {_json.dumps({'active_tasks': active})}\n\n"
+        except Exception as e:
+            logger.warning("SSE event_stream 查询失败: %s", e)
+            yield f"event: error\ndata: {_json.dumps({'error': str(e)})}\n\n"
         finally:
             db.close()
         yield f"event: done\ndata: {_json.dumps({})}\n\n"

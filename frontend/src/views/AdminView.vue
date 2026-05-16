@@ -6,6 +6,8 @@
  */
 import { ref, onMounted, watch } from 'vue'
 import { listUsers, listAuditLogs } from '@/api/admin'
+import { getScannerStatus, configureScanner, startScanner, stopScanner, scanNow } from '@/api/scanner'
+import type { ScannerStatus as ScannerStatusType } from '@/api/scanner'
 import { inject } from 'vue'
 
 const toast: any = inject('toast')
@@ -49,6 +51,13 @@ const editingTemplate = ref<any>(null)
 // 模板预览弹窗
 const showTemplatePreviewModal = ref(false)
 const previewingTemplate = ref<any>(null)
+
+// 文件夹扫描
+const scannerStatus = ref<ScannerStatusType>({ running: false, watchDir: null, processedCount: 0 })
+const scannerConfig = ref({ watchDir: '', processedDir: '', intervalSeconds: 60 })
+const scannerLoading = ref(false)
+const scanNowResult = ref<any>(null)
+const showScannerConfigModal = ref(false)
 
 // 数据源配置
 const dataSources = ref([
@@ -232,7 +241,83 @@ onMounted(() => {
 watch(activeTab, (tab) => {
   if (tab === 'users' && users.value.length === 0) loadUsers()
   if (tab === 'logs' && auditLogs.value.length === 0) loadAuditLogs()
+  if (tab === 'scanner') loadScannerStatus()
 })
+
+// ---- 文件夹扫描 ----
+
+async function loadScannerStatus() {
+  try {
+    scannerStatus.value = await getScannerStatus()
+    if (scannerStatus.value.watchDir && !scannerConfig.value.watchDir) {
+      scannerConfig.value.watchDir = scannerStatus.value.watchDir
+    }
+  } catch {
+    scannerStatus.value = { running: false, watchDir: null, processedCount: 0 }
+  }
+}
+
+async function handleConfigureScanner() {
+  if (!scannerConfig.value.watchDir) {
+    toast?.error?.('请填写监控目录路径')
+    return
+  }
+  scannerLoading.value = true
+  try {
+    await configureScanner({
+      watchDir: scannerConfig.value.watchDir,
+      processedDir: scannerConfig.value.processedDir || null,
+      intervalSeconds: scannerConfig.value.intervalSeconds,
+    })
+    toast?.success?.('扫描器配置已保存')
+    showScannerConfigModal.value = false
+    await loadScannerStatus()
+  } catch (e: any) {
+    toast?.error?.(e?.response?.data?.detail?.message || '配置失败')
+  } finally {
+    scannerLoading.value = false
+  }
+}
+
+async function handleStartScanner() {
+  scannerLoading.value = true
+  try {
+    await startScanner()
+    toast?.success?.('扫描器已启动')
+    await loadScannerStatus()
+  } catch (e: any) {
+    toast?.error?.(e?.response?.data?.detail?.message || '启动失败')
+  } finally {
+    scannerLoading.value = false
+  }
+}
+
+async function handleStopScanner() {
+  scannerLoading.value = true
+  try {
+    await stopScanner()
+    toast?.success?.('扫描器已停止')
+    await loadScannerStatus()
+  } catch (e: any) {
+    toast?.error?.(e?.response?.data?.detail?.message || '停止失败')
+  } finally {
+    scannerLoading.value = false
+  }
+}
+
+async function handleScanNow() {
+  scannerLoading.value = true
+  scanNowResult.value = null
+  try {
+    scanNowResult.value = await scanNow()
+    toast?.success?.(`发现 ${scanNowResult.value.discovered_files} 个新文件`)
+    await loadScannerStatus()
+  } catch (e: any) {
+    toast?.error?.(e?.response?.data?.detail?.message || '扫描失败')
+  } finally {
+    scannerLoading.value = false
+  }
+}
 </script>
 
 <template>
@@ -242,6 +327,7 @@ watch(activeTab, (tab) => {
       <span class="tab-item" :class="{ active: activeTab === 'datasource' }" @click="activeTab = 'datasource'">🔌 数据源配置</span>
       <span class="tab-item" :class="{ active: activeTab === 'logs' }" @click="activeTab = 'logs'">📜 审计日志</span>
       <span class="tab-item" :class="{ active: activeTab === 'templates' }" @click="activeTab = 'templates'">📐 模板管理</span>
+      <span class="tab-item" :class="{ active: activeTab === 'scanner' }" @click="activeTab = 'scanner'">📂 文件夹扫描</span>
     </div>
 
     <!-- 用户管理 -->
@@ -405,6 +491,68 @@ watch(activeTab, (tab) => {
             </tr>
           </tbody>
         </table>
+      </div>
+    </div>
+
+    <!-- 文件夹扫描 -->
+    <div v-if="activeTab === 'scanner'" class="card">
+      <div class="card-header">
+        <span class="card-title">文件夹扫描</span>
+        <button class="btn btn-sm" @click="loadScannerStatus">🔄 刷新状态</button>
+      </div>
+      <!-- 状态概览 -->
+      <div class="scanner-status-bar">
+        <div class="scanner-stat">
+          <span class="scanner-stat-label">运行状态</span>
+          <span class="scanner-stat-value">
+            <span class="status-dot" :class="scannerStatus.running ? 'success' : 'idle'"></span>
+            {{ scannerStatus.running ? '运行中' : '未启动' }}
+          </span>
+        </div>
+        <div class="scanner-stat">
+          <span class="scanner-stat-label">监控目录</span>
+          <span class="scanner-stat-value mono">{{ scannerStatus.watchDir || '—' }}</span>
+        </div>
+        <div class="scanner-stat">
+          <span class="scanner-stat-label">已处理文件</span>
+          <span class="scanner-stat-value">{{ scannerStatus.processedCount }}</span>
+        </div>
+      </div>
+      <!-- 操作按钮 -->
+      <div class="scanner-actions">
+        <button class="btn btn-primary" @click="showScannerConfigModal = true">⚙️ 配置扫描器</button>
+        <button v-if="!scannerStatus.running" class="btn btn-success" :disabled="!scannerStatus.watchDir || scannerLoading" @click="handleStartScanner">▶ 启动扫描</button>
+        <button v-else class="btn btn-danger" :disabled="scannerLoading" @click="handleStopScanner">⏹ 停止扫描</button>
+        <button class="btn" :disabled="!scannerStatus.watchDir || scannerLoading" @click="handleScanNow">🔍 立即扫描一次</button>
+      </div>
+      <!-- 扫描结果 -->
+      <div v-if="scanNowResult" class="scanner-result">
+        <div style="font-weight: 600; margin-bottom: 8px;">扫描结果：发现 {{ scanNowResult.discovered_files }} 个新文件</div>
+        <div v-if="scanNowResult.files && scanNowResult.files.length > 0" class="table-container">
+          <table>
+            <thead>
+              <tr><th>文件名</th><th>类型</th><th>分类</th></tr>
+            </thead>
+            <tbody>
+              <tr v-for="(f, i) in scanNowResult.files" :key="i">
+                <td><span class="mono">{{ f.filename }}</span></td>
+                <td><span class="tag tag-info">{{ f.file_type }}</span></td>
+                <td>{{ f.classification?.report_type_label || '未识别' }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div v-else style="color: var(--text-sub); font-size: 13px;">未发现符合条件的新文件（需符合 基金代码_报告类型_*.docx/pdf 命名规则）</div>
+      </div>
+      <!-- 使用说明 -->
+      <div class="scanner-help">
+        <div style="font-weight: 600; margin-bottom: 6px;">使用说明</div>
+        <ul>
+          <li>文件名需符合 <code class="mono">{基金代码}_{报告类型}_*.docx/pdf</code> 格式，例如 <code class="mono">000001_annual_华夏成长2025年年度报告.docx</code></li>
+          <li>基金代码：4-8位数字；报告类型：<code>annual</code>(年报)、<code>semi</code>(半年报)、<code>q1</code>-<code>q4</code>(季报)</li>
+          <li>基金代码需在系统中已登记，否则文件会被跳过</li>
+          <li>已处理文件不会重复触发审核</li>
+        </ul>
       </div>
     </div>
 
@@ -588,6 +736,39 @@ watch(activeTab, (tab) => {
         </div>
       </div>
     </div>
+
+    <!-- 文件夹扫描配置弹窗 -->
+    <div v-if="showScannerConfigModal" class="modal-overlay active" @click.self="showScannerConfigModal = false">
+      <div class="modal" style="width: 560px;">
+        <div class="modal-header">⚙️ 配置扫描器</div>
+        <div class="modal-body">
+          <div class="form-row">
+            <label class="form-label">监控目录 <span style="color: #EF4444;">*</span></label>
+            <input v-model="scannerConfig.watchDir" class="form-input" placeholder="/path/to/watch" />
+            <span style="font-size: 11px; color: var(--text-sub);">扫描器将监控此目录下的 Word/PDF 文件</span>
+          </div>
+          <div class="form-row">
+            <label class="form-label">归档目录</label>
+            <input v-model="scannerConfig.processedDir" class="form-input" placeholder="/path/to/processed（可选）" />
+            <span style="font-size: 11px; color: var(--text-sub);">处理完成的文件将移至此目录，留空则不归档</span>
+          </div>
+          <div class="form-row">
+            <label class="form-label">扫描间隔（秒）</label>
+            <select v-model.number="scannerConfig.intervalSeconds" class="form-select">
+              <option :value="30">30秒</option>
+              <option :value="60">60秒</option>
+              <option :value="120">2分钟</option>
+              <option :value="300">5分钟</option>
+              <option :value="600">10分钟</option>
+            </select>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button class="btn" @click="showScannerConfigModal = false">取消</button>
+          <button class="btn btn-primary" :disabled="scannerLoading" @click="handleConfigureScanner">{{ scannerLoading ? '保存中...' : '保存配置' }}</button>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -708,5 +889,103 @@ watch(activeTab, (tab) => {
   font-size: 10px;
   font-weight: 600;
   flex-shrink: 0;
+}
+
+.scanner-status-bar {
+  display: flex;
+  gap: 24px;
+  padding: 16px;
+  background: #F8FAFC;
+  border-radius: 8px;
+  margin-bottom: 16px;
+}
+
+.scanner-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.scanner-stat-label {
+  font-size: 11px;
+  color: var(--text-sub);
+  font-weight: 500;
+}
+
+.scanner-stat-value {
+  font-size: 14px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.status-dot.idle {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #D1D5DB;
+  display: inline-block;
+}
+
+.scanner-actions {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 16px;
+}
+
+.btn-success {
+  background: #10B981;
+  color: white;
+  border-color: #10B981;
+}
+
+.btn-success:hover:not(:disabled) {
+  background: #059669;
+  border-color: #059669;
+}
+
+.btn-danger {
+  background: #EF4444;
+  color: white;
+  border-color: #EF4444;
+}
+
+.btn-danger:hover:not(:disabled) {
+  background: #DC2626;
+  border-color: #DC2626;
+}
+
+.scanner-result {
+  padding: 12px 16px;
+  background: #F0FDF4;
+  border: 1px solid #BBF7D0;
+  border-radius: 8px;
+  margin-bottom: 16px;
+}
+
+.scanner-help {
+  padding: 12px 16px;
+  background: #FFFBEB;
+  border: 1px solid #FDE68A;
+  border-radius: 8px;
+  font-size: 13px;
+  color: #92400E;
+}
+
+.scanner-help ul {
+  margin: 4px 0 0 0;
+  padding-left: 20px;
+}
+
+.scanner-help li {
+  margin-bottom: 4px;
+}
+
+.scanner-help code {
+  background: #FEF3C7;
+  padding: 1px 4px;
+  border-radius: 3px;
+  font-size: 12px;
 }
 </style>

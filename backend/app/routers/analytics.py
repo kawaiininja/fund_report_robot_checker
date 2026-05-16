@@ -17,16 +17,111 @@ async def dashboard(
     current_user: User = Depends(get_current_user),
 ):
     """仪表盘聚合数据"""
+    from datetime import datetime, timedelta
+
     total_reports = db.query(Report).count()
     pending_reports = db.query(Report).filter(Report.status == "待审核").count()
     auditing_reports = db.query(Report).filter(Report.status == "审核中").count()
     completed_reports = db.query(Report).filter(Report.status == "审核完成").count()
     total_issues = db.query(AuditIssue).count()
     danger_issues = db.query(AuditIssue).filter(AuditIssue.severity == "danger").count()
+    warning_issues = db.query(AuditIssue).filter(AuditIssue.severity == "warning").count()
+    info_issues = db.query(AuditIssue).filter(AuditIssue.severity == "info").count()
+
+    # 待处理问题的 severity 分布
+    pending_issues_total = db.query(AuditIssue).filter(AuditIssue.status == "待处理").count()
+    pending_danger = db.query(AuditIssue).filter(AuditIssue.status == "待处理", AuditIssue.severity == "danger").count()
+    pending_warning = db.query(AuditIssue).filter(AuditIssue.status == "待处理", AuditIssue.severity == "warning").count()
+    pending_info = db.query(AuditIssue).filter(AuditIssue.status == "待处理", AuditIssue.severity == "info").count()
+
+    # Delta 计算：与昨日对比
+    now = datetime.now()
+    today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    yesterday_start = today_start - timedelta(days=1)
+
+    # 待审核报告 delta：今日新增的待审核报告数
+    reports_added_today = db.query(Report).filter(
+        Report.created_at >= today_start,
+        Report.status == "待审核",
+    ).count()
+    reports_added_yesterday = db.query(Report).filter(
+        Report.created_at >= yesterday_start,
+        Report.created_at < today_start,
+        Report.status == "待审核",
+    ).count()
+    pending_reports_delta = reports_added_today - reports_added_yesterday
+
+    # 今日已处理问题数
+    issues_handled_today = db.query(AuditIssue).filter(
+        AuditIssue.handled_at >= today_start,
+    ).count()
+
+    # 规则命中率环比：本周 vs 上周
+    week_start = today_start - timedelta(days=now.weekday())
+    last_week_start = week_start - timedelta(days=7)
+
+    this_week_issues = db.query(AuditIssue).filter(AuditIssue.created_at >= week_start).count()
+    this_week_danger = db.query(AuditIssue).filter(AuditIssue.created_at >= week_start, AuditIssue.severity == "danger").count()
+    last_week_issues = db.query(AuditIssue).filter(AuditIssue.created_at >= last_week_start, AuditIssue.created_at < week_start).count()
+    last_week_danger = db.query(AuditIssue).filter(AuditIssue.created_at >= last_week_start, AuditIssue.created_at < week_start, AuditIssue.severity == "danger").count()
+
+    this_week_rate = round((1 - this_week_danger / this_week_issues) * 100, 1) if this_week_issues > 0 else 0
+    last_week_rate = round((1 - last_week_danger / last_week_issues) * 100, 1) if last_week_issues > 0 else 0
+    rule_hit_rate_delta = round(this_week_rate - last_week_rate, 1)
+
+    # 处理量趋势：最近 12 天每天审核完成数
+    trend_data = []
+    for i in range(11, -1, -1):
+        day_start = today_start - timedelta(days=i)
+        day_end = day_start + timedelta(days=1)
+        count = db.query(Report).filter(
+            Report.status == "审核完成",
+            Report.created_at >= day_start,
+            Report.created_at < day_end,
+        ).count()
+        trend_data.append(count)
+
+    # 信披窗口进度计算
+    # 基金季报/半年报/年报的披露窗口（工作日）：
+    # Q1季报: 4月1日起15个工作日; Q2半年报: 7月1日起60个工作日（8月底）;
+    # Q3季报: 10月1日起15个工作日; 年报: 次年1月1日起90个工作日（3月底）
+    disclosure_windows = [
+        (1, 1, 90),   # 年报：1月1日起90天窗口
+        (4, 1, 22),   # Q1季报：4月1日起22天窗口
+        (7, 1, 60),   # 半年报：7月1日起60天窗口
+        (10, 1, 22),  # Q3季报：10月1日起22天窗口
+    ]
+    disclosure_progress = 0
+    for month, day, window_days in disclosure_windows:
+        window_start = now.replace(month=month, day=day, hour=0, minute=0, second=0, microsecond=0)
+        window_end = window_start + timedelta(days=window_days)
+        if window_start <= now <= window_end:
+            elapsed = (now - window_start).days
+            disclosure_progress = min(100, round(elapsed / window_days * 100))
+            break
+    # 如果不在任何窗口内，找到下一个窗口并显示 0
+    if disclosure_progress == 0:
+        for month, day, window_days in disclosure_windows:
+            window_start = now.replace(month=month, day=day, hour=0, minute=0, second=0, microsecond=0)
+            if window_start > now:
+                remaining_days = (window_start - now).days
+                disclosure_progress = 0
+                break
+        else:
+            # 当前年所有窗口已过，下一个是明年1月
+            disclosure_progress = 0
 
     return {
         "reports": {"total": total_reports, "pending": pending_reports, "auditing": auditing_reports, "completed": completed_reports},
-        "issues": {"total": total_issues, "danger": danger_issues},
+        "issues": {"total": total_issues, "danger": danger_issues, "warning": warning_issues, "info": info_issues},
+        "pending_issues": {"total": pending_issues_total, "danger": pending_danger, "warning": pending_warning, "info": pending_info},
+        "deltas": {
+            "pending_reports": pending_reports_delta,
+            "issues_handled_today": issues_handled_today,
+            "rule_hit_rate": rule_hit_rate_delta,
+        },
+        "throughput_trend": trend_data,
+        "disclosure_progress": disclosure_progress,
         "sessions": db.query(AuditSession).count(),
     }
 

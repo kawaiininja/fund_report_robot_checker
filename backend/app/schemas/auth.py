@@ -1,6 +1,6 @@
 """认证相关 Schemas"""
 
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 
 
 class LoginRequest(BaseModel):
@@ -17,6 +17,18 @@ class RegisterRequest(BaseModel):
     password: str
     display_name: str | None = None
     role: str = "auditor"
+
+
+class ChangePasswordRequest(BaseModel):
+    old_password: str
+    new_password: str
+
+    @field_validator("new_password")
+    @classmethod
+    def validate_new_password(cls, v: str) -> str:
+        if len(v) < 6:
+            raise ValueError("新密码长度不能少于6位")
+        return v
 
 
 class UserOut(BaseModel):

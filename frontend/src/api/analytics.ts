@@ -1,5 +1,5 @@
 /**
- * 统计报表接口
+ * 统计分析接口
  */
 import client from './client'
 

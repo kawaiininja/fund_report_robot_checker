@@ -63,3 +63,17 @@ export async function updateIssueStatus(issueId: string, status: string) {
   const res = await client.patch(`/issues/${issueId}/status`, { status })
   return res.data
 }
+
+/** 导出问题列表为 CSV */
+export function getIssuesExportUrl(params?: {
+  reportId?: string
+  severity?: string
+  status?: string
+}): string {
+  const base = '/api/issues/export'
+  const queryParts: string[] = []
+  if (params?.reportId) queryParts.push(`report_id=${params.reportId}`)
+  if (params?.severity) queryParts.push(`severity=${params.severity}`)
+  if (params?.status) queryParts.push(`status=${params.status}`)
+  return queryParts.length ? `${base}?${queryParts.join('&')}` : base
+}

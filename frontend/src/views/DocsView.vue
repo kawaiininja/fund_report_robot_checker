@@ -4,7 +4,7 @@
  * 增强版：5个Tab各有数据 + 完整上传弹窗(文档类型+所属基金+报告期) + 版本链样式
  * 定期报告对接真实API，其余Tab有Mock数据
  */
-import { ref, onMounted, watch } from 'vue'
+import { ref, onMounted, watch, computed } from 'vue'
 import { useRouter } from 'vue-router'
 import { listReports, uploadReports, batchExportDocs } from '@/api/report'
 import { inject } from 'vue'
@@ -55,16 +55,17 @@ const fundOptions = ['华安策略优选混合', '华安创新证券', '华安�
 const timeRangeOptions = ['近1周', '近1月', '近3月', '近6月', '近1年', '全部']
 
 // 文档关联关系图数据
-const relationGraph = ref({  fundName: '华安策略优选混合',
+const relationGraph = ref({
+  fundName: '华安策略优选混合',
   fundCode: '005123',
   nodes: [
-    { id: 'contract', label: '基金合同', type: '法律文件', status: 'active' },
-    { id: 'prospectus', label: '招募说明书', type: '法律文件', status: 'active' },
-    { id: 'summary', label: '产品资料概要', type: '法律文件', status: 'active' },
-    { id: 'q4', label: '2025Q4\n四季报', type: '定期报告', status: 'completed' },
-    { id: 'q3', label: '2025Q3\n三季报', type: '定期报告', status: 'completed' },
-    { id: 'mid', label: '2025年中\n半年报', type: '定期报告', status: 'completed' },
-    { id: 'annual', label: '2025年年报', type: '定期报告', status: 'auditing' },
+    { id: 'contract', label: '基金合同', type: '法律文件', status: 'active', desc: '基础法律文件' },
+    { id: 'prospectus', label: '招募说明书', type: '法律文件', status: 'active', desc: '衍生自合同' },
+    { id: 'summary', label: '产品资料概要', type: '法律文件', status: 'active', desc: '摘要文件' },
+    { id: 'q4', label: '2025Q4 四季报', type: '定期报告', status: 'completed', desc: '审核完成' },
+    { id: 'q3', label: '2025Q3 三季报', type: '定期报告', status: 'completed', desc: '审核完成' },
+    { id: 'mid', label: '2025年中 半年报', type: '定期报告', status: 'completed', desc: '审核完成' },
+    { id: 'annual', label: '2025年年报', type: '定期报告', status: 'auditing', desc: '审核中' },
   ],
   links: [
     { from: 'contract', to: 'prospectus', label: '衍生' },
@@ -74,6 +75,40 @@ const relationGraph = ref({  fundName: '华安策略优选混合',
     { from: 'q3', to: 'mid', label: '跨期' },
     { from: 'mid', to: 'annual', label: '跨期' },
   ],
+})
+
+// 预计算节点位置（双行布局）
+const graphLayout = computed(() => {
+  const nodeW = 130
+  const nodeH = 52
+  const gapX = 20
+  const gapY = 60
+  const startX = 20
+  const legalNodes = relationGraph.value.nodes.filter(n => n.type === '法律文件')
+  const reportNodes = relationGraph.value.nodes.filter(n => n.type === '定期报告')
+
+  const positions: Record<string, { x: number; y: number }> = {}
+
+  // 上行：法律文件居中
+  const legalTotalW = legalNodes.length * nodeW + (legalNodes.length - 1) * gapX
+  const reportTotalW = reportNodes.length * nodeW + (reportNodes.length - 1) * gapX
+  const maxRowW = Math.max(legalTotalW, reportTotalW)
+
+  const legalStartX = startX + (maxRowW - legalTotalW) / 2
+  legalNodes.forEach((n, i) => {
+    positions[n.id] = { x: legalStartX + i * (nodeW + gapX), y: 16 }
+  })
+
+  // 下行：定期报告
+  const reportStartX = startX + (maxRowW - reportTotalW) / 2
+  reportNodes.forEach((n, i) => {
+    positions[n.id] = { x: reportStartX + i * (nodeW + gapX), y: 16 + nodeH + gapY }
+  })
+
+  const svgW = maxRowW + startX * 2
+  const svgH = 16 + (nodeH + gapY) * 2
+
+  return { positions, nodeW, nodeH, svgW, svgH, legalNodes, reportNodes }
 })
 
 // 各Tab Mock数据
@@ -394,47 +429,78 @@ async function handleDocDownload(doc: any) {
     <!-- 文档关联关系图 -->
     <div v-if="activeTab === 'periodic' || activeTab === 'legal'" class="card" style="margin-top: 16px;">
       <div class="card-header">
-        <span class="card-title">🔗 文档关联关系 — {{ relationGraph.fundName }} ({{ relationGraph.fundCode }})</span>
-        <select style="padding: 4px 8px; border: 1px solid var(--border); border-radius: 4px; font-size: 12px;">
-          <option v-for="f in fundOptions" :key="f">{{ f }}</option>
-        </select>
+        <span class="card-title">🔗 文档关联关系</span>
+        <div class="action-btns">
+          <select v-model="relationGraph.fundName" style="padding: 4px 8px; border: 1px solid var(--border); border-radius: 4px; font-size: 12px;">
+            <option v-for="f in fundOptions" :key="f">{{ f }}</option>
+          </select>
+        </div>
       </div>
       <div class="relation-graph">
-        <svg viewBox="0 0 900 180" width="100%" height="180" style="overflow: visible;">
-          <!-- 节点 -->
-          <g v-for="(node, i) in relationGraph.nodes" :key="node.id">
-            <rect
-              :x="40 + i * 125" y="60" width="110" height="56" rx="8"
-              :fill="node.type === '法律文件' ? '#EEF2FF' : node.status === 'auditing' ? '#FEF3C7' : '#F0FDF4'"
-              :stroke="node.type === '法律文件' ? '#C7D2FE' : node.status === 'auditing' ? '#FCD34D' : '#BBF7D0'"
-              stroke-width="1.5"
-            />
-            <text :x="95 + i * 125" y="84" text-anchor="middle" font-size="11" font-weight="600" :fill="node.type === '法律文件' ? '#4338CA' : node.status === 'auditing' ? '#92400E' : '#166534'">
-              {{ node.label.split('\n')[0] }}
-            </text>
-            <text :x="95 + i * 125" y="100" text-anchor="middle" font-size="10" fill="#64748B">
-              {{ node.label.split('\n')[1] || node.type }}
-            </text>
-          </g>
-          <!-- 连线 -->
-          <g v-for="(link, i) in relationGraph.links" :key="'l'+i">
-            <line
-              :x1="150 + relationGraph.nodes.findIndex(n => n.id === link.from) * 125"
-              :x2="40 + relationGraph.nodes.findIndex(n => n.id === link.to) * 125"
-              y1="88" y2="88"
-              stroke="#94A3B8" stroke-width="1.5" stroke-dasharray="4 2"
-            />
-            <text
-              :x="(150 + relationGraph.nodes.findIndex(n => n.id === link.from) * 125 + 40 + relationGraph.nodes.findIndex(n => n.id === link.to) * 125) / 2"
-              y="80" text-anchor="middle" font-size="9" fill="#94A3B8"
-            >{{ link.label }}</text>
-          </g>
-        </svg>
+        <!-- 行标签 -->
+        <div class="relation-row-labels">
+          <div class="row-label legal-label">法律文件</div>
+          <div class="row-label report-label">定期报告</div>
+        </div>
+        <!-- SVG 图 -->
+        <div class="relation-svg-wrap">
+          <svg :viewBox="`0 0 ${graphLayout.svgW} ${graphLayout.svgH}`" width="100%" :style="{ maxHeight: graphLayout.svgH + 'px' }">
+            <defs>
+              <marker id="arrowhead" markerWidth="8" markerHeight="6" refX="8" refY="3" orient="auto">
+                <polygon points="0 0, 8 3, 0 6" fill="#94A3B8" />
+              </marker>
+              <marker id="arrowhead-highlight" markerWidth="8" markerHeight="6" refX="8" refY="3" orient="auto">
+                <polygon points="0 0, 8 3, 0 6" fill="#6366F1" />
+              </marker>
+            </defs>
+            <!-- 连线 -->
+            <g v-for="(link, i) in relationGraph.links" :key="'l'+i">
+              <line
+                :x1="graphLayout.positions[link.from].x + graphLayout.nodeW"
+                :y1="graphLayout.positions[link.from].y + graphLayout.nodeH / 2"
+                :x2="graphLayout.positions[link.to].x"
+                :y2="graphLayout.positions[link.to].y + graphLayout.nodeH / 2"
+                stroke="#CBD5E1" stroke-width="1.5" stroke-dasharray="4 2"
+                marker-end="url(#arrowhead)"
+              />
+              <text
+                :x="(graphLayout.positions[link.from].x + graphLayout.nodeW + graphLayout.positions[link.to].x) / 2"
+                :y="Math.min(graphLayout.positions[link.from].y, graphLayout.positions[link.to].y) + graphLayout.nodeH / 2 - 8"
+                text-anchor="middle" font-size="10" fill="#94A3B8"
+              >{{ link.label }}</text>
+            </g>
+            <!-- 节点 -->
+            <g v-for="node in relationGraph.nodes" :key="node.id" class="graph-node">
+              <rect
+                :x="graphLayout.positions[node.id].x"
+                :y="graphLayout.positions[node.id].y"
+                :width="graphLayout.nodeW"
+                :height="graphLayout.nodeH"
+                rx="8"
+                :fill="node.type === '法律文件' ? '#EEF2FF' : node.status === 'auditing' ? '#FEF3C7' : '#F0FDF4'"
+                :stroke="node.type === '法律文件' ? '#C7D2FE' : node.status === 'auditing' ? '#FCD34D' : '#BBF7D0'"
+                stroke-width="1.5"
+              />
+              <text
+                :x="graphLayout.positions[node.id].x + graphLayout.nodeW / 2"
+                :y="graphLayout.positions[node.id].y + 22"
+                text-anchor="middle" font-size="12" font-weight="600"
+                :fill="node.type === '法律文件' ? '#4338CA' : node.status === 'auditing' ? '#92400E' : '#166534'"
+              >{{ node.label.split(/[\s\n]/)[0] }}</text>
+              <text
+                :x="graphLayout.positions[node.id].x + graphLayout.nodeW / 2"
+                :y="graphLayout.positions[node.id].y + 38"
+                text-anchor="middle" font-size="10" fill="#64748B"
+              >{{ node.label.split(/[\s\n]/).slice(1).join(' ') || node.desc }}</text>
+            </g>
+          </svg>
+        </div>
+        <!-- 图例 -->
         <div class="relation-legend">
           <span class="rl-item"><span class="rl-dot" style="background: #C7D2FE;"></span>法律文件</span>
           <span class="rl-item"><span class="rl-dot" style="background: #BBF7D0;"></span>已完成报告</span>
           <span class="rl-item"><span class="rl-dot" style="background: #FCD34D;"></span>审核中</span>
-          <span class="rl-item" style="margin-left: auto; font-size: 11px; color: var(--text-sub);">点击节点可查看文档详情</span>
+          <span class="rl-item" style="margin-left: auto; font-size: 11px; color: var(--text-sub);">虚线箭头表示文档间关联</span>
         </div>
       </div>
     </div>
@@ -622,14 +688,60 @@ async function handleDocDownload(doc: any) {
 /* 文档关联关系图 */
 .relation-graph {
   padding: 8px 16px 12px;
+  display: flex;
+  align-items: stretch;
+  gap: 0;
+}
+
+.relation-row-labels {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-around;
+  padding: 8px 12px 8px 0;
+  border-right: 1px solid var(--border);
+  flex-shrink: 0;
+  min-width: 70px;
+}
+
+.row-label {
+  font-size: 11px;
+  font-weight: 600;
+  text-align: right;
+  padding-right: 12px;
+  white-space: nowrap;
+}
+
+.legal-label { color: #4338CA; }
+.report-label { color: #166534; }
+
+.relation-svg-wrap {
+  flex: 1;
   overflow-x: auto;
+  padding: 0 12px;
+}
+
+.relation-svg-wrap svg {
+  display: block;
+  min-width: 600px;
+}
+
+.graph-node rect {
+  cursor: pointer;
+  transition: filter 0.15s;
+}
+
+.graph-node:hover rect {
+  filter: drop-shadow(0 2px 8px rgba(0, 0, 0, 0.12));
+  stroke-width: 2;
 }
 
 .relation-legend {
   display: flex;
   align-items: center;
   gap: 16px;
-  margin-top: 4px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
   font-size: 12px;
 }
 

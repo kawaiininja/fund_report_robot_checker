@@ -22,6 +22,27 @@ class IssueOut(BaseModel):
 
     model_config = {"from_attributes": True}
 
+    @classmethod
+    def from_orm_issue(cls, item) -> "IssueOut":
+        """ORM 对象 → 输出 DTO（统一映射，避免多处重复定义）"""
+        return cls(
+            id=str(item.id),
+            report_id=str(item.report_id),
+            severity=item.severity,
+            section=item.section,
+            section_title=item.section_title or item.section,
+            title=item.title,
+            description=item.description,
+            rule_id=str(item.rule_id) if item.rule_id else None,
+            highlight_pos=item.highlight_pos,
+            diff_value=item.diff_value,
+            ai_suggestion=item.ai_suggestion,
+            status=item.status,
+            handler=str(item.handler) if item.handler else None,
+            handled_at=item.handled_at.isoformat() if item.handled_at else None,
+            created_at=item.created_at.isoformat() if item.created_at else None,
+        )
+
 
 class IssueListOut(BaseModel):
     total: int

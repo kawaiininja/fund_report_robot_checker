@@ -70,3 +70,11 @@ export function logout() {
   localStorage.removeItem('refresh_token')
   window.location.href = '/login'
 }
+
+export async function changePassword(oldPassword: string, newPassword: string) {
+  const res = await client.post('/auth/change-password', {
+    old_password: oldPassword,
+    new_password: newPassword,
+  })
+  return res.data
+}

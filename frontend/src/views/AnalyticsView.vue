@@ -1,11 +1,11 @@
 <script setup lang="ts">
 /**
- * 统计报表
+ * 统计分析
  * 完整版：6个KPI + 审核趋势双线图 + 问题分布 + 人机PK + 雷达图 + 热力图 + 时间线 + 成本卡
  * 已对接真实 API
  */
-import { ref, onMounted } from 'vue'
-import { getSummary, getTrend, getIssueDistribution, getRulePerformance } from '@/api/analytics'
+import { ref, computed, onMounted } from 'vue'
+import { getSummary, getTrend, getRulePerformance } from '@/api/analytics'
 import { inject } from 'vue'
 
 const toast: any = inject('toast')
@@ -27,14 +27,6 @@ const kpiData = ref({
 // 趋势图数据
 const trendData = ref<any[]>([])
 
-// 问题类型分布（按问题类型：数值/文字/格式/跨期）
-const issueTypeData = ref([
-  { name: '数值比对', value: 40, count: 137, color: '#6366F1' },
-  { name: '文字表述', value: 25, count: 86, color: '#F59E0B' },
-  { name: '格式规范', value: 18, count: 62, color: '#10B981' },
-  { name: '跨期比对', value: 17, count: 58, color: '#EF4444' },
-])
-
 // 问题严重度按类型堆叠数据
 const stackedData = ref([
   { type: '数值比对', danger: 18, warning: 52, info: 67 },
@@ -45,15 +37,6 @@ const stackedData = ref([
 
 // Top规则
 const topRules = ref<any[]>([])
-
-// 人机PK数据
-const humanMachineData = ref([
-  { category: '数值比对', machine: 98, human: 95 },
-  { category: '文档内一致', machine: 95, human: 92 },
-  { category: '跨期比对', machine: 93, human: 88 },
-  { category: '跨文档', machine: 88, human: 85 },
-  { category: '文字合规', machine: 86, human: 90 },
-])
 
 // 雷达图数据
 const radarData = ref([
@@ -69,14 +52,27 @@ const radarData = ref([
 const heatmapData = ref<number[][]>([])
 const weekDays = ['周一', '周二', '周三', '周四', '周五', '周六', '周日']
 
-// 成长时间线
+// 成长时间线（含系统动态）
 const timeline = ref([
-  { date: '2024-05', event: 'v1.0 上线，跨文档语义校验能力' },
-  { date: '2024-09', event: '学习亚新规，更新合规规则库' },
-  { date: '2025-03', event: 'R-0412 容差优化，误报率下降 40%' },
-  { date: '2025-08', event: 'v0.9 文字合规引擎升级' },
-  { date: '2026-04', event: '服役 2 周年，累计审核 10,000+ 份' },
+  { date: '2026-05', event: '新增货币型基金规则，偏离度/久期/收益率校验规则 R-0601~R-0605 上线', type: 'update' },
+  { date: '2026-05', event: '审文模型升级 v2.3，合规检查准确率提升 5%，误报率降低 3%', type: 'update' },
+  { date: '2026-05', event: '季报模板更新至 v3.2', type: 'update' },
+  { date: '2026-05', event: '数值校验规则 R-0415/R-0416/R-0417 上线', type: 'update' },
+  { date: '2026-04', event: '审文模型升级 v2.2，跨期比对准确率提升 8%', type: 'update' },
+  { date: '2026-04', event: '服役 2 周年，累计审核 10,000+ 份', type: 'milestone' },
+  { date: '2025-08', event: 'v0.9 文字合规引擎升级', type: 'milestone' },
+  { date: '2025-03', event: 'R-0412 容差优化，误报率下降 40%', type: 'milestone' },
+  { date: '2024-09', event: '学习亚新规，更新合规规则库', type: 'milestone' },
+  { date: '2024-05', event: 'v1.0 上线，跨文档语义校验能力', type: 'milestone' },
 ])
+
+/** 时间线默认折叠，仅展示前 5 条 */
+const timelineExpanded = ref(false)
+const visibleTimeline = computed(() => {
+  const all = timeline.value
+  return timelineExpanded.value ? all : all.slice(0, 5)
+})
+const hasMoreTimeline = computed(() => timeline.value.length > 5)
 
 // 成本节省数据
 const costData = ref([
@@ -134,10 +130,9 @@ onMounted(async () => {
   loading.value = true
   generateHeatmap()
   try {
-    const [summaryRes, trendRes, distRes, perfRes] = await Promise.allSettled([
+    const [summaryRes, trendRes, perfRes] = await Promise.allSettled([
       getSummary(),
       getTrend(30),
-      getIssueDistribution(),
       getRulePerformance(),
     ])
 
@@ -154,21 +149,6 @@ onMounted(async () => {
         count: d.count || 0,
         autoPass: Math.round((d.count || 0) * 0.786),
       }))
-    }
-
-    if (distRes.status === 'fulfilled') {
-      const dist = distRes.value.distribution || {}
-      // 从后端获取的severity分布，转换展示维度
-      const totalIssues = Object.values(dist).reduce((sum: number, v: any) => sum + v, 0) as number
-      if (totalIssues > 0) {
-        // 如果有真实数据，按比例估算问题类型分布（后端暂无type维度，使用固定比例）
-        issueTypeData.value = [
-          { name: '数值比对', value: 40, count: Math.round(totalIssues * 0.4), color: '#6366F1' },
-          { name: '文字表述', value: 25, count: Math.round(totalIssues * 0.25), color: '#F59E0B' },
-          { name: '格式规范', value: 18, count: Math.round(totalIssues * 0.18), color: '#10B981' },
-          { name: '跨期比对', value: 17, count: Math.round(totalIssues * 0.17), color: '#EF4444' },
-        ]
-      }
     }
 
     if (perfRes.status === 'fulfilled') {
@@ -192,7 +172,7 @@ onMounted(async () => {
     <div class="robot-hero">
       <div class="r-big">🤖</div>
       <div>
-        <div class="r-title">审文绩效 · <strong>统计报表</strong></div>
+        <div class="r-title">审文绩效 · <strong>统计分析</strong></div>
         <div class="r-sub-text">
           累计审核 {{ kpiData.totalReports }} 份 | 自动通过率 {{ kpiData.autoPassRate }}% | 严重问题拦截 {{ kpiData.dangerIntercept }} 条 | 节省 {{ kpiData.savedHours }} 工时
         </div>
@@ -246,7 +226,7 @@ onMounted(async () => {
       </div>
     </div>
 
-    <!-- 第一行图表：审核趋势 + 问题分布 -->
+    <!-- 第一行图表：审核趋势 + 问题严重度 -->
     <div class="chart-grid">
       <div class="card chart-card">
         <div class="card-header">
@@ -282,69 +262,6 @@ onMounted(async () => {
           <div class="robot-thinking-note">
             <span class="rtn-icon">🤖</span>
             <span>近30天审核量环比上升12%，自动通过率稳定在78%以上，周末审核量较低，建议优化排程。</span>
-          </div>
-        </div>
-      </div>
-
-      <div class="card chart-card">
-        <div class="card-header">
-          <span class="card-title">🎯 问题类型分布</span>
-        </div>
-        <div class="chart-body">
-          <div v-if="issueTypeData.length > 0" class="donut-chart">
-            <svg viewBox="0 0 200 200" width="140" height="140">
-              <circle v-for="(item, i) in issueTypeData" :key="i"
-                cx="100" cy="100" r="70"
-                fill="none" :stroke="item.color" stroke-width="24"
-                :stroke-dasharray="`${item.value * 4.4} ${220 - item.value * 4.4}`"
-                :stroke-dashoffset="-issueTypeData.slice(0, i).reduce((s, x) => s + x.value * 4.4, 0)"
-                transform="rotate(-90 100 100)"
-              />
-              <text x="100" y="95" text-anchor="middle" font-size="22" font-weight="700" fill="#1E293B">{{ issueTypeData.reduce((s, d) => s + d.count, 0) }}</text>
-              <text x="100" y="115" text-anchor="middle" font-size="11" fill="#64748B">问题总数</text>
-            </svg>
-          </div>
-          <div v-else style="text-align: center; padding: 60px; color: var(--text-sub);">暂无分布数据</div>
-          <div class="donut-legend">
-            <div v-for="item in issueTypeData" :key="item.name" class="legend-row">
-              <span class="legend-dot" :style="{ background: item.color }"></span>
-              <span class="legend-name">{{ item.name }}</span>
-              <span class="legend-val">{{ item.value }}% ({{ item.count }})</span>
-            </div>
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <!-- 第二行图表：人机PK + 问题严重度堆叠条图 -->
-    <div class="chart-grid">
-      <div class="card chart-card">
-        <div class="card-header">
-          <span class="card-title">🤖 人机准确率对比</span>
-        </div>
-        <div class="chart-body">
-          <div class="pk-chart">
-            <div v-for="item in humanMachineData" :key="item.category" class="pk-row">
-              <span class="pk-label">{{ item.category }}</span>
-              <div class="pk-bars">
-                <div class="pk-bar-wrap">
-                  <div class="pk-bar pk-bar-machine" :style="{ width: item.machine + '%' }"></div>
-                  <span class="pk-val">{{ item.machine }}%</span>
-                </div>
-                <div class="pk-bar-wrap">
-                  <div class="pk-bar pk-bar-human" :style="{ width: item.human + '%' }"></div>
-                  <span class="pk-val">{{ item.human }}%</span>
-                </div>
-              </div>
-            </div>
-          </div>
-          <div class="chart-legend" style="margin-top: 12px;">
-            <span class="legend-item"><span class="legend-dot" style="background: #6366F1;"></span> 审文(AI)</span>
-            <span class="legend-item"><span class="legend-dot" style="background: #94A3B8;"></span> 人工</span>
-          </div>
-          <div class="robot-thinking-note">
-            <span class="rtn-icon">🤖</span>
-            <span>数值比对类AI准确率(98%)优于人工(95%)，但文字合规类(86%)仍低于人工(90%)，需加强语义理解训练。</span>
           </div>
         </div>
       </div>
@@ -475,16 +392,26 @@ onMounted(async () => {
       <div class="card">
         <div class="card-header">
           <span class="card-title">📅 审文成长时间线</span>
+          <span class="timeline-subtitle">系统动态 · 里程碑</span>
         </div>
         <div class="chart-body">
           <div class="timeline">
-            <div v-for="(item, i) in timeline" :key="i" class="timeline-item">
-              <div class="timeline-dot"></div>
+            <div v-for="(item, i) in visibleTimeline" :key="i" class="timeline-item">
+              <div class="timeline-dot" :class="item.type === 'update' ? 'timeline-dot-update' : ''"></div>
               <div class="timeline-content">
                 <div class="timeline-date">{{ item.date }}</div>
-                <div class="timeline-event">{{ item.event }}</div>
+                <div class="timeline-event">
+                  <span v-if="item.type === 'update'" class="timeline-type-tag">动态</span>
+                  <span v-else class="timeline-type-tag timeline-type-milestone">里程碑</span>
+                  {{ item.event }}
+                </div>
               </div>
             </div>
+          </div>
+          <div v-if="hasMoreTimeline" class="timeline-more">
+            <button class="btn btn-sm" @click="timelineExpanded = !timelineExpanded">
+              {{ timelineExpanded ? '收起 ↑' : '更多 ↓' }}
+            </button>
           </div>
         </div>
       </div>
@@ -570,28 +497,6 @@ onMounted(async () => {
   display: inline-block;
 }
 
-.donut-chart {
-  display: flex;
-  justify-content: center;
-  margin-bottom: 8px;
-}
-
-.donut-legend {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.legend-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 12px;
-}
-
-.legend-name { flex: 1; }
-.legend-val { font-weight: 600; color: var(--text-main); }
-
 .rank-badge {
   display: inline-flex;
   width: 20px;
@@ -608,55 +513,6 @@ onMounted(async () => {
 .rank-badge.top3 {
   background: #DBEAFE;
   color: var(--primary);
-}
-
-/* 人机PK图 */
-.pk-chart {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
-.pk-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.pk-label {
-  width: 70px;
-  font-size: 12px;
-  text-align: right;
-  flex-shrink: 0;
-  color: var(--text-sub);
-}
-
-.pk-bars {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-
-.pk-bar-wrap {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.pk-bar {
-  height: 10px;
-  border-radius: 3px;
-  transition: width 0.3s;
-}
-
-.pk-bar-machine { background: #6366F1; }
-.pk-bar-human { background: #94A3B8; }
-
-.pk-val {
-  font-size: 11px;
-  color: var(--text-sub);
-  min-width: 36px;
 }
 
 /* 基金类型表格 */
@@ -768,6 +624,42 @@ onMounted(async () => {
 .timeline-event {
   font-size: 13px;
   color: var(--text-main);
+}
+
+.timeline-dot-update {
+  background: #10B981;
+  box-shadow: 0 0 0 2px #A7F3D0;
+}
+
+.timeline-type-tag {
+  display: inline-block;
+  font-size: 10px;
+  font-weight: 500;
+  padding: 0 5px;
+  border-radius: 3px;
+  margin-right: 4px;
+  vertical-align: middle;
+  background: #ECFDF5;
+  color: #059669;
+}
+
+.timeline-type-milestone {
+  background: #EEF2FF;
+  color: #6366F1;
+}
+
+.timeline-subtitle {
+  font-size: 11px;
+  color: var(--text-sub);
+  font-weight: 400;
+}
+
+.timeline-more {
+  display: flex;
+  justify-content: center;
+  margin-top: 12px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
 }
 
 /* 成本卡 */

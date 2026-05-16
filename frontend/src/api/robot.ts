@@ -4,9 +4,29 @@
  */
 import client from './client'
 
+export interface SessionData {
+  session_id: string
+}
+
+export interface ThinkingData {
+  step: number
+  label: string
+  content: string
+}
+
+export interface ChunkData {
+  content: string
+}
+
+export interface DoneData {
+  session_id: string
+}
+
+export type RobotChatEventData = SessionData | ThinkingData | ChunkData | DoneData
+
 export interface RobotChatEvent {
   type: 'session' | 'thinking' | 'chunk' | 'done'
-  data: any
+  data: RobotChatEventData
 }
 
 export async function sendRobotMessage(
@@ -68,4 +88,15 @@ export async function sendRobotMessage(
 export async function getChatHistory(sessionId: string, limit: number = 20) {
   const res = await client.get(`/robot/history/${sessionId}`, { params: { limit } })
   return res.data
+}
+
+export interface DiaryEntry {
+  time: string
+  content: string
+  thinking: string
+}
+
+export async function getRobotDiary(): Promise<DiaryEntry[]> {
+  const res = await client.get('/robot/diary')
+  return res.data.entries || []
 }

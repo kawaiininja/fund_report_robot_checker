@@ -1,0 +1,256 @@
+"""
+测试公共 fixtures
+- SQLite 内存数据库（单实例，共享连接）
+- 每个测试用事务回滚隔离
+- 自动 mock 认证用户（admin 角色）
+"""
+
+import uuid
+from datetime import datetime, timezone
+from types import SimpleNamespace
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, event
+from sqlalchemy.orm import sessionmaker, Session
+
+from app.core.database import Base, get_db
+from app.core.security import get_current_user
+from app.models.models import User, Fund, Report, AuditIssue
+from app.main import app
+
+from sqlalchemy.pool import StaticPool
+
+# 让 SQLite 能处理 JSONB 和 UUID 类型
+from sqlalchemy.dialects import sqlite
+from sqlalchemy.types import TypeDecorator, CHAR
+import uuid as _uuid_mod
+
+sqlite.base.SQLiteTypeCompiler.visit_JSONB = sqlite.base.SQLiteTypeCompiler.visit_JSON
+
+
+class UUIDForSQLite(TypeDecorator):
+    """跨数据库 UUID 适配器：SQLite 存为 CHAR(36) 字符串"""
+    impl = CHAR(36)
+    cache_ok = True
+
+    def process_bind_param(self, value, dialect):
+        if value is not None:
+            if isinstance(value, _uuid_mod.UUID):
+                return str(value)
+            return str(value)
+        return value
+
+    def process_result_value(self, value, dialect):
+        if value is not None:
+            if not isinstance(value, _uuid_mod.UUID):
+                return _uuid_mod.UUID(value)
+        return value
+
+
+def _patch_uuid_columns():
+    """将所有模型表中的 PostgreSQL UUID 列替换为 SQLite 兼容的 CHAR(36) 类型"""
+    from sqlalchemy.dialects.postgresql import UUID as PG_UUID
+    for table in Base.metadata.tables.values():
+        for column in table.columns:
+            if isinstance(column.type, PG_UUID):
+                column.type = UUIDForSQLite()
+
+
+_patch_uuid_columns()
+
+# 单一测试引擎（StaticPool 确保所有连接共享同一个内存数据库）
+_test_engine = create_engine(
+    "sqlite://",
+    connect_args={"check_same_thread": False},
+    poolclass=StaticPool,
+)
+
+
+@event.listens_for(_test_engine, "connect")
+def _set_pragma(dbapi_conn, _):
+    cursor = dbapi_conn.cursor()
+    cursor.execute("PRAGMA foreign_keys=ON")
+    cursor.close()
+
+
+# 模块加载时建表（只建一次）
+Base.metadata.create_all(bind=_test_engine)
+
+_TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=_test_engine)
+
+
+# ---- Mock 用户 ----
+
+def _make_test_user(role: str = "admin"):
+    return SimpleNamespace(
+        id=uuid.uuid4(),
+        username="testuser",
+        display_name="测试用户",
+        role=role,
+        is_active=True,
+    )
+
+
+# ---- Fixtures ----
+
+@pytest.fixture(autouse=True)
+def _clean_tables():
+    """每个测试后清空所有表数据（保留表结构）"""
+    yield
+    with _test_engine.connect() as conn:
+        for table in reversed(Base.metadata.sorted_tables):
+            conn.execute(table.delete())
+        conn.commit()
+
+
+@pytest.fixture()
+def db():
+    """数据库会话"""
+    session = _TestingSessionLocal()
+    try:
+        yield session
+    finally:
+        session.close()
+
+
+@pytest.fixture()
+def client(db: Session):
+    """带有依赖覆盖的 TestClient（admin 角色，用户已入库）"""
+    # 种入真实用户记录，确保 FK 约束满足
+    real_user = seed_user(db, username="admin_test", role="admin")
+
+    def _override_get_db():
+        try:
+            yield db
+        finally:
+            pass
+
+    mock_user = SimpleNamespace(
+        id=real_user.id,
+        username=real_user.username,
+        display_name=real_user.display_name,
+        role=real_user.role,
+        is_active=True,
+    )
+    app.dependency_overrides[get_db] = _override_get_db
+    app.dependency_overrides[get_current_user] = lambda: mock_user
+    with TestClient(app, raise_server_exceptions=False) as c:
+        yield c
+    app.dependency_overrides.clear()
+
+
+@pytest.fixture()
+def reviewer_client(db: Session):
+    """以 reviewer 角色访问的 TestClient（用户已入库）"""
+    real_user = seed_user(db, username="reviewer_test", role="reviewer")
+
+    def _override_get_db():
+        try:
+            yield db
+        finally:
+            pass
+
+    mock_user = SimpleNamespace(
+        id=real_user.id,
+        username=real_user.username,
+        display_name=real_user.display_name,
+        role=real_user.role,
+        is_active=True,
+    )
+    app.dependency_overrides[get_db] = _override_get_db
+    app.dependency_overrides[get_current_user] = lambda: mock_user
+    with TestClient(app, raise_server_exceptions=False) as c:
+        yield c
+    app.dependency_overrides.clear()
+
+
+@pytest.fixture()
+def unauthenticated_client(db: Session):
+    """不带认证的 TestClient（仅覆盖 DB）"""
+    def _override_get_db():
+        try:
+            yield db
+        finally:
+            pass
+
+    app.dependency_overrides[get_db] = _override_get_db
+    app.dependency_overrides.pop(get_current_user, None)
+    with TestClient(app, raise_server_exceptions=False) as c:
+        yield c
+    app.dependency_overrides.clear()
+
+
+# ---- Seed Helpers ----
+
+def seed_user(db: Session, username: str = "auditor1", role: str = "auditor") -> User:
+    from app.core.security import get_password_hash
+    user = User(
+        id=uuid.uuid4(),
+        username=username,
+        display_name=f"用户_{username}",
+        role=role,
+        password_hash=get_password_hash("Test1234!"),
+        is_active=True,
+    )
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    return user
+
+
+def seed_fund(db: Session, code: str = "040008", name: str = "华安策略优选混合") -> Fund:
+    fund = Fund(
+        id=uuid.uuid4(),
+        code=code,
+        name=name,
+        type="混合型",
+        manager="测试经理",
+    )
+    db.add(fund)
+    db.commit()
+    db.refresh(fund)
+    return fund
+
+
+def seed_report(
+    db: Session,
+    fund: Fund,
+    status: str = "待审核",
+    report_type: str = "季报",
+) -> Report:
+    from datetime import date
+    report = Report(
+        id=uuid.uuid4(),
+        fund_id=fund.id,
+        report_type=report_type,
+        period_end=date(2026, 3, 31),
+        status=status,
+    )
+    db.add(report)
+    db.commit()
+    db.refresh(report)
+    return report
+
+
+def seed_issue(
+    db: Session,
+    report: Report,
+    severity: str = "warning",
+    status: str = "待处理",
+    title: str = "测试问题",
+) -> AuditIssue:
+    issue = AuditIssue(
+        id=uuid.uuid4(),
+        report_id=report.id,
+        severity=severity,
+        section="§1",
+        section_title="测试章节",
+        title=title,
+        description="测试描述",
+        status=status,
+    )
+    db.add(issue)
+    db.commit()
+    db.refresh(issue)
+    return issue

@@ -88,6 +88,10 @@ class Report(Base):
         UUID(as_uuid=True), ForeignKey("report.id")
     )
     file_url: Mapped[str | None] = mapped_column(Text)
+    # 大字段独立存储，避免 JSONB 全量加载（H-5 修复）
+    raw_text: Mapped[str | None] = mapped_column(Text)
+    content_html: Mapped[str | None] = mapped_column(Text)
+    # 结构化元数据（不含 raw_text / content_html，体积可控）
     parsed_structure: Mapped[dict | None] = mapped_column(JSONB)
     status: Mapped[str] = mapped_column(String(20), default="待审核")
     created_at: Mapped[datetime] = mapped_column(
@@ -133,6 +137,12 @@ class AuditIssue(Base):
         UUID(as_uuid=True), ForeignKey("users.id")
     )
     handled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # ---- 新增字段（吸收自 Kimi）----
+    issue_source: Mapped[str | None] = mapped_column(String(20))  # rule / data_validator / ai_audit / manual
+    element_type: Mapped[str | None] = mapped_column(String(20))  # data / text / mixed
+    task_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("audit_task.id")
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
@@ -141,6 +151,7 @@ class AuditIssue(Base):
     report = relationship("Report", back_populates="issues")
     rule = relationship("Rule", back_populates="issues")
     handler_user = relationship("User", back_populates="issues_handled", foreign_keys=[handler])
+    audit_task = relationship("AuditTask", back_populates="issues")
 
     def __repr__(self):
         return f"<AuditIssue {self.id} severity={self.severity}>"
@@ -254,3 +265,200 @@ class AuditLog(Base):
 
     def __repr__(self):
         return f"<AuditLog {self.id} action={self.action}>"
+
+
+# ============================================================
+# 以下为从 Kimi 吸收的新增模型
+# ============================================================
+
+
+class AuditTask(Base):
+    """统一审核任务模型，兼容 Report 审核和 Word 文档审核"""
+    __tablename__ = "audit_task"
+    __table_args__ = (
+        Index("ix_audit_task_status", "status"),
+        Index("ix_audit_task_source", "source_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    task_type: Mapped[str] = mapped_column(String(20), default="report", nullable=False)  # report / word_doc
+    source_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    doc_type: Mapped[str] = mapped_column(String(50), default="", nullable=False, index=True)
+    doc_type_confidence: Mapped[str | None] = mapped_column(String(10))
+    classified_by: Mapped[str] = mapped_column(String(20), default="system")
+    title: Mapped[str] = mapped_column(String(200), default="", nullable=False)
+    status: Mapped[str] = mapped_column(String(20), default="待审核", nullable=False)
+    file_url: Mapped[str | None] = mapped_column(Text)
+    # 大字段独立存储，避免 JSONB 全量加载（H-5 修复）
+    raw_text: Mapped[str | None] = mapped_column(Text)
+    content_html: Mapped[str | None] = mapped_column(Text)
+    # 结构化元数据（不含 raw_text / content_html，体积可控）
+    parsed_structure: Mapped[dict | None] = mapped_column(JSONB)
+    audit_summary: Mapped[dict | None] = mapped_column(JSONB)
+    handler_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+    # Relationships
+    issues = relationship("AuditIssue", back_populates="audit_task")
+    handler_user = relationship("User", foreign_keys=[handler_id])
+
+    def __repr__(self):
+        return f"<AuditTask {self.id} type={self.task_type} status={self.status}>"
+
+
+class ExtractionProfile(Base):
+    """文档提取规则配置模型，按文档类型定义数据提取规则与文字审核范围"""
+    __tablename__ = "extraction_profile"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    doc_type: Mapped[str] = mapped_column(String(50), nullable=False, unique=True)
+    version: Mapped[str] = mapped_column(String(20), default="v1")
+    description: Mapped[str] = mapped_column(String(500), default="")
+    data_rules: Mapped[dict | None] = mapped_column(JSONB)
+    text_sections: Mapped[dict | None] = mapped_column(JSONB)
+    classify_patterns: Mapped[dict | None] = mapped_column(JSONB)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+    def __repr__(self):
+        return f"<ExtractionProfile {self.doc_type} v{self.version}>"
+
+
+class ScanLog(Base):
+    """文件夹扫描日志模型"""
+    __tablename__ = "scan_log"
+    __table_args__ = (
+        Index("ix_scan_log_status", "status"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    file_path: Mapped[str] = mapped_column(Text, nullable=False)
+    file_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    file_size: Mapped[int] = mapped_column(Integer, default=0)
+    file_hash: Mapped[str] = mapped_column(String(64), default="")
+    status: Mapped[str] = mapped_column(String(20), default="pending", nullable=False)
+    doc_type: Mapped[str] = mapped_column(String(50), default="", index=True)
+    confidence: Mapped[str | None] = mapped_column(String(10))
+    error_message: Mapped[str | None] = mapped_column(Text)
+    task_id: Mapped[str | None] = mapped_column(String(36))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+    def __repr__(self):
+        return f"<ScanLog {self.file_name} status={self.status}>"
+
+
+class Document(Base):
+    """文档管理模型"""
+    __tablename__ = "document"
+    __table_args__ = (
+        Index("ix_document_doc_type", "doc_type"),
+        Index("ix_document_status", "status"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    fund_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("fund.id"), index=True
+    )
+    doc_type: Mapped[str] = mapped_column(String(30), nullable=False)
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    file_url: Mapped[str | None] = mapped_column(Text)
+    file_size: Mapped[int] = mapped_column(Integer, default=0)
+    version: Mapped[str] = mapped_column(String(20), default="")
+    period: Mapped[str] = mapped_column(String(20), default="")
+    status: Mapped[str] = mapped_column(String(20), default="待归档")
+    doc_type_confidence: Mapped[str | None] = mapped_column(String(10))
+    classified_by: Mapped[str] = mapped_column(String(20), default="manual")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+    # Relationships
+    fund = relationship("Fund", foreign_keys=[fund_id])
+
+    def __repr__(self):
+        return f"<Document {self.title} type={self.doc_type}>"
+
+
+class SystemConfig(Base):
+    """系统配置键值对模型"""
+    __tablename__ = "system_config"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    key: Mapped[str] = mapped_column(String(100), unique=True, nullable=False)
+    value: Mapped[str] = mapped_column(Text, default="")
+    description: Mapped[str] = mapped_column(String(255), default="")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+    def __repr__(self):
+        return f"<SystemConfig {self.key}>"
+
+
+class Template(Base):
+    """模板模型"""
+    __tablename__ = "template"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    doc_type: Mapped[str] = mapped_column(String(50), nullable=False)
+    scope: Mapped[str] = mapped_column(String(100), default="全部基金")
+    file_url: Mapped[str | None] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(20), default="启用")
+    description: Mapped[str | None] = mapped_column(Text)
+    version: Mapped[str] = mapped_column(String(20), default="1.0")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+    def __repr__(self):
+        return f"<Template {self.name}>"
+
+
+class RuleConfig(Base):
+    """规则动态配置模型"""
+    __tablename__ = "rule_config"
+    __table_args__ = (
+        Index("ix_rule_config_rule_code", "rule_code"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    rule_code: Mapped[str] = mapped_column(String(50), unique=True, nullable=False)
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    description: Mapped[str | None] = mapped_column(Text)
+    rule_type: Mapped[str] = mapped_column(String(20), default="dsl")  # dsl, python
+    dsl_expression: Mapped[str | None] = mapped_column(Text)
+    thresholds: Mapped[dict | None] = mapped_column(JSONB)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    severity: Mapped[str] = mapped_column(String(20), default="warning")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+    def __repr__(self):
+        return f"<RuleConfig {self.rule_code} {self.name}>"

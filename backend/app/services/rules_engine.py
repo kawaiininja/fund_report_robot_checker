@@ -23,99 +23,14 @@ import logging
 from pydantic import BaseModel
 from typing import Any
 
+from app.services.rule_models import RuleContext, IssueCandidate
+from app.services.rules.registry import registry
+# Import basic rules to register them
+import app.services.rules.basic
+# Import DSL rules
+from app.services.rules.dsl_rules import run_dsl_rules
+
 logger = logging.getLogger(__name__)
-
-
-# ============================================================
-# 数据模型
-# ============================================================
-
-class IssueCandidate(BaseModel):
-    """规则引擎检出的问题候选"""
-    rule_code: str
-    severity: str  # danger / warning / info
-    section_id: str
-    title: str
-    description: str
-    node_id: str = ""
-    page_number: int = 0
-
-
-class RuleContext(BaseModel):
-    """规则执行上下文"""
-    report_id: str = ""
-    report_type: str = ""  # 季报/半年报/年报
-    sections: list[dict] = []  # StructuredSection 的 dict 形式
-    extracted_data: dict | None = None  # LLM 提取的结构化数据
-
-    class Config:
-        arbitrary_types_allowed = True
-
-    # ---- 便捷方法 ----
-
-    def get_report_info(self) -> dict:
-        """获取报告分类信息 (Task1 提取)"""
-        if self.extracted_data:
-            return self.extracted_data.get("report_info", {})
-        return {}
-
-    def get_fund_type(self) -> str:
-        """
-        推断基金类型
-        Returns: money_market | index | bond | qdii | equity
-        """
-        ri = self.get_report_info()
-        fund_name = str(ri.get("fund_name", "") or ri.get("fund_short_name", ""))
-        if "货币" in fund_name or "现金" in fund_name:
-            return "money_market"
-        if "ETF" in fund_name.upper() or "指数" in fund_name:
-            return "index"
-        if "债券" in fund_name or "纯债" in fund_name or "增强债" in fund_name or "信用债" in fund_name:
-            return "bond"
-        if "QDII" in fund_name or "港" in fund_name or "全球" in fund_name or "纳斯达克" in fund_name or "标普" in fund_name:
-            return "qdii"
-        # 也从 sections 标题中判断
-        for sec in self.sections:
-            title = sec.get("title", "")
-            text = sec.get("full_text", "")
-            if "货币市场" in title or "摊余成本" in text and "万份" in text:
-                return "money_market"
-            if "ETF" in title and "基金" in title:
-                return "index"
-        return "equity"  # 默认按权益类
-
-    def get_effective_report_type(self) -> str:
-        """获取有效的报告类型（优先从 extracted_data，回退到 report_type）"""
-        ri = self.get_report_info()
-        rt = ri.get("report_type", "")
-        if rt:
-            return rt
-        return self.report_type
-
-    def find_section(self, keywords: list[str]) -> dict | None:
-        """根据关键词查找章节"""
-        for sec in self.sections:
-            title = sec.get("title", "")
-            for kw in keywords:
-                if kw in title:
-                    return sec
-        return None
-
-    def find_section_text(self, keywords: list[str]) -> str:
-        """根据关键词查找章节文本"""
-        sec = self.find_section(keywords)
-        return sec.get("full_text", "") if sec else ""
-
-    def find_all_sections(self, keywords: list[str]) -> list[dict]:
-        """根据关键词查找所有匹配章节"""
-        results = []
-        for sec in self.sections:
-            title = sec.get("title", "")
-            for kw in keywords:
-                if kw in title:
-                    results.append(sec)
-                    break
-        return results
 
 
 # ============================================================
@@ -167,84 +82,6 @@ def _class_label(class_key: str) -> str:
 # ============================================================
 # 一、基于正则的原始规则 (BASIC_RULES)
 # ============================================================
-
-def rule_R0412_net_value_deviation(ctx: RuleContext) -> list[IssueCandidate]:
-    """R-0412: 期末净值与上期偏差超过 20%"""
-    results = []
-    pattern = re.compile(r"份额净值[为\s]*([\d.]+)\s*元")
-    for sec in ctx.sections:
-        text = sec.get("full_text", "")
-        matches = pattern.findall(text)
-        if len(matches) >= 2:
-            try:
-                current = float(matches[-1])
-                previous = float(matches[-2])
-                if previous > 0:
-                    deviation = abs(current - previous) / previous
-                    if deviation > 0.20:
-                        results.append(IssueCandidate(
-                            rule_code="R-0412",
-                            severity="danger",
-                            section_id=sec.get("id", ""),
-                            title="期末净值偏差超过 20%",
-                            description=f"本期期末基金份额净值 {current:.3f} 元，上期 {previous:.3f} 元，"
-                                        f"偏差 {deviation:.1%}，超过 20% 阈值",
-                            node_id=f"{sec.get('id', '')}.p0",
-                        ))
-            except (ValueError, ZeroDivisionError):
-                pass
-    return results
-
-
-def rule_R0420_top10_concentration(ctx: RuleContext) -> list[IssueCandidate]:
-    """R-0420: 前十大重仓股占比合计超 60%（正则版本）"""
-    results = []
-    for sec in ctx.sections:
-        text = sec.get("full_text", "")
-        if "前十" in text or "重仓" in text:
-            pct_pattern = re.compile(r"(\d+(?:\.\d+)?)\s*%")
-            percentages = [float(m) for m in pct_pattern.findall(text)]
-            total = sum(percentages)
-            if total > 60:
-                results.append(IssueCandidate(
-                    rule_code="R-0420",
-                    severity="warning",
-                    section_id=sec.get("id", ""),
-                    title="前十大重仓股占比合计超 60%",
-                    description=f"前十大重仓股公允价值占基金资产净值比例合计 {total:.2f}%，超出 60% 警戒线",
-                    node_id=f"{sec.get('id', '')}.p0",
-                ))
-    return results
-
-
-def rule_R0501_manager_change(ctx: RuleContext) -> list[IssueCandidate]:
-    """R-0501: 基金经理变更未在重大事项中体现"""
-    results = []
-    has_major_events = False
-    mentions_manager_change = False
-
-    for sec in ctx.sections:
-        title = sec.get("title", "")
-        text = sec.get("full_text", "")
-        if "重大事项" in title or "重大事件" in title:
-            has_major_events = True
-            if "基金经理" in text and ("变更" in text or "离任" in text or "聘任" in text):
-                mentions_manager_change = True
-
-    if has_major_events and not mentions_manager_change:
-        for sec in ctx.sections:
-            if "重大事项" in sec.get("title", "") or "重大事件" in sec.get("title", ""):
-                results.append(IssueCandidate(
-                    rule_code="R-0501",
-                    severity="info",
-                    section_id=sec.get("id", ""),
-                    title="基金经理变更未在重大事项中体现",
-                    description="重大事项章节未提及基金经理变更情况，请核实是否有变更未披露",
-                    node_id=f"{sec.get('id', '')}.p0",
-                ))
-                break
-    return results
-
 
 # ============================================================
 # 二、披露完整性规则 (DISCLOSURE_RULES)
@@ -1593,13 +1430,6 @@ def rule_QR003_nav_continuity(ctx: RuleContext) -> list[IssueCandidate]:
 # 规则注册表
 # ============================================================
 
-# 基于正则的原始规则（始终可用，无需 extracted_data）
-BASIC_RULES = [
-    rule_R0412_net_value_deviation,
-    rule_R0420_top10_concentration,
-    rule_R0501_manager_change,
-]
-
 # 披露完整性规则（基于 sections 文本结构检查，无需 extracted_data）
 DISCLOSURE_RULES = [
     rule_QR001_quarterly_no_full_financials,
@@ -1660,24 +1490,33 @@ FUND_TYPE_RULES = [
     rule_QD005_overseas_ratio,
 ]
 
-# 全部启用规则（按类别组织）
-ENABLED_RULES = BASIC_RULES + DISCLOSURE_RULES + FINANCIAL_STATEMENT_RULES + EXTRACTED_DATA_RULES + FUND_TYPE_RULES
+# 注册遗留规则
+from app.services.rules.registry import register_rule
+for rule in DISCLOSURE_RULES: register_rule("disclosure")(rule)
+for rule in FINANCIAL_STATEMENT_RULES: register_rule("financial_statement")(rule)
+for rule in EXTRACTED_DATA_RULES: register_rule("extracted_data")(rule)
+for rule in FUND_TYPE_RULES: register_rule("fund_type")(rule)
 
-# 规则分类（供外部查询）
 RULE_CATEGORIES = {
-    "basic": {"name": "基础规则", "rules": BASIC_RULES},
-    "disclosure": {"name": "披露完整性", "rules": DISCLOSURE_RULES},
-    "financial_statement": {"name": "财务报表勾稽", "rules": FINANCIAL_STATEMENT_RULES},
-    "extracted_data": {"name": "精确数值校验", "rules": EXTRACTED_DATA_RULES},
-    "fund_type": {"name": "基金类型专属", "rules": FUND_TYPE_RULES},
+    "basic": "基础规则",
+    "disclosure": "披露完整性",
+    "financial_statement": "财务报表勾稽",
+    "extracted_data": "精确数值校验",
+    "fund_type": "基金类型专属",
 }
 
 
 def run_rules(ctx: RuleContext) -> list[IssueCandidate]:
     """执行所有启用的规则"""
     all_issues: list[IssueCandidate] = []
+    
+    # 1. 运行 DSL 动态规则
+    dsl_issues = run_dsl_rules(ctx)
+    all_issues.extend(dsl_issues)
 
-    for rule_fn in ENABLED_RULES:
+    # 2. 运行代码中注册的规则
+    rules_to_run = registry.get_all_rules()
+    for rule_fn in rules_to_run:
         # 提取数据规则在无 extracted_data 时跳过
         if rule_fn in EXTRACTED_DATA_RULES and not ctx.extracted_data:
             continue
@@ -1686,8 +1525,6 @@ def run_rules(ctx: RuleContext) -> list[IssueCandidate]:
             issues = rule_fn(ctx)
             all_issues.extend(issues)
         except Exception as e:
-            # 规则执行失败不应阻塞其他规则
-            # 异常详情仅写日志，不入库、不回传前端，避免泄露内部实现
             logger.warning(f"规则 {rule_fn.__name__} 执行异常: {e}", exc_info=True)
             all_issues.append(IssueCandidate(
                 rule_code="SYSTEM",
@@ -1705,9 +1542,7 @@ def run_rules_by_category(ctx: RuleContext, categories: list[str]) -> list[Issue
     rules_to_run = []
 
     for cat in categories:
-        cat_info = RULE_CATEGORIES.get(cat)
-        if cat_info:
-            rules_to_run.extend(cat_info["rules"])
+        rules_to_run.extend(registry.get_rules_by_category(cat))
 
     for rule_fn in rules_to_run:
         if rule_fn in EXTRACTED_DATA_RULES and not ctx.extracted_data:
@@ -1717,7 +1552,6 @@ def run_rules_by_category(ctx: RuleContext, categories: list[str]) -> list[Issue
             issues = rule_fn(ctx)
             all_issues.extend(issues)
         except Exception as e:
-            # 异常详情仅写日志，不入库、不回传前端，避免泄露内部实现
             logger.warning(f"规则 {rule_fn.__name__} 执行异常: {e}", exc_info=True)
             all_issues.append(IssueCandidate(
                 rule_code="SYSTEM",
@@ -1732,11 +1566,12 @@ def run_rules_by_category(ctx: RuleContext, categories: list[str]) -> list[Issue
 def get_rule_summary() -> dict:
     """获取规则摘要信息"""
     summary = {}
-    for cat_key, cat_info in RULE_CATEGORIES.items():
+    for cat_key, cat_name in RULE_CATEGORIES.items():
+        rules = registry.get_rules_by_category(cat_key)
         summary[cat_key] = {
-            "name": cat_info["name"],
-            "count": len(cat_info["rules"]),
-            "rules": [fn.__name__ for fn in cat_info["rules"]],
+            "name": cat_name,
+            "count": len(rules),
+            "rules": [fn.__name__ for fn in rules],
         }
-    summary["total"] = len(ENABLED_RULES)
+    summary["total"] = len(registry.get_all_rules())
     return summary

@@ -1,0 +1,46 @@
+# 生产环境 Docker Compose 配置
+# 使用方式: docker-compose -f docker-compose.prod.yml up -d
+#
+# ⚠️ 必须设置以下环境变量（不可使用空默认值）：
+#   POSTGRES_USER, POSTGRES_PASSWORD, JWT_SECRET, LLM_API_KEY
+#   示例：export POSTGRES_USER=audit POSTGRES_PASSWORD=$(openssl rand -hex 16) JWT_SECRET=$(openssl rand -hex 32) LLM_API_KEY=sk-xxx
+
+services:
+  api:
+    build: ./backend
+    ports:
+      - "8000:8000"
+    depends_on:
+      - postgres
+      - redis
+    environment:
+      - DATABASE_URL=postgresql://${POSTGRES_USER:?POSTGRES_USER must be set}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@postgres:5432/auditdb
+      - JWT_SECRET=${JWT_SECRET:?JWT_SECRET must be set}
+      - LLM_API_KEY=${LLM_API_KEY:-}
+      - REDIS_URL=redis://redis:6379/0
+      - DEBUG=false
+    # 生产环境：不挂载源代码，不使用 --reload
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 4
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:16
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    environment:
+      POSTGRES_DB: auditdb
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER must be set}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
+    # 生产环境不暴露端口到宿主机
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    volumes:
+      - redisdata:/data
+    # 生产环境不暴露端口到宿主机
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  redisdata:

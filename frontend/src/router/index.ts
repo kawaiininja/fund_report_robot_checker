@@ -1,6 +1,19 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import { useAppStore } from '@/stores/app'
 
+/** 解码 JWT payload，检查 exp 是否已过期。无效/过期返回 true */
+function isTokenExpired(token: string): boolean {
+  try {
+    const parts = token.split('.')
+    if (parts.length !== 3) return true
+    const payload = JSON.parse(atob(parts[1]))
+    if (typeof payload.exp !== 'number') return true
+    return payload.exp * 1000 < Date.now()
+  } catch {
+    return true
+  }
+}
+
 const router = createRouter({
   history: createWebHistory(),
   routes: [
@@ -60,13 +73,19 @@ const router = createRouter({
       path: '/analytics',
       name: 'Analytics',
       component: () => import('@/views/AnalyticsView.vue'),
-      meta: { title: '统计报表', icon: '📈' },
+      meta: { title: '统计分析', icon: '📈' },
     },
     {
       path: '/admin',
       name: 'Admin',
       component: () => import('@/views/AdminView.vue'),
       meta: { title: '系统管理', icon: '⚙️', requiredRole: 'admin' },
+    },
+    {
+      path: '/robot-diary',
+      name: 'RobotDiary',
+      component: () => import('@/views/RobotDiaryView.vue'),
+      meta: { title: '审文工作日记', icon: '📓' },
     },
     {
       path: '/:pathMatch(.*)*',
@@ -98,17 +117,35 @@ router.beforeEach((to, _from, next) => {
     return
   }
 
+  // Token 存在但已过期 → 清除并跳转登录
+  if (isTokenExpired(token)) {
+    localStorage.removeItem('access_token')
+    localStorage.removeItem('refresh_token')
+    next({ path: '/login', query: { redirect: to.fullPath } })
+    return
+  }
+
   // 角色检查
   const requiredRole = to.meta.requiredRole as string | undefined
   if (requiredRole) {
+    const ROLE_HIERARCHY: Record<string, number> = { admin: 4, rule_admin: 3, reviewer: 2, auditor: 1, fund_accountant: 1 }
     try {
       const appStore = useAppStore()
-      if (appStore.currentUser && appStore.currentUser.role !== requiredRole && appStore.currentUser.role !== 'admin') {
+      // 如果 initUser 尚未完成（currentUser 为 null），阻止导航
+      if (!appStore.currentUser) {
+        next({ path: '/login', query: { redirect: to.fullPath } })
+        return
+      }
+      const userLevel = ROLE_HIERARCHY[appStore.currentUser.role] || 0
+      const requiredLevel = ROLE_HIERARCHY[requiredRole] || 0
+      if (userLevel < requiredLevel) {
         next('/dashboard')
         return
       }
     } catch {
-      // store 未初始化时忽略
+      // store 未初始化时阻止导航
+      next({ path: '/login', query: { redirect: to.fullPath } })
+      return
     }
   }
 

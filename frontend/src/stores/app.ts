@@ -28,7 +28,7 @@ export const useAppStore = defineStore('app', () => {
     { name: 'Issues', path: '/issues', title: '问题中心', icon: '⚠️' },
     { name: 'Docs', path: '/docs', title: '文档库', icon: '📚' },
     { name: 'Rules', path: '/rules', title: '规则与知识库', icon: '📐' },
-    { name: 'Analytics', path: '/analytics', title: '统计报表', icon: '📈' },
+    { name: 'Analytics', path: '/analytics', title: '统计分析', icon: '📈' },
     { name: 'Admin', path: '/admin', title: '系统管理', icon: '⚙️' },
   ])
 
@@ -82,9 +82,6 @@ export const useAppStore = defineStore('app', () => {
       }
     }
   }
-
-  // 自动初始化
-  initUser()
 
   return {
     currentUser,

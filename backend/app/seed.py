@@ -20,6 +20,9 @@ def seed():
         funds = [
             Fund(id=uuid.UUID("10000000-0000-0000-0000-000000000001"), code="000001", name="华夏成长混合", type="混合型", manager="王经理"),
             Fund(id=uuid.UUID("10000000-0000-0000-0000-000000000002"), code="000002", name="南方稳健债券", type="债券型", manager="李经理"),
+            Fund(id=uuid.UUID("10000000-0000-0000-0000-000000000003"), code="040008", name="华安策略优选混合", type="混合型", manager="杨明"),
+            Fund(id=uuid.UUID("10000000-0000-0000-0000-000000000004"), code="512120", name="华安中证细分医药ETF", type="ETF指数型", manager="倪斌"),
+            Fund(id=uuid.UUID("10000000-0000-0000-0000-000000000005"), code="040003", name="华安现金富利", type="货币型", manager="孙林"),
         ]
         db.add_all(funds)
 
@@ -29,6 +32,7 @@ def seed():
                 id=uuid.UUID("20000000-0000-0000-0000-000000000001"),
                 fund_id=funds[0].id, report_type="季报", period_end="2026-03-31",
                 version="初稿", status="审核完成",
+                content_html='<div data-node-id="s1"><h2>基金简介</h2><p>华夏成长混合证券投资基金（代码：000001）</p></div><div data-node-id="s2"><h2>主要财务指标</h2><p>本期利润：<span class="highlight-danger">1,234,567.89</span> 元</p></div><div data-node-id="s3"><h2>基金净值表现</h2><p>份额净值为 <span class="highlight-warning">1.2345</span> 元</p></div><div data-node-id="s4"><h2>投资组合报告</h2><p>前十大重仓股占比合计超 60%</p></div>',
                 parsed_structure={
                     "document_tree": [
                         {"id": "s1", "title": "基金简介", "children": []},
@@ -36,7 +40,6 @@ def seed():
                         {"id": "s3", "title": "基金净值表现", "children": []},
                         {"id": "s4", "title": "投资组合报告", "children": []},
                     ],
-                    "content_html": '<div data-node-id="s1"><h2>基金简介</h2><p>华夏成长混合证券投资基金（代码：000001）</p></div><div data-node-id="s2"><h2>主要财务指标</h2><p>本期利润：<span class="highlight-danger">1,234,567.89</span> 元</p></div><div data-node-id="s3"><h2>基金净值表现</h2><p>份额净值为 <span class="highlight-warning">1.2345</span> 元</p></div><div data-node-id="s4"><h2>投资组合报告</h2><p>前十大重仓股占比合计超 60%</p></div>',
                     "total_chars": 500,
                 },
             ),

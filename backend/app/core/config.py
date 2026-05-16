@@ -21,10 +21,16 @@ class Settings(BaseSettings):
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 15
     REFRESH_TOKEN_EXPIRE_DAYS: int = 7
 
-    # LLM
+    # LLM — 审核模型（精度优先：JSON输出稳定、数值准确）
     LLM_API_KEY: str = ""
     LLM_API_BASE: str = "https://api.openai.com/v1"
     LLM_MODEL: str = "gpt-4o"
+
+    # LLM — 对话模型（交互优先：低延迟、流式友好）
+    # 留空则回退到审核模型配置
+    LLM_CHAT_API_KEY: str = ""
+    LLM_CHAT_API_BASE: str = ""
+    LLM_CHAT_MODEL: str = ""
 
     # 文件上传
     UPLOAD_DIR: str = "/tmp/audit-uploads"
@@ -33,6 +39,11 @@ class Settings(BaseSettings):
     # Redis（任务进度存储）
     REDIS_URL: str = "redis://localhost:6379/0"
     TASK_PROGRESS_TTL_SECONDS: int = 86400
+
+    # 文件夹扫描
+    SCAN_WATCH_DIR: str = ""  # 监控的文件夹路径，空字符串表示不启用
+    SCAN_PROCESSED_DIR: str = ""  # 已处理文件归档目录
+    SCAN_INTERVAL_SECONDS: int = 60  # 扫描间隔（秒）
 
     # 应用
     DEBUG: bool = False

@@ -215,7 +215,7 @@ export interface UploadItem {
 }
 
 // 从文件名推断元数据，与后端 _parse_upload_filename 保持一致
-const FILENAME_RE = /^(\d{4,8})_(annual|semi|q[1-4])_(.*?)\.pdf$/i
+const FILENAME_RE = /^(\d{4,8})_(annual|semi|q[1-4])_(.*?)\.(pdf|docx?)$/i
 const PERIOD_END_MAP: Record<string, string> = {
   annual: '12-31', semi: '06-30', q1: '03-31', q2: '06-30', q3: '09-30', q4: '12-31',
 }

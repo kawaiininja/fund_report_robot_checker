@@ -17,33 +17,69 @@ client.interceptors.request.use((config) => {
   return config
 })
 
-// 响应拦截器：统一错误处理
+// 响应拦截器：统一错误处理（含 Token 刷新并发队列）
+let isRefreshing = false
+let failedQueue: Array<{ resolve: (token: string) => void; reject: (error: unknown) => void }> = []
+
+function processQueue(error: unknown, token: string | null = null) {
+  failedQueue.forEach(({ resolve, reject }) => {
+    if (error) {
+      reject(error)
+    } else {
+      resolve(token!)
+    }
+  })
+  failedQueue = []
+}
+
 client.interceptors.response.use(
   (response) => response,
   async (error) => {
     const originalRequest = error.config
 
     if (error.response?.status === 401 && !originalRequest._retry) {
-      originalRequest._retry = true
-
-      // 尝试用 refresh_token 刷新
       const refreshToken = localStorage.getItem('refresh_token')
-      if (refreshToken) {
-        try {
-          const res = await axios.post('/api/auth/refresh', { refresh_token: refreshToken })
-          localStorage.setItem('access_token', res.data.access_token)
-          localStorage.setItem('refresh_token', res.data.refresh_token)
-          originalRequest.headers.Authorization = `Bearer ${res.data.access_token}`
-          return client(originalRequest)
-        } catch {
-          // 刷新失败，跳转登录
-          localStorage.removeItem('access_token')
-          localStorage.removeItem('refresh_token')
-          window.location.href = '/login'
-        }
-      } else {
+      if (!refreshToken) {
         localStorage.removeItem('access_token')
+        localStorage.removeItem('refresh_token')
         window.location.href = '/login'
+        return Promise.reject(error)
+      }
+
+      if (isRefreshing) {
+        // 已有刷新请求进行中，排队等待结果
+        return new Promise((resolve, reject) => {
+          failedQueue.push({
+            resolve: (newToken: string) => {
+              originalRequest.headers.Authorization = `Bearer ${newToken}`
+              resolve(client(originalRequest))
+            },
+            reject: (err: unknown) => {
+              reject(err)
+            },
+          })
+        })
+      }
+
+      originalRequest._retry = true
+      isRefreshing = true
+
+      try {
+        const res = await axios.post('/api/auth/refresh', { refresh_token: refreshToken })
+        const newAccessToken = res.data.access_token
+        localStorage.setItem('access_token', newAccessToken)
+        localStorage.setItem('refresh_token', res.data.refresh_token)
+        originalRequest.headers.Authorization = `Bearer ${newAccessToken}`
+        processQueue(null, newAccessToken)
+        return client(originalRequest)
+      } catch (refreshError) {
+        processQueue(refreshError, null)
+        localStorage.removeItem('access_token')
+        localStorage.removeItem('refresh_token')
+        window.location.href = '/login'
+        return Promise.reject(refreshError)
+      } finally {
+        isRefreshing = false
       }
     }
 

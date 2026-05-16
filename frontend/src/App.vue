@@ -1,8 +1,10 @@
 <script setup lang="ts">
-import { ref, watch, computed } from 'vue'
+import { ref, watch, computed, inject, onMounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useAppStore } from '@/stores/app'
 import { listReports } from '@/api/report'
+import { globalSearch as apiGlobalSearch } from '@/api/search'
+import { changePassword } from '@/api/auth'
 import RobotFab from '@/components/RobotFab.vue'
 import RobotChatPanel from '@/components/RobotChatPanel.vue'
 import ToastNotify from '@/components/ToastNotify.vue'
@@ -10,6 +12,11 @@ import ToastNotify from '@/components/ToastNotify.vue'
 const route = useRoute()
 const router = useRouter()
 const appStore = useAppStore()
+
+// 在 App 挂载时显式初始化用户信息（替代 store 模块顶层调用，避免 SSR/测试副作用）
+onMounted(() => {
+  appStore.initUser()
+})
 
 const isLoginPage = computed(() => route.path === '/login')
 
@@ -32,15 +39,31 @@ watch(globalSearch, (val) => {
     searchLoading.value = true
     showSearchDropdown.value = true
     try {
-      const data = await listReports({ page: 1, pageSize: 10, fundCode: val.trim() })
-      searchResults.value = (data.items || []).map((r: any) => ({
-        id: r.id,
-        title: `${r.fund?.name || '未知基金'} ${r.periodEnd || ''} ${r.reportType || ''}`,
-        status: r.status,
-        fundCode: r.fund?.code || '—',
-      }))
+      // 优先使用全局搜索 API
+      const data: any = await apiGlobalSearch(val.trim(), 8)
+      const results: any[] = []
+      if (data.results) {
+        for (const [type, items] of Object.entries(data.results)) {
+          for (const item of (items as any[])) {
+            results.push({ ...item, _type: type })
+          }
+        }
+      }
+      searchResults.value = results.slice(0, 10)
     } catch {
-      searchResults.value = []
+      // 回退到报告搜索
+      try {
+        const data = await listReports({ page: 1, pageSize: 10, fundCode: val.trim() })
+        searchResults.value = (data.items || []).map((r: any) => ({
+          id: r.id,
+          title: `${r.fund?.name || '未知基金'} ${r.periodEnd || ''} ${r.reportType || ''}`,
+          status: r.status,
+          fundCode: r.fund?.code || '—',
+          _type: 'report',
+        }))
+      } catch {
+        searchResults.value = []
+      }
     } finally {
       searchLoading.value = false
     }
@@ -55,6 +78,58 @@ function goToResult(item: any) {
 
 function handleSearchBlur() {
   setTimeout(() => { showSearchDropdown.value = false }, 200)
+}
+
+// ---- 用户下拉菜单 ----
+const showUserMenu = ref(false)
+
+function closeUserMenu() {
+  setTimeout(() => { showUserMenu.value = false }, 150)
+}
+
+function handleLogout() {
+  showUserMenu.value = false
+  appStore.logout()
+}
+
+// ---- 修改密码弹窗 ----
+const showChangePasswordModal = ref(false)
+const passwordForm = ref({ oldPassword: '', newPassword: '', confirmPassword: '' })
+const changingPassword = ref(false)
+const toast: any = inject('toast')
+
+function openChangePassword() {
+  showUserMenu.value = false
+  passwordForm.value = { oldPassword: '', newPassword: '', confirmPassword: '' }
+  showChangePasswordModal.value = true
+}
+
+async function handleChangePassword() {
+  const { oldPassword, newPassword, confirmPassword } = passwordForm.value
+  if (!oldPassword || !newPassword || !confirmPassword) {
+    toast?.error?.('请填写所有字段')
+    return
+  }
+  if (newPassword.length < 6) {
+    toast?.error?.('新密码长度不能少于6位')
+    return
+  }
+  if (newPassword !== confirmPassword) {
+    toast?.error?.('两次输入的新密码不一致')
+    return
+  }
+  changingPassword.value = true
+  try {
+    await changePassword(oldPassword, newPassword)
+    toast?.success?.('密码修改成功，请重新登录')
+    showChangePasswordModal.value = false
+    // 密码修改后强制重新登录
+    appStore.logout()
+  } catch (e: any) {
+    toast?.error?.(e?.response?.data?.detail?.message || '密码修改失败')
+  } finally {
+    changingPassword.value = false
+  }
 }
 </script>
 
@@ -90,7 +165,7 @@ function handleSearchBlur() {
       </nav>
       <div class="sidebar-footer">
         <div>🔒 内网安全环境</div>
-        <div style="margin-top: 4px;">V1.0.0 Build 20260503</div>
+        <div style="margin-top: 4px;">V1.1.0 Build 20260511</div>
       </div>
     </aside>
 
@@ -99,7 +174,7 @@ function handleSearchBlur() {
       <!-- 顶部栏 -->
       <header class="header">
         <div class="header-left">
-          <div class="breadcrumb">首页 / <span>{{ (route.meta.title as string) || '仪表盘' }}</span></div>
+          <div class="breadcrumb"><span>{{ (route.meta.title as string) || '仪表盘' }}</span></div>
           <div class="robot-status-pill" @click="appStore.toggleRobotChat" title="点击与审文对话">
             <div class="dot-avatar">🤖</div>
             <div class="p-text">审文 <small>正在审核 3 份</small></div>
@@ -125,11 +200,21 @@ function handleSearchBlur() {
             <span class="status-dot success"></span> TA系统正常
             <span class="status-dot warning"></span> 指数行情系统延迟
           </div>
-          <div class="user-info">
+          <div class="user-info" @click="showUserMenu = !showUserMenu" style="position: relative;">
             <div class="avatar">{{ appStore.currentUser?.displayName?.[0] || '?' }}</div>
             <div>
               <div class="user-name">{{ appStore.currentUser?.displayName || '未登录' }}</div>
               <div class="user-role">{{ appStore.currentUser?.role || '' }}</div>
+            </div>
+            <!-- 用户下拉菜单 -->
+            <div v-if="showUserMenu" class="user-dropdown">
+              <div class="user-dropdown-header">
+                <div class="user-dropdown-name">{{ appStore.currentUser?.displayName }}</div>
+                <div class="user-dropdown-role">{{ appStore.currentUser?.username }} · {{ appStore.currentUser?.role }}</div>
+              </div>
+              <div class="user-dropdown-divider"></div>
+              <button class="user-dropdown-item" @click="openChangePassword">🔑 修改密码</button>
+              <button class="user-dropdown-item danger" @click="handleLogout">🚪 退出登录</button>
             </div>
           </div>
         </div>
@@ -145,6 +230,31 @@ function handleSearchBlur() {
     <RobotFab />
     <RobotChatPanel />
     <ToastNotify />
+
+    <!-- 修改密码弹窗 -->
+    <div v-if="showChangePasswordModal" class="modal-overlay active" @click.self="showChangePasswordModal = false">
+      <div class="modal" style="width: 440px;">
+        <div class="modal-header">🔑 修改密码</div>
+        <div class="modal-body">
+          <div class="form-row">
+            <label class="form-label">原密码</label>
+            <input v-model="passwordForm.oldPassword" type="password" class="form-input" placeholder="输入当前密码" />
+          </div>
+          <div class="form-row">
+            <label class="form-label">新密码</label>
+            <input v-model="passwordForm.newPassword" type="password" class="form-input" placeholder="至少6位" />
+          </div>
+          <div class="form-row">
+            <label class="form-label">确认新密码</label>
+            <input v-model="passwordForm.confirmPassword" type="password" class="form-input" placeholder="再次输入新密码" />
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button class="btn" @click="showChangePasswordModal = false">取消</button>
+          <button class="btn btn-primary" :disabled="changingPassword" @click="handleChangePassword">{{ changingPassword ? '修改中...' : '确认修改' }}</button>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -463,5 +573,166 @@ function handleSearchBlur() {
 .tag-sm {
   font-size: 10px;
   padding: 1px 6px;
+}
+
+/* 用户下拉菜单 */
+.user-dropdown {
+  position: absolute;
+  top: 100%;
+  right: 0;
+  width: 220px;
+  background: white;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.12);
+  z-index: 1000;
+  margin-top: 8px;
+  overflow: hidden;
+}
+
+.user-dropdown-header {
+  padding: 12px 14px;
+}
+
+.user-dropdown-name {
+  font-weight: 600;
+  font-size: 14px;
+}
+
+.user-dropdown-role {
+  font-size: 11px;
+  color: var(--text-sub);
+  margin-top: 2px;
+}
+
+.user-dropdown-divider {
+  border-top: 1px solid var(--border);
+}
+
+.user-dropdown-item {
+  display: block;
+  width: 100%;
+  padding: 10px 14px;
+  text-align: left;
+  font-size: 13px;
+  cursor: pointer;
+  border: none;
+  background: none;
+  font-family: inherit;
+  transition: background 0.15s;
+}
+
+.user-dropdown-item:hover {
+  background: #F8FAFC;
+}
+
+.user-dropdown-item.danger {
+  color: #DC2626;
+}
+
+.user-dropdown-item.danger:hover {
+  background: #FEF2F2;
+}
+
+/* 弹窗 */
+.modal-overlay {
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: 100vw;
+  height: 100vh;
+  background: rgba(0, 0, 0, 0.4);
+  display: none;
+  align-items: center;
+  justify-content: center;
+  z-index: 2000;
+}
+
+.modal-overlay.active {
+  display: flex;
+}
+
+.modal {
+  background: white;
+  border-radius: 12px;
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.2);
+  overflow: hidden;
+}
+
+.modal-header {
+  padding: 16px 20px;
+  font-weight: 600;
+  font-size: 16px;
+  border-bottom: 1px solid var(--border);
+}
+
+.modal-body {
+  padding: 20px;
+}
+
+.modal-footer {
+  padding: 12px 20px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.form-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 12px;
+}
+
+.form-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-sub);
+}
+
+.form-input {
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 13px;
+  outline: none;
+  font-family: inherit;
+}
+
+.form-input:focus {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.1);
+}
+
+.btn {
+  padding: 6px 14px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 13px;
+  cursor: pointer;
+  background: white;
+  font-family: inherit;
+  transition: all 0.15s;
+}
+
+.btn:hover {
+  background: #F8FAFC;
+}
+
+.btn-primary {
+  background: var(--primary);
+  color: white;
+  border-color: var(--primary);
+}
+
+.btn-primary:hover:not(:disabled) {
+  background: #4F46E5;
+  border-color: #4F46E5;
+}
+
+.btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 </style>

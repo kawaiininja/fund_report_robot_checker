@@ -1,0 +1,105 @@
+"""
+审核结果聚合器
+合并数据验证轨 + 文字审核轨的结果，执行差异合并策略
+"""
+
+import logging
+from typing import Dict, Any, List
+from uuid import UUID
+
+from sqlalchemy.orm import Session
+from sqlalchemy.exc import OperationalError
+
+from ..models.models import AuditIssue, AuditTask
+
+logger = logging.getLogger(__name__)
+
+
+def merge_issues_to_task(
+    task_id: str,
+    issues: List[Dict[str, Any]],
+    db: Session,
+    issue_source: str = "rule",
+    element_type: str = "mixed",
+) -> Dict[str, Any]:
+    """
+    将问题列表合并写入 AuditIssue 表，关联到 AuditTask。
+    差异合并策略：保留已处理问题状态，仅更新/新增/标记消除。
+    """
+    try:
+        uid = UUID(task_id)
+    except ValueError:
+        return {"issues_created": 0, "issues": [], "status": "error", "message": "无效的任务ID"}
+
+    task = db.query(AuditTask).filter(AuditTask.id == uid).first()
+    if not task:
+        return {"issues_created": 0, "issues": [], "status": "error", "message": "审核任务不存在"}
+
+    created: List[Dict[str, Any]] = []
+    try:
+        # 乐观锁（PostgreSQL 支持，SQLite 静默忽略）
+        try:
+            db.query(AuditTask).filter(AuditTask.id == uid).with_for_update().one()
+        except OperationalError:
+            pass
+
+        existing_issues = db.query(AuditIssue).filter(AuditIssue.task_id == uid).all()
+        existing_map = {
+            (i.section or "", i.title, i.severity): i for i in existing_issues
+        }
+        new_keys = set()
+
+        for issue in issues:
+            key = (issue.get("section", ""), issue.get("title", ""), issue.get("severity", "warning"))
+            new_keys.add(key)
+            if key in existing_map:
+                existing = existing_map[key]
+                existing.description = issue.get("description", "")
+                existing.highlight_pos = issue.get("highlight_pos")
+                existing.issue_source = issue_source
+                existing.element_type = element_type
+            else:
+                ai = AuditIssue(
+                    report_id=task.source_id,  # 向下兼容现有 report_id
+                    task_id=uid,
+                    severity=issue.get("severity", "warning"),
+                    section=issue.get("section", ""),
+                    title=issue.get("title", ""),
+                    description=issue.get("description", ""),
+                    highlight_pos=issue.get("highlight_pos"),
+                    status="待处理",
+                    issue_source=issue_source,
+                    element_type=element_type,
+                )
+                db.add(ai)
+            created.append({
+                "severity": issue.get("severity", "warning"),
+                "section": issue.get("section", ""),
+                "title": issue.get("title", ""),
+            })
+
+        # 对本次未检出但之前存在的问题，标记为"已消除"
+        for key, existing in existing_map.items():
+            if key not in new_keys and existing.status == "待处理":
+                existing.status = "已消除"
+
+        task.status = "审核中" if issues else "已完成"
+        task.audit_summary = {
+            "total_issues": len(created),
+            "by_severity": {
+                "danger": len([i for i in issues if i.get("severity") == "danger"]),
+                "warning": len([i for i in issues if i.get("severity") == "warning"]),
+                "info": len([i for i in issues if i.get("severity") == "info"]),
+            },
+        }
+        db.commit()
+    except Exception:
+        db.rollback()
+        logger.exception("审核结果聚合失败 task_id=%s", task_id)
+        raise
+
+    return {
+        "issues_created": len(created),
+        "issues": created,
+        "status": "completed",
+    }

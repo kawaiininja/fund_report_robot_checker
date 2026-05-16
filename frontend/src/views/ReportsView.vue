@@ -6,7 +6,7 @@
  */
 import { ref, onMounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { listReports, uploadReports, exportReports, downloadReport } from '@/api/report'
+import { listReports, uploadReports, exportReports, downloadReport, triggerAudit, getTaskProgress } from '@/api/report'
 import { inject } from 'vue'
 
 const router = useRouter()
@@ -44,6 +44,7 @@ function toggleVersionChain(reportId: string) {
 
 function toggleSelectAll() {
   reports.value.forEach(r => r.selected = selectAll.value)
+  selectedCount.value = reports.value.filter(r => r.selected).length
 }
 
 const selectedCount = ref(0)
@@ -92,6 +93,7 @@ async function loadReports() {
       selected: false,
     }))
     total.value = data.total
+    selectedCount.value = 0
   } catch (e) {
     console.error('加载报告列表失败', e)
   } finally {
@@ -225,6 +227,88 @@ async function handleDownload(reportId: string, fundName: string) {
     downloadingId.value = ''
   }
 }
+
+// ---- 触发审核 ----
+const auditingIds = ref<string[]>([])
+
+async function handleTriggerAudit(reportId: string) {
+  auditingIds.value.push(reportId)
+  try {
+    const result = await triggerAudit(reportId, { forceRerun: true })
+    toast?.success?.('审核任务已启动')
+    // 立即更新本行状态为"审核中"
+    const report = reports.value.find(r => r.id === reportId)
+    if (report) {
+      report.status = '审核中'
+      report.progress = 50
+    }
+    pollTaskProgress(result.task_id)
+  } catch (e: any) {
+    const msg = e?.response?.data?.message || e?.response?.data?.detail || '触发审核失败'
+    toast?.error?.(msg)
+  } finally {
+    auditingIds.value = auditingIds.value.filter(id => id !== reportId)
+  }
+}
+
+async function pollTaskProgress(taskId: string) {
+  let attempts = 0
+  const maxAttempts = 120
+  const poll = async () => {
+    try {
+      const progress = await getTaskProgress(taskId)
+      if (progress.status === 'completed') {
+        loadReports()
+        toast?.success?.('审核完成')
+        return
+      }
+      if (progress.status === 'failed') {
+        loadReports()
+        toast?.error?.(`审核失败: ${progress.error || '未知错误'}`)
+        return
+      }
+      attempts++
+      if (attempts < maxAttempts) {
+        setTimeout(poll, 5000)
+      } else {
+        loadReports()
+      }
+    } catch {
+      attempts++
+      if (attempts < maxAttempts) {
+        setTimeout(poll, 5000)
+      }
+    }
+  }
+  setTimeout(poll, 3000)
+}
+
+// ---- 批量触发审核 ----
+const batchAuditing = ref(false)
+
+async function handleBatchAudit() {
+  const selected = reports.value.filter(r => r.selected && (r.status === '待审核' || r.status === '审核中'))
+  if (selected.length === 0) {
+    toast?.error?.('请先选择待审核的报告')
+    return
+  }
+  batchAuditing.value = true
+  let successCount = 0
+  let failCount = 0
+  for (const r of selected) {
+    try {
+      await triggerAudit(r.id, { forceRerun: true })
+      successCount++
+    } catch {
+      failCount++
+    }
+  }
+  batchAuditing.value = false
+  if (successCount > 0) toast?.success?.(`已启动 ${successCount} 份报告审核`)
+  if (failCount > 0) toast?.error?.(`${failCount} 份报告启动失败`)
+  // 延迟刷新列表
+  setTimeout(loadReports, 3000)
+}
 </script>
 
 <template>
@@ -233,6 +317,7 @@ async function handleDownload(reportId: string, fundName: string) {
       <div class="card-header">
         <span class="card-title">报告列表</span>
         <div class="action-btns">
+          <button class="btn btn-sm" :disabled="selectedCount === 0 || batchAuditing" @click="handleBatchAudit">{{ batchAuditing ? '审核中...' : `🔍 批量审核 (${selectedCount})` }}</button>
           <button class="btn" :disabled="exporting" @click="handleExport">{{ exporting ? '导出中...' : '📊 导出列表' }}</button>
           <button class="btn btn-primary" @click="showUploadModal = true">📥 批量上传</button>
         </div>
@@ -342,6 +427,8 @@ async function handleDownload(reportId: string, fundName: string) {
               <td>{{ r.handler || '—' }}</td>
               <td>
                 <div class="action-btns">
+                  <button v-if="r.status === '待审核'" class="btn btn-sm btn-primary" :disabled="auditingIds.includes(r.id)" @click="handleTriggerAudit(r.id)">{{ auditingIds.includes(r.id) ? '启动中...' : '🔍 开始审核' }}</button>
+                  <button v-if="r.status === '审核中'" class="btn btn-sm btn-primary" :disabled="auditingIds.includes(r.id)" @click="handleTriggerAudit(r.id)">{{ auditingIds.includes(r.id) ? '启动中...' : '🔄 重新审核' }}</button>
                   <button class="btn btn-sm" @click="goToAudit(r.id)">{{ r.status === '审核完成' || r.status === '已完成' || r.status === '已归档' ? '查看' : '进入审核' }}</button>
                   <button v-if="r.status === '审核完成' || r.status === '已完成' || r.status === '已归档'" class="btn btn-sm" :disabled="downloadingId === r.id" @click="handleDownload(r.id, r.fundName)">{{ downloadingId === r.id ? '下载中...' : '📥 下载' }}</button>
                 </div>

@@ -268,10 +268,9 @@ class LLMClient:
             except json.JSONDecodeError:
                 pass
 
-        # 3. 尝试提取第一个 { ... } 块
-        brace_match = re.search(r"\{.*\}", content, re.DOTALL)
-        if brace_match:
-            json_str = brace_match.group(0)
+        # 3. 尝试提取最外层 { ... } 块（使用配对花括号计数，避免贪婪跨对象匹配）
+        json_str = _extract_balanced_braces(content)
+        if json_str:
             try:
                 return json.loads(json_str)
             except json.JSONDecodeError:
@@ -303,13 +302,64 @@ class LLMClient:
         return int(chinese_chars * 1.5 + other_chars * 0.5)
 
 
+def _extract_balanced_braces(text: str) -> str | None:
+    """使用花括号配对计数提取第一个完整的 JSON 对象，避免贪婪正则跨对象匹配。"""
+    start = text.find("{")
+    if start == -1:
+        return None
+    depth = 0
+    in_string = False
+    escape_next = False
+    for i in range(start, len(text)):
+        c = text[i]
+        if escape_next:
+            escape_next = False
+            continue
+        if c == "\\":
+            escape_next = True
+            continue
+        if c == '"':
+            in_string = not in_string
+            continue
+        if in_string:
+            continue
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start : i + 1]
+    return None
+
+
 # 全局单例
-_llm_client: LLMClient | None = None
+_audit_client: LLMClient | None = None
+_chat_client: LLMClient | None = None
+
+
+def get_audit_client() -> LLMClient:
+    """获取审核/提取模型客户端（精度优先）"""
+    global _audit_client
+    if _audit_client is None:
+        _audit_client = LLMClient()  # 使用默认 LLM_API_KEY/BASE/MODEL
+    return _audit_client
+
+
+def get_chat_client() -> LLMClient:
+    """获取对话模型客户端（交互优先：低延迟、流式友好）
+
+    对话模型配置留空时自动回退到审核模型配置。
+    """
+    global _chat_client
+    if _chat_client is None:
+        _chat_client = LLMClient(
+            api_key=settings.LLM_CHAT_API_KEY or None,  # None → 回退到 LLM_API_KEY
+            api_base=settings.LLM_CHAT_API_BASE or None,
+            model=settings.LLM_CHAT_MODEL or None,
+        )
+    return _chat_client
 
 
 def get_llm_client() -> LLMClient:
-    """获取 LLM 客户端单例"""
-    global _llm_client
-    if _llm_client is None:
-        _llm_client = LLMClient()
-    return _llm_client
+    """获取 LLM 客户端（向后兼容，等同于 get_audit_client）"""
+    return get_audit_client()

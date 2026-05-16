@@ -92,18 +92,6 @@ async def get_current_user_optional(
 
 
 def require_role(*allowed_roles: str):
-    """角色检查依赖工厂 — require_role("admin", "reviewer")"""
-    async def _check_role(current_user: User = Depends(get_current_user)) -> User:
-        if current_user.role not in allowed_roles:
-            # 不对外暴露允许角色与当前角色，避免给潜在攻击者提供信息
-            import logging
-            logging.getLogger(__name__).info(
-                "角色校验拒绝 user_id=%s role=%s required=%s",
-                current_user.id, current_user.role, allowed_roles,
-            )
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail={"code": "FORBIDDEN", "message": "权限不足"},
-            )
-        return current_user
-    return _check_role
+    """角色检查依赖工厂 — 委托给 rbac.require_role（层级模型）"""
+    from .rbac import require_role as _require_role
+    return _require_role(*allowed_roles)

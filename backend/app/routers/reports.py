@@ -2,10 +2,8 @@
 
 import os
 import re
-import csv
 import io
-import asyncio
-import html as html_lib
+import csv
 import uuid
 import logging
 from datetime import datetime, timezone
@@ -13,7 +11,7 @@ from pathlib import Path
 from fastapi import APIRouter, BackgroundTasks, Depends, Form, HTTPException, Query, UploadFile, File, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy import or_, func as sa_func
-from sqlalchemy.orm import Session, joinedload
+from sqlalchemy.orm import Session, joinedload, defer
 from pydantic import BaseModel as _PydBaseModel
 
 from ..core.config import settings
@@ -24,14 +22,20 @@ from ..schemas.report import AuditRequest, ReportOut, ReportListOut, ReportConte
 from ..schemas.issue import IssueOut, IssueListOut
 from ..routers.tasks import update_task_progress, complete_task, fail_task, init_task
 from ..services.audit_logger import log_action
+from ..services.audit_pipeline import run_audit_pipeline
+from ..services.export import (
+    count_issues as _count_issues,
+    batch_count_issues as _batch_count_issues,
+    reports_csv_stream as _reports_csv_stream,
+)
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
-# 文件名解析模式：{fund_code}_{report_type}_{rest}.pdf
+# 文件名解析模式：{fund_code}_{report_type}_{rest}.pdf/.docx
 _FILENAME_PATTERN = re.compile(
-    r"^(?P<code>\d{4,8})_(?P<rtype>annual|semi|q[1-4])_(?P<rest>.*?)\.pdf$",
+    r"^(?P<code>\d{4,8})_(?P<rtype>annual|semi|q[1-4])_(?P<rest>.*?)\.(pdf|docx)$",
     re.IGNORECASE,
 )
 _REPORT_TYPE_PERIOD_END = {
@@ -45,10 +49,7 @@ _REPORT_TYPE_PERIOD_END = {
 
 
 def _parse_upload_filename(filename: str) -> dict:
-    """从上传文件名推断 fund_code/report_type/period_end
-
-    示例: 040008_q1_华安策略优选混合型证券投资基金2025年第1季度报告.pdf
-    """
+    """从上传文件名推断 fund_code/report_type/period_end"""
     if not filename:
         return {}
     m = _FILENAME_PATTERN.match(filename.strip())
@@ -85,7 +86,6 @@ def _report_to_out(r: Report, issue_counts: dict | None = None) -> ReportOut:
 
     summary = IssueSummary(**issue_counts) if issue_counts else IssueSummary()
 
-    # 不暴露物理路径，仅返回逻辑下载地址
     download_url = _make_download_url(r.id) if r.file_url else None
 
     return ReportOut(
@@ -102,71 +102,7 @@ def _report_to_out(r: Report, issue_counts: dict | None = None) -> ReportOut:
     )
 
 
-def _issue_to_out(item: AuditIssue) -> IssueOut:
-    """ORM 对象 → 输出 DTO"""
-    return IssueOut(
-        id=str(item.id),
-        report_id=str(item.report_id),
-        severity=item.severity,
-        section=item.section,
-        section_title=item.section_title or item.section,
-        title=item.title,
-        description=item.description,
-        rule_id=str(item.rule_id) if item.rule_id else None,
-        highlight_pos=item.highlight_pos,
-        diff_value=item.diff_value,
-        ai_suggestion=item.ai_suggestion,
-        status=item.status,
-        handler=str(item.handler) if item.handler else None,
-        handled_at=item.handled_at.isoformat() if item.handled_at else None,
-        created_at=item.created_at.isoformat() if item.created_at else None,
-    )
-
-
-def _empty_counts() -> dict:
-    return {"danger": 0, "warning": 0, "info": 0, "skip": 0}
-
-
-def _count_issues(report_id, db) -> dict:
-    """统计单份报告的问题数量（已忽略状态归入 skip，与 severity 解耦）"""
-    rows = (
-        db.query(AuditIssue.severity, AuditIssue.status, sa_func.count(AuditIssue.id))
-        .filter(AuditIssue.report_id == report_id)
-        .group_by(AuditIssue.severity, AuditIssue.status)
-        .all()
-    )
-    counts = _empty_counts()
-    for severity, status, cnt in rows:
-        if status == "已忽略":
-            counts["skip"] += int(cnt)
-        elif severity in counts:
-            counts[severity] += int(cnt)
-    return counts
-
-
-def _batch_count_issues(report_ids: list, db) -> dict:
-    """批量统计多个报告的问题数量，避免 N+1 查询"""
-    if not report_ids:
-        return {}
-    rows = (
-        db.query(
-            AuditIssue.report_id,
-            AuditIssue.severity,
-            AuditIssue.status,
-            sa_func.count(AuditIssue.id),
-        )
-        .filter(AuditIssue.report_id.in_(report_ids))
-        .group_by(AuditIssue.report_id, AuditIssue.severity, AuditIssue.status)
-        .all()
-    )
-    result: dict = {str(rid): _empty_counts() for rid in report_ids}
-    for rid, severity, status, cnt in rows:
-        bucket = result.setdefault(str(rid), _empty_counts())
-        if status == "已忽略":
-            bucket["skip"] += int(cnt)
-        elif severity in bucket:
-            bucket[severity] += int(cnt)
-    return result
+_issue_to_out = IssueOut.from_orm_issue
 
 
 # ---- Endpoints ----
@@ -181,10 +117,7 @@ async def list_reports(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """获取报告列表（分页 + 筛选）
-
-    支持按 fund_code / 基金名称模糊匹配（用于全局搜索）。
-    """
+    """获取报告列表（分页 + 筛选）"""
     query = db.query(Report).options(joinedload(Report.fund))
     if status:
         query = query.filter(Report.status == status)
@@ -199,39 +132,13 @@ async def list_reports(
     total = query.count()
     items = query.order_by(Report.created_at.desc()).offset((page - 1) * page_size).limit(page_size).all()
 
-    # 一次聚合查询获取所有报告的问题统计，避免 N+1
     counts_map = _batch_count_issues([r.id for r in items], db)
     result = [_report_to_out(r, counts_map.get(str(r.id))) for r in items]
 
     return ReportListOut(total=total, page=page, page_size=page_size, items=result)
 
 
-# ---- 报告导出（必须定义在 /reports/{report_id} 之前，避免静态路径被动态路由损处取代）----
-
-def _reports_csv_stream(reports: list, counts_map: dict):
-    """生成报告列表 CSV 流（UTF-8 with BOM，Excel 可直接打开）"""
-    buf = io.StringIO()
-    buf.write("\ufeff")
-    writer = csv.writer(buf)
-    writer.writerow([
-        "报告 ID", "基金代码", "基金名称", "报告类型", "报告期末",
-        "版本", "状态", "严重问题", "警告", "提示", "已忽略", "创建时间",
-    ])
-    for r in reports:
-        c = counts_map.get(str(r.id), _empty_counts())
-        writer.writerow([
-            str(r.id),
-            r.fund.code if r.fund else "",
-            r.fund.name if r.fund else "",
-            r.report_type,
-            str(r.period_end),
-            r.version,
-            r.status,
-            c["danger"], c["warning"], c["info"], c["skip"],
-            r.created_at.isoformat() if r.created_at else "",
-        ])
-    yield buf.getvalue().encode("utf-8")
-
+# ---- 报告导出 ----
 
 @router.get("/reports/export")
 async def export_reports(
@@ -242,7 +149,7 @@ async def export_reports(
     current_user: User = Depends(get_current_user),
 ):
     """导出报告列表（当前仅支持 CSV）"""
-    query = db.query(Report).options(joinedload(Report.fund))
+    query = db.query(Report).options(joinedload(Report.fund), defer(Report.parsed_structure), defer(Report.raw_text), defer(Report.content_html))
     if status:
         query = query.filter(Report.status == status)
     if fund_code:
@@ -250,11 +157,10 @@ async def export_reports(
         query = query.join(Fund, Report.fund_id == Fund.id).filter(
             or_(Fund.code.ilike(like), Fund.name.ilike(like))
         )
-    reports = query.order_by(Report.created_at.desc()).limit(10000).all()
-    counts_map = _batch_count_issues([r.id for r in reports], db)
+    query = query.order_by(Report.created_at.desc()).limit(10000)
     fname = f"reports_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
     return StreamingResponse(
-        _reports_csv_stream(reports, counts_map),
+        _reports_csv_stream(query, db),
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": f"attachment; filename={fname}"},
     )
@@ -282,14 +188,13 @@ async def batch_export(
             media_type="text/csv; charset=utf-8",
             headers={"Content-Disposition": "attachment; filename=docs_export.csv"},
         )
-    query = db.query(Report).options(joinedload(Report.fund))
+    query = db.query(Report).options(joinedload(Report.fund), defer(Report.parsed_structure), defer(Report.raw_text), defer(Report.content_html))
     if body.ids:
         query = query.filter(Report.id.in_(body.ids))
-    reports = query.order_by(Report.created_at.desc()).limit(10000).all()
-    counts_map = _batch_count_issues([r.id for r in reports], db)
+    query = query.order_by(Report.created_at.desc()).limit(10000)
     fname = f"docs_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
     return StreamingResponse(
-        _reports_csv_stream(reports, counts_map),
+        _reports_csv_stream(query, db),
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": f"attachment; filename={fname}"},
     )
@@ -301,11 +206,7 @@ async def get_report(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """获取报告元数据 + 文档树
-
-    注：report_id 必须为 UUID 格式，避免屏蔽其他 /reports/xxx 静态路径。
-    """
-    # 初步过滤 UUID 格式，避免 "/reports/export" 这类路由被误匹配
+    """获取报告元数据 + 文档树"""
     try:
         uuid.UUID(report_id)
     except (ValueError, AttributeError):
@@ -334,8 +235,8 @@ async def get_report_content(
     if not r.parsed_structure:
         raise HTTPException(status_code=409, detail={"code": "REPORT_NOT_PARSED", "message": "报告尚未完成解析"})
 
-    content_html = r.parsed_structure.get("content_html", "")
-
+    # 优先从独立列读取（H-5），回退到 parsed_structure 兼容旧数据
+    content_html = r.content_html or r.parsed_structure.get("content_html", "")
     total_sections = len(r.parsed_structure.get("document_tree", []))
     total_chars = r.parsed_structure.get("total_chars", len(content_html))
 
@@ -389,12 +290,7 @@ async def upload_report(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_role("admin", "auditor", "fund_accountant")),
 ):
-    """上传 PDF 报告并创建记录
-
-    fund_id / fund_code / report_type / period_end 任一缺失时，会尝试从
-    文件名（{fund_code}_{report_type}_*.pdf）推断；推断失败则返回 422。
-    """
-    # 尝试从文件名补全必填字段
+    """上传报告文件（PDF 或 Word）并创建记录"""
     parsed = _parse_upload_filename(file.filename or "")
     if not fund_id and not fund_code:
         fund_code = parsed.get("fund_code")
@@ -403,7 +299,6 @@ async def upload_report(
     if not period_end:
         period_end = parsed.get("period_end")
 
-    # 验证基金
     fund: Fund | None = None
     if fund_id:
         fund = db.query(Fund).filter(Fund.id == fund_id).first()
@@ -425,43 +320,48 @@ async def upload_report(
             detail={"code": "PERIOD_END_REQUIRED", "message": "缺少 period_end（YYYY-MM-DD）"},
         )
 
-    # 验证文件扩展名
-    if not file.filename or not file.filename.lower().endswith(".pdf"):
-        raise HTTPException(status_code=400, detail={"code": "INVALID_FILE", "message": "仅支持 PDF 文件"})
+    if not file.filename:
+        raise HTTPException(status_code=400, detail={"code": "INVALID_FILE", "message": "缺少文件名"})
 
-    # 读取文件内容并检查大小
-    content = await file.read()
-    max_bytes = settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024
-    if len(content) > max_bytes:
-        raise HTTPException(status_code=413, detail={"code": "FILE_TOO_LARGE", "message": f"文件超过 {settings.MAX_UPLOAD_SIZE_MB}MB 限制"})
+    ext = file.filename.lower().rsplit(".", 1)[-1] if "." in file.filename else ""
+    if ext not in ("pdf", "docx", "doc"):
+        raise HTTPException(status_code=400, detail={"code": "INVALID_FILE", "message": "仅支持 PDF 和 Word（.docx）文件"})
 
-    # 验证 PDF 魔术字节（防止伪造扩展名）
-    if len(content) < 5 or not content.startswith(b"%PDF-"):
-        raise HTTPException(
-            status_code=400,
-            detail={"code": "INVALID_PDF", "message": "文件内容不是有效的 PDF（魔术字节检验失败）"},
-        )
+    magic_bytes = await file.read(5)
+    await file.seek(0)
 
-    # 保存文件
-    os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
+    if ext == "pdf":
+        if not magic_bytes.startswith(b"%PDF-"):
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "INVALID_PDF", "message": "文件内容不是有效的 PDF（魔术字节检验失败）"},
+            )
+    elif ext in ("docx", "doc"):
+        if not magic_bytes.startswith(b"PK"):
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "INVALID_DOCX", "message": "文件内容不是有效的 Word 文档"},
+            )
+
+    from ..core.file_safety import save_upload_file, ensure_upload_root
+
     file_id = str(uuid.uuid4())
-    file_path = os.path.join(settings.UPLOAD_DIR, f"{file_id}.pdf")
-    with open(file_path, "wb") as f:
-        f.write(content)
+    stored_name = f"{file_id}.{ext}"
+    dest = ensure_upload_root() / stored_name
+    save_upload_file(file, dest)
 
-    # 创建报告记录
     report = Report(
         fund_id=fund.id,
         report_type=report_type,
         period_end=period_end,
         version="初稿",
-        file_url=file_path,
+        file_url=f"/uploads/{stored_name}",
         status="待审核",
     )
     db.add(report)
 
     log_action(db, user_id=current_user.id, action="upload_report", target_type="report",
-               target_id=str(report.id), new_value={"fund_id": str(fund.id), "report_type": report_type})
+               target_id=str(report.id), new_value={"fund_id": str(fund.id), "report_type": report_type, "file_format": ext})
 
     db.commit()
     db.refresh(report)
@@ -472,9 +372,9 @@ async def upload_report(
         "fund_code": fund.code,
         "report_type": report.report_type,
         "period_end": str(report.period_end),
-        # 只返回逻辑下载 URL，不暴露服务器路径
         "file_url": _make_download_url(report.id),
         "status": report.status,
+        "file_format": ext,
     }
 
 
@@ -492,17 +392,14 @@ async def trigger_audit(
     if not r:
         raise HTTPException(status_code=404, detail={"code": "REPORT_NOT_FOUND", "message": "报告不存在"})
 
-    # 如果已有未完成的审核，且非强制重跑
     if r.status == "审核中" and not (body and body.force_rerun):
         raise HTTPException(status_code=409, detail={"code": "AUDIT_IN_PROGRESS", "message": "审核正在进行中"})
 
     task_id = str(uuid.uuid4())
 
-    # 更新报告状态
     r.status = "审核中"
     db.commit()
 
-    # 创建审核会话
     session = AuditSession(
         report_id=r.id,
         operator=current_user.id,
@@ -515,11 +412,10 @@ async def trigger_audit(
     db.commit()
     db.refresh(session)
 
-    # 后台执行审核管道
     audit_body = body or AuditRequest()
     if background_tasks:
         background_tasks.add_task(
-            _run_audit_pipeline, task_id, report_id, str(session.id),
+            run_audit_pipeline, task_id, report_id, str(session.id),
             audit_body.force_rerun, audit_body.rule_scope, audit_body.llm_review,
         )
 
@@ -532,288 +428,14 @@ async def trigger_audit(
     }
 
 
-async def _run_audit_pipeline(
-    task_id: str,
-    report_id: str,
-    session_id: str,
-    force_rerun: bool = False,
-    rule_scope: list[str] | None = None,
-    llm_review: bool = True,
-):
-    """后台审核 Pipeline: PDF解析 → 文本预处理 → LLM结构化提取 → 规则引擎 → LLM复核 → 结果入库"""
-    from ..core.database import SessionLocal
-    from ..services.parser import parse_pdf, parse_pdf_bytes
-    from ..services.preprocessor import preprocess
-    from ..services.extraction import extract_structured_data, validate_extraction_data
-    from ..services.rules_engine import run_rules, RuleContext
-    from ..services.robot_service import call_llm_for_review
-
-    logger.info(f"[Pipeline] 开始审核 pipeline: report_id={report_id}, task_id={task_id}")
-
-    # 立即初始化任务条目，避免后续 fail_task 在 _task_store 未创建时静默失效
-    init_task(task_id)
-
-    db = SessionLocal()
-    try:
-        report = db.query(Report).filter(Report.id == report_id).first()
-        if not report:
-            fail_task(task_id, "报告不存在")
-            return
-
-        # ---- Stage 1: PDF 解析 ----
-        update_task_progress(task_id, "pdf_parse", 0.1)
-        logger.info(f"[Pipeline] Stage 1: PDF解析开始")
-
-        raw_text = ""
-
-        # 1. 优先从已有 parsed_structure 获取 raw_text
-        if report.parsed_structure:
-            raw_text = report.parsed_structure.get("raw_text", "")
-
-        # 2. 如果没有 raw_text，尝试从 PDF 文件解析（卸载到线程池，避免阻塞事件循环）
-        if not raw_text and report.file_url:
-            try:
-                if os.path.exists(report.file_url):
-                    parse_result = await asyncio.to_thread(parse_pdf, report.file_url)
-                    raw_text = parse_result["raw_text"]
-                else:
-                    fail_task(task_id, f"PDF 文件不存在: {report.file_url}")
-                    return
-            except Exception as e:
-                fail_task(task_id, f"PDF 解析失败: {str(e)}")
-                return
-
-        update_task_progress(task_id, "pdf_parse", 1.0, 0)
-        logger.info(f"[Pipeline] Stage 1 完成: raw_text={len(raw_text)} chars")
-
-        if not raw_text:
-            fail_task(task_id, "无法获取文本内容")
-            return
-
-        # ---- Stage 2: 文本预处理（CPU 密集，同样卸载到线程池）----
-        update_task_progress(task_id, "preprocess", 0.3)
-        logger.info(f"[Pipeline] Stage 2: 文本预处理开始")
-
-        structured = await asyncio.to_thread(preprocess, raw_text, report_id=report_id)
-        update_task_progress(task_id, "preprocess", 1.0, 0)
-        logger.info(f"[Pipeline] Stage 2 完成: {len(structured.sections)} sections")
-
-        # 构建文档树 + HTML 正文
-        document_tree = []
-        content_parts = []
-        for sec in structured.sections:
-            node = {
-                "id": sec.id,
-                "title": sec.title,
-                "level": sec.level,
-                "children": [],
-            }
-            if sec.parent_id:
-                # 查找父节点挂载；for/else 语义易误用，改用显式标志位
-                attached = False
-                for parent in document_tree:
-                    if _attach_child(parent, sec.parent_id, node):
-                        attached = True
-                        break
-                if not attached:
-                    # 未找到父节点，降级挂到根，避免丢失
-                    document_tree.append(node)
-            else:
-                document_tree.append(node)
-
-            # HTML 段落：对来自 PDF 的标题/正文做 HTML 转义，防止 XSS
-            safe_title = html_lib.escape(sec.title or "")
-            content_parts.append(
-                f'<div data-node-id="{html_lib.escape(str(sec.id))}">'
-                f'<h{sec.level + 1}>{safe_title}</h{sec.level + 1}>'
-            )
-            for para in sec.paragraphs:
-                content_parts.append(f"<p>{html_lib.escape(para.text or '')}</p>")
-            content_parts.append("</div>")
-
-        content_html = "\n".join(content_parts)
-
-        # 更新 parsed_structure
-        report.parsed_structure = {
-            "document_tree": [n for n in document_tree],
-            "content_html": content_html,
-            "raw_text": raw_text,
-            "total_chars": structured.metadata.get("total_chars", 0),
-            "total_sections": len(structured.sections),
-        }
-        db.commit()
-
-        # ---- Stage 2.5: LLM 结构化数据提取 ----
-        update_task_progress(task_id, "llm_extraction", 0.4)
-
-        if settings.LLM_API_KEY:
-            try:
-                sections_dict = [s.model_dump() for s in structured.sections]
-                extraction_result = await extract_structured_data(
-                    sections=sections_dict,
-                    raw_text=raw_text,
-                    report_type=report.report_type,
-                )
-
-                # 将提取结果写入 parsed_structure
-                extracted_data = extraction_result.to_parsed_structure_data()
-                if extracted_data:
-                    report.parsed_structure["extracted_data"] = extracted_data
-
-                    # 数据完整性校验
-                    warnings = validate_extraction_data(extracted_data)
-                    if warnings:
-                        report.parsed_structure["extraction_warnings"] = warnings
-                        logger.warning(f"提取数据校验警告: {warnings}")
-
-                    db.commit()
-                    logger.info(f"LLM 结构化提取完成: {extraction_result.success_count}/5 成功, "
-                                f"tokens={extraction_result.total_tokens}")
-                else:
-                    logger.warning("LLM 结构化提取: 无有效数据")
-
-            except Exception as e:
-                logger.error(f"LLM 结构化提取异常（不阻塞后续流程）: {e}", exc_info=True)
-        else:
-            logger.info("LLM_API_KEY 未配置，跳过结构化数据提取")
-
-        update_task_progress(task_id, "llm_extraction", 1.0)
-
-        # ---- Stage 3: 规则引擎 ----
-        update_task_progress(task_id, "rules_engine", 0.5)
-
-        # 清除旧问题（如果是重跑）
-        if force_rerun:
-            db.query(AuditIssue).filter(AuditIssue.report_id == report_id).delete()
-
-        # 获取提取的结构化数据（如果有）
-        extracted_data = None
-        if report.parsed_structure:
-            extracted_data = report.parsed_structure.get("extracted_data")
-
-        ctx = RuleContext(
-            report_id=report_id,
-            report_type=report.report_type,
-            sections=[s.model_dump() for s in structured.sections],
-            extracted_data=extracted_data,
-        )
-        issue_candidates = run_rules(ctx)
-        update_task_progress(task_id, "rules_engine", 1.0, len(issue_candidates))
-        logger.info(f"[Pipeline] Stage 3 完成: {len(issue_candidates)} issues")
-
-        # ---- Stage 4: 问题入库 + LLM 复核 ----
-        update_task_progress(task_id, "llm_review", 0.8)
-
-        rule_map = {r.code: r for r in db.query(Rule).all()}
-        saved_count = 0
-
-        for candidate in issue_candidates:
-            # 查找对应规则
-            rule_obj = rule_map.get(candidate.rule_code)
-            rule_id = rule_obj.id if rule_obj else None
-
-            # 查找对应章节标题（截断防溢出）
-            section_title = ""
-            for sec in structured.sections:
-                if sec.id == candidate.section_id:
-                    section_title = (sec.title or "")[:500]
-                    break
-
-            # LLM 复核（可选）
-            ai_suggestion = None
-            if llm_review and rule_obj and settings.LLM_API_KEY:
-                try:
-                    section_text = ""
-                    for sec in structured.sections:
-                        if sec.id == candidate.section_id:
-                            section_text = sec.full_text
-                            break
-                    review = await call_llm_for_review(
-                        issue_title=candidate.title,
-                        issue_description=candidate.description,
-                        section_text=section_text,
-                        rule_description=rule_obj.description or "",
-                    )
-                    confirmed = review.get("confirmed")
-                    if confirmed is False:
-                        continue  # LLM 明确否决，跳过
-                    if confirmed is None:
-                        # LLM 调用/解析失败：保留 issue 但标记为未复核
-                        ai_suggestion = "[未复核] " + (review.get("reasoning") or "")
-                    else:
-                        ai_suggestion = review.get("reasoning", "")
-                except Exception:
-                    pass  # LLM 失败不阻塞
-
-            issue = AuditIssue(
-                report_id=uuid.UUID(report_id),
-                severity=candidate.severity,
-                section=candidate.section_id,
-                section_title=section_title,
-                title=candidate.title,
-                description=candidate.description,
-                rule_id=rule_id,
-                highlight_pos={"type": "text", "nodeId": candidate.node_id} if candidate.node_id else None,
-                diff_value="",
-                ai_suggestion=ai_suggestion,
-                status="待处理",
-            )
-            db.add(issue)
-            saved_count += 1
-
-        # ---- Stage 5: 完成 ----
-        report.status = "审核完成"
-        logger.info(f"[Pipeline] Stage 5 完成: status=审核完成, saved_count={saved_count}")
-
-        # 更新审核会话
-        session = db.query(AuditSession).filter(AuditSession.id == session_id).first()
-        if session:
-            session.completed_at = datetime.now(timezone.utc)
-            session.robot_verdict = f"审核完成，发现 {saved_count} 个问题"
-            session.confidence = 0.80
-
-        db.commit()
-        complete_task(task_id, saved_count)
-
-    except Exception as e:
-        logger.error(f"[Pipeline] 审核管道异常: {e}", exc_info=True)
-        fail_task(task_id, str(e))
-        # 回滚报告状态
-        try:
-            report = db.query(Report).filter(Report.id == report_id).first()
-            if report and report.status == "审核中":
-                report.status = "待审核"
-                db.commit()
-        except Exception:
-            pass
-    finally:
-        db.close()
-
-
-def _attach_child(parent: dict, target_id: str, child: dict) -> bool:
-    """递归将子节点挂载到文档树"""
-    if parent["id"] == target_id:
-        parent["children"].append(child)
-        return True
-    for sub in parent.get("children", []):
-        if _attach_child(sub, target_id, child):
-            return True
-    return False
-
-
 @router.post("/reports/{report_id}/extract")
 async def extract_report_data(
     report_id: str,
-    tasks: str | None = None,  # 逗号分隔的任务名, 如 "task1_classify,task2_financial"
+    tasks: str | None = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """
-    单独触发/重新提取报告的结构化数据
-
-    如果 parsed_structure 中已有 raw_text，直接使用；
-    否则尝试从 PDF 文件重新解析。
-    """
+    """单独触发/重新提取报告的结构化数据"""
     r = db.query(Report).filter(Report.id == report_id).first()
     if not r:
         raise HTTPException(status_code=404, detail={"code": "REPORT_NOT_FOUND", "message": "报告不存在"})
@@ -821,31 +443,63 @@ async def extract_report_data(
     if not settings.LLM_API_KEY:
         raise HTTPException(status_code=503, detail={"code": "LLM_NOT_CONFIGURED", "message": "LLM API Key 未配置"})
 
-    # 获取文本
+    import asyncio
+    from ..services.extraction import extract_structured_data, validate_extraction_data
+
     raw_text = ""
     sections_dict = []
 
-    if r.parsed_structure:
+    # 优先从独立列读取（H-5），回退到 parsed_structure 兼容旧数据
+    if r.raw_text:
+        raw_text = r.raw_text
+    elif r.parsed_structure:
         raw_text = r.parsed_structure.get("raw_text", "")
 
-    if not raw_text and r.file_url and os.path.exists(r.file_url):
-        from ..services.parser import parse_pdf
-        from ..services.preprocessor import preprocess
+    if not raw_text and r.file_url:
+        from ..core.file_safety import safe_resolve_upload_path
+        try:
+            file_path_obj = safe_resolve_upload_path(r.file_url)
+            if file_path_obj.exists():
+                from ..services.docx_parser import detect_file_type as _detect_file_type
+                from ..services.parser import parse_pdf
+                from ..services.preprocessor import preprocess
+                from ..services.docx_preprocessor import preprocess_docx
 
-        parse_result = parse_pdf(r.file_url)
-        raw_text = parse_result["raw_text"]
-        structured = preprocess(raw_text, report_id=report_id)
-        sections_dict = [s.model_dump() for s in structured.sections]
+                file_path_str = str(file_path_obj)
+                file_type = _detect_file_type(file_path_str)
+                if file_type == "docx":
+                    structured = preprocess_docx(file_path_str, report_id=report_id)
+                    raw_text = "\n".join(sec.full_text for sec in structured.sections)
+                else:
+                    parse_result = parse_pdf(file_path_str)
+                    raw_text = parse_result["raw_text"]
+                    structured = preprocess(raw_text, report_id=report_id)
+                sections_dict = [s.model_dump() for s in structured.sections]
+        except Exception:
+            pass
     elif raw_text and r.parsed_structure:
-        # 从已有的 parsed_structure 重建 sections
+        from ..services.docx_parser import detect_file_type as _detect_file_type
         from ..services.preprocessor import preprocess
-        structured = preprocess(raw_text, report_id=report_id)
+        from ..services.docx_preprocessor import preprocess_docx
+
+        source_format = r.parsed_structure.get("source_format", "pdf")
+        if source_format == "docx" and r.file_url:
+            from ..core.file_safety import safe_resolve_upload_path
+            try:
+                file_path_obj = safe_resolve_upload_path(r.file_url)
+                if file_path_obj.exists():
+                    structured = preprocess_docx(str(file_path_obj), report_id=report_id)
+                else:
+                    structured = preprocess(raw_text, report_id=report_id)
+            except Exception:
+                structured = preprocess(raw_text, report_id=report_id)
+        else:
+            structured = preprocess(raw_text, report_id=report_id)
         sections_dict = [s.model_dump() for s in structured.sections]
 
     if not raw_text:
         raise HTTPException(status_code=409, detail={"code": "NO_TEXT", "message": "报告无文本内容"})
 
-    # 执行提取
     task_list = tasks.split(",") if tasks else None
     result = await extract_structured_data(
         sections=sections_dict,
@@ -854,7 +508,6 @@ async def extract_report_data(
         report_type=r.report_type,
     )
 
-    # 写入 parsed_structure
     extracted_data = result.to_parsed_structure_data()
     if extracted_data:
         if not r.parsed_structure:
@@ -907,7 +560,7 @@ async def get_extracted_data(
     }
 
 
-# ==================== 补齐的端点（与前端契约对齐）====================
+# ==================== 补齐的端点 ====================
 
 class _SubmitReviewIn(_PydBaseModel):
     reviewer: str
@@ -923,7 +576,7 @@ async def submit_review(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_role("admin", "auditor", "reviewer")),
 ):
-    """提交报告复核：创建一个复核会话记录并更新状态"""
+    """提交报告复核"""
     r = db.query(Report).filter(Report.id == report_id).first()
     if not r:
         raise HTTPException(status_code=404, detail={"code": "REPORT_NOT_FOUND", "message": "报告不存在"})
@@ -971,19 +624,17 @@ async def download_report_file(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """下载报告原始 PDF 文件"""
+    """下载报告原始文件（PDF 或 Word）"""
     r = db.query(Report).options(joinedload(Report.fund)).filter(Report.id == report_id).first()
     if not r:
         raise HTTPException(status_code=404, detail={"code": "REPORT_NOT_FOUND", "message": "报告不存在"})
     if not r.file_url:
         raise HTTPException(status_code=404, detail={"code": "FILE_NOT_FOUND", "message": "报告未关联文件"})
 
-    # 路径合法性校验：必须在 UPLOAD_DIR 下，防止路径穿越
-    upload_root = Path(settings.UPLOAD_DIR).resolve()
-    file_path = Path(r.file_url).resolve()
+    from ..core.file_safety import safe_resolve_upload_path
     try:
-        file_path.relative_to(upload_root)
-    except ValueError:
+        file_path = safe_resolve_upload_path(r.file_url)
+    except HTTPException:
         logger.warning(f"拒绝外部路径下载: report={report_id} path={r.file_url}")
         raise HTTPException(status_code=403, detail={"code": "FORBIDDEN_PATH", "message": "拒绝访问该路径"})
     if not file_path.exists():
@@ -991,16 +642,13 @@ async def download_report_file(
 
     fund_name = (r.fund.name if r.fund else "report") or "report"
     safe_fund = re.sub(r"[\\/:*?\"<>|]", "_", fund_name)
-    download_name = f"{safe_fund}_{r.report_type}_{r.period_end}.pdf"
+    ext = file_path.suffix.lower()
+    download_name = f"{safe_fund}_{r.report_type}_{r.period_end}{ext}"
+
+    media_type = "application/pdf" if ext == ".pdf" else "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 
     return FileResponse(
         path=str(file_path),
-        media_type="application/pdf",
+        media_type=media_type,
         filename=download_name,
     )
-
-
-def _reports_csv_stream_legacy_REMOVED(reports: list, counts_map: dict):
-    """[已废弃] 该实现已上提至 list_reports 后面，避免路由冲突。"""
-    if False:  # 保留函数体占位，不导出
-        yield b""

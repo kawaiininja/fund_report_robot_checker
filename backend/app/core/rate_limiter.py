@@ -1,0 +1,91 @@
+"""
+基于 Redis 的分布式限流器（滑动窗口）
+支持多 Worker / 多实例部署。Redis 不可用时降级放行。
+使用 Lua 脚本保证「检查计数 + 条件写入」原子性，消除 TOCTOU 竞态。
+"""
+
+import time
+import uuid
+
+from fastapi import HTTPException, Request, status
+
+# Lua 脚本：原子滑动窗口限流
+# KEYS[1] = bucket_key
+# ARGV[1] = now (float string)
+# ARGV[2] = cutoff (float string)
+# ARGV[3] = member (唯一标识本次请求)
+# ARGV[4] = max_requests (integer string)
+# ARGV[5] = window_seconds + 1 (expire TTL, integer string)
+#
+# 返回: 当前窗口内请求数（含本次，若未超限则已写入；若超限则未写入）
+_RATE_LIMIT_LUA = """
+local bucket = KEYS[1]
+local now = tonumber(ARGV[1])
+local cutoff = tonumber(ARGV[2])
+local member = ARGV[3]
+local max_req = tonumber(ARGV[4])
+local ttl = tonumber(ARGV[5])
+
+redis.call('ZREMRANGEBYSCORE', bucket, 0, cutoff)
+local count = redis.call('ZCARD', bucket)
+
+if count < max_req then
+    redis.call('ZADD', bucket, now, member)
+    redis.call('EXPIRE', bucket, ttl)
+    count = count + 1
+end
+
+return count
+"""
+
+
+class RedisRateLimiter:
+    def hit(self, key: str, scope: str, max_requests: int, window_seconds: float) -> None:
+        try:
+            from .redis_client import get_redis
+            r = get_redis()
+        except RuntimeError:
+            return  # 若 Redis 未启动，则降级放行（或视业务需要抛出异常）
+
+        now = time.time()
+        cutoff = now - window_seconds
+        bucket_key = f"rate_limit:{scope}:{key}"
+        member = f"{now}:{uuid.uuid4().hex[:8]}"
+
+        # 原子操作：仅在未超限时才写入计数
+        count = r.eval(
+            _RATE_LIMIT_LUA, 1,
+            bucket_key,
+            str(now), str(cutoff), member,
+            str(max_requests), str(int(window_seconds) + 1),
+        )
+
+        if count >= max_requests:
+            # 获取最早请求时间以计算 Retry-After
+            earliest = r.zrange(bucket_key, 0, 0, withscores=True)
+            if earliest:
+                retry_after = max(1, int(window_seconds - (now - earliest[0][1])))
+            else:
+                retry_after = int(window_seconds)
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=f"请求过于频繁，请 {retry_after} 秒后重试",
+                headers={"Retry-After": str(retry_after)},
+            )
+
+    def clear(self, key: str, scope: str) -> None:
+        try:
+            from .redis_client import get_redis
+            r = get_redis()
+            r.delete(f"rate_limit:{scope}:{key}")
+        except RuntimeError:
+            pass
+
+limiter = RedisRateLimiter()
+
+
+def get_client_ip(request: Request) -> str:
+    """获取客户端 IP（默认不信任 X-Forwarded-For，防止伪造绕过限流）"""
+    if request.client:
+        return request.client.host
+    return "unknown"
