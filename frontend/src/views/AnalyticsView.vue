@@ -266,23 +266,30 @@ onMounted(async () => {
         </div>
       </div>
 
-      <div class="card chart-card">
+      <div class="card chart-card severity-card">
         <div class="card-header">
           <span class="card-title">📊 问题严重度按类型分布</span>
+          <span class="severity-summary">共 {{ stackedData.reduce((s, i) => s + i.danger + i.warning + i.info, 0) }} 个问题</span>
         </div>
-        <div class="chart-body">
+        <div class="chart-body severity-chart-body">
           <div class="stacked-chart">
             <div v-for="item in stackedData" :key="item.type" class="stacked-row">
               <span class="stacked-label">{{ item.type }}</span>
               <div class="stacked-bar-wrap">
-                <div class="stacked-segment stacked-danger" :style="{ width: (item.danger / (item.danger + item.warning + item.info) * 100) + '%' }">{{ item.danger }}</div>
-                <div class="stacked-segment stacked-warning" :style="{ width: (item.warning / (item.danger + item.warning + item.info) * 100) + '%' }">{{ item.warning }}</div>
-                <div class="stacked-segment stacked-info" :style="{ width: (item.info / (item.danger + item.warning + item.info) * 100) + '%' }">{{ item.info }}</div>
+                <div class="stacked-segment stacked-danger" :style="{ width: (item.danger / (item.danger + item.warning + item.info) * 100) + '%' }">
+                  <span class="segment-value">{{ item.danger }}</span>
+                </div>
+                <div class="stacked-segment stacked-warning" :style="{ width: (item.warning / (item.danger + item.warning + item.info) * 100) + '%' }">
+                  <span class="segment-value">{{ item.warning }}</span>
+                </div>
+                <div class="stacked-segment stacked-info" :style="{ width: (item.info / (item.danger + item.warning + item.info) * 100) + '%' }">
+                  <span class="segment-value">{{ item.info }}</span>
+                </div>
               </div>
               <span class="stacked-total">{{ item.danger + item.warning + item.info }}</span>
             </div>
           </div>
-          <div class="chart-legend" style="margin-top: 12px;">
+          <div class="severity-legend">
             <span class="legend-item"><span class="legend-dot" style="background: #EF4444;"></span> 严重</span>
             <span class="legend-item"><span class="legend-dot" style="background: #F59E0B;"></span> 警告</span>
             <span class="legend-item"><span class="legend-dot" style="background: #3B82F6;"></span> 提示</span>
@@ -697,41 +704,49 @@ onMounted(async () => {
 .stacked-chart {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 18px;
+  padding: 4px 0;
 }
 
 .stacked-row {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 12px;
 }
 
 .stacked-label {
-  width: 70px;
-  font-size: 12px;
+  width: 80px;
+  font-size: 13px;
   text-align: right;
   flex-shrink: 0;
-  color: var(--text-sub);
+  color: var(--text-main);
+  font-weight: 500;
 }
 
 .stacked-bar-wrap {
   flex: 1;
   display: flex;
-  height: 22px;
-  border-radius: 4px;
+  height: 32px;
+  border-radius: 6px;
   overflow: hidden;
   background: var(--bg-base);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.04);
 }
 
 .stacked-segment {
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 10px;
   font-weight: 600;
   color: white;
-  min-width: 20px;
-  transition: width 0.3s;
+  min-width: 28px;
+  transition: width 0.3s ease;
+}
+
+.segment-value {
+  font-size: 12px;
+  line-height: 1;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.15);
 }
 
 .stacked-danger { background: #EF4444; }
@@ -739,11 +754,35 @@ onMounted(async () => {
 .stacked-info { background: #3B82F6; }
 
 .stacked-total {
-  font-size: 12px;
-  font-weight: 600;
+  font-size: 14px;
+  font-weight: 700;
   color: var(--text-main);
-  min-width: 30px;
+  min-width: 36px;
   text-align: right;
+}
+
+/* 严重度分布卡片专属样式 */
+.severity-card {
+  min-height: auto;
+}
+
+.severity-chart-body {
+  padding: 16px 20px 20px;
+}
+
+.severity-summary {
+  font-size: 12px;
+  color: var(--text-sub);
+  font-weight: 400;
+}
+
+.severity-legend {
+  display: flex;
+  gap: 24px;
+  justify-content: center;
+  margin-top: 24px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
 }
 
 /* 迷你柱状图 */
@@ -807,5 +846,64 @@ onMounted(async () => {
 .rtn-icon {
   flex-shrink: 0;
   font-size: 14px;
+}
+
+/* 响应式适配 */
+@media (max-width: 1024px) {
+  .chart-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .stacked-chart {
+    gap: 14px;
+  }
+
+  .stacked-label {
+    width: 64px;
+    font-size: 12px;
+  }
+
+  .stacked-bar-wrap {
+    height: 28px;
+  }
+
+  .severity-legend {
+    gap: 16px;
+    margin-top: 18px;
+    padding-top: 12px;
+  }
+}
+
+@media (max-width: 640px) {
+  .stacked-row {
+    gap: 8px;
+  }
+
+  .stacked-label {
+    width: 56px;
+    font-size: 11px;
+  }
+
+  .stacked-bar-wrap {
+    height: 24px;
+  }
+
+  .stacked-segment {
+    min-width: 22px;
+  }
+
+  .segment-value {
+    font-size: 10px;
+  }
+
+  .stacked-total {
+    font-size: 12px;
+    min-width: 28px;
+  }
+
+  .severity-legend {
+    gap: 12px;
+    flex-wrap: wrap;
+  }
 }
 </style>

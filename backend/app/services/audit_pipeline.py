@@ -437,8 +437,8 @@ async def run_audit_pipeline(
 
         update_task_progress(task_id, "content_extraction", 1.0)
 
-        # ---- Stage 3.5: 三通道审核 ----
-        update_task_progress(task_id, "rules_engine", 0.5)
+        # ---- Stage 3.5: 双子任务并行审核 ----
+        update_task_progress(task_id, "parallel_audit", 0.5)
 
         if force_rerun:
             db.query(AuditIssue).filter(AuditIssue.report_id == report_id).delete()
@@ -447,50 +447,91 @@ async def run_audit_pipeline(
         if report.parsed_structure:
             extracted_data = report.parsed_structure.get("extracted_data")
 
-        # --- 通道 A: 规则引擎 ---
-        ctx = RuleContext(
-            report_id=report_id,
-            report_type=report.report_type,
-            sections=_get_sections_dict(),
-            extracted_data=extracted_data,
-        )
-        issue_candidates = run_rules(ctx)
-        logger.info(f"[Pipeline] 通道A（规则引擎）: {len(issue_candidates)} issues")
+        sections_dict_for_audit = _get_sections_dict()
 
-        # --- 通道 B: DB 验证 ---
-        db_issues: list[IssueCandidate] = []
-        if extracted_data:
+        # --- 子任务 N: 数值钩稽核对（通道A + 通道B）---
+        async def _run_numeric_subtask() -> list[IssueCandidate]:
+            """数值类审核：规则引擎 + DB验证，不依赖LLM"""
+            numeric_issues: list[IssueCandidate] = []
+
+            # 通道 A: 规则引擎
             try:
-                db_result = run_db_validation(report_id, extracted_data)
-                db_issues = db_result.issues
-                logger.info(f"[Pipeline] 通道B（DB验证）: {len(db_issues)} issues, checked={db_result.checked_fields}")
+                ctx = RuleContext(
+                    report_id=report_id,
+                    report_type=report.report_type,
+                    sections=sections_dict_for_audit,
+                    extracted_data=extracted_data,
+                )
+                rule_issues = await asyncio.to_thread(run_rules, ctx)
+                numeric_issues.extend(rule_issues)
+                logger.info(f"[Pipeline] 通道A（规则引擎）: {len(rule_issues)} issues")
             except Exception as e:
-                logger.error(f"DB 验证异常（不阻塞流程）: {e}", exc_info=True)
-        issue_candidates.extend(db_issues)
+                logger.error(f"[Pipeline] 通道A异常（不阻塞）: {e}", exc_info=True)
 
-        # --- 通道 C: 文字类 AI 审核 ---
-        text_issues: list[dict] = []
-        if settings.LLM_API_KEY:
+            # 通道 B: DB 验证
+            if extracted_data:
+                try:
+                    db_result = await asyncio.to_thread(run_db_validation, report_id, extracted_data)
+                    db_issues = db_result.issues
+                    numeric_issues.extend(db_issues)
+                    logger.info(f"[Pipeline] 通道B（DB验证）: {len(db_issues)} issues, checked={db_result.checked_fields}")
+                except Exception as e:
+                    logger.error(f"[Pipeline] 通道B异常（不阻塞）: {e}", exc_info=True)
+
+            update_task_progress(task_id, "parallel_audit", 0.7,
+                                 extra={"subtask_numeric": {"status": "completed", "issues": len(numeric_issues)}})
+            return numeric_issues
+
+        # --- 子任务 T: 文字类 AI 校验（通道C）---
+        async def _run_text_subtask() -> list[IssueCandidate]:
+            """文字类审核：LLM逐章节审核，含单章节重试"""
+            text_issues: list[IssueCandidate] = []
+
+            if not settings.LLM_API_KEY:
+                logger.info("[Pipeline] LLM_API_KEY 未配置，跳过文字类AI审核")
+                update_task_progress(task_id, "parallel_audit", 0.7,
+                                     extra={"subtask_text": {"status": "skipped", "issues": 0}})
+                return text_issues
+
             try:
-                sections_dict_for_audit = _get_sections_dict()
                 text_issues_raw = await run_text_audit(
                     sections=sections_dict_for_audit,
                     extracted_data=extracted_data,
                 )
                 for ti in text_issues_raw:
-                    issue_candidates.append(IssueCandidate(
+                    confidence = ti.get("confidence", 1.0)
+                    severity = ti.get("severity", "warning")
+                    # 置信度低于0.6的自动降级为info
+                    if confidence < 0.6 and severity == "danger":
+                        severity = "info"
+                    elif confidence < 0.6 and severity == "warning":
+                        severity = "info"
+                    text_issues.append(IssueCandidate(
                         rule_code=ti.get("rule_code", "TEXT-UNKNOWN"),
-                        severity=ti.get("severity", "warning"),
+                        severity=severity,
                         section_id=ti.get("section_id", "sec1"),
                         title=ti.get("title", "文字审核问题"),
                         description=ti.get("description", ""),
                     ))
                 logger.info(f"[Pipeline] 通道C（文字AI审核）: {len(text_issues_raw)} issues")
             except Exception as e:
-                logger.error(f"文字 AI 审核异常（不阻塞流程）: {e}", exc_info=True)
+                logger.error(f"[Pipeline] 通道C异常（不阻塞）: {e}", exc_info=True)
 
-        update_task_progress(task_id, "rules_engine", 1.0, len(issue_candidates))
-        logger.info(f"[Pipeline] Stage 3 完成（三通道合计）: {len(issue_candidates)} issues")
+            update_task_progress(task_id, "parallel_audit", 0.7,
+                                 extra={"subtask_text": {"status": "completed", "issues": len(text_issues)}})
+            return text_issues
+
+        # --- 并行执行双子任务 ---
+        numeric_result, text_result = await asyncio.gather(
+            _run_numeric_subtask(),
+            _run_text_subtask(),
+        )
+
+        issue_candidates = list(numeric_result) + list(text_result)
+
+        update_task_progress(task_id, "parallel_audit", 1.0, len(issue_candidates))
+        logger.info(f"[Pipeline] Stage 3.5 完成（并行双子任务合计）: "
+                     f"numeric={len(numeric_result)}, text={len(text_result)}, total={len(issue_candidates)}")
 
         # ---- Stage 4: 问题入库 + LLM 并发复核 ----
         update_task_progress(task_id, "llm_review", 0.8)

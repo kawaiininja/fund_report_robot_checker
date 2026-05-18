@@ -153,8 +153,16 @@ def init_task(task_id: str) -> dict:
     return data
 
 
-def update_task_progress(task_id: str, stage: str, progress: float, issues_found: int = 0):
-    """更新任务进度（供 services 层调用）"""
+def update_task_progress(task_id: str, stage: str, progress: float, issues_found: int = 0, *, extra: dict | None = None):
+    """更新任务进度（供 services 层调用）
+
+    Args:
+        task_id: 任务 ID
+        stage: 当前阶段名
+        progress: 进度 0-1
+        issues_found: 已发现问题数
+        extra: 扩展数据（如子任务状态），合并到任务数据中
+    """
     data = _load(task_id) or _empty_task(task_id)
     data["status"] = "running"
     data["current_stage"] = stage
@@ -168,6 +176,11 @@ def update_task_progress(task_id: str, stage: str, progress: float, issues_found
     else:
         stages.append({"name": stage, "progress": progress})
     data["stages"] = stages
+
+    # 合并扩展数据（子任务状态等）
+    if extra:
+        for key, value in extra.items():
+            data[key] = value
 
     _save(task_id, data)
 
