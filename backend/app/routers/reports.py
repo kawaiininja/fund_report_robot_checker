@@ -381,8 +381,8 @@ async def upload_report(
 @router.post("/reports/{report_id}/audit")
 async def trigger_audit(
     report_id: str,
+    background_tasks: BackgroundTasks,
     body: AuditRequest | None = None,
-    background_tasks: BackgroundTasks = None,
     request: Request = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(require_role("admin", "reviewer")),

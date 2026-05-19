@@ -200,12 +200,13 @@ async function handleChangePassword() {
             <span class="status-dot success"></span> TA系统正常
             <span class="status-dot warning"></span> 指数行情系统延迟
           </div>
-          <div class="user-info" @click="showUserMenu = !showUserMenu" style="position: relative;">
+          <div class="user-info" @click="showUserMenu = !showUserMenu" tabindex="0" aria-label="用户菜单" @keydown.enter="showUserMenu = !showUserMenu" @blur="closeUserMenu" style="position: relative;">
             <div class="avatar">{{ appStore.currentUser?.displayName?.[0] || '?' }}</div>
             <div>
               <div class="user-name">{{ appStore.currentUser?.displayName || '未登录' }}</div>
               <div class="user-role">{{ appStore.currentUser?.role || '' }}</div>
             </div>
+            <span class="user-menu-arrow" :class="{ open: showUserMenu }">▾</span>
             <!-- 用户下拉菜单 -->
             <div v-if="showUserMenu" class="user-dropdown">
               <div class="user-dropdown-header">
@@ -516,6 +517,17 @@ async function handleChangePassword() {
 .user-role {
   font-size: 11px;
   color: var(--text-sub);
+}
+
+.user-menu-arrow {
+  font-size: 12px;
+  color: var(--text-sub);
+  transition: transform 0.2s;
+  margin-left: 2px;
+}
+
+.user-menu-arrow.open {
+  transform: rotate(180deg);
 }
 
 /* 搜索下拉 */

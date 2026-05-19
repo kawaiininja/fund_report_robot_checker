@@ -493,13 +493,13 @@ function throughputAreaPoints(): string {
             {{ stage.icon }}
             <span v-if="stage.status === 'current' || stage.status === 'completed'" class="p-pulse" :style="{ animationDelay: i * 0.3 + 's' }"></span>
           </div>
-          <div class="p-name" :style="stage.status === 'current' ? 'color: var(--robot)' : stage.status === 'completed' ? 'color: var(--success)' : ''">{{ stage.label }}</div>
+          <div class="p-name" :style="stage.status === 'current' ? 'color: var(--robot)' : stage.status === 'completed' ? 'color: var(--success)' : ''" :class="{ 'p-name-link': stage.label === '结果复核' }" :tabindex="stage.label === '结果复核' ? 0 : undefined" :role="stage.label === '结果复核' ? 'link' : undefined" :aria-label="stage.label === '结果复核' ? '前往报告中心' : undefined" @click="stage.label === '结果复核' && $router.push('/reports')" @keydown.enter="stage.label === '结果复核' && $router.push('/reports')">{{ stage.label }}{{ stage.label === '结果复核' ? ' →' : '' }}</div>
           <div class="p-progress">
             <div class="p-progress-fill" :class="stage.status === 'current' ? 'p-progress-robot' : stage.status === 'completed' ? 'p-progress-green' : ''" :style="{ width: stage.pct + '%' }"></div>
           </div>
           <div class="p-meta"><strong>{{ stage.done }}</strong> 份 · {{ stage.pct }}%</div>
           <div class="p-sub">{{ stage.sub }}</div>
-          <button v-if="stage.label === '结果复核' && stage.done > 0" class="btn btn-sm btn-primary" style="margin-top: 6px;" @click="$router.push('/reports')">进入报告中心 →</button>
+
         </div>
       </div>
 
@@ -887,6 +887,17 @@ function throughputAreaPoints(): string {
   font-size: 12px;
   font-weight: 500;
   color: var(--text-sub);
+}
+
+.p-name-link {
+  cursor: pointer;
+  color: var(--primary);
+  transition: color 0.15s;
+}
+
+.p-name-link:hover {
+  color: #4F46E5;
+  text-decoration: underline;
 }
 
 .p-progress {
