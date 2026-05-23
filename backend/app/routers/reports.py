@@ -81,7 +81,6 @@ def _report_to_out(r: Report, issue_counts: dict | None = None) -> ReportOut:
             "code": r.fund.code,
             "name": r.fund.name,
             "type": r.fund.type,
-            "manager": r.fund.manager,
         }
 
     summary = IssueSummary(**issue_counts) if issue_counts else IssueSummary()

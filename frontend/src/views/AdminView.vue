@@ -8,6 +8,8 @@ import { ref, onMounted, watch } from 'vue'
 import { listUsers, listAuditLogs } from '@/api/admin'
 import { getScannerStatus, configureScanner, startScanner, stopScanner, scanNow } from '@/api/scanner'
 import type { ScannerStatus as ScannerStatusType } from '@/api/scanner'
+import { listFunds, createFund, updateFund, deleteFund } from '@/api/fund'
+import type { FundItem } from '@/api/fund'
 import { inject } from 'vue'
 
 const toast: any = inject('toast')
@@ -58,6 +60,19 @@ const scannerConfig = ref({ watchDir: '', targetDir: '', intervalSeconds: 60 })
 const scannerLoading = ref(false)
 const scanNowResult = ref<any>(null)
 const showScannerConfigModal = ref(false)
+
+// 产品管理
+const funds = ref<FundItem[]>([])
+const fundTotal = ref(0)
+const fundPage = ref(1)
+const fundSearch = ref('')
+const fundLoading = ref(false)
+const showFundFormModal = ref(false)
+const editingFund = ref<Partial<FundItem> & { code: string; name: string; type: string } | null>(null)
+const fundFormMode = ref<'add' | 'edit'>('add')
+const fundSubmitting = ref(false)
+const showDeleteConfirmModal = ref(false)
+const deletingFund = ref<FundItem | null>(null)
 
 // 数据源配置
 const dataSources = ref([
@@ -241,10 +256,104 @@ onMounted(() => {
 watch(activeTab, (tab) => {
   if (tab === 'users' && users.value.length === 0) loadUsers()
   if (tab === 'logs' && auditLogs.value.length === 0) loadAuditLogs()
+  if (tab === 'funds') loadFunds()
   if (tab === 'scanner') loadScannerStatus()
 })
 
 // ---- 文件夹扫描 ----
+
+// ---- 产品管理 ----
+
+async function loadFunds() {
+  fundLoading.value = true
+  try {
+    const data = await listFunds({
+      search: fundSearch.value || undefined,
+      page: fundPage.value,
+      pageSize: 20,
+    })
+    funds.value = data.items || []
+    fundTotal.value = data.total || 0
+  } catch (e) {
+    console.error('加载基金列表失败', e)
+  } finally {
+    fundLoading.value = false
+  }
+}
+
+function handleFundSearch() {
+  fundPage.value = 1
+  loadFunds()
+}
+
+function openAddFundModal() {
+  fundFormMode.value = 'add'
+  editingFund.value = { code: '', name: '', type: '' }
+  showFundFormModal.value = true
+}
+
+function openEditFundModal(fund: FundItem) {
+  fundFormMode.value = 'edit'
+  editingFund.value = {
+    id: fund.id,
+    code: fund.code,
+    name: fund.name,
+    type: fund.type || '',
+  }
+  showFundFormModal.value = true
+}
+
+async function handleFundSubmit() {
+  if (!editingFund.value) return
+  if (!editingFund.value.code || !editingFund.value.name) {
+    toast?.error?.('基金代码和名称为必填项')
+    return
+  }
+  fundSubmitting.value = true
+  try {
+    if (fundFormMode.value === 'add') {
+      await createFund({
+        code: editingFund.value.code,
+        name: editingFund.value.name,
+        type: editingFund.value.type || null,
+      })
+      toast?.success?.('基金产品新增成功')
+    } else {
+      await updateFund(editingFund.value.id!, {
+        code: editingFund.value.code,
+        name: editingFund.value.name,
+        type: editingFund.value.type || null,
+      })
+      toast?.success?.('基金产品更新成功')
+    }
+    showFundFormModal.value = false
+    loadFunds()
+  } catch (e: any) {
+    const msg = e?.response?.data?.detail || '操作失败'
+    toast?.error?.(msg)
+  } finally {
+    fundSubmitting.value = false
+  }
+}
+
+function openDeleteConfirm(fund: FundItem) {
+  deletingFund.value = fund
+  showDeleteConfirmModal.value = true
+}
+
+async function handleDeleteFund() {
+  if (!deletingFund.value) return
+  try {
+    await deleteFund(deletingFund.value.id)
+    toast?.success?.('删除成功')
+    showDeleteConfirmModal.value = false
+    deletingFund.value = null
+    loadFunds()
+  } catch (e: any) {
+    const msg = e?.response?.data?.detail || '删除失败'
+    toast?.error?.(msg)
+  }
+}
 
 async function loadScannerStatus() {
   try {
@@ -328,6 +437,7 @@ async function handleScanNow() {
   <div class="admin-page">
     <div class="tab-bar" style="margin-bottom: 20px;">
       <span class="tab-item" :class="{ active: activeTab === 'users' }" @click="activeTab = 'users'">👥 用户管理</span>
+      <span class="tab-item" :class="{ active: activeTab === 'funds' }" @click="activeTab = 'funds'">📊 产品管理</span>
       <span class="tab-item" :class="{ active: activeTab === 'datasource' }" @click="activeTab = 'datasource'">🔌 数据源配置</span>
       <span class="tab-item" :class="{ active: activeTab === 'logs' }" @click="activeTab = 'logs'">📜 审计日志</span>
       <span class="tab-item" :class="{ active: activeTab === 'templates' }" @click="activeTab = 'templates'">📐 模板管理</span>
@@ -367,6 +477,67 @@ async function handleScanNow() {
             </tr>
           </tbody>
         </table>
+      </div>
+    </div>
+
+    <!-- 产品管理 -->
+    <div v-if="activeTab === 'funds'" class="card">
+      <div class="card-header">
+        <span class="card-title">基金产品列表 ({{ fundTotal }})</span>
+        <div class="action-btns">
+          <div style="display: flex; gap: 6px; align-items: center;">
+            <input
+              v-model="fundSearch"
+              class="form-input"
+              placeholder="搜索基金代码或名称..."
+              style="width: 220px; font-size: 12px; padding: 6px 10px;"
+              @keydown.enter="handleFundSearch"
+            />
+            <button class="btn btn-sm" @click="handleFundSearch">🔍 搜索</button>
+          </div>
+          <button class="btn btn-primary" @click="openAddFundModal">+ 新增产品</button>
+        </div>
+      </div>
+      <div v-if="fundLoading" style="text-align: center; padding: 40px; color: var(--text-sub);">加载中...</div>
+      <div v-else class="table-container">
+        <table>
+          <thead>
+            <tr>
+              <th>基金代码</th>
+              <th>基金名称</th>
+              <th>基金类型</th>
+              <th>创建时间</th>
+              <th>修改时间</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-if="funds.length === 0">
+              <td colspan="6" style="text-align: center; color: var(--text-sub); padding: 40px;">暂无基金产品数据</td>
+            </tr>
+            <tr v-for="fund in funds" :key="fund.id">
+              <td><span class="mono">{{ fund.code }}</span></td>
+              <td>{{ fund.name }}</td>
+              <td><span v-if="fund.type" class="tag tag-info">{{ fund.type }}</span><span v-else style="color: var(--text-sub);">—</span></td>
+              <td><span class="mono">{{ fund.created_at ? new Date(fund.created_at).toLocaleDateString('zh-CN') : '—' }}</span></td>
+              <td><span class="mono">{{ fund.updated_at ? new Date(fund.updated_at).toLocaleString('zh-CN') : '—' }}</span></td>
+              <td>
+                <div class="action-btns">
+                  <button class="btn btn-sm" @click="openEditFundModal(fund)">编辑</button>
+                  <button class="btn btn-sm btn-danger-text" @click="openDeleteConfirm(fund)">删除</button>
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="pagination" style="display: flex; justify-content: space-between; padding-top: 12px; border-top: 1px solid var(--border); margin-top: 8px;">
+        <div style="font-size: 12px; color: var(--text-sub);">共 {{ fundTotal }} 条</div>
+        <div style="display: flex; gap: 4px;">
+          <button class="btn btn-sm" :disabled="fundPage <= 1" @click="fundPage--; loadFunds()">上一页</button>
+          <button class="btn btn-sm active" style="background: var(--primary); color: white; border-color: var(--primary);">{{ fundPage }}</button>
+          <button class="btn btn-sm" :disabled="funds.length < 20" @click="fundPage++; loadFunds()">下一页</button>
+        </div>
       </div>
     </div>
 
@@ -773,6 +944,62 @@ async function handleScanNow() {
         </div>
       </div>
     </div>
+
+    <!-- 产品新增/编辑弹窗 -->
+    <div v-if="showFundFormModal" class="modal-overlay active" @click.self="showFundFormModal = false">
+      <div class="modal" style="width: 480px;">
+        <div class="modal-header">{{ fundFormMode === 'add' ? '📊 新增基金产品' : '✏️ 编辑基金产品' }}</div>
+        <div class="modal-body" v-if="editingFund">
+          <div class="form-row">
+            <label class="form-label">基金代码 <span style="color: #EF4444;">*</span></label>
+            <input v-model="editingFund.code" class="form-input" placeholder="如 000001" :disabled="fundFormMode === 'edit'" />
+            <span v-if="fundFormMode === 'edit'" style="font-size: 11px; color: var(--text-sub);">基金代码创建后不可修改</span>
+          </div>
+          <div class="form-row">
+            <label class="form-label">基金名称 <span style="color: #EF4444;">*</span></label>
+            <input v-model="editingFund.name" class="form-input" placeholder="如 华夏成长混合" />
+          </div>
+          <div class="form-row">
+            <label class="form-label">基金类型</label>
+            <select v-model="editingFund.type" class="form-select">
+              <option value="">请选择</option>
+              <option>股票型</option>
+              <option>混合型</option>
+              <option>债券型</option>
+              <option>指数型</option>
+              <option>货币型</option>
+              <option>QDII</option>
+              <option>FOF</option>
+              <option>另类投资</option>
+            </select>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button class="btn" @click="showFundFormModal = false">取消</button>
+          <button class="btn btn-primary" :disabled="fundSubmitting" @click="handleFundSubmit">{{ fundSubmitting ? '提交中...' : '确认' }}</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 删除确认弹窗 -->
+    <div v-if="showDeleteConfirmModal" class="modal-overlay active" @click.self="showDeleteConfirmModal = false">
+      <div class="modal" style="width: 400px;">
+        <div class="modal-header">⚠️ 确认删除</div>
+        <div class="modal-body">
+          <div style="text-align: center; padding: 12px 0;">
+            <div style="font-size: 14px; margin-bottom: 8px;">确定要删除以下基金产品吗？</div>
+            <div v-if="deletingFund" style="font-weight: 600; color: #EF4444;">
+              {{ deletingFund.code }} — {{ deletingFund.name }}
+            </div>
+            <div style="font-size: 12px; color: var(--text-sub); margin-top: 8px;">此操作不可恢复</div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button class="btn" @click="showDeleteConfirmModal = false">取消</button>
+          <button class="btn btn-danger" @click="handleDeleteFund">确认删除</button>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -958,6 +1185,15 @@ async function handleScanNow() {
 .btn-danger:hover:not(:disabled) {
   background: #DC2626;
   border-color: #DC2626;
+}
+
+.btn-danger-text {
+  color: #EF4444;
+}
+
+.btn-danger-text:hover:not(:disabled) {
+  color: #DC2626;
+  background: #FEF2F2;
 }
 
 .scanner-result {

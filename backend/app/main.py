@@ -7,7 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from .core.config import settings
 from .routers import auth, reports, issues, tasks, robot, analytics, admin, rules, scanner
 from .routers import search, scan_tasks, audit_tasks, extraction_profiles, docs
-from .routers import reconciliation, rule_config
+from .routers import reconciliation, rule_config, funds
 
 
 @asynccontextmanager
@@ -88,6 +88,7 @@ app.include_router(extraction_profiles.router, prefix="/api/extraction-profiles"
 app.include_router(docs.router, prefix="/api/docs", tags=["文档管理"])
 app.include_router(reconciliation.router, prefix="/api", tags=["钩稽比对"])
 app.include_router(rule_config.router, prefix="/api", tags=["动态规则配置"])
+app.include_router(funds.router, prefix="/api", tags=["基金产品管理"])
 
 
 @app.get("/api/health")
