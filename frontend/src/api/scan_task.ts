@@ -16,3 +16,7 @@ export function getScanLogs(params?: {
 export function updateScanClassification(logId: string, docType: string) {
   return client.patch(`/scan-tasks/${logId}/classify`, { doc_type: docType })
 }
+
+export function retryScanLog(logId: string) {
+  return client.post(`/scan-tasks/${logId}/retry`)
+}

@@ -351,10 +351,12 @@ class ScanLog(Base):
     file_size: Mapped[int] = mapped_column(Integer, default=0)
     file_hash: Mapped[str] = mapped_column(String(64), default="")
     status: Mapped[str] = mapped_column(String(20), default="pending", nullable=False)
+    sub_stage: Mapped[str | None] = mapped_column(String(30))
     doc_type: Mapped[str] = mapped_column(String(50), default="", index=True)
     confidence: Mapped[str | None] = mapped_column(String(10))
     error_message: Mapped[str | None] = mapped_column(Text)
     task_id: Mapped[str | None] = mapped_column(String(36))
+    file_info_json: Mapped[dict | None] = mapped_column(JSONB)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )

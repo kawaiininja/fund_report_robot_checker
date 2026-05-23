@@ -1,12 +1,15 @@
 """统计报表路由"""
 
+from datetime import datetime, timedelta
+from typing import Optional
+
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from ..core.database import get_db
 from ..core.security import get_current_user
-from ..models.models import Report, AuditIssue, AuditSession, Rule, User
+from ..models.models import Report, AuditIssue, AuditSession, Rule, User, Fund
 
 router = APIRouter()
 
@@ -248,3 +251,101 @@ async def growth_timeline(
 ):
     """审文成长时间线 — 阶段二完善"""
     return {"message": "growth timeline - Phase 2"}
+
+
+@router.get("/analytics/validation-summary")
+async def validation_summary(
+    fund_code: Optional[str] = Query(None, description="基金代码筛选"),
+    date_from: Optional[str] = Query(None, description="起始日期 YYYY-MM-DD"),
+    date_to: Optional[str] = Query(None, description="截止日期 YYYY-MM-DD"),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """校验结果汇总 — 按基金/日期范围聚合审核问题统计
+
+    返回: 总数、按严重度/来源/规则分类的分布、日趋势
+    """
+    # 基础查询：AuditIssue JOIN Report JOIN Fund
+    base_q = db.query(AuditIssue).join(Report, AuditIssue.report_id == Report.id).join(Fund, Report.fund_id == Fund.id)
+
+    # 筛选条件
+    if fund_code:
+        base_q = base_q.filter(Fund.code == fund_code)
+    if date_from:
+        try:
+            df = datetime.strptime(date_from, "%Y-%m-%d")
+            base_q = base_q.filter(Report.created_at >= df)
+        except ValueError:
+            pass
+    if date_to:
+        try:
+            dt = datetime.strptime(date_to, "%Y-%m-%d") + timedelta(days=1)
+            base_q = base_q.filter(Report.created_at < dt)
+        except ValueError:
+            pass
+
+    # 总数统计
+    total = base_q.count()
+
+    # 按严重度分布
+    severity_rows = base_q.with_entities(AuditIssue.severity, func.count().label("count")).group_by(AuditIssue.severity).all()
+    by_severity = {r.severity: r.count for r in severity_rows}
+
+    # 按来源分布 (issue_source)
+    source_rows = base_q.with_entities(AuditIssue.issue_source, func.count().label("count")).group_by(AuditIssue.issue_source).all()
+    by_source = {}
+    for r in source_rows:
+        key = r.issue_source or "unspecified"
+        by_source[key] = r.count
+
+    # 按规则分类分布
+    category_rows = (
+        base_q
+        .with_entities(Rule.category, func.count().label("count"))
+        .outerjoin(Rule, AuditIssue.rule_id == Rule.id)
+        .group_by(Rule.category)
+        .all()
+    )
+    by_rule_category = {}
+    for r in category_rows:
+        key = r.category or "unspecified"
+        by_rule_category[key] = r.count
+
+    # 日趋势（最近 30 天）
+    today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    trend_cutoff = today - timedelta(days=30)
+    trend_rows = (
+        db.query(
+            func.date_trunc("day", AuditIssue.created_at).label("day"),
+            func.count().label("total"),
+            func.count().filter(AuditIssue.severity == "danger").label("danger"),
+        )
+        .join(Report, AuditIssue.report_id == Report.id)
+        .join(Fund, Report.fund_id == Fund.id)
+        .filter(AuditIssue.created_at >= trend_cutoff)
+    )
+    if fund_code:
+        trend_rows = trend_rows.filter(Fund.code == fund_code)
+    trend_rows = trend_rows.group_by("day").order_by("day").all()
+
+    trend = [
+        {
+            "date": str(r.day),
+            "total": r.total,
+            "danger": r.danger,
+        }
+        for r in trend_rows
+    ]
+
+    # 按状态统计
+    status_rows = base_q.with_entities(AuditIssue.status, func.count().label("count")).group_by(AuditIssue.status).all()
+    by_status = {r.status: r.count for r in status_rows}
+
+    return {
+        "total": total,
+        "by_severity": by_severity,
+        "by_source": by_source,
+        "by_rule_category": by_rule_category,
+        "by_status": by_status,
+        "trend": trend,
+    }

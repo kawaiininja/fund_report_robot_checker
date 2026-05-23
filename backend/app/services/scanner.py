@@ -8,13 +8,16 @@
 """
 
 import os
-import re
 import logging
 import asyncio
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
+
+from ..utils.filename_parser import (
+    DocumentClassifier,
+    fund_type_to_folder,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -27,54 +30,6 @@ def _resolve_target_dir(watch_dir: Path, target_dir: str | None) -> Path | None:
     if target == watch:
         return watch / "target"
     return target
-
-
-# ---- 文件分类规则 ----
-
-# 基金代码_报告类型_*.docx/pdf
-_FILENAME_PATTERN = re.compile(
-    r"^(?P<code>\d{4,8})_(?P<rtype>annual|semi|q[1-4])_(?P<rest>.*?)\.(pdf|docx)$",
-    re.IGNORECASE,
-)
-
-# 报告类型 → 期末日期映射
-_REPORT_TYPE_PERIOD_END = {
-    "annual": "12-31",
-    "semi": "06-30",
-    "q1": "03-31",
-    "q2": "06-30",
-    "q3": "09-30",
-    "q4": "12-31",
-}
-
-# 报告类型中文映射
-_REPORT_TYPE_LABELS = {
-    "annual": "年报",
-    "semi": "半年报",
-    "q1": "一季报",
-    "q2": "二季报",
-    "q3": "三季报",
-    "q4": "四季报",
-}
-
-# 基金类型 → 目标目录子文件夹名
-_FUND_TYPE_FOLDER_MAP = {
-    "混合型": "混合型",
-    "债券型": "债券型",
-    "货币型": "货币型",
-    "ETF指数型": "指数型",
-    "指数型": "指数型",
-    "主动权益": "主动权益",
-    "被动指数": "被动指数",
-    "QDII": "QDII",
-    "FOF": "FOF",
-}
-
-
-def fund_type_to_folder(fund_type: str | None) -> str:
-    if not fund_type or not str(fund_type).strip():
-        return "未分类"
-    return _FUND_TYPE_FOLDER_MAP.get(fund_type.strip(), fund_type.strip())
 
 
 def _count_supported_files(root: Path, *, exclude_subtree: Path | None = None) -> int:
@@ -95,61 +50,6 @@ def _count_supported_files(root: Path, *, exclude_subtree: Path | None = None) -
             if Path(filename).suffix.lower() in (".pdf", ".docx", ".doc"):
                 total += 1
     return total
-
-
-class DocumentClassifier:
-    """文档分类器：根据文件名/内容将文档分拣归类"""
-
-    @staticmethod
-    def classify_by_filename(filename: str) -> dict:
-        """
-        从文件名推断文档分类信息
-
-        Returns:
-            {
-                "fund_code": str | None,
-                "report_type": str | None,     # annual/semi/q1-q4
-                "report_type_label": str | None, # 年报/半年报/一季报...
-                "period_end": str | None,        # YYYY-MM-DD
-                "year": str | None,
-            }
-        """
-        if not filename:
-            return {}
-
-        m = _FILENAME_PATTERN.match(filename.strip())
-        if not m:
-            return {}
-
-        rtype = m.group("rtype").lower()
-        rest = m.group("rest")
-        year_match = re.search(r"(20\d{2})", rest)
-        year = year_match.group(1) if year_match else str(datetime.now().year)
-        md = _REPORT_TYPE_PERIOD_END.get(rtype, "12-31")
-
-        return {
-            "fund_code": m.group("code"),
-            "report_type": rtype,
-            "report_type_label": _REPORT_TYPE_LABELS.get(rtype, rtype),
-            "period_end": f"{year}-{md}",
-            "year": year,
-        }
-
-    @staticmethod
-    def classify_by_content(sections: list[dict], extracted_data: dict | None = None) -> dict:
-        """
-        根据文档内容进行更精确的分类（LLM Task1 结果）
-
-        当文件名无法提供足够信息时，使用 LLM 提取的分类结果。
-        """
-        if extracted_data and "report_info" in extracted_data:
-            ri = extracted_data["report_info"]
-            return {
-                "fund_name": ri.get("fund_name") or ri.get("fund_short_name"),
-                "fund_type": ri.get("fund_type"),
-                "report_type": ri.get("report_type"),
-            }
-        return {}
 
 
 class FolderScanner:
@@ -500,8 +400,13 @@ def _write_scan_log(
     doc_type: str = "",
     error_message: str | None = None,
     task_id: str | None = None,
+    sub_stage: str | None = None,
 ):
-    """将扫描结果写入 scan_log 表，确保跳过的文件也有持久化记录"""
+    """将扫描结果写入 scan_log 表，确保跳过的文件也有持久化记录
+    
+    Args:
+        sub_stage: Pipeline 细粒度阶段名 (doc_parse/preprocess/llm_extraction/...)
+    """
     from ..models.models import ScanLog
 
     # 如果 session 处于异常状态，先 rollback 以开启新事务
@@ -514,9 +419,11 @@ def _write_scan_log(
         file_size=file_info.get("file_size", 0),
         file_hash=file_info.get("fingerprint", ""),
         status=status,
+        sub_stage=sub_stage,
         doc_type=doc_type,
         error_message=error_message,
         task_id=task_id,
+        file_info_json=file_info,
     )
     try:
         db.add(log)
@@ -524,6 +431,32 @@ def _write_scan_log(
     except Exception:
         db.rollback()
         logger.warning(f"写入 scan_log 失败: {file_info.get('filename', '?')}")
+
+
+def update_scan_log_stage(task_id: str, status: str | None = None, sub_stage: str | None = None):
+    """更新与 task_id 关联的 ScanLog 的状态和子阶段
+
+    供 Pipeline 各阶段回调，实现 ScanLog 状态实时更新。
+    失败不阻塞主流程。
+    """
+    from ..core.database import SessionLocal
+    from ..models.models import ScanLog
+
+    db = SessionLocal()
+    try:
+        log = db.query(ScanLog).filter(ScanLog.task_id == task_id).first()
+        if not log:
+            return
+        if status:
+            log.status = status
+        if sub_stage:
+            log.sub_stage = sub_stage
+        db.commit()
+    except Exception:
+        db.rollback()
+        logger.debug(f"更新 ScanLog 阶段失败: task_id={task_id}")
+    finally:
+        db.close()
 
 
 def _process_one_file_sync(file_info: dict) -> dict | None:

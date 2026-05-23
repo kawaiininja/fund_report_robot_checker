@@ -13,6 +13,7 @@ from ..core.config import settings
 from ..models.models import AuditSession, Report, User
 from ..routers.tasks import fail_task, init_task, update_task_progress
 from .audit_pipeline import _attach_child, run_audit_pipeline
+from .scanner import update_scan_log_stage
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +60,7 @@ async def _run_extraction_pipeline_body(task_id: str, report_id: str) -> str | N
     from ..core.llm_client import get_audit_client
 
     init_task(task_id)
+    update_scan_log_stage(task_id, status="extracting", sub_stage="init")
     db = SessionLocal()
     try:
         report = db.query(Report).filter(Report.id == report_id).first()
@@ -67,6 +69,7 @@ async def _run_extraction_pipeline_body(task_id: str, report_id: str) -> str | N
             return None
 
         update_task_progress(task_id, "info_extract", 0.05)
+        update_scan_log_stage(task_id, sub_stage="doc_parse")
 
         if not report.file_url:
             fail_task(task_id, "报告未关联文件")
@@ -101,6 +104,7 @@ async def _run_extraction_pipeline_body(task_id: str, report_id: str) -> str | N
             structured = await asyncio.to_thread(preprocess, raw_text, report_id=report_id)
 
         update_task_progress(task_id, "info_extract", 0.35)
+        update_scan_log_stage(task_id, sub_stage="llm_extraction")
 
         document_tree = []
         content_parts = []
@@ -183,6 +187,7 @@ async def _run_extraction_pipeline_body(task_id: str, report_id: str) -> str | N
         report.status = "待审核"
         db.commit()
         update_task_progress(task_id, "info_extract", 1.0)
+        update_scan_log_stage(task_id, status="classifying", sub_stage="extraction_done")
 
         system_user = db.query(User).filter(User.role == "admin").first()
         operator_id = system_user.id if system_user else uuid.uuid4()

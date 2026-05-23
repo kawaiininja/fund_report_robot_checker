@@ -195,11 +195,6 @@ async function handleChangePassword() {
               </template>
             </div>
           </div>
-          <div class="system-status">
-            <span class="status-dot success"></span> 估值系统正常
-            <span class="status-dot success"></span> TA系统正常
-            <span class="status-dot warning"></span> 指数行情系统延迟
-          </div>
           <div class="user-info" @click="showUserMenu = !showUserMenu" tabindex="0" aria-label="用户菜单" @keydown.enter="showUserMenu = !showUserMenu" @blur="closeUserMenu" style="position: relative;">
             <div class="avatar">{{ appStore.currentUser?.displayName?.[0] || '?' }}</div>
             <div>
@@ -463,7 +458,7 @@ async function handleChangePassword() {
 }
 
 .search-box input {
-  width: 240px;
+  width: 320px;
   padding: 6px 12px 6px 32px;
   border: 1px solid var(--border);
   border-radius: 6px;
@@ -478,14 +473,6 @@ async function handleChangePassword() {
   left: 10px;
   top: 50%;
   transform: translateY(-50%);
-  font-size: 12px;
-}
-
-.system-status {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  color: var(--text-sub);
   font-size: 12px;
 }
 

@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 
 from ..core.config import settings
 from ..models.models import AuditIssue, AuditSession, Report, Rule
+from .scanner import update_scan_log_stage
 
 logger = logging.getLogger(__name__)
 
@@ -180,6 +181,7 @@ async def run_audit_pipeline(
 
     # 立即初始化任务条目，避免后续 fail_task 在 _task_store 未创建时静默失效
     init_task(task_id)
+    update_scan_log_stage(task_id, status="validating", sub_stage="audit_init")
 
     db = SessionLocal()
     try:
@@ -244,6 +246,7 @@ async def run_audit_pipeline(
         else:
             # ---- Stage 1: 文件类型检测与路由 ----
             update_task_progress(task_id, "doc_parse", 0.1)
+            update_scan_log_stage(task_id, sub_stage="doc_parse")
             logger.info("[Pipeline] Stage 1: 文件类型检测与路由开始")
 
             file_type = "pdf"
@@ -284,6 +287,7 @@ async def run_audit_pipeline(
 
             # ---- Stage 2: 模板匹配与预处理 ----
             update_task_progress(task_id, "preprocess", 0.2)
+            update_scan_log_stage(task_id, sub_stage="preprocess")
             logger.info("[Pipeline] Stage 2: 模板匹配与预处理开始")
 
             try:
@@ -416,6 +420,7 @@ async def run_audit_pipeline(
 
             # ---- Stage 2.5: LLM 结构化数据提取 ----
             update_task_progress(task_id, "llm_extraction", 0.4)
+            update_scan_log_stage(task_id, sub_stage="llm_extraction")
 
             # 缓存 sections 序列化结果，避免重复 model_dump()
             _cached_sections_dict: list[dict] | None = None
@@ -459,6 +464,7 @@ async def run_audit_pipeline(
 
             # ---- Stage 3: 内容提取调度 ----
             update_task_progress(task_id, "content_extraction", 0.45)
+            update_scan_log_stage(task_id, sub_stage="content_extraction")
             logger.info("[Pipeline] Stage 3: 内容提取调度开始")
 
             from ..services.extraction_dispatcher import ExtractionDispatcher
@@ -494,6 +500,7 @@ async def run_audit_pipeline(
 
         # ---- Stage 3.5: 双子任务并行审核 ----
         update_task_progress(task_id, "parallel_audit", 0.5)
+        update_scan_log_stage(task_id, sub_stage="parallel_audit")
 
         if force_rerun:
             db.query(AuditIssue).filter(AuditIssue.report_id == report_id).delete()
@@ -604,6 +611,7 @@ async def run_audit_pipeline(
 
         # ---- Stage 4: 问题入库 + LLM 并发复核 ----
         update_task_progress(task_id, "llm_review", 0.8)
+        update_scan_log_stage(task_id, sub_stage="llm_review")
 
         rule_map = {r.code: r for r in db.query(Rule).all()}
 
@@ -649,6 +657,7 @@ async def run_audit_pipeline(
 
         # ---- Stage 5: 完成 ----
         report.status = "待复核"
+        update_scan_log_stage(task_id, status="completed", sub_stage="done")
         logger.info(f"[Pipeline] Stage 5 完成: status=待复核, saved_count={saved_count}")
 
         session = db.query(AuditSession).filter(AuditSession.id == session_id).first()
