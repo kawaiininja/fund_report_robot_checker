@@ -18,7 +18,7 @@ services:
       - JWT_SECRET=${JWT_SECRET:?JWT_SECRET must be set}
       - LLM_API_KEY=${LLM_API_KEY:-}
       - REDIS_URL=redis://redis:6379/0
-      - DEBUG=false
+      - APP_DEBUG=false
     # 生产环境：不挂载源代码，不使用 --reload
     command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 4
     restart: unless-stopped

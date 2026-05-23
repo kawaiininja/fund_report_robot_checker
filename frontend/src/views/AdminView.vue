@@ -54,7 +54,7 @@ const previewingTemplate = ref<any>(null)
 
 // 文件夹扫描
 const scannerStatus = ref<ScannerStatusType>({ running: false, watchDir: null, processedCount: 0 })
-const scannerConfig = ref({ watchDir: '', processedDir: '', intervalSeconds: 60 })
+const scannerConfig = ref({ watchDir: '', targetDir: '', intervalSeconds: 60 })
 const scannerLoading = ref(false)
 const scanNowResult = ref<any>(null)
 const showScannerConfigModal = ref(false)
@@ -262,11 +262,15 @@ async function handleConfigureScanner() {
     toast?.error?.('请填写监控目录路径')
     return
   }
+  if (!scannerConfig.value.targetDir) {
+    toast?.error?.('请填写目标目录路径')
+    return
+  }
   scannerLoading.value = true
   try {
     await configureScanner({
       watchDir: scannerConfig.value.watchDir,
-      processedDir: scannerConfig.value.processedDir || null,
+      targetDir: scannerConfig.value.targetDir,
       intervalSeconds: scannerConfig.value.intervalSeconds,
     })
     toast?.success?.('扫描器配置已保存')
@@ -748,9 +752,9 @@ async function handleScanNow() {
             <span style="font-size: 11px; color: var(--text-sub);">扫描器将监控此目录下的 Word/PDF 文件</span>
           </div>
           <div class="form-row">
-            <label class="form-label">归档目录</label>
-            <input v-model="scannerConfig.processedDir" class="form-input" placeholder="/path/to/processed（可选）" />
-            <span style="font-size: 11px; color: var(--text-sub);">处理完成的文件将移至此目录，留空则不归档</span>
+            <label class="form-label">目标目录 <span style="color: #EF4444;">*</span></label>
+            <input v-model="scannerConfig.targetDir" class="form-input" placeholder="/path/to/target" />
+            <span style="font-size: 11px; color: var(--text-sub);">扫描到的文件将搬运至此目录，搬运成功后自动删除监控目录中的源文件</span>
           </div>
           <div class="form-row">
             <label class="form-label">扫描间隔（秒）</label>

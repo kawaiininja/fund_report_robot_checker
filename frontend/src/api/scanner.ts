@@ -11,6 +11,8 @@ export interface ScannerStatus {
 
 export interface ScannerConfig {
   watchDir: string
+  targetDir?: string | null
+  /** @deprecated 使用 targetDir */
   processedDir?: string | null
   intervalSeconds?: number
 }
@@ -31,7 +33,8 @@ export async function getScannerStatus(): Promise<ScannerStatus> {
 export async function configureScanner(config: ScannerConfig): Promise<any> {
   const body: any = {
     watch_dir: config.watchDir,
-    processed_dir: config.processedDir || null,
+    target_dir: config.targetDir || config.processedDir || null,
+    processed_dir: config.targetDir || config.processedDir || null,
     interval_seconds: config.intervalSeconds || 60,
   }
   const res = await client.post('/scanner/configure', body)

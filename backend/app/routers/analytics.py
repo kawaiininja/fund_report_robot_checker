@@ -22,7 +22,10 @@ async def dashboard(
     total_reports = db.query(Report).count()
     pending_reports = db.query(Report).filter(Report.status == "待审核").count()
     auditing_reports = db.query(Report).filter(Report.status == "审核中").count()
-    completed_reports = db.query(Report).filter(Report.status == "审核完成").count()
+    pending_review_reports = db.query(Report).filter(Report.status == "待复核").count()
+    completed_reports = db.query(Report).filter(
+        Report.status.in_(["已完成", "审核完成"])
+    ).count()
     total_issues = db.query(AuditIssue).count()
     danger_issues = db.query(AuditIssue).filter(AuditIssue.severity == "danger").count()
     warning_issues = db.query(AuditIssue).filter(AuditIssue.severity == "warning").count()
@@ -75,7 +78,7 @@ async def dashboard(
         day_start = today_start - timedelta(days=i)
         day_end = day_start + timedelta(days=1)
         count = db.query(Report).filter(
-            Report.status == "审核完成",
+            Report.status.in_(["已完成", "审核完成", "待复核"]),
             Report.created_at >= day_start,
             Report.created_at < day_end,
         ).count()
@@ -111,8 +114,19 @@ async def dashboard(
             # 当前年所有窗口已过，下一个是明年1月
             disclosure_progress = 0
 
+    from ..services.pipeline_metrics import compute_batch_pipeline
+
+    pipeline = compute_batch_pipeline(db)
+
     return {
-        "reports": {"total": total_reports, "pending": pending_reports, "auditing": auditing_reports, "completed": completed_reports},
+        "reports": {
+            "total": total_reports,
+            "pending": pending_reports,
+            "auditing": auditing_reports,
+            "pending_review": pending_review_reports,
+            "completed": completed_reports,
+        },
+        "pipeline": pipeline,
         "issues": {"total": total_issues, "danger": danger_issues, "warning": warning_issues, "info": info_issues},
         "pending_issues": {"total": pending_issues_total, "danger": pending_danger, "warning": pending_warning, "info": pending_info},
         "deltas": {

@@ -7,6 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from .core.config import settings
 from .routers import auth, reports, issues, tasks, robot, analytics, admin, rules, scanner
 from .routers import search, scan_tasks, audit_tasks, extraction_profiles, docs
+from .routers import reconciliation, rule_config
 
 
 @asynccontextmanager
@@ -28,7 +29,7 @@ async def lifespan(app: FastAPI):
             from .services.scanner import configure_scanner, start_scan_loop
             configure_scanner(
                 watch_dir=settings.SCAN_WATCH_DIR,
-                processed_dir=settings.SCAN_PROCESSED_DIR or None,
+                target_dir=settings.scan_target_dir or None,
             )
             await start_scan_loop(interval_seconds=settings.SCAN_INTERVAL_SECONDS)
             print(f"[startup] Folder scanner started: {settings.SCAN_WATCH_DIR}")
@@ -85,6 +86,8 @@ app.include_router(scan_tasks.router, prefix="/api/scan-tasks", tags=["扫描任
 app.include_router(audit_tasks.router, prefix="/api/audit-tasks", tags=["审核任务"])
 app.include_router(extraction_profiles.router, prefix="/api/extraction-profiles", tags=["提取规则配置"])
 app.include_router(docs.router, prefix="/api/docs", tags=["文档管理"])
+app.include_router(reconciliation.router, prefix="/api", tags=["钩稽比对"])
+app.include_router(rule_config.router, prefix="/api", tags=["动态规则配置"])
 
 
 @app.get("/api/health")

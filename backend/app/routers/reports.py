@@ -200,6 +200,28 @@ async def batch_export(
     )
 
 
+@router.get("/reports/current-auditing")
+async def get_current_auditing_report(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """获取当前应进入工作台的报告（优先审核中，其次待复核）"""
+    r = (
+        db.query(Report)
+        .filter(Report.status == "审核中")
+        .order_by(Report.created_at.desc())
+        .first()
+    )
+    if not r:
+        r = (
+            db.query(Report)
+            .filter(Report.status == "待复核")
+            .order_by(Report.created_at.desc())
+            .first()
+        )
+    return {"report_id": str(r.id) if r else None}
+
+
 @router.get("/reports/{report_id}", response_model=ReportOut)
 async def get_report(
     report_id: str,
@@ -581,8 +603,14 @@ async def submit_review(
     if not r:
         raise HTTPException(status_code=404, detail={"code": "REPORT_NOT_FOUND", "message": "报告不存在"})
 
+    if r.status != "待复核":
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "INVALID_STATUS", "message": "仅待复核状态的报告可提交复核结论"},
+        )
+
     old_status = r.status
-    r.status = "待复核"
+    r.status = "已完成"
 
     session = AuditSession(
         report_id=r.id,

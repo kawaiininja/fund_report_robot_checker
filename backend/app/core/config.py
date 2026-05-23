@@ -42,18 +42,24 @@ class Settings(BaseSettings):
 
     # 文件夹扫描
     SCAN_WATCH_DIR: str = ""  # 监控的文件夹路径，空字符串表示不启用
-    SCAN_PROCESSED_DIR: str = ""  # 已处理文件归档目录
+    SCAN_TARGET_DIR: str = ""  # 扫描命中文件的目标目录
+    SCAN_PROCESSED_DIR: str = ""  # 已废弃，等同 SCAN_TARGET_DIR
     SCAN_INTERVAL_SECONDS: int = 60  # 扫描间隔（秒）
 
+    @property
+    def scan_target_dir(self) -> str:
+        """目标目录（兼容旧环境变量 SCAN_PROCESSED_DIR）"""
+        return (self.SCAN_TARGET_DIR or self.SCAN_PROCESSED_DIR or "").strip()
+
     # 应用
-    DEBUG: bool = False
+    APP_DEBUG: bool = False
     CORS_ORIGINS: list[str] = ["http://localhost:5173", "http://localhost:5174"]
 
-    @field_validator("DEBUG", mode="before")
+    @field_validator("APP_DEBUG", mode="before")
     @classmethod
     def parse_debug(cls, v):
         if isinstance(v, str):
-            return v.lower() in ("true", "1", "yes", "debug")
+            return v.lower() in ("true", "1", "yes")
         return bool(v)
 
     @model_validator(mode="after")
@@ -62,7 +68,7 @@ class Settings(BaseSettings):
         if not self.JWT_SECRET or not self.JWT_SECRET.strip():
             raise ValueError("JWT_SECRET 不能为空，请通过环境变量配置")
         if self.JWT_SECRET == _DEV_JWT_SECRET_DEFAULT:
-            if not self.DEBUG:
+            if not self.APP_DEBUG:
                 raise ValueError(
                     "检测到生产环境仍在使用默认 JWT_SECRET，请通过环境变量配置强随机密钥"
                 )

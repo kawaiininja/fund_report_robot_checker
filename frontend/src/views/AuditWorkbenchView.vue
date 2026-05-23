@@ -9,7 +9,13 @@ import { ref, onMounted, nextTick, computed } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useAuditStore } from '@/stores/audit'
 import { useAppStore } from '@/stores/app'
-import { submitReview, downloadReport } from '@/api/report'
+import {
+  submitReview,
+  downloadReport,
+  getCurrentAuditingReport,
+  getReconciliationMatrix,
+  getCrossPeriod,
+} from '@/api/report'
 import { inject } from 'vue'
 
 const route = useRoute()
@@ -41,14 +47,67 @@ const showSubmitModal = ref(false)
 const submitData = ref({ reviewer: '李四（合规岗）', conclusion: '基本合规，存在需关注问题', comment: '' })
 const submitting = ref(false)
 
+async function loadReconciliationData(rid: string) {
+  try {
+    const matrix = await getReconciliationMatrix(rid)
+    compareResults.value = matrix.map((row) => ({
+      field: `${row.field} (${row.ruleCode})`,
+      reportVal: row.left?.value != null ? String(row.left.value) : '—',
+      valVal: row.right?.source === '§3' ? String(row.right.value ?? '—') : '—',
+      taVal: row.right?.source === 'balance_sheet' ? String(row.right.value ?? '—') : '—',
+      posVal: row.delta != null ? String(row.delta) : '—',
+      matchState: row.status === 'pass' ? 'match' as const : row.status === 'fail' ? 'mismatch' as const : 'tolerance' as const,
+    }))
+  } catch {
+    /* 无数据时保留空表 */
+  }
+  try {
+    const cross = await getCrossPeriod(rid)
+    crossResults.value = cross.rows.map((row) => ({
+      field: row.field,
+      currentVal: row.currentValue != null ? String(row.currentValue) : '—',
+      previousVal: row.previousValue != null ? String(row.previousValue) : '—',
+      type: row.ruleCode,
+      level: row.level as 'danger' | 'warning' | 'info',
+    }))
+  } catch {
+    /* 无上期报告 */
+  }
+  textChecks.value = auditStore.issues
+    .filter((i) => i.severity === 'info' || (i.title && /文字|披露|模板|用词/.test(i.title)))
+    .map((i, idx) => ({
+      id: `TC-${idx + 1}`,
+      type: i.ruleId || '规则检出',
+      content: i.title,
+      section: i.sectionTitle || i.section,
+      suggestion: i.aiSuggestion || i.description,
+      level: i.severity,
+    }))
+}
+
 async function loadFromBackend(rid: string) {
   await auditStore.loadReport(rid)
   await auditStore.loadContent(rid)
   await auditStore.loadIssues(rid)
+  await loadReconciliationData(rid)
 }
 
 onMounted(async () => {
-  const rid = (route.query.reportId as string) || '550e8400-e29b-41d4-a716-446655440000'
+  let rid = (route.query.reportId as string) || (route.params.reportId as string) || ''
+  if (!rid) {
+    try {
+      const current = await getCurrentAuditingReport()
+      rid = current.reportId || ''
+    } catch {
+      rid = ''
+    }
+  }
+  if (!rid) {
+    loadError.value = '暂无审核中的报告'
+    mockMode.value = true
+    _loadMockData()
+    return
+  }
   reportId.value = rid
   try {
     await loadFromBackend(rid)
@@ -327,36 +386,25 @@ const structuredData = computed(() => {
   return items
 })
 
-// 多源比对Mock数据
+// 多源比对 / 跨期比对（由 API 加载）
 const compareSources = ref([
-  { id: 'val', name: '估值系统', checked: true },
-  { id: 'ta', name: 'TA系统', checked: true },
-  { id: 'idx', name: '指数行情', checked: false },
-  { id: 'pos', name: '持仓系统', checked: false },
+  { id: 'sec3', name: '§3 主要财务指标', checked: true },
+  { id: 'bs', name: '资产负债表', checked: true },
+  { id: 'eq', name: '净资产变动表', checked: true },
+  { id: 'port', name: '投资组合', checked: true },
 ])
-const compareResults = ref([
-  { field: '期末份额净值', reportVal: '1.234', valVal: '1.234', taVal: '1.234', posVal: '1.234', matchState: 'match' as const },
-  { field: '份额净值增长率', reportVal: '25.03%', valVal: '24.98%', taVal: '25.03%', posVal: '25.01%', matchState: 'tolerance' as const },
-  { field: '基金资产净值', reportVal: '392,423,456.78', valVal: '392,423,456.78', taVal: '392,423,456.78', posVal: '392,423,456.78', matchState: 'match' as const },
-  { field: '股票投资市值', reportVal: '350,123,456.78', valVal: '350,100,000.00', taVal: '350,123,456.78', posVal: '350,120,000.00', matchState: 'mismatch' as const },
-])
+const compareResults = ref<
+  { field: string; reportVal: string; valVal: string; taVal: string; posVal: string; matchState: 'match' | 'tolerance' | 'mismatch' }[]
+>([])
 
-// 跨期比对Mock数据
-const crossPeriods = ref({ current: '2026Q1', previous: '2025Q4' })
-const crossResults = ref([
-  { field: '基金经理', currentVal: '王明', previousVal: '李华', type: '经理变更', level: 'warning' },
-  { field: '投资风格', currentVal: '成长型', previousVal: '价值型', type: '风格漂移', level: 'danger' },
-  { field: '前十大重仓变化数', currentVal: '6只变更', previousVal: '—', type: '持仓变动', level: 'info' },
-  { field: '资产净值变化率', currentVal: '+8.5%', previousVal: '+2.1%', type: '衔接异常', level: 'warning' },
-])
+const crossPeriods = ref({ current: '本期', previous: '上期' })
+const crossResults = ref<
+  { field: string; currentVal: string; previousVal: string; type: string; level: 'danger' | 'warning' | 'info' }[]
+>([])
 
-// 文字校验Mock数据
-const textChecks = ref([
-  { id: 'TC-001', type: '禁用词', content: '"保证最低收益"', section: '重要提示', suggestion: '删除"保证最低收益"表述，基金不得承诺收益', level: 'danger' },
-  { id: 'TC-002', type: '模板偏离', content: '缺少"投资策略"章节', section: '整体', suggestion: '按模板补充投资策略章节', level: 'warning' },
-  { id: 'TC-003', type: '用词规范', content: '"回报率"应为"收益率"', section: '基金简介', suggestion: '替换为标准术语"收益率"', level: 'info' },
-  { id: 'TC-004', type: '格式检查', content: '日期格式不一致：2026-3-31 与 2026-03-31', section: '基金简介', suggestion: '统一为 YYYY-MM-DD 格式', level: 'info' },
-])
+const textChecks = ref<
+  { id: string; type: string; content: string; section: string; suggestion: string; level: string }[]
+>([])
 
 // 缩放
 function zoomIn() { zoomLevel.value = Math.min(150, zoomLevel.value + 10) }

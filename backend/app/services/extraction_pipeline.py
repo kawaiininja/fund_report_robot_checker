@@ -1,0 +1,210 @@
+"""#3 信息提取流水线 — 解析、结构化提取、SQL 落库，完成后链式触发审文审核。"""
+
+from __future__ import annotations
+
+import asyncio
+import html as html_lib
+import logging
+import uuid
+from pathlib import Path
+from types import SimpleNamespace
+
+from ..core.config import settings
+from ..models.models import AuditSession, Report, User
+from ..routers.tasks import fail_task, init_task, update_task_progress
+from .audit_pipeline import _attach_child, run_audit_pipeline
+
+logger = logging.getLogger(__name__)
+
+_MAX_CONCURRENT_EXTRACTIONS = 3
+_extraction_semaphore = asyncio.Semaphore(_MAX_CONCURRENT_EXTRACTIONS)
+
+
+def _structured_from_sections(sections_data: list[dict]) -> SimpleNamespace:
+    return SimpleNamespace(
+        sections=[
+            SimpleNamespace(
+                id=s.get("id"),
+                title=s.get("title"),
+                full_text=s.get("full_text", ""),
+                paragraphs=[SimpleNamespace(text=p.get("text", "")) for p in s.get("paragraphs", [])],
+            )
+            for s in sections_data
+        ]
+    )
+
+
+async def run_extraction_pipeline(task_id: str, report_id: str) -> None:
+    async with _extraction_semaphore:
+        session_id = await _run_extraction_pipeline_body(task_id, report_id)
+        if session_id:
+            await run_audit_pipeline(
+                task_id=task_id,
+                report_id=report_id,
+                session_id=session_id,
+                audit_only=True,
+            )
+
+
+async def _run_extraction_pipeline_body(task_id: str, report_id: str) -> str | None:
+    from ..core.database import SessionLocal
+    from ..services.parser import parse_pdf
+    from ..services.preprocessor import preprocess
+    from ..services.docx_parser import detect_file_type
+    from ..services.docx_preprocessor import preprocess_docx
+    from ..services.extraction import extract_structured_data, validate_extraction_data
+    from ..services.extraction_dispatcher import ExtractionDispatcher
+    from ..services.extraction_persistence import persist_extracted_data
+    from ..services.report_template import ReportTemplateRegistry, PreprocessingContext
+    from ..core.llm_client import get_audit_client
+
+    init_task(task_id)
+    db = SessionLocal()
+    try:
+        report = db.query(Report).filter(Report.id == report_id).first()
+        if not report:
+            fail_task(task_id, "报告不存在")
+            return None
+
+        update_task_progress(task_id, "info_extract", 0.05)
+
+        if not report.file_url:
+            fail_task(task_id, "报告未关联文件")
+            return None
+
+        from ..core.file_safety import safe_resolve_upload_path
+
+        try:
+            file_path_obj = safe_resolve_upload_path(report.file_url)
+        except Exception:
+            file_path_obj = None
+        if not file_path_obj or not file_path_obj.exists():
+            fail_task(task_id, "文件不存在")
+            return None
+
+        file_path_str = str(file_path_obj)
+        file_type = detect_file_type(file_path_str)
+        fund_type = report.fund.type if report.fund else ""
+        template = ReportTemplateRegistry.match(report.report_type, fund_type)
+        preprocessing_ctx = PreprocessingContext.from_template(
+            template=template,
+            report_type=report.report_type,
+            fund_type=fund_type,
+        )
+
+        if file_type == "docx":
+            structured = await asyncio.to_thread(preprocess_docx, file_path_str, report_id)
+            raw_text = "\n".join(sec.full_text + "\n" for sec in structured.sections)
+        else:
+            parse_result = await asyncio.to_thread(parse_pdf, file_path_str)
+            raw_text = parse_result["raw_text"]
+            structured = await asyncio.to_thread(preprocess, raw_text, report_id=report_id)
+
+        update_task_progress(task_id, "info_extract", 0.35)
+
+        document_tree = []
+        content_parts = []
+        for sec in structured.sections:
+            node = {"id": sec.id, "title": sec.title, "level": sec.level, "children": []}
+            if sec.parent_id:
+                attached = False
+                for parent in document_tree:
+                    if _attach_child(parent, sec.parent_id, node):
+                        attached = True
+                        break
+                if not attached:
+                    document_tree.append(node)
+            else:
+                document_tree.append(node)
+            safe_title = html_lib.escape(sec.title or "")
+            content_parts.append(
+                f'<div data-node-id="{html_lib.escape(str(sec.id))}">'
+                f'<h{sec.level + 1}>{safe_title}</h{sec.level + 1}>'
+            )
+            for para in sec.paragraphs:
+                content_parts.append(f"<p>{html_lib.escape(para.text or '')}</p>")
+            content_parts.append("</div>")
+
+        sections_dict = [s.model_dump() for s in structured.sections]
+        report.raw_text = raw_text
+        report.content_html = "\n".join(content_parts)
+        report.parsed_structure = {
+            "document_tree": document_tree,
+            "sections": sections_dict,
+            "total_chars": structured.metadata.get("total_chars", 0),
+            "total_sections": len(structured.sections),
+            "source_format": file_type,
+            "template_id": preprocessing_ctx.template.template_id,
+            "template_display_name": preprocessing_ctx.template.display_name,
+            "section_framework": preprocessing_ctx.section_framework,
+        }
+        db.commit()
+
+        extracted_data: dict = {}
+        if settings.LLM_API_KEY:
+            try:
+                extraction_result = await extract_structured_data(
+                    sections=sections_dict,
+                    raw_text=raw_text,
+                    report_type=report.report_type,
+                )
+                extracted_data = extraction_result.to_parsed_structure_data() or {}
+                if extracted_data:
+                    report.parsed_structure["extracted_data"] = extracted_data
+                    warnings = validate_extraction_data(extracted_data)
+                    if warnings:
+                        report.parsed_structure["extraction_warnings"] = warnings
+                    db.commit()
+            except Exception as e:
+                logger.error("[Extraction] LLM 提取异常: %s", e, exc_info=True)
+
+        llm_for_extraction = get_audit_client() if settings.LLM_API_KEY else None
+        try:
+            extraction_output = await ExtractionDispatcher.dispatch(
+                sections=sections_dict,
+                preprocessing_ctx=preprocessing_ctx,
+                llm_client=llm_for_extraction,
+            )
+            if extraction_output:
+                report.parsed_structure["extraction_output"] = extraction_output.to_dict()
+                db.commit()
+        except Exception as e:
+            logger.error("[Extraction] 内容提取调度异常: %s", e, exc_info=True)
+
+        persist_extracted_data(
+            db,
+            report_id,
+            extracted_data,
+            file_path=file_path_str,
+            file_name=Path(file_path_str).name,
+            fund_type=fund_type,
+        )
+
+        report.status = "待审核"
+        db.commit()
+        update_task_progress(task_id, "info_extract", 1.0)
+
+        system_user = db.query(User).filter(User.role == "admin").first()
+        operator_id = system_user.id if system_user else uuid.uuid4()
+        report.status = "审核中"
+        session = AuditSession(report_id=report.id, operator=operator_id)
+        db.add(session)
+        db.commit()
+        db.refresh(session)
+        return str(session.id)
+    except Exception as e:
+        logger.error("[Extraction] 信息提取失败: %s", e, exc_info=True)
+        fail_task(task_id, str(e))
+        recovery_db = SessionLocal()
+        try:
+            r = recovery_db.query(Report).filter(Report.id == report_id).first()
+            if r and r.status in ("待提取", "审核中"):
+                r.status = "待提取"
+                recovery_db.commit()
+        except Exception:
+            pass
+        finally:
+            recovery_db.close()
+        return None
+    finally:
+        db.close()

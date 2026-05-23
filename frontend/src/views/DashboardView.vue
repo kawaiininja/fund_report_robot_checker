@@ -239,42 +239,50 @@ onMounted(async () => {
       const d = dashboardData.value
       kpiData.value.pendingReports = d.reports?.pending || 0
 
-      const total = d.reports?.total || 0
-      const pending = d.reports?.pending || 0
-      const auditing = d.reports?.auditing || 0
-      const completed = d.reports?.completed || 0
+      const stageIcons: Record<string, string> = {
+        file_read: '📥',
+        file_sort: '📂',
+        info_extract: '🔍',
+        robot_audit: '🤖',
+        result_review: '✅',
+      }
 
-      // 进度计算：各阶段基于 total 统一基准，确保前置步骤 ≤ 后继步骤
-      // - 文件读取：所有报告均已完成读取（上传即读取）
-      // - 文件分拣：已进入非"待审核"状态的报告占比
-      // - 信息提取：已完成 LLM 提取的报告（审核中+审核完成）占比
-      // - 审文审核：已完成审核的报告占比
-      // - 结果复核：已完成复核的报告占比
-      const readPct = total ? 100 : 0
-      const sortPct = total ? Math.round(((total - pending) / total) * 100) : 0
-      const extractPct = total ? Math.round(((auditing + completed) / total) * 100) : 0
-      const auditPct = total ? Math.round((completed / total) * 100) : 0
-      const reviewPct = total ? Math.round((completed / total) * 100) : 0
-
-      pipelineStages.value = [
-        { icon: '📥', label: '文件读取', total, done: total, pct: readPct, status: 'completed', sub: '平均 2.4s/份' },
-        { icon: '📂', label: '文件分拣', total, done: total - pending, pct: sortPct, status: sortPct === 100 ? 'completed' : 'current', sub: '按基金/期次归类' },
-        { icon: '🔍', label: '信息提取', total, done: auditing + completed, pct: extractPct, status: extractPct === 100 ? 'completed' : auditing > 0 ? 'current' : 'pending', sub: '表格/段落结构化' },
-        { icon: '🤖', label: '审文审核', total, done: completed, pct: auditPct, status: auditPct === 100 ? 'completed' : auditing > 0 ? 'current' : 'pending', sub: '调用 284 条规则' },
-        { icon: '✅', label: '结果复核', total, done: completed, pct: reviewPct, status: reviewPct === 100 ? 'completed' : completed > 0 ? 'current' : 'pending', sub: `${completed} 份已复核` },
-      ]
-
-      batchOverview.value = {
-        todayBatches: total,
-        processing: auditing,
-        completed,
-        paused: pending > 0 ? Math.max(1, Math.floor(pending * 0.1)) : 0,
+      if (d.pipeline?.stages?.length) {
+        pipelineStages.value = d.pipeline.stages.map((s: any) => ({
+          icon: stageIcons[s.name] || '•',
+          label: s.label,
+          total: s.total,
+          done: s.done,
+          pct: s.pct,
+          status: s.status,
+          sub: s.sub,
+        }))
+        if (d.pipeline.overview) {
+          batchOverview.value = {
+            todayBatches: d.pipeline.overview.today_batches ?? 0,
+            processing: d.pipeline.overview.processing ?? 0,
+            completed: d.pipeline.overview.completed ?? 0,
+            paused: d.pipeline.overview.paused ?? 0,
+          }
+        }
+      } else {
+        const total = d.reports?.total || 0
+        const pending = d.reports?.pending || 0
+        const auditing = d.reports?.auditing || 0
+        const completed = d.reports?.completed || 0
+        pipelineStages.value = [
+          { icon: '📥', label: '文件读取', total, done: 0, pct: 0, status: 'pending', sub: '等待扫描' },
+          { icon: '📂', label: '文件分拣', total, done: 0, pct: 0, status: 'pending', sub: '按基金类型归类' },
+          { icon: '🔍', label: '信息提取', total, done: 0, pct: 0, status: 'pending', sub: '结构化入库' },
+          { icon: '🤖', label: '审文审核', total, done: auditing + completed, pct: total ? Math.round(((auditing + completed) / total) * 100) : 0, status: auditing > 0 ? 'current' : 'pending', sub: `审核中 ${auditing} 份` },
+          { icon: '✅', label: '结果复核', total, done: completed, pct: total ? Math.round((completed / total) * 100) : 0, status: completed > 0 ? 'current' : 'pending', sub: `待复核 ${d.reports?.pending_review ?? 0} 份` },
+        ]
       }
 
       throughput.value = {
-        today: d.reports?.completed || 23,
-        avg: Math.round((d.reports?.completed || 23) * 0.8),
-        peak: d.reports?.completed || 31,
+        today: d.reports?.completed || 0,
+        avg: Math.round((d.reports?.completed || 0) * 0.8),
+        peak: d.reports?.completed || 0,
       }
 
       // 使用后端返回的真实 delta 和 severity 分布
@@ -555,7 +563,7 @@ function throughputAreaPoints(): string {
           <div class="tab-bar">
             <span class="tab-item" :class="{ active: activeTaskTab === 'pending' }" @click="activeTaskTab = 'pending'">待审核报告 ({{ pendingTasks.length }})</span>
             <span class="tab-item" :class="{ active: activeTaskTab === 'processing' }" @click="activeTaskTab = 'processing'">待处理问题 ({{ kpiData.pendingIssues }})</span>
-            <span class="tab-item" :class="{ active: activeTaskTab === 'review' }" @click="activeTaskTab = 'review'">待复核 ({{ batchOverview.completed }})</span>
+            <span class="tab-item" :class="{ active: activeTaskTab === 'review' }" @click="activeTaskTab = 'review'">待复核 ({{ batchOverview.paused }})</span>
           </div>
           <div class="task-list">
             <div v-if="pendingTasks.length > 0">

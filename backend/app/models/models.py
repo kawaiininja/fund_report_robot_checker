@@ -462,3 +462,90 @@ class RuleConfig(Base):
 
     def __repr__(self):
         return f"<RuleConfig {self.rule_code} {self.name}>"
+
+
+class ExtractedBasicInfo(Base):
+    __tablename__ = "extracted_basic_info"
+    __table_args__ = (Index("ix_extracted_basic_info_report_id", "report_id"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    report_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("report.id"), nullable=False)
+    file_path: Mapped[str] = mapped_column(Text, default="")
+    file_name: Mapped[str] = mapped_column(String(255), default="")
+    fund_code: Mapped[str] = mapped_column(String(20), default="")
+    fund_name: Mapped[str] = mapped_column(String(200), default="")
+    report_date: Mapped[str] = mapped_column(String(20), default="")
+    fund_type: Mapped[str] = mapped_column(String(50), default="")
+    share_class: Mapped[str] = mapped_column(String(50), default="")
+    report_type: Mapped[str] = mapped_column(String(50), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ExtractedFinancialIndicator(Base):
+    __tablename__ = "extracted_financial_indicators"
+    __table_args__ = (Index("ix_extracted_financial_report_id", "report_id"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    report_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("report.id"), nullable=False)
+    fund_code: Mapped[str] = mapped_column(String(20), default="")
+    fund_name: Mapped[str] = mapped_column(String(200), default="")
+    report_date: Mapped[str] = mapped_column(String(20), default="")
+    share_class: Mapped[str] = mapped_column(String(50), default="")
+    indicator_name: Mapped[str] = mapped_column(String(200), default="")
+    amounts: Mapped[str] = mapped_column(Text, default="")
+    percentages: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ExtractedNavPerformance(Base):
+    __tablename__ = "extracted_nav_performance"
+    __table_args__ = (Index("ix_extracted_nav_report_id", "report_id"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    report_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("report.id"), nullable=False)
+    fund_code: Mapped[str] = mapped_column(String(20), default="")
+    fund_name: Mapped[str] = mapped_column(String(200), default="")
+    report_date: Mapped[str] = mapped_column(String(20), default="")
+    share_class: Mapped[str] = mapped_column(String(50), default="")
+    period: Mapped[str] = mapped_column(String(50), default="")
+    nav_growth_rate: Mapped[str] = mapped_column(String(50), default="")
+    nav_growth_rate_std: Mapped[str] = mapped_column(String(50), default="")
+    benchmark_return: Mapped[str] = mapped_column(String(50), default="")
+    benchmark_return_std: Mapped[str] = mapped_column(String(50), default="")
+    difference_1: Mapped[str] = mapped_column(String(50), default="")
+    difference_2: Mapped[str] = mapped_column(String(50), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ExtractedPortfolio(Base):
+    __tablename__ = "extracted_portfolio"
+    __table_args__ = (Index("ix_extracted_portfolio_report_id", "report_id"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    report_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("report.id"), nullable=False)
+    fund_code: Mapped[str] = mapped_column(String(20), default="")
+    fund_name: Mapped[str] = mapped_column(String(200), default="")
+    report_date: Mapped[str] = mapped_column(String(20), default="")
+    share_class: Mapped[str] = mapped_column(String(50), default="")
+    item: Mapped[str] = mapped_column(String(200), default="")
+    amount: Mapped[str] = mapped_column(String(100), default="")
+    percentage: Mapped[str] = mapped_column(String(50), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ExtractedShareChange(Base):
+    __tablename__ = "extracted_share_changes"
+    __table_args__ = (Index("ix_extracted_share_report_id", "report_id"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    report_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("report.id"), nullable=False)
+    fund_code: Mapped[str] = mapped_column(String(20), default="")
+    fund_name: Mapped[str] = mapped_column(String(200), default="")
+    report_date: Mapped[str] = mapped_column(String(20), default="")
+    share_class: Mapped[str] = mapped_column(String(50), default="")
+    begin_share: Mapped[str] = mapped_column(String(100), default="")
+    end_share: Mapped[str] = mapped_column(String(100), default="")
+    subscription_share: Mapped[str] = mapped_column(String(100), default="")
+    redemption_share: Mapped[str] = mapped_column(String(100), default="")
+    change_amount: Mapped[str] = mapped_column(String(100), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

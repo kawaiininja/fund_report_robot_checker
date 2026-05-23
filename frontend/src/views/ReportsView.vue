@@ -55,7 +55,9 @@ function checkSelection() {
 function statusClass(status: string) {
   const map: Record<string, string> = {
     '待审核': 'tag-info',
+    '待提取': 'tag-info',
     '审核中': 'tag-warning',
+    '待复核': 'tag-warning',
     '审核完成': 'tag-success',
     '已完成': 'tag-success',
     '已归档': 'tag-skip',
@@ -88,7 +90,11 @@ async function loadReports() {
       fundName: r.fund?.name || '未知基金',
       fundCode: r.fund?.code || '—',
       issues: r.issueSummary || { danger: 0, warning: 0, info: 0 },
-      progress: r.status === '审核完成' || r.status === '已完成' ? 100 : r.status === '审核中' ? 50 : 0,
+      progress: ['审核完成', '已完成'].includes(r.status) ? 100
+        : r.status === '待复核' ? 90
+        : r.status === '审核中' ? 70
+        : r.status === '待提取' ? 40
+        : 0,
       handler: r.handler || '—',
       selected: false,
     }))
@@ -337,8 +343,10 @@ async function handleBatchAudit() {
         </select>
         <select v-model="filters.status">
           <option value="">全部状态</option>
+          <option>待提取</option>
           <option>待审核</option>
           <option>审核中</option>
+          <option>待复核</option>
           <option>审核完成</option>
           <option>已完成</option>
           <option>已归档</option>
@@ -429,8 +437,8 @@ async function handleBatchAudit() {
                 <div class="action-btns">
                   <button v-if="r.status === '待审核'" class="btn btn-sm btn-primary" :disabled="auditingIds.includes(r.id)" @click="handleTriggerAudit(r.id)">{{ auditingIds.includes(r.id) ? '启动中...' : '🔍 开始审核' }}</button>
                   <button v-if="r.status === '审核中'" class="btn btn-sm btn-primary" :disabled="auditingIds.includes(r.id)" @click="handleTriggerAudit(r.id)">{{ auditingIds.includes(r.id) ? '启动中...' : '🔄 重新审核' }}</button>
-                  <button class="btn btn-sm" @click="goToAudit(r.id)">{{ r.status === '审核完成' || r.status === '已完成' || r.status === '已归档' ? '查看' : '进入审核' }}</button>
-                  <button v-if="r.status === '审核完成' || r.status === '已完成' || r.status === '已归档'" class="btn btn-sm" :disabled="downloadingId === r.id" @click="handleDownload(r.id, r.fundName)">{{ downloadingId === r.id ? '下载中...' : '📥 下载' }}</button>
+                  <button class="btn btn-sm" @click="goToAudit(r.id)">{{ ['审核完成', '已完成', '已归档'].includes(r.status) ? '查看' : r.status === '待复核' ? '复核' : '进入审核' }}</button>
+                  <button v-if="['审核完成', '已完成', '已归档', '待复核'].includes(r.status)" class="btn btn-sm" :disabled="downloadingId === r.id" @click="handleDownload(r.id, r.fundName)">{{ downloadingId === r.id ? '下载中...' : '📥 下载' }}</button>
                 </div>
               </td>
             </tr>

@@ -118,6 +118,11 @@ function mapIssue(data: any): Issue {
 }
 
 // ---- 报告列表 ----
+export async function getCurrentAuditingReport(): Promise<{ reportId: string | null }> {
+  const res = await client.get('/reports/current-auditing')
+  return { reportId: res.data.report_id ?? null }
+}
+
 export async function listReports(params?: {
   status?: string
   fundId?: string
@@ -179,6 +184,54 @@ export async function getIssues(reportId: string, params?: {
     page: res.data.page,
     pageSize: res.data.page_size,
     items: (res.data.items || []).map(mapIssue),
+  }
+}
+
+export interface ReconciliationMatrixRow {
+  ruleCode: string
+  field: string
+  left: { source: string; field: string; value: number | null }
+  right: { source: string; field: string; value: number | null }
+  delta: number | null
+  status: 'pass' | 'fail' | 'skip'
+}
+
+export interface CrossPeriodRow {
+  field: string
+  currentValue: string | number | null
+  previousValue: string | number | null
+  ruleCode: string
+  status: string
+  level: string
+}
+
+export async function getReconciliationMatrix(reportId: string): Promise<ReconciliationMatrixRow[]> {
+  const res = await client.get(`/reports/${reportId}/reconciliation-matrix`)
+  return (res.data.rows || []).map((r: any) => ({
+    ruleCode: r.rule_code,
+    field: r.field,
+    left: r.left,
+    right: r.right,
+    delta: r.delta,
+    status: r.status,
+  }))
+}
+
+export async function getCrossPeriod(reportId: string): Promise<{
+  previousReportId: string | null
+  rows: CrossPeriodRow[]
+}> {
+  const res = await client.get(`/reports/${reportId}/cross-period`)
+  return {
+    previousReportId: res.data.previous_report_id,
+    rows: (res.data.rows || []).map((r: any) => ({
+      field: r.field,
+      currentValue: r.current_value,
+      previousValue: r.previous_value,
+      ruleCode: r.rule_code,
+      status: r.status,
+      level: r.level,
+    })),
   }
 }
 

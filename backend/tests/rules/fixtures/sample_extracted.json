@@ -1,0 +1,46 @@
+{
+  "report_info": {
+    "fund_name": "华安策略优选混合",
+    "report_type": "年报",
+    "fund_code": "040008"
+  },
+  "financial_indicators": {
+    "class_a": {
+      "nav_per_share_end": 1.234,
+      "nav_end": 102402000.0,
+      "profit": 5234567.0,
+      "realized_income": 3123456.0,
+      "distributable_profit": 2100000.0,
+      "retained_earnings": 2500000.0,
+      "weighted_profit_per_share": 0.063,
+      "distributable_profit_per_share": 0.0253
+    }
+  },
+  "share_changes": {
+    "class_a": {
+      "opening_shares": 80000000.0,
+      "subscription_shares": 5000000.0,
+      "redemption_shares": 2000000.0,
+      "closing_shares": 83000000.0
+    },
+    "total": {
+      "opening_shares": 80000000.0,
+      "subscription_shares": 5000000.0,
+      "redemption_shares": 2000000.0,
+      "closing_shares": 83000000.0
+    }
+  },
+  "balance_sheet": {
+    "total_assets": 102402000.0,
+    "total_liabilities": 12402000.0,
+    "total_equity": 90000000.0
+  },
+  "equity_changes": {
+    "closing_net_assets": 90000000.0,
+    "opening_net_assets": 85000000.0
+  },
+  "top10_stocks": [
+    {"stock_name": "股票A", "nav_ratio": 5.2, "fair_value": 5000000.0},
+    {"stock_name": "股票B", "nav_ratio": 4.8, "fair_value": 4500000.0}
+  ]
+}

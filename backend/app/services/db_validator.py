@@ -116,6 +116,9 @@ class DBValidator:
         # 净值连续性验证
         self._check_nav_continuity(extracted_data, prev_extracted, result)
 
+        # 财务指标跨期（G-051 / CY-007 类）
+        self._check_nav_end_continuity(extracted_data, prev_extracted, result)
+
     def _validate_thresholds(
         self, report: Report, extracted_data: dict, result: DBValidationResult
     ):
@@ -215,26 +218,18 @@ class DBValidator:
                 result.checked_fields += 1
                 diff_pct = abs(curr_opening - prev_closing) / max(abs(prev_closing), 1) * 100
 
-                if diff_pct > 5.0:
+                # CY-001 / G-043: 跨期应完全一致（P1）
+                if curr_opening != prev_closing:
+                    abs_diff = abs(curr_opening - prev_closing)
+                    severity = "danger" if diff_pct > 0.01 else "warning"
                     result.add_issue(IssueCandidate(
-                        rule_code="DB-CROSS-001",
-                        severity="danger",
+                        rule_code="CY-001",
+                        severity=severity,
                         section_id="sec6",
                         title=f"份额跨期不一致（{class_key}）",
                         description=(
                             f"本期期初份额 {curr_opening:,.2f} 与上期期末份额 "
-                            f"{prev_closing:,.2f} 偏差 {diff_pct:.2f}%，超过5%阈值"
-                        ),
-                    ))
-                elif diff_pct > 1.0:
-                    result.add_issue(IssueCandidate(
-                        rule_code="DB-CROSS-002",
-                        severity="info",
-                        section_id="sec6",
-                        title=f"份额跨期微偏差（{class_key}）",
-                        description=(
-                            f"本期期初份额 {curr_opening:,.2f} 与上期期末份额 "
-                            f"{prev_closing:,.2f} 偏差 {diff_pct:.2f}%，可能是拆分/合并导致"
+                            f"{prev_closing:,.2f} 差异 {abs_diff:,.2f}（{diff_pct:.4f}%）"
                         ),
                     ))
 
@@ -278,6 +273,34 @@ class DBValidator:
                         description=(
                             f"本期期初净值 {curr_opening_nav:.4f} 与上期期末净值 "
                             f"{prev_closing_nav:.4f} 偏差 {diff_pct:.2f}%"
+                        ),
+                    ))
+
+    def _check_nav_end_continuity(
+        self,
+        current: dict,
+        previous: dict,
+        result: DBValidationResult,
+    ):
+        """CY-002: 本期期初净值与上期期末净值（从财务指标推断）"""
+        curr_fi = current.get("financial_indicators", {})
+        prev_fi = previous.get("financial_indicators", {})
+        for ck in ["class_a", "class_c", "total"]:
+            curr = curr_fi.get(ck, {}) if isinstance(curr_fi.get(ck), dict) else {}
+            prev = prev_fi.get(ck, {}) if isinstance(prev_fi.get(ck), dict) else {}
+            curr_nav = _parse_float(curr.get("nav_end"))
+            prev_nav = _parse_float(prev.get("nav_end"))
+            if curr_nav is not None and prev_nav is not None:
+                result.checked_fields += 1
+                if abs(curr_nav - prev_nav) > max(abs(prev_nav) * 0.0001, 1.0):
+                    result.add_issue(IssueCandidate(
+                        rule_code="CY-002",
+                        severity="warning",
+                        section_id="sec3",
+                        title=f"资产净值跨期衔接异常（{ck}）",
+                        description=(
+                            f"本期披露净值 {curr_nav:,.2f} 与上期 {prev_nav:,.2f} 存在差异，"
+                            "请核对报告期衔接列"
                         ),
                     ))
 

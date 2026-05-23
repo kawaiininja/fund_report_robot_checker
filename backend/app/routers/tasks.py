@@ -94,19 +94,23 @@ async def get_pipeline(
     current_user: User = Depends(get_current_user),
 ):
     """批量处理流水线状态"""
+    from ..services.pipeline_metrics import compute_batch_pipeline
+
+    pipeline = compute_batch_pipeline(db)
     sessions = db.query(AuditSession).filter(AuditSession.completed_at.is_(None)).all()
     return {
+        **pipeline,
         "active_tasks": [
             {
                 "task_id": str(s.id),
                 "report_id": str(s.report_id),
-                "current_stage": "rules_engine",
+                "current_stage": "robot_audit",
                 "progress": 0.5,
                 "started_at": s.started_at.isoformat() if s.started_at else None,
             }
             for s in sessions
         ],
-        "completed_today": 0,
+        "completed_today": pipeline["overview"]["completed"],
         "throughput_per_hour": 0,
         "throughput_data": [],
     }
