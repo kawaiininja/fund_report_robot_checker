@@ -5,8 +5,7 @@
  * 已对接真实 API
  */
 import { ref, computed, onMounted } from 'vue'
-import { getSummary, getTrend, getRulePerformance, getValidationSummary } from '@/api/analytics'
-import type { ValidationSummary as ValidationSummaryType } from '@/api/analytics'
+import { getSummary, getTrend, getRulePerformance } from '@/api/analytics'
 import { inject } from 'vue'
 
 const toast: any = inject('toast')
@@ -38,12 +37,6 @@ const stackedData = ref([
 
 // Top规则
 const topRules = ref<any[]>([])
-
-// 校验汇总
-const validationSummary = ref<ValidationSummaryType | null>(null)
-const vsFundCode = ref('')
-const vsDateFrom = ref('')
-const vsDateTo = ref('')
 
 // 雷达图数据
 const radarData = ref([
@@ -169,34 +162,6 @@ onMounted(async () => {
     console.error('加载统计数据失败', e)
   } finally {
     loading.value = false
-  }
-
-  // 加载校验汇总
-  loadValidationSummary()
-})
-
-async function loadValidationSummary() {
-  try {
-    const params: any = {}
-    if (vsFundCode.value) params.fund_code = vsFundCode.value
-    if (vsDateFrom.value) params.date_from = vsDateFrom.value
-    if (vsDateTo.value) params.date_to = vsDateTo.value
-    validationSummary.value = await getValidationSummary(Object.keys(params).length > 0 ? params : undefined)
-  } catch {
-    validationSummary.value = null
-  }
-}
-
-function handleVsFilter() {
-  loadValidationSummary()
-}
-
-function handleVsReset() {
-  vsFundCode.value = ''
-  vsDateFrom.value = ''
-  vsDateTo.value = ''
-  loadValidationSummary()
-}
   }
 })
 </script>
@@ -471,77 +436,6 @@ function handleVsReset() {
             </div>
           </div>
         </div>
-      </div>
-
-      <!-- 校验结果汇总 -->
-      <div class="card">
-        <div class="card-header">
-          <span class="card-title">🛡️ 校验结果汇总</span>
-          <button class="btn btn-sm" @click="handleVsReset">重置筛选</button>
-        </div>
-        <!-- 筛选栏 -->
-        <div class="vs-filter-bar">
-          <input v-model="vsFundCode" class="form-input vs-input" placeholder="基金代码" />
-          <input v-model="vsDateFrom" type="date" class="form-input vs-input" />
-          <span style="color: var(--text-sub);">—</span>
-          <input v-model="vsDateTo" type="date" class="form-input vs-input" />
-          <button class="btn btn-sm btn-primary" @click="handleVsFilter">筛选</button>
-        </div>
-        <div v-if="validationSummary" class="vs-body">
-          <!-- 统计卡片 -->
-          <div class="vs-stats-row">
-            <div class="vs-stat-card">
-              <div class="vs-stat-value">{{ validationSummary.total }}</div>
-              <div class="vs-stat-label">问题总数</div>
-            </div>
-            <div class="vs-stat-card vs-danger">
-              <div class="vs-stat-value">{{ validationSummary.by_severity.danger || 0 }}</div>
-              <div class="vs-stat-label">严重</div>
-            </div>
-            <div class="vs-stat-card vs-warning">
-              <div class="vs-stat-value">{{ validationSummary.by_severity.warning || 0 }}</div>
-              <div class="vs-stat-label">警告</div>
-            </div>
-            <div class="vs-stat-card vs-info">
-              <div class="vs-stat-value">{{ validationSummary.by_severity.info || 0 }}</div>
-              <div class="vs-stat-label">提示</div>
-            </div>
-          </div>
-          <!-- 双列布局: 来源分布 + 规则分类分布 -->
-          <div class="vs-dual">
-            <div class="vs-section">
-              <div class="vs-section-title">按来源分布</div>
-              <div v-for="(count, source) in validationSummary.by_source" :key="source" class="vs-bar-row">
-                <span class="vs-bar-label">{{ source }}</span>
-                <div class="vs-bar-track">
-                  <div class="vs-bar-fill" :style="{ width: (validationSummary.total ? (count / validationSummary.total * 100) : 0) + '%' }"></div>
-                </div>
-                <span class="vs-bar-count">{{ count }}</span>
-              </div>
-            </div>
-            <div class="vs-section">
-              <div class="vs-section-title">按规则分类</div>
-              <div v-for="(count, cat) in validationSummary.by_rule_category" :key="cat" class="vs-bar-row">
-                <span class="vs-bar-label">{{ cat }}</span>
-                <div class="vs-bar-track">
-                  <div class="vs-bar-fill vs-bar-fill-alt" :style="{ width: (validationSummary.total ? (count / validationSummary.total * 100) : 0) + '%' }"></div>
-                </div>
-                <span class="vs-bar-count">{{ count }}</span>
-              </div>
-            </div>
-          </div>
-          <!-- 日趋势 -->
-          <div v-if="validationSummary.trend.length > 0" class="vs-section" style="margin-top: 16px;">
-            <div class="vs-section-title">近30天趋势</div>
-            <div class="vs-trend">
-              <div v-for="d in validationSummary.trend" :key="d.date" class="vs-trend-item">
-                <div class="vs-trend-bar" :style="{ height: (d.total ? Math.min(d.total * 4, 80) : 0) + 'px' }"></div>
-                <div class="vs-trend-label">{{ d.date?.substring(5, 10) }}</div>
-              </div>
-            </div>
-          </div>
-        </div>
-        <div v-else class="vs-empty">暂无校验汇总数据</div>
       </div>
     </div>
   </div>
@@ -1011,136 +905,5 @@ function handleVsReset() {
     gap: 12px;
     flex-wrap: wrap;
   }
-}
-
-/* 校验汇总 */
-.vs-filter-bar {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 16px;
-  flex-wrap: wrap;
-}
-.vs-input {
-  width: 140px;
-  font-size: 13px;
-}
-.vs-body {
-  padding: 0 4px;
-}
-.vs-stats-row {
-  display: flex;
-  gap: 12px;
-  margin-bottom: 16px;
-}
-.vs-stat-card {
-  flex: 1;
-  text-align: center;
-  padding: 12px 8px;
-  border-radius: 8px;
-  background: var(--bg-secondary);
-}
-.vs-stat-card.vs-danger { background: #FEF2F2; }
-.vs-stat-card.vs-warning { background: #FFFBEB; }
-.vs-stat-card.vs-info { background: #EFF6FF; }
-.vs-stat-value {
-  font-size: 24px;
-  font-weight: 700;
-  color: var(--text-primary);
-}
-.vs-danger .vs-stat-value { color: #EF4444; }
-.vs-warning .vs-stat-value { color: #F59E0B; }
-.vs-info .vs-stat-value { color: #3B82F6; }
-.vs-stat-label {
-  font-size: 12px;
-  color: var(--text-sub);
-  margin-top: 4px;
-}
-.vs-dual {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 16px;
-}
-.vs-section {
-  padding: 8px 0;
-}
-.vs-section-title {
-  font-weight: 600;
-  font-size: 13px;
-  margin-bottom: 8px;
-  color: var(--text-secondary);
-}
-.vs-bar-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 6px;
-}
-.vs-bar-label {
-  width: 80px;
-  font-size: 12px;
-  color: var(--text-secondary);
-  text-align: right;
-  flex-shrink: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.vs-bar-track {
-  flex: 1;
-  height: 8px;
-  background: var(--bg-secondary);
-  border-radius: 4px;
-  overflow: hidden;
-}
-.vs-bar-fill {
-  height: 100%;
-  background: var(--primary);
-  border-radius: 4px;
-  min-width: 2px;
-  transition: width 0.3s;
-}
-.vs-bar-fill-alt {
-  background: #6366F1;
-}
-.vs-bar-count {
-  width: 36px;
-  font-size: 12px;
-  color: var(--text-sub);
-  text-align: right;
-}
-.vs-trend {
-  display: flex;
-  align-items: flex-end;
-  gap: 2px;
-  height: 100px;
-  padding-top: 8px;
-}
-.vs-trend-item {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: flex-end;
-  height: 100%;
-}
-.vs-trend-bar {
-  width: 100%;
-  max-width: 12px;
-  background: var(--primary);
-  border-radius: 2px 2px 0 0;
-  opacity: 0.7;
-  min-height: 2px;
-}
-.vs-trend-label {
-  font-size: 9px;
-  color: var(--text-sub);
-  margin-top: 2px;
-  white-space: nowrap;
-}
-.vs-empty {
-  text-align: center;
-  padding: 32px;
-  color: var(--text-sub);
 }
 </style>
