@@ -1,0 +1,416 @@
+/**
+ * 审核工作台核心逻辑 composable
+ * 从 AuditWorkbenchView.vue 中抽取的可复用逻辑
+ */
+import { ref, computed, onMounted, nextTick } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { useAuditStore } from '@/stores/audit'
+import { useAppStore } from '@/stores/app'
+import {
+  submitReview,
+  downloadReport,
+  getCurrentAuditingReport,
+  getReconciliationMatrix,
+  getCrossPeriod,
+} from '@/api/report'
+import { loadMockData } from './mockData'
+
+export type RightTabKey = 'issues' | 'compare' | 'cross' | 'text'
+
+export function useAuditWorkbench() {
+  const route = useRoute()
+  const router = useRouter()
+  const auditStore = useAuditStore()
+  const appStore = useAppStore()
+  const toast: any = undefined // 由组件注入
+
+  // ---- 本地 UI 状态 ----
+  const contentRef = ref<HTMLElement | null>(null)
+  const expandedNodes = ref<Set<string>>(new Set(['sec1', 'sec2', 'sec3']))
+  const activeRightTab = ref<RightTabKey>('issues')
+  const zoomLevel = ref(100)
+  const viewMode = ref<'original' | 'structured' | 'compare'>('original')
+  const searchVisible = ref(false)
+  const searchText = ref('')
+  const searchMatches = ref<HTMLElement[]>([])
+  const currentMatchIndex = ref(-1)
+  const mockMode = ref(false)
+  const loadError = ref('')
+  const reportId = ref('')
+  const downloading = ref(false)
+
+  // ---- 提交复核 ----
+  const showSubmitModal = ref(false)
+  const submitting = ref(false)
+
+  // ---- 历史版本 ----
+  const showVersionHistory = ref(false)
+  const versionHistory = ref<any[]>([])
+
+  // ---- 比对数据 ----
+  const compareSources = ref([
+    { id: 'sec3', name: '§3 主要财务指标', checked: true },
+    { id: 'bs', name: '资产负债表', checked: true },
+    { id: 'eq', name: '净资产变动表', checked: true },
+    { id: 'port', name: '投资组合', checked: true },
+  ])
+  const compareResults = ref<
+    { field: string; reportVal: string; valVal: string; taVal: string; posVal: string; matchState: 'match' | 'tolerance' | 'mismatch' }[]
+  >([])
+  const crossPeriods = ref({ current: '本期', previous: '上期' })
+  const crossResults = ref<
+    { field: string; currentVal: string; previousVal: string; type: string; level: 'danger' | 'warning' | 'info' }[]
+  >([])
+  const textChecks = ref<
+    { id: string; type: string; content: string; section: string; suggestion: string; level: string }[]
+  >([])
+
+  // ---- 计算属性 ----
+  const issueStats = computed(() => {
+    const issues = auditStore.issues
+    return {
+      danger: issues.filter((i) => i.severity === 'danger').length,
+      warning: issues.filter((i) => i.severity === 'warning').length,
+      info: issues.filter((i) => i.severity === 'info').length,
+      skip: issues.filter((i) => i.status === '已忽略').length,
+    }
+  })
+
+  const reportTitle = computed(() => {
+    if (auditStore.report?.fund) {
+      return `${auditStore.report.fund.name} ${auditStore.report.reportType}`
+    }
+    return '华夏成长混合 2026Q1 季报'
+  })
+
+  const structuredData = computed(() => {
+    const items: { field: string; value: string; source: string; mismatch: boolean }[] = []
+    for (const row of compareResults.value) {
+      items.push({
+        field: row.field,
+        value: row.reportVal,
+        source: row.matchState === 'match' ? '各源一致' : row.matchState === 'tolerance' ? '容差内' : '存在差异',
+        mismatch: row.matchState === 'mismatch',
+      })
+    }
+    for (const issue of auditStore.issues) {
+      if (issue.diffValue) {
+        items.push({
+          field: issue.title,
+          value: issue.diffValue,
+          source: `规则 ${issue.ruleId || '—'}`,
+          mismatch: issue.severity === 'danger',
+        })
+      }
+    }
+    return items
+  })
+
+  const flatTree = computed(() => renderTree(auditStore.documentTree))
+
+  // ---- 数据加载 ----
+  async function loadReconciliationData(rid: string) {
+    try {
+      const matrix = await getReconciliationMatrix(rid)
+      compareResults.value = matrix.map((row) => ({
+        field: `${row.field} (${row.ruleCode})`,
+        reportVal: row.left?.value != null ? String(row.left.value) : '—',
+        valVal: row.right?.source === '§3' ? String(row.right.value ?? '—') : '—',
+        taVal: row.right?.source === 'balance_sheet' ? String(row.right.value ?? '—') : '—',
+        posVal: row.delta != null ? String(row.delta) : '—',
+        matchState: row.status === 'pass' ? 'match' as const : row.status === 'fail' ? 'mismatch' as const : 'tolerance' as const,
+      }))
+    } catch { /* 无数据时保留空表 */ }
+    try {
+      const cross = await getCrossPeriod(rid)
+      crossResults.value = cross.rows.map((row) => ({
+        field: row.field,
+        currentVal: row.currentValue != null ? String(row.currentValue) : '—',
+        previousVal: row.previousValue != null ? String(row.previousValue) : '—',
+        type: row.ruleCode,
+        level: row.level as 'danger' | 'warning' | 'info',
+      }))
+    } catch { /* 无上期报告 */ }
+    textChecks.value = auditStore.issues
+      .filter((i) => i.severity === 'info' || (i.title && /文字|披露|模板|用词/.test(i.title)))
+      .map((i, idx) => ({
+        id: `TC-${idx + 1}`,
+        type: i.ruleId || '规则检出',
+        content: i.title,
+        section: i.sectionTitle || i.section,
+        suggestion: i.aiSuggestion || i.description,
+        level: i.severity,
+      }))
+  }
+
+  async function loadFromBackend(rid: string) {
+    await auditStore.loadReport(rid)
+    await auditStore.loadContent(rid)
+    await auditStore.loadIssues(rid)
+    await loadReconciliationData(rid)
+  }
+
+  // ---- 生命周期 ----
+  onMounted(async () => {
+    let rid = (route.query.reportId as string) || (route.params.reportId as string) || ''
+    if (!rid) {
+      try {
+        const current = await getCurrentAuditingReport()
+        rid = current.reportId || ''
+      } catch { rid = '' }
+    }
+    if (!rid) {
+      loadError.value = '暂无审核中的报告'
+      mockMode.value = true
+      loadMockData(auditStore, reportId)
+      return
+    }
+    reportId.value = rid
+    try {
+      await loadFromBackend(rid)
+      mockMode.value = false
+      loadError.value = ''
+    } catch (e: any) {
+      const status = e?.response?.status
+      if (status === 401) { router.push('/login'); return }
+      loadError.value = status ? `加载失败（HTTP ${status}）` : '加载失败（网络异常）'
+      mockMode.value = true
+      loadMockData(auditStore, reportId)
+    }
+  })
+
+  // ---- 交互处理 ----
+  async function retryLoad() {
+    if (!reportId.value) return
+    loadError.value = ''
+    try {
+      await loadFromBackend(reportId.value)
+      mockMode.value = false
+    } catch (e: any) {
+      const status = e?.response?.status
+      if (status === 401) { router.push('/login'); return }
+      loadError.value = status ? `加载失败（HTTP ${status}）` : '加载失败（网络异常）'
+      mockMode.value = true
+    }
+  }
+
+  function selectNode(id: string) {
+    auditStore.selectSection(id)
+    if (reportId.value) {
+      auditStore.loadContent(reportId.value, id)
+    }
+  }
+
+  function selectIssue(id: string) {
+    auditStore.selectIssue(id)
+    nextTick(() => {
+      const issue = auditStore.issues.find((i) => i.id === id)
+      if (issue?.highlightPos?.nodeId) {
+        const el = contentRef.value?.querySelector(`[data-node-id="${issue.highlightPos!.nodeId}"]`)
+        if (el) {
+          el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+          const highlights = el.querySelectorAll('.highlight-danger, .highlight-warning, .highlight-info')
+          highlights.forEach((h) => {
+            h.classList.remove('highlight-flash')
+            void (h as HTMLElement).offsetWidth
+            h.classList.add('highlight-flash')
+          })
+        }
+      }
+    })
+  }
+
+  function handleContentClick(e: MouseEvent) {
+    const target = e.target as HTMLElement
+    const issueIds = target.getAttribute('data-issue-ids') || target.closest('[data-issue-ids]')?.getAttribute('data-issue-ids')
+    if (issueIds) {
+      const firstIssueId = issueIds.split(',')[0]
+      auditStore.selectIssue(firstIssueId)
+      activeRightTab.value = 'issues'
+      nextTick(() => {
+        const card = document.querySelector(`.issue-card[data-issue-id="${firstIssueId}"]`)
+        if (card) {
+          card.scrollIntoView({ behavior: 'smooth', block: 'center' })
+          card.classList.add('issue-flash')
+          setTimeout(() => card.classList.remove('issue-flash'), 3000)
+        }
+      })
+    }
+  }
+
+  async function handleIssueAction(issueId: string, status: string) {
+    await auditStore.handleIssue(issueId, status)
+  }
+
+  async function startAudit() {
+    if (reportId.value) {
+      await auditStore.startAudit(reportId.value)
+    }
+  }
+
+  function toggleNode(id: string) {
+    if (expandedNodes.value.has(id)) {
+      expandedNodes.value.delete(id)
+    } else {
+      expandedNodes.value.add(id)
+    }
+  }
+
+  function renderTree(nodes: any[], level: number = 0): any[] {
+    const result: any[] = []
+    for (const node of nodes) {
+      const hasChildren = node.children && node.children.length > 0
+      const isExpanded = expandedNodes.value.has(node.id)
+      const isActive = auditStore.selectedSectionId === node.id
+      const issueCount = auditStore.issues.filter((i) => i.section === node.id).length
+      result.push({ ...node, hasChildren, isExpanded, isActive, issueCount, level })
+      if (hasChildren && isExpanded) {
+        result.push(...renderTree(node.children, level + 1))
+      }
+    }
+    return result
+  }
+
+  function severityLabel(s: string) {
+    return s === 'danger' ? '严重' : s === 'warning' ? '警告' : s === 'info' ? '提示' : '跳过'
+  }
+
+  // 缩放
+  function zoomIn() { zoomLevel.value = Math.min(150, zoomLevel.value + 10) }
+  function zoomOut() { zoomLevel.value = Math.max(50, zoomLevel.value - 10) }
+  function zoomReset() { zoomLevel.value = 100 }
+
+  // 全文搜索
+  function performSearch() {
+    if (!contentRef.value || !searchText.value.trim()) {
+      searchMatches.value = []
+      currentMatchIndex.value = -1
+      return
+    }
+    contentRef.value.querySelectorAll('.search-highlight').forEach(el => {
+      const parent = el.parentNode
+      if (parent) parent.replaceChild(document.createTextNode(el.textContent || ''), el)
+      parent?.normalize()
+    })
+    const text = searchText.value.trim()
+    const walker = document.createTreeWalker(contentRef.value, NodeFilter.SHOW_TEXT)
+    const textNodes: Text[] = []
+    while (walker.nextNode()) textNodes.push(walker.currentNode as Text)
+
+    searchMatches.value = []
+    for (let ni = 0; ni < textNodes.length; ni++) {
+      let node = textNodes[ni]
+      const content = node.textContent || ''
+      let idx = content.toLowerCase().indexOf(text.toLowerCase())
+      while (idx !== -1) {
+        const range = document.createRange()
+        range.setStart(node, idx)
+        range.setEnd(node, idx + text.length)
+        const mark = document.createElement('mark')
+        mark.className = 'search-highlight'
+        range.surroundContents(mark)
+        searchMatches.value.push(mark)
+        const afterText = mark.nextSibling as Text
+        if (afterText) {
+          idx = afterText.textContent?.toLowerCase().indexOf(text.toLowerCase()) ?? -1
+          if (idx !== -1) { node = afterText } else break
+        } else break
+      }
+    }
+    if (searchMatches.value.length > 0) {
+      currentMatchIndex.value = 0
+      scrollToMatch(0)
+    }
+  }
+
+  function scrollToMatch(index: number) {
+    if (index < 0 || index >= searchMatches.value.length) return
+    searchMatches.value.forEach(m => m.classList.remove('search-highlight-active'))
+    const el = searchMatches.value[index]
+    el.classList.add('search-highlight-active')
+    el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+  }
+
+  function searchNext() {
+    if (searchMatches.value.length === 0) return
+    currentMatchIndex.value = (currentMatchIndex.value + 1) % searchMatches.value.length
+    scrollToMatch(currentMatchIndex.value)
+  }
+
+  function searchPrev() {
+    if (searchMatches.value.length === 0) return
+    currentMatchIndex.value = (currentMatchIndex.value - 1 + searchMatches.value.length) % searchMatches.value.length
+    scrollToMatch(currentMatchIndex.value)
+  }
+
+  // 下载
+  async function handleDownload(toastFn: any) {
+    if (!reportId.value) return
+    downloading.value = true
+    try {
+      const blob = await downloadReport(reportId.value)
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = `${reportTitle.value}_审核报告.pdf`
+      a.click()
+      URL.revokeObjectURL(url)
+      toastFn?.success?.('下载已开始')
+    } catch {
+      toastFn?.error?.('下载失败，请稍后重试')
+    } finally {
+      downloading.value = false
+    }
+  }
+
+  // 历史版本
+  function openVersionHistory() {
+    if (!auditStore.report) return
+    showVersionHistory.value = true
+    versionHistory.value = [
+      { version: auditStore.report.version || '初稿', date: auditStore.report.createdAt || '—', status: auditStore.report.status, current: true },
+      { version: '初稿', date: '2026-04-20', status: '已替换', current: false },
+    ]
+    if (auditStore.report.version === '终稿') {
+      versionHistory.value.splice(1, 0, { version: '修改稿', date: '2026-04-25', status: '已替换', current: false })
+    }
+  }
+
+  // 提交复核
+  async function handleSubmitReview(data: { reviewer: string; conclusion: string; comment: string }, toastFn: any) {
+    if (!reportId.value) return
+    submitting.value = true
+    try {
+      await submitReview(reportId.value, {
+        reviewer: data.reviewer,
+        conclusion: data.conclusion,
+        comment: data.comment || undefined,
+      })
+      toastFn?.success?.('提交复核成功')
+      showSubmitModal.value = false
+    } catch {
+      toastFn?.error?.('提交复核失败')
+    } finally {
+      submitting.value = false
+    }
+  }
+
+  return {
+    // 状态
+    contentRef, expandedNodes, activeRightTab, zoomLevel, viewMode,
+    searchVisible, searchText, searchMatches, currentMatchIndex,
+    mockMode, loadError, reportId, downloading,
+    showSubmitModal, submitting, showVersionHistory, versionHistory,
+    compareSources, compareResults, crossPeriods, crossResults, textChecks,
+    // 计算属性
+    issueStats, reportTitle, structuredData, flatTree,
+    // 方法
+    retryLoad, selectNode, selectIssue, handleContentClick,
+    handleIssueAction, startAudit, toggleNode, severityLabel,
+    zoomIn, zoomOut, zoomReset,
+    performSearch, searchNext, searchPrev,
+    handleDownload, openVersionHistory, handleSubmitReview,
+    // Store
+    auditStore, appStore,
+  }
+}

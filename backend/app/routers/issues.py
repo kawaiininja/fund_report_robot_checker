@@ -19,6 +19,34 @@ router = APIRouter()
 
 _issue_to_out = IssueOut.from_orm_issue
 
+# ---- Issue 状态机定义 ----
+
+# 合法状态值
+VALID_STATUSES = frozenset({"待处理", "已消除", "已确认", "已驳回", "已忽略", "已修订", "已关闭"})
+
+# 合法的状态转换矩阵: from_status → set(to_status)
+# 未在此表中列出的 from_status 表示不允许任何转换（终态）
+STATUS_TRANSITIONS: dict[str, frozenset[str]] = {
+    "待处理": frozenset({"已确认", "已驳回", "已忽略"}),
+    "已消除": frozenset({"已确认"}),       # 系统自动标记的可被人工恢复
+    "已确认": frozenset({"已修订", "已忽略", "已关闭"}),
+    "已驳回": frozenset({"已确认"}),       # 驳回后需重新确认
+    "已忽略": frozenset({"已确认"}),       # 忽略后可重新确认
+    "已修订": frozenset({"已关闭", "已确认"}),
+}
+
+
+def validate_status_transition(from_status: str, to_status: str) -> str | None:
+    """校验状态转换是否合法。返回错误信息，合法时返回 None"""
+    if to_status not in VALID_STATUSES:
+        return f"无效状态: {to_status}，合法值: {sorted(VALID_STATUSES)}"
+    allowed = STATUS_TRANSITIONS.get(from_status)
+    if allowed is None:
+        return f"当前状态「{from_status}」不允许变更"
+    if to_status not in allowed:
+        return f"不允许从「{from_status}」转换到「{to_status}」，允许的目标状态: {sorted(allowed)}"
+    return None
+
 
 @router.get("/issues", response_model=IssueListOut)
 async def list_issues(
@@ -71,14 +99,15 @@ async def update_issue_status(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_role("admin", "reviewer")),
 ):
-    """更新问题状态（确认/驳回/忽略）"""
-    valid_statuses = ("已确认", "已驳回", "已忽略", "已修订", "已关闭")
-    if body.status not in valid_statuses:
-        raise HTTPException(status_code=422, detail={"code": "INVALID_STATUS", "message": f"无效状态: {body.status}，合法值: {valid_statuses}"})
-
+    """更新问题状态（确认/驳回/忽略/修订/关闭）"""
     item = db.query(AuditIssue).filter(AuditIssue.id == issue_id).first()
     if not item:
         raise HTTPException(status_code=404, detail={"code": "ISSUE_NOT_FOUND", "message": "问题不存在"})
+
+    # 状态机校验：from → to 转换合法性
+    error = validate_status_transition(item.status, body.status)
+    if error:
+        raise HTTPException(status_code=422, detail={"code": "INVALID_TRANSITION", "message": error})
 
     old_status = item.status
     item.status = body.status

@@ -1,13 +1,16 @@
 """
 基于 Redis 的分布式限流器（滑动窗口）
-支持多 Worker / 多实例部署。Redis 不可用时降级放行。
+支持多 Worker / 多实例部署。Redis 不可用时降级放行并记录警告日志。
 使用 Lua 脚本保证「检查计数 + 条件写入」原子性，消除 TOCTOU 竞态。
 """
 
+import logging
 import time
 import uuid
 
 from fastapi import HTTPException, Request, status
+
+logger = logging.getLogger(__name__)
 
 # Lua 脚本：原子滑动窗口限流
 # KEYS[1] = bucket_key
@@ -44,42 +47,50 @@ class RedisRateLimiter:
         try:
             from .redis_client import get_redis
             r = get_redis()
-        except RuntimeError:
-            return  # 若 Redis 未启动，则降级放行（或视业务需要抛出异常）
+        except Exception:
+            # Redis 不可用：降级放行，记录警告（不再静默）
+            logger.warning("Redis 不可用，限流降级放行: scope=%s key=%s", scope, key)
+            return
 
-        now = time.time()
-        cutoff = now - window_seconds
-        bucket_key = f"rate_limit:{scope}:{key}"
-        member = f"{now}:{uuid.uuid4().hex[:8]}"
+        try:
+            now = time.time()
+            cutoff = now - window_seconds
+            bucket_key = f"rate_limit:{scope}:{key}"
+            member = f"{now}:{uuid.uuid4().hex[:8]}"
 
-        # 原子操作：仅在未超限时才写入计数
-        count = r.eval(
-            _RATE_LIMIT_LUA, 1,
-            bucket_key,
-            str(now), str(cutoff), member,
-            str(max_requests), str(int(window_seconds) + 1),
-        )
-
-        if count >= max_requests:
-            # 获取最早请求时间以计算 Retry-After
-            earliest = r.zrange(bucket_key, 0, 0, withscores=True)
-            if earliest:
-                retry_after = max(1, int(window_seconds - (now - earliest[0][1])))
-            else:
-                retry_after = int(window_seconds)
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail=f"请求过于频繁，请 {retry_after} 秒后重试",
-                headers={"Retry-After": str(retry_after)},
+            # 原子操作：仅在未超限时才写入计数
+            count = r.eval(
+                _RATE_LIMIT_LUA, 1,
+                bucket_key,
+                str(now), str(cutoff), member,
+                str(max_requests), str(int(window_seconds) + 1),
             )
+
+            if count >= max_requests:
+                # 获取最早请求时间以计算 Retry-After
+                earliest = r.zrange(bucket_key, 0, 0, withscores=True)
+                if earliest:
+                    retry_after = max(1, int(window_seconds - (now - earliest[0][1])))
+                else:
+                    retry_after = int(window_seconds)
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail=f"请求过于频繁，请 {retry_after} 秒后重试",
+                    headers={"Retry-After": str(retry_after)},
+                )
+        except HTTPException:
+            raise
+        except Exception:
+            # Redis 命令执行失败（如连接中断）：降级放行 + 警告日志
+            logger.warning("Redis 命令执行失败，限流降级放行: scope=%s key=%s", scope, key, exc_info=True)
 
     def clear(self, key: str, scope: str) -> None:
         try:
             from .redis_client import get_redis
             r = get_redis()
             r.delete(f"rate_limit:{scope}:{key}")
-        except RuntimeError:
-            pass
+        except Exception:
+            logger.warning("Redis 不可用，限流缓存清理跳过: scope=%s key=%s", scope, key)
 
 limiter = RedisRateLimiter()
 

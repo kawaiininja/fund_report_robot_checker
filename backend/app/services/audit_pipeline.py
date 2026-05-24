@@ -2,6 +2,12 @@
 
 从 reports.py 提取的核心审核管道逻辑，职责单一：
 解析 → 预处理 → 结构化提取 → 三通道审核 → LLM 并发复核 → 结果入库
+
+性能备注(2026-05): Pipeline 内部 CPU 密集操作已用 asyncio.to_thread() 包裹，
+但同步 SQLAlchemy ORM 操作(db.query/commit)仍在事件循环中执行。
+在当前并发量下（单 worker + BackgroundTasks）影响有限，
+若未来需要高并发，应：(1) 迁移到 async SQLAlchemy session，或
+(2) 将整个 pipeline 包装到 asyncio.to_thread() 中在线程池执行。
 """
 
 import asyncio
