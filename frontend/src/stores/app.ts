@@ -33,9 +33,14 @@ export const useAppStore = defineStore('app', () => {
   ])
 
   const robotChatOpen = ref(false)
+  const robotPosition = ref<{ left: number; top: number } | null>(null)
 
   function toggleRobotChat() {
     robotChatOpen.value = !robotChatOpen.value
+  }
+
+  function updateRobotPosition(left: number, top: number) {
+    robotPosition.value = { left, top }
   }
 
   function setUser(user: CurrentUser) {
@@ -93,5 +98,7 @@ export const useAppStore = defineStore('app', () => {
     login,
     logout,
     initUser,
+    robotPosition,
+    updateRobotPosition,
   }
 })

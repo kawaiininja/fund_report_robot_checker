@@ -432,6 +432,15 @@ const {
 .doc-search-bar input { flex: 1; padding: 6px 10px; border: 1px solid var(--border); border-radius: 4px; font-size: 13px; outline: none; font-family: inherit; }
 .doc-viewport { flex: 1; overflow-y: auto; padding: 24px 32px; background: #E8ECEF; }
 .doc-page { background: white; width: 100%; max-width: 800px; margin: 0 auto; min-height: 800px; padding: 40px 48px; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08); }
+.doc-page h2, .doc-page h3, .doc-page h4 { color: var(--text-main); margin-top: 24px; margin-bottom: 12px; font-weight: 600; line-height: 1.4; text-align: left; }
+.doc-page h2 { font-size: 18px; border-bottom: 1px solid var(--border); padding-bottom: 8px; }
+.doc-page h3 { font-size: 15px; }
+.doc-page h4 { font-size: 14px; }
+.doc-page p { font-size: 13px; color: var(--text-main); line-height: 1.8; margin-bottom: 12px; text-align: justify; }
+.doc-page table { width: 100%; border-collapse: collapse; margin: 16px 0; font-size: 12px; }
+.doc-page th, .doc-page td { border: 1px solid var(--border); padding: 8px 12px; text-align: left; }
+.doc-page th { background-color: #F8FAFC; font-weight: 600; color: var(--text-main); }
+.doc-page tr:hover { background-color: #F8FAFC; }
 .doc-title { text-align: center; font-size: 20px; font-weight: 700; margin-bottom: 24px; color: var(--text-main); }
 .doc-empty { text-align: center; color: var(--text-sub); padding: 40px; }
 .search-info { font-size: 12px; color: var(--text-sub); white-space: nowrap; }

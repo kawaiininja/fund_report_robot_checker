@@ -28,6 +28,7 @@ from ..services.export import (
     batch_count_issues as _batch_count_issues,
     reports_csv_stream as _reports_csv_stream,
 )
+from ..utils.filename_parser import extract_html_section
 
 logger = logging.getLogger(__name__)
 
@@ -260,6 +261,10 @@ async def get_report_content(
     content_html = r.content_html or r.parsed_structure.get("content_html", "")
     total_sections = len(r.parsed_structure.get("document_tree", []))
     total_chars = r.parsed_structure.get("total_chars", len(content_html))
+
+    # H-5 修复：如果指定了 section_id，仅返回该章节的正文内容 HTML 片段
+    if section_id:
+        content_html = extract_html_section(content_html, section_id)
 
     return ReportContentOut(
         report_id=str(r.id),

@@ -196,8 +196,27 @@ export function useAuditWorkbench() {
 
   function selectNode(id: string) {
     auditStore.selectSection(id)
-    if (reportId.value) {
-      auditStore.loadContent(reportId.value, id)
+    
+    // 联动定位：如果该章节的 DOM 元素在当前正文区域已渲染，直接平滑滚动定位
+    const el = contentRef.value?.querySelector(`[data-node-id="${id}"]`)
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'start' })
+      
+      // 添加微妙的高亮闪烁动画
+      el.classList.remove('highlight-flash')
+      void (el as HTMLElement).offsetWidth // 触发重绘
+      el.classList.add('highlight-flash')
+    } else {
+      // 否则，从后端单独拉取该章节的 HTML 内容，并在渲染后滚动到顶部
+      if (reportId.value) {
+        auditStore.loadContent(reportId.value, id).then(() => {
+          nextTick(() => {
+            if (contentRef.value) {
+              contentRef.value.scrollTop = 0
+            }
+          })
+        })
+      }
     }
   }
 

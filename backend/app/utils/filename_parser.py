@@ -121,3 +121,37 @@ class DocumentClassifier:
                 "report_type": ri.get("report_type"),
             }
         return {}
+
+
+def extract_html_section(content_html: str, section_id: str) -> str:
+    """从完整的 content_html 中精准截取指定 section_id 的 <div> 标签包裹的内容"""
+    if not content_html or not section_id:
+        return content_html
+
+    start_idx = content_html.find(f'data-node-id="{section_id}"')
+    if start_idx == -1:
+        start_idx = content_html.find(f"data-node-id='{section_id}'")
+        
+    if start_idx != -1:
+        div_start = content_html.rfind('<div', 0, start_idx)
+        if div_start != -1:
+            idx = div_start + 4
+            open_divs = 1
+            while open_divs > 0:
+                next_open = content_html.find('<div', idx)
+                next_close = content_html.find('</div>', idx)
+                
+                if next_close == -1:
+                    idx = len(content_html)
+                    break
+                    
+                if next_open != -1 and next_open < next_close:
+                    open_divs += 1
+                    idx = next_open + 4
+                else:
+                    open_divs -= 1
+                    idx = next_close + 6
+            
+            return content_html[div_start:idx]
+    
+    return ""

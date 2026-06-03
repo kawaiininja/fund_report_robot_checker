@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, nextTick, watch } from 'vue'
+import { ref, nextTick, watch, onMounted, onUnmounted } from 'vue'
 import { useAppStore } from '@/stores/app'
 import { useAuditStore } from '@/stores/audit'
 
@@ -81,11 +81,206 @@ watch(
     })
   },
 )
+
+// 自由拖动悬浮窗逻辑
+const panelRef = ref<HTMLElement | null>(null)
+const leftStyle = ref<string | null>(null)
+const topStyle = ref<string | null>(null)
+const isDragging = ref(false)
+const hasManuallyDragged = ref(false)
+
+let startX = 0
+let startY = 0
+let startLeft = 0
+let startTop = 0
+
+// 监听圆形悬浮按钮的位置变化，自动跟随定位（在用户手动拖拽对话框之前）
+watch(
+  () => appStore.robotPosition,
+  (pos) => {
+    if (pos && !hasManuallyDragged.value) {
+      // 保持对话框在按钮正上方，右侧边缘对齐，并保持 10px 间距
+      const calculatedLeft = pos.left - 340
+      const calculatedTop = pos.top - 590
+      
+      const viewportWidth = window.innerWidth
+      const viewportHeight = window.innerHeight
+      const panelWidth = 400
+      const panelHeight = 580
+      
+      let newLeft = Math.max(10, Math.min(calculatedLeft, viewportWidth - panelWidth - 10))
+      let newTop = Math.max(10, Math.min(calculatedTop, viewportHeight - panelHeight - 10))
+      
+      leftStyle.value = `${newLeft}px`
+      topStyle.value = `${newTop}px`
+    }
+  },
+  { deep: true, immediate: true }
+)
+
+function startDrag(e: MouseEvent) {
+  if (e.button !== 0) return
+  if ((e.target as HTMLElement).closest('.h-close')) return
+  
+  hasManuallyDragged.value = true // 标记用户已手动拖拽对话框，不再自动追随圆形按钮
+  
+  if (panelRef.value && leftStyle.value === null) {
+    const rect = panelRef.value.getBoundingClientRect()
+    leftStyle.value = `${rect.left}px`
+    topStyle.value = `${rect.top}px`
+    startLeft = rect.left
+    startTop = rect.top
+  } else if (leftStyle.value !== null && topStyle.value !== null) {
+    startLeft = parseFloat(leftStyle.value)
+    startTop = parseFloat(topStyle.value)
+  }
+  
+  isDragging.value = true
+  startX = e.clientX
+  startY = e.clientY
+  
+  document.addEventListener('mousemove', handleDrag)
+  document.addEventListener('mouseup', stopDrag)
+}
+
+function handleDrag(e: MouseEvent) {
+  if (!isDragging.value) return
+  
+  const dx = e.clientX - startX
+  const dy = e.clientY - startY
+  
+  let newLeft = startLeft + dx
+  let newTop = startTop + dy
+  
+  // 边缘检测与安全留白
+  const viewportWidth = window.innerWidth
+  const viewportHeight = window.innerHeight
+  const panelWidth = 400
+  
+  const minLeft = -panelWidth + 100
+  const maxLeft = viewportWidth - 100
+  const minTop = 0
+  const maxTop = viewportHeight - 40
+  
+  newLeft = Math.max(minLeft, Math.min(newLeft, maxLeft))
+  newTop = Math.max(minTop, Math.min(newTop, maxTop))
+  
+  leftStyle.value = `${newLeft}px`
+  topStyle.value = `${newTop}px`
+}
+
+function stopDrag() {
+  isDragging.value = false
+  document.removeEventListener('mousemove', handleDrag)
+  document.removeEventListener('mouseup', stopDrag)
+}
+
+function startTouchDrag(e: TouchEvent) {
+  if (e.touches.length !== 1) return
+  if ((e.target as HTMLElement).closest('.h-close')) return
+  
+  hasManuallyDragged.value = true // 标记用户已手动拖拽对话框，不再自动追随圆形按钮
+  
+  if (panelRef.value && leftStyle.value === null) {
+    const rect = panelRef.value.getBoundingClientRect()
+    leftStyle.value = `${rect.left}px`
+    topStyle.value = `${rect.top}px`
+    startLeft = rect.left
+    startTop = rect.top
+  } else if (leftStyle.value !== null && topStyle.value !== null) {
+    startLeft = parseFloat(leftStyle.value)
+    startTop = parseFloat(topStyle.value)
+  }
+  
+  isDragging.value = true
+  const touch = e.touches[0]
+  startX = touch.clientX
+  startY = touch.clientY
+  
+  document.addEventListener('touchmove', handleTouchDrag, { passive: false })
+  document.addEventListener('touchend', stopTouchDrag)
+}
+
+function handleTouchDrag(e: TouchEvent) {
+  if (!isDragging.value) return
+  e.preventDefault()
+  
+  const touch = e.touches[0]
+  const dx = touch.clientX - startX
+  const dy = touch.clientY - startY
+  
+  let newLeft = startLeft + dx
+  let newTop = startTop + dy
+  
+  const viewportWidth = window.innerWidth
+  const viewportHeight = window.innerHeight
+  const panelWidth = 400
+  
+  const minLeft = -panelWidth + 100
+  const maxLeft = viewportWidth - 100
+  const minTop = 0
+  const maxTop = viewportHeight - 40
+  
+  newLeft = Math.max(minLeft, Math.min(newLeft, maxLeft))
+  newTop = Math.max(minTop, Math.min(newTop, maxTop))
+  
+  leftStyle.value = `${newLeft}px`
+  topStyle.value = `${newTop}px`
+}
+
+function stopTouchDrag() {
+  isDragging.value = false
+  document.removeEventListener('touchmove', handleTouchDrag)
+  document.removeEventListener('touchend', stopTouchDrag)
+}
+
+function handleResize() {
+  if (leftStyle.value !== null && topStyle.value !== null) {
+    const leftVal = parseFloat(leftStyle.value)
+    const topVal = parseFloat(topStyle.value)
+    const viewportWidth = window.innerWidth
+    const viewportHeight = window.innerHeight
+    const panelWidth = 400
+    
+    const minLeft = -panelWidth + 100
+    const maxLeft = viewportWidth - 100
+    const minTop = 0
+    const maxTop = viewportHeight - 40
+    
+    const newLeft = Math.max(minLeft, Math.min(leftVal, maxLeft))
+    const newTop = Math.max(minTop, Math.min(topVal, maxTop))
+    
+    leftStyle.value = `${newLeft}px`
+    topStyle.value = `${newTop}px`
+  }
+}
+
+onMounted(() => {
+  window.addEventListener('resize', handleResize)
+})
+
+onUnmounted(() => {
+  window.removeEventListener('resize', handleResize)
+})
 </script>
 
 <template>
-  <div class="robot-chat-panel" :class="{ active: appStore.robotChatOpen }">
-    <div class="robot-chat-head">
+  <div
+    ref="panelRef"
+    class="robot-chat-panel"
+    :class="{ active: appStore.robotChatOpen, dragging: isDragging }"
+    :style="{
+      left: leftStyle || undefined,
+      top: topStyle || undefined,
+      bottom: leftStyle ? 'auto' : undefined,
+      right: leftStyle ? 'auto' : undefined
+    }"
+  >
+    <div
+      class="robot-chat-head"
+      @mousedown="startDrag"
+      @touchstart="startTouchDrag"
+    >
       <div class="h-avatar">🤖</div>
       <div>
         <div class="h-name">审文 · 数字员工</div>
@@ -177,6 +372,12 @@ watch(
   }
 }
 
+.robot-chat-panel.dragging {
+  user-select: none;
+  box-shadow: 0 30px 80px rgba(17, 24, 39, 0.35);
+  transition: none !important;
+}
+
 .robot-chat-head {
   padding: 14px 16px;
   background: linear-gradient(135deg, #6366F1, #06B6D4);
@@ -184,6 +385,12 @@ watch(
   display: flex;
   align-items: center;
   gap: 10px;
+  cursor: grab;
+  user-select: none;
+}
+
+.robot-chat-head:active {
+  cursor: grabbing;
 }
 
 .robot-chat-head .h-avatar {

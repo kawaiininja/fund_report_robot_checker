@@ -21,6 +21,56 @@ _MAX_CONCURRENT_EXTRACTIONS = 3
 _extraction_semaphore = asyncio.Semaphore(_MAX_CONCURRENT_EXTRACTIONS)
 
 
+def _markdown_table_to_html(markdown_text: str) -> str:
+    """将 Markdown 格式的表格转换为 HTML <table> 元素"""
+    import html as html_lib
+    import re
+    lines = markdown_text.strip().split("\n")
+    if not lines:
+        return ""
+        
+    html_parts = ["<table class='doc-table'>"]
+    in_thead = False
+    in_tbody = False
+    
+    for line in lines:
+        line_strip = line.strip()
+        if not line_strip.startswith("|") or not line_strip.endswith("|"):
+            continue
+            
+        cols = [c.strip() for c in line_strip.split("|")[1:-1]]
+        
+        # 检查是否为分隔行 (如 | --- | --- |)
+        if all(re.match(r"^:?-+:?$", c) for c in cols):
+            if in_thead:
+                html_parts.append("</thead>")
+                in_thead = False
+            continue
+            
+        if not in_thead and not in_tbody and len(html_parts) == 1:
+            html_parts.append("<thead>")
+            in_thead = True
+            row_html = "<tr>" + "".join(f"<th>{html_lib.escape(c)}</th>" for c in cols) + "</tr>"
+            html_parts.append(row_html)
+        else:
+            if not in_tbody:
+                if in_thead:
+                    html_parts.append("</thead>")
+                    in_thead = False
+                html_parts.append("<tbody>")
+                in_tbody = True
+            row_html = "<tr>" + "".join(f"<td>{html_lib.escape(c)}</td>" for c in cols) + "</tr>"
+            html_parts.append(row_html)
+            
+    if in_thead:
+        html_parts.append("</thead>")
+    if in_tbody:
+        html_parts.append("</tbody>")
+        
+    html_parts.append("</table>")
+    return "\n".join(html_parts)
+
+
 def _structured_from_sections(sections_data: list[dict]) -> SimpleNamespace:
     return SimpleNamespace(
         sections=[
@@ -125,8 +175,22 @@ async def _run_extraction_pipeline_body(task_id: str, report_id: str) -> str | N
                 f'<div data-node-id="{html_lib.escape(str(sec.id))}">'
                 f'<h{sec.level + 1}>{safe_title}</h{sec.level + 1}>'
             )
-            for para in sec.paragraphs:
-                content_parts.append(f"<p>{html_lib.escape(para.text or '')}</p>")
+            
+            # 支持表格结构：按块切分，支持 markdown 表格解析成 HTML 表格
+            blocks = (sec.full_text or "").split("\n\n")
+            for block in blocks:
+                block_strip = block.strip()
+                if not block_strip:
+                    continue
+                lines = block_strip.split("\n")
+                if len(lines) >= 2 and all(l.strip().startswith("|") and l.strip().endswith("|") for l in lines):
+                    table_html = _markdown_table_to_html(block_strip)
+                    content_parts.append(table_html)
+                else:
+                    for line in block_strip.split("\n"):
+                        line_clean = line.strip()
+                        if line_clean:
+                            content_parts.append(f"<p>{html_lib.escape(line_clean)}</p>")
             content_parts.append("</div>")
 
         sections_dict = [s.model_dump() for s in structured.sections]
