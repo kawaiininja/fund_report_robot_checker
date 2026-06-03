@@ -13,7 +13,7 @@ cd backend && uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 cd frontend && npm run dev
 ```
 
-### Test
+### Test & Lint
 ```bash
 cd backend && pytest                                    # all backend tests
 cd backend && pytest tests/test_auth.py -k test_login   # filter by name
@@ -21,6 +21,7 @@ cd backend && pytest -x --tb=short                      # stop on first failure
 cd backend && pytest tests/test_auth.py::test_func      # single test case
 cd frontend && npm run test                              # all frontend tests
 cd frontend && npm run test:watch                        # watch mode
+cd frontend && npm run build                             # TypeScript type check + Vite build
 ```
 
 ### Database
@@ -90,197 +91,61 @@ DB: postgresql://audit:auditpwd123@localhost:5432/auditdb
 
 ---
 
-## 3. 项目目录结构
+## 3. 关键目录与文件
 
-```
-数字员工/
-├── backend/                     # FastAPI 后端
-│   ├── app/
-│   │   ├── main.py              # FastAPI 入口：生命周期、CORS、17 个路由注册
-│   │   ├── core/                # 基础设施层
-│   │   │   ├── config.py        # Pydantic Settings，读取 .env
-│   │   │   ├── database.py      # SQLAlchemy engine + SessionLocal + get_db()
-│   │   │   ├── security.py      # JWT 签发/校验、密码哈希
-│   │   │   ├── rbac.py          # 角色层级与权限校验
-│   │   │   ├── llm_client.py    # 双模型 LLM 客户端（审核 + 对话）
-│   │   │   ├── redis_client.py  # Redis 连接封装
-│   │   │   ├── rate_limiter.py  # 滑动窗口限流（Lua 脚本）
-│   │   │   ├── file_safety.py   # 上传路径安全检查
-│   │   │   ├── uploads_auth.py  # /uploads/* 的 JWT 鉴权中间件
-│   │   │   └── audit_middleware.py # 审计日志中间件
-│   │   ├── models/
-│   │   │   └── models.py        # 18 张 SQLAlchemy ORM 表
-│   │   ├── schemas/             # Pydantic 请求/响应 DTO
-│   │   ├── routers/             # 20 个 API 路由模块
-│   │   ├── services/            # 业务逻辑层
-│   │   │   ├── extraction_pipeline.py  # 抽取流水线
-│   │   │   ├── audit_pipeline.py       # 审核流水线
-│   │   │   ├── rules_engine.py         # 规则引擎（核心，~1742 行）
-│   │   │   ├── rules/           # 规则子包（registry、legacy_engine、dsl_engine 等）
-│   │   │   ├── prompts/         # LLM Prompt 模板
-│   │   │   ├── scanner.py       # 文件系统扫描器
-│   │   │   └── ...
-│   │   ├── utils/
-│   │   │   └── filename_parser.py
-│   │   └── seed.py              # 开发环境初始数据种子
-│   ├── alembic/                 # 数据库迁移
-│   │   ├── env.py               # 动态读取 DATABASE_URL
-│   │   └── versions/            # 9 个迁移脚本
-│   ├── tests/                   # 后端测试
-│   │   ├── conftest.py          # 256 行：SQLite in-memory、依赖 override、fixture
-│   │   ├── test_auth.py
-│   │   ├── test_reports.py
-│   │   ├── test_issues.py
-│   │   ├── test_robot.py
-│   │   ├── test_analytics.py
-│   │   ├── test_e2e_pipeline.py
-│   │   ├── test_filename_parser.py
-│   │   ├── test_h1_h2_fix.py
-│   │   ├── rules/               # 规则引擎测试
-│   │   └── fund_extraction/     # 11 个抽取模块测试
-│   ├── fund_extraction/         # 独立 CLI 工具：批量基金数据抽取
-│   │   ├── cli.py               # 入口：规则 + LLM 双通道
-│   │   ├── extractors/          # 7 个领域抽取器
-│   │   ├── exporters/           # Excel / SQLite 导出
-│   │   └── ...
-│   ├── config/
-│   │   └── reconciliation_rules.yaml  # 钩稽比对规则元数据
-│   ├── scripts/
-│   │   └── rule_coverage.py     # 规则覆盖率检查脚本
-│   ├── requirements.txt         # 18 个依赖
-│   ├── pytest.ini               # 测试配置
-│   ├── alembic.ini              # Alembic 配置
-│   ├── Dockerfile               # python:3.12-slim
-│   └── .env / .env.example      # 环境变量
-│
-├── frontend/                    # Vue 3 前端
-│   ├── src/
-│   │   ├── main.ts              # 应用入口
-│   │   ├── App.vue              # 根布局：侧边栏 + 头部 + 路由视图 + 机器人聊天
-│   │   ├── router/index.ts      # 12 条路由，懒加载，JWT + 角色守卫
-│   │   ├── stores/              # Pinia Store（Setup 风格）
-│   │   │   ├── app.ts           # 全局状态：用户、导航、机器人开关
-│   │   │   └── audit.ts         # 审核工作流状态
-│   │   ├── api/                 # 按领域拆分的 API 模块
-│   │   │   ├── client.ts        # Axios 实例：JWT 注入、401 刷新队列
-│   │   │   ├── auth.ts
-│   │   │   ├── report.ts
-│   │   │   ├── robot.ts         # SSE 流式对话（使用原生 fetch）
-│   │   │   └── ...
-│   │   ├── views/               # 12 个页面级 Vue 组件
-│   │   │   ├── LoginView.vue
-│   │   │   ├── DashboardView.vue
-│   │   │   ├── AuditWorkbenchView.vue   # 审核工作台（~1760 行，核心页面）
-│   │   │   └── ...
-│   │   ├── components/          # 复用组件
-│   │   │   ├── RobotChatPanel.vue
-│   │   │   ├── RobotFab.vue
-│   │   │   └── modals/          # 弹窗组件
-│   │   ├── utils/
-│   │   │   └── sanitize.ts      # DOMPurify 封装（报告 / 聊天两套配置）
-│   │   └── styles/              # 无 CSS 预处理器，纯 CSS 变量系统
-│   │       ├── variables.css
-│   │       ├── base.css
-│   │       └── components.css
-│   ├── package.json
-│   ├── vite.config.ts           # @/ → src/ 别名，/api 代理到 localhost:8000
-│   ├── vitest.config.ts
-│   └── tsconfig*.json
-│
-├── docs/                        # 项目文档
-│   ├── architecture.md          # 完整技术架构文档
-│   ├── 项目设计与开发方案.md    # 主设计文档 V3（含技术债清单）
-│   ├── 项目需求终稿.md          # 最终需求文档
-│   ├── data_check_rules.md      # 钩稽比对规则说明
-│   ├── data_extract_rules.md    # 数据抽取规则说明
-│   └── report_scanner_plan.md   # 扫描器开发计划
-│
-├── docker-compose.yml           # 开发环境（含 --reload、源码挂载）
-├── docker-compose.prod.yml      # 生产环境（4 workers、不暴露 DB/Redis 端口）
-├── .github/workflows/ci.yml     # GitHub Actions CI
-└── AGENTS.md                    # 本文件
-```
+| 路径 | 说明 |
+|------|------|
+| `backend/app/main.py` | FastAPI 入口：生命周期、CORS、路由注册 |
+| `backend/app/core/` | 基础设施：config / database / security / rbac / llm_client / redis / rate_limiter / file_safety / uploads_auth / audit_middleware |
+| `backend/app/models/models.py` | 全部 ORM 模型（18 张表） |
+| `backend/app/schemas/` | Pydantic 请求/响应 DTO，按领域拆分 |
+| `backend/app/routers/` | API 路由模块（20 个），全部挂在 `/api` 下 |
+| `backend/app/services/` | 业务逻辑层，核心见下方架构说明 |
+| `backend/app/services/rules_engine.py` | 规则引擎薄调度层（~80 行），委托 `rules/` 子包 |
+| `backend/app/services/rules/` | 规则子包：registry、legacy_engine（~1520 行）、dsl_engine 等 |
+| `backend/app/services/prompts/` | LLM Prompt 模板 |
+| `backend/app/utils/filename_parser.py` | 文件名解析（基金代码 + 报告类型） |
+| `backend/app/seed.py` | 开发种子数据 |
+| `backend/tests/conftest.py` | SQLite in-memory 测试配置 + fixture |
+| `backend/fund_extraction/` | 独立 CLI 批量抽取工具（入口 `cli.py`） |
+| `frontend/src/stores/` | Pinia Setup Store：`app.ts`（全局）、`audit.ts`（审核工作流） |
+| `frontend/src/api/client.ts` | Axios 实例：JWT 注入、401 刷新队列 |
+| `frontend/src/api/robot.ts` | SSE 流式对话（原生 fetch，非 Axios） |
+| `frontend/src/views/AuditWorkbenchView.vue` | 审核工作台（核心页面） |
+| `frontend/src/utils/sanitize.ts` | DOMPurify 双配置：报告 / 聊天 |
+| `frontend/src/styles/` | 纯 CSS 变量系统（variables / base / components） |
 
 ---
 
-## 4. 启动与开发命令
+## 4. 启动流程
 
-### 前置依赖
-- Node.js ≥ 18
-- Python ≥ 3.12
-- PostgreSQL 16（可通过 Docker 启动）
-- Redis 7（可通过 Docker 启动）
-- LLM API Key（OpenAI 兼容接口）
+前置依赖：Node.js ≥ 18、Python ≥ 3.12、PostgreSQL 16、Redis 7、LLM API Key（OpenAI 兼容接口）
 
-### 方式一：本地开发
-
-**启动数据库**
 ```bash
-# 已有容器时
-docker start audit-postgres audit-redis
+# 1. 启动数据库和 Redis
+docker start audit-postgres audit-redis    # 已有容器时
+# docker-compose up -d postgres redis      # 首次创建
 
-# 无容器时
-docker-compose up -d postgres redis
-```
+# 2. 启动后端（首次需先：pip install -r requirements.txt && alembic upgrade head && python -m app.seed）
+cd backend && uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 
-**启动后端**
-```bash
-cd backend
-pip install -r requirements.txt
-cp .env.example .env
-# 编辑 .env，必须填入 LLM_API_KEY
-
-# 首次运行需初始化数据库
-alembic upgrade head
-python -m app.seed
-
-# 开发服务器（端口 8000，热重载）
-uvicorn app.main:app --reload --port 8000
-```
-
-**启动前端**
-```bash
-cd frontend
-npm install
-npm run dev    # 端口 5173，/api 自动代理到 localhost:8000
+# 3. 启动前端
+cd frontend && npm run dev
 ```
 
 访问 http://localhost:5173 即可使用。
 
-### 方式二：Docker 一键启动（仅后端 + 数据库）
-```bash
-export LLM_API_KEY=your-key-here
-export POSTGRES_USER=audit
-export POSTGRES_PASSWORD=your-db-password
-export JWT_SECRET=your-jwt-secret
+**关闭**：Ctrl+C 停后端/前端；`docker-compose stop` 保留数据卷，`docker-compose down -v` 清空数据库。
 
-docker-compose up -d
-
-# 前端仍需单独启动
-cd frontend && npm install && npm run dev
-```
-
-### 关闭应用
-```bash
-# 停止后端/前端：在各自终端按 Ctrl+C
-# 停止数据库/Redis 容器
-docker-compose stop          # 保留数据卷
-docker-compose down -v       # 删除数据卷（清空数据库）
-```
-
----
-
-## 5. 测试命令
+## 5. 测试
 
 ### 后端测试
 ```bash
-cd backend
-pytest                        # 运行全部测试
-pytest tests/test_auth.py    # 运行单个文件
-pytest tests/test_auth.py::test_func  # 运行单个用例
-pytest -x --tb=short          # 首个失败即停止，短格式回溯
-pytest -k "test_login"        # 按函数名过滤
-pytest -v                     # 详细输出
+cd backend && pytest                                          # 全部测试
+cd backend && pytest tests/test_auth.py                      # 单文件
+cd backend && pytest tests/test_auth.py::test_func           # 单用例
+cd backend && pytest -x --tb=short                           # 首败即停
+cd backend && pytest -k "test_login"                         # 按名过滤
 ```
 
 - 测试数据库使用 **SQLite in-memory**（`StaticPool` 共享连接），通过 `conftest.py` 自动创建/清理表。
@@ -289,10 +154,9 @@ pytest -v                     # 详细输出
 
 ### 前端测试
 ```bash
-cd frontend
-npm run test        # 一次性运行（Vitest）
-npm run test:watch  # 监听模式
-npx vitest run --reporter=verbose  # 详细输出
+cd frontend && npm run test                      # Vitest 一次性
+cd frontend && npm run test:watch                # 监听模式
+cd frontend && npx vitest run --reporter=verbose  # 详细输出
 ```
 
 - 测试环境：`jsdom`
@@ -337,7 +201,7 @@ npx vitest run --reporter=verbose  # 详细输出
 
 ---
 
-## 6.5 关键跨文件模式
+## 7. 关键跨文件模式
 
 ### 新增 API 端点流程
 1. `models/models.py` — 添加 ORM 模型（UUID 主键、timezone 时间戳）
@@ -364,7 +228,7 @@ npx vitest run --reporter=verbose  # 详细输出
 
 ---
 
-## 7. 数据库与迁移
+## 8. 数据库与迁移
 
 - **ORM**：SQLAlchemy 2.0 风格，使用 `Mapped` 和 `mapped_column`。
 - **Base**：`DeclarativeBase`，定义于 `backend/app/core/database.py`。
@@ -398,7 +262,7 @@ npx vitest run --reporter=verbose  # 详细输出
 
 ---
 
-## 8. 关键环境变量
+## 9. 关键环境变量
 
 后端通过 `backend/.env` 配置（`pydantic-settings` 读取）。
 
@@ -426,31 +290,16 @@ npx vitest run --reporter=verbose  # 详细输出
 
 ---
 
-## 9. 部署
+## 10. 部署
 
-### 开发环境（docker-compose.yml）
-- 后端挂载本地源码，启用 `--reload`
-- PostgreSQL 和 Redis 暴露端口到宿主机（5432 / 6379）
-- 需手动启动前端 `npm run dev`
-
-### 生产环境（docker-compose.prod.yml）
-```bash
-docker-compose -f docker-compose.prod.yml up -d
-```
-- 后端 4 个 Uvicorn worker，无热重载
-- 不挂载源码卷
-- PostgreSQL 和 Redis **不暴露端口到宿主机**
-- 所有服务设置 `restart: unless-stopped`
-- **必须设置环境变量**：`POSTGRES_USER`、`POSTGRES_PASSWORD`、`JWT_SECRET`、`LLM_API_KEY`
-
-### Dockerfile
-- `backend/Dockerfile`：基于 `python:3.12-slim`
-- 暴露端口 8000
-- 默认 CMD 带 `--reload`，生产通过 `docker-compose.prod.yml` 的 `command` 覆盖
+- **开发**（`docker-compose.yml`）：后端挂载源码+热重载，DB/Redis 暴露端口，前端需单独 `npm run dev`
+- **生产**（`docker-compose.prod.yml`）：4 worker、无源码挂载、DB/Redis 不暴露端口、`restart: unless-stopped`
+- 生产**必须设置**：`POSTGRES_USER`、`POSTGRES_PASSWORD`、`JWT_SECRET`、`LLM_API_KEY`
+- CI：`.github/workflows/ci.yml`，master 分支触发，backend（pytest）+ frontend（build + test）并行
 
 ---
 
-## 10. 安全注意事项
+## 11. 安全注意事项
 
 - **JWT**：使用 HS256，access token 15 分钟过期，refresh token 7 天过期。密钥必须在生产环境更换。
 - **RBAC**：5 级角色（`admin` > `rule_admin` > `reviewer` > `auditor` = `fund_accountant`），使用 `require_role()` 工厂函数校验。
@@ -461,7 +310,7 @@ docker-compose -f docker-compose.prod.yml up -d
 
 ---
 
-## 11. 核心架构说明
+## 12. 核心架构说明
 
 ### 双流水线
 1. **抽取流水线**（`extraction_pipeline.py`）：文件上传 → PDF/DOCX 解析 → 5 阶段预处理 → LLM 结构化抽取 → 按类型分发到 5 张 `extracted_*` 表
@@ -487,7 +336,7 @@ docker-compose -f docker-compose.prod.yml up -d
 
 ---
 
-## 12. 已知问题与技术债
+## 13. 已知问题与技术债
 
 > 以下条目均经代码库扫描验证（2026-05），仅包含确凿存在的问题。已解决的历史条目已移除。
 
@@ -514,7 +363,7 @@ docker-compose -f docker-compose.prod.yml up -d
 
 ---
 
-## 13. 常用服务地址
+## 14. 常用服务地址
 
 | 服务 | 地址 |
 |------|------|
@@ -526,9 +375,9 @@ docker-compose -f docker-compose.prod.yml up -d
 
 ---
 
-## 14. 修改前检查清单
+## 15. 修改前检查清单
 
-- [ ] 是否已阅读 `CODEBUDDY.md` 和本文件？
+- [ ] 是否已阅读本文件（AGENTS.md）？
 - [ ] 后端修改：是否涉及数据库 schema 变更？如变更，需新建 Alembic 迁移。
 - [ ] 后端修改：是否涉及规则引擎核心逻辑？修改后建议在 `backend/scripts/rule_coverage.py` 中检查规则覆盖率。
 - [ ] 前端修改：是否新增 API 调用？如有，需在对应 `api/*.ts` 中添加类型定义和 `mapXxx()` 转换函数。
