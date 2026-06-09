@@ -5,12 +5,15 @@
  * 含右栏4个Tab: 问题清单/多源比对/跨期比对/文字校验
  * 含正文高亮联动: highlight-danger/warning/info + 点击闪烁 + 双向联动
  */
-import { inject } from 'vue'
+import { inject, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import { useAuditWorkbench } from './audit-workbench/useAuditWorkbench'
+import { clearAllData } from '@/api/report'
 import SubmitReviewModal from './audit-workbench/SubmitReviewModal.vue'
 import VersionHistoryModal from './audit-workbench/VersionHistoryModal.vue'
 
 const toast: any = inject('toast')
+const router = useRouter()
 
 const {
   // 状态
@@ -30,6 +33,45 @@ const {
   // Store
   auditStore, appStore,
 } = useAuditWorkbench()
+
+// ---- 清空数据 ----
+const showClearConfirm = ref(false)
+const clearConfirmText = ref('')
+const clearing = ref(false)
+
+function handleClearAllClick() {
+  clearConfirmText.value = ''
+  showClearConfirm.value = true
+}
+
+async function handleClearAllConfirm() {
+  if (clearConfirmText.value !== '确认清空') {
+    toast?.error?.('请输入"确认清空"以继续')
+    return
+  }
+  clearing.value = true
+  try {
+    const result = await clearAllData()
+    if (result.success) {
+      toast?.success?.(result.message)
+      auditStore.resetState()
+      router.push('/reports')
+    } else {
+      toast?.error?.(result.message || '清空失败')
+    }
+  } catch (e: any) {
+    const status = e?.response?.status
+    if (status === 403) {
+      toast?.error?.('权限不足，仅管理员可执行清空操作')
+    } else {
+      const msg = e?.response?.data?.detail?.message || e?.response?.data?.message || '清空数据失败'
+      toast?.error?.(msg)
+    }
+  } finally {
+    clearing.value = false
+    showClearConfirm.value = false
+  }
+}
 </script>
 
 <template>
@@ -95,6 +137,7 @@ const {
         </div>
         <div class="toolbar-right">
           <button class="btn btn-sm" @click="searchVisible = !searchVisible">🔍 搜索</button>
+          <button class="btn btn-sm btn-danger" @click="handleClearAllClick">🗑️ 清空数据</button>
         </div>
       </div>
       <div v-if="searchVisible" class="doc-search-bar">
@@ -366,6 +409,43 @@ const {
       :version-history="versionHistory"
       @close="showVersionHistory = false"
     />
+
+    <!-- 清空数据二次确认弹窗 -->
+    <div v-if="showClearConfirm" class="modal-overlay active" @click.self="!clearing && (showClearConfirm = false)">
+      <div class="modal" style="max-width: 460px;">
+        <div class="modal-header">⚠️ 清空全部数据</div>
+        <div class="modal-body">
+          <p style="margin-bottom: 12px; color: var(--text-sub);">
+            此操作将<strong style="color: var(--danger, #e74c3c);">永久删除</strong>报告中心和审核工作台的所有数据，包括：
+          </p>
+          <ul style="margin: 0 0 16px 20px; color: var(--text-sub); line-height: 1.8;">
+            <li>全部报告及其文件</li>
+            <li>全部审核问题</li>
+            <li>全部审核会话与对话记录</li>
+            <li>全部结构化抽取数据</li>
+            <li>全部审核任务及进度缓存</li>
+          </ul>
+          <p style="margin-bottom: 8px; font-weight: 500;">请输入 <code style="color: var(--danger, #e74c3c); font-weight: 600;">确认清空</code> 以继续：</p>
+          <input
+            v-model="clearConfirmText"
+            type="text"
+            placeholder="请输入 确认清空"
+            style="width: 100%; padding: 8px 12px; border: 1px solid var(--border); border-radius: var(--radius-md);"
+            @keyup.enter="handleClearAllConfirm"
+          />
+        </div>
+        <div class="modal-footer">
+          <button class="btn" :disabled="clearing" @click="showClearConfirm = false">取消</button>
+          <button
+            class="btn btn-danger"
+            :disabled="clearConfirmText !== '确认清空' || clearing"
+            @click="handleClearAllConfirm"
+          >
+            {{ clearing ? '清空中...' : '确认清空' }}
+          </button>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 

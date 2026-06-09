@@ -17,7 +17,12 @@ from pydantic import BaseModel as _PydBaseModel
 from ..core.config import settings
 from ..core.database import get_db
 from ..core.security import get_current_user, require_role
-from ..models.models import Report, AuditIssue, Fund, AuditSession, Rule, User
+from ..models.models import (
+    Report, AuditIssue, Fund, AuditSession, Rule, User,
+    AuditTask, RobotChatMessage,
+    ExtractedBasicInfo, ExtractedFinancialIndicator,
+    ExtractedNavPerformance, ExtractedPortfolio, ExtractedShareChange,
+)
 from ..schemas.report import AuditRequest, ReportOut, ReportListOut, ReportContentOut, IssueSummary
 from ..schemas.issue import IssueOut, IssueListOut
 from ..routers.tasks import update_task_progress, complete_task, fail_task, init_task
@@ -106,6 +111,122 @@ _issue_to_out = IssueOut.from_orm_issue
 
 
 # ---- Endpoints ----
+
+
+@router.delete("/reports/clear-all")
+async def clear_all_reports_and_issues(
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_role("admin")),
+):
+    """清空报告中心和审核工作台的全部文档数据（仅 admin）
+
+    在单个事务中原子性删除：审核问题、对话消息、审核会话、结构化抽取数据、
+    审核任务、报告本体，并清理 Redis 缓存和上传文件。
+    任一步骤失败则整体回滚。
+    """
+    try:
+        # 1. 收集所有 AuditSession 的 id，用于清理 RobotChatMessage
+        session_ids = [str(s.id) for s in db.query(AuditSession.id).all()]
+
+        # 2. 收集所有报告的 file_url，用于清理物理文件
+        file_urls = [r.file_url for r in db.query(Report.file_url).all() if r.file_url]
+
+        # 3. 收集所有 AuditTask 的 file_url
+        task_file_urls = [t.file_url for t in db.query(AuditTask.file_url).all() if t.file_url]
+
+        # 4. 按依赖顺序逐表删除（子表 → 父表）
+        # RobotChatMessage（无 FK，按 session_id 批量删）
+        if session_ids:
+            db.query(RobotChatMessage).filter(
+                RobotChatMessage.session_id.in_(session_ids)
+            ).delete(synchronize_session=False)
+
+        # AuditIssue（同时存在 report_id FK 和 task_id FK）
+        db.query(AuditIssue).delete(synchronize_session=False)
+
+        # AuditSession
+        db.query(AuditSession).delete(synchronize_session=False)
+
+        # 5 张 extracted_* 表
+        db.query(ExtractedBasicInfo).delete(synchronize_session=False)
+        db.query(ExtractedFinancialIndicator).delete(synchronize_session=False)
+        db.query(ExtractedNavPerformance).delete(synchronize_session=False)
+        db.query(ExtractedPortfolio).delete(synchronize_session=False)
+        db.query(ExtractedShareChange).delete(synchronize_session=False)
+
+        # AuditTask
+        db.query(AuditTask).delete(synchronize_session=False)
+
+        # Report（需先解除自引用 parent_version_id，置空后再删）
+        db.query(Report).filter(Report.parent_version_id.isnot(None)).update(
+            {"parent_version_id": None}, synchronize_session=False
+        )
+        db.query(Report).delete(synchronize_session=False)
+
+        # 5. 记录审计日志（在 commit 前写入）
+        log_action(
+            db, user_id=current_user.id, action="clear_all_data",
+            target_type="system", target_id="all",
+            new_value={"description": "清空报告中心和审核工作台全部数据"},
+            ip_address=request.client.host if request else None,
+        )
+
+        # 6. 提交事务
+        db.commit()
+
+        # 7. 清理 Redis 任务进度缓存（在事务成功后，失败不影响原子性）
+        _clear_redis_task_cache()
+
+        # 8. 清理上传文件（best-effort，失败不影响数据一致性）
+        _delete_upload_files(file_urls + task_file_urls)
+
+        return {
+            "success": True,
+            "message": "已清空报告中心和审核工作台全部数据",
+            "deleted": {
+                "sessions": len(session_ids),
+                "file_urls_cleaned": len(file_urls) + len(task_file_urls),
+            },
+        }
+
+    except Exception as e:
+        db.rollback()
+        logger.error("清空数据失败: %s", e, exc_info=True)
+        raise HTTPException(
+            status_code=500,
+            detail={"code": "CLEAR_ALL_FAILED", "message": f"清空数据失败：{e}"},
+        )
+
+
+def _clear_redis_task_cache():
+    """清理 Redis 中 audit:task:* 的任务进度缓存"""
+    try:
+        from ..core.redis_client import get_redis
+        r = get_redis()
+        keys = r.keys("audit:task:*")
+        if keys:
+            r.delete(*keys)
+            logger.info("已清理 %d 个 Redis 任务缓存", len(keys))
+    except Exception as e:
+        logger.warning("清理 Redis 缓存失败（不影响数据一致性）: %s", e)
+
+
+def _delete_upload_files(file_urls: list[str]):
+    """删除上传目录中的物理文件（best-effort）"""
+    from ..core.file_safety import safe_resolve_upload_path
+    deleted = 0
+    for url in file_urls:
+        try:
+            path = safe_resolve_upload_path(url)
+            if path.exists():
+                path.unlink()
+                deleted += 1
+        except Exception:
+            pass
+    if deleted > 0:
+        logger.info("已删除 %d 个上传文件", deleted)
+
 
 @router.get("/reports", response_model=ReportListOut)
 async def list_reports(

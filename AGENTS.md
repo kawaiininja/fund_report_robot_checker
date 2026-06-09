@@ -99,10 +99,17 @@ DB: postgresql://audit:auditpwd123@localhost:5432/auditdb
 | `backend/app/core/` | 基础设施：config / database / security / rbac / llm_client / redis / rate_limiter / file_safety / uploads_auth / audit_middleware |
 | `backend/app/models/models.py` | 全部 ORM 模型（18 张表） |
 | `backend/app/schemas/` | Pydantic 请求/响应 DTO，按领域拆分 |
-| `backend/app/routers/` | API 路由模块（20 个），全部挂在 `/api` 下 |
+| `backend/app/routers/` | API 路由模块（17 个），全部挂在 `/api` 下 |
 | `backend/app/services/` | 业务逻辑层，核心见下方架构说明 |
 | `backend/app/services/rules_engine.py` | 规则引擎薄调度层（~80 行），委托 `rules/` 子包 |
 | `backend/app/services/rules/` | 规则子包：registry、legacy_engine（~1520 行）、dsl_engine 等 |
+| `backend/app/services/rule_models.py` | 规则引擎数据模型：`RuleContext`、`IssueCandidate`、`StandardizedReportData` 及 15+ 结构化数据类 |
+| `backend/app/services/data_resolver.py` | 从 SQL 提取表 + JSON + sections 构建 `StandardizedReportData`，供规则引擎消费 |
+| `backend/app/services/extraction_dispatcher.py` | 内容提取调度器：数值提取（规则+正则）+ 文本提取（LLM），按基金类型注册 RuleSet |
+| `backend/app/services/extraction_persistence.py` | 抽取结果持久化：LLM 抽取 JSON → 5 张 `extracted_*` 表分发落库 |
+| `backend/app/services/result_aggregator.py` | 审核结果聚合器：三通道结果差异合并（保留已处理状态，仅更新/新增/标记消除） |
+| `backend/app/services/export.py` | 报告/问题 CSV 流式导出（`yield_per` 真流式） |
+| `backend/app/services/pipeline_metrics.py` | Pipeline 各阶段耗时与指标统计 |
 | `backend/app/services/prompts/` | LLM Prompt 模板 |
 | `backend/app/utils/filename_parser.py` | 文件名解析（基金代码 + 报告类型） |
 | `backend/app/seed.py` | 开发种子数据 |
@@ -111,7 +118,8 @@ DB: postgresql://audit:auditpwd123@localhost:5432/auditdb
 | `frontend/src/stores/` | Pinia Setup Store：`app.ts`（全局）、`audit.ts`（审核工作流） |
 | `frontend/src/api/client.ts` | Axios 实例：JWT 注入、401 刷新队列 |
 | `frontend/src/api/robot.ts` | SSE 流式对话（原生 fetch，非 Axios） |
-| `frontend/src/views/AuditWorkbenchView.vue` | 审核工作台（核心页面） |
+| `frontend/src/views/AuditWorkbenchView.vue` | 审核工作台（核心页面，已拆分 composable） |
+| `frontend/src/views/audit-workbench/` | 工作台子组件：`useAuditWorkbench.ts`（逻辑）、`SubmitReviewModal.vue`、`VersionHistoryModal.vue`、`mockData.ts` |
 | `frontend/src/utils/sanitize.ts` | DOMPurify 双配置：报告 / 聊天 |
 | `frontend/src/styles/` | 纯 CSS 变量系统（variables / base / components） |
 
@@ -215,11 +223,19 @@ cd frontend && npx vitest run --reporter=verbose  # 详细输出
 ### 前端 API 层 snake_case → camelCase 转换
 后端返回 `snake_case`，前端每个 `api/*.ts` 文件包含 `mapXxx()` 函数做转换。新增 API 调用时必须配套写 `mapXxx()`，不要在 Vue 组件中直接使用 `snake_case` 字段。
 
+### 前端认证与路由守卫
+- 路由守卫在 `router/index.ts`：检查 `localStorage` 中 `access_token` 存在且未过期（JWT payload 解码校验 `exp`）
+- 角色检查复用后端 `ROLE_HIERARCHY` 层级（admin=4 > rule_admin=3 > reviewer=2 > auditor=1 = fund_accountant=1），通过 `meta.requiredRole` 声明
+- Axios 拦截器实现 401 Token 刷新并发队列：多个请求同时 401 时只发一次 `/api/auth/refresh`，其余排队等结果
+
 ### 测试依赖覆盖模式
 `conftest.py` 用 SQLite in-memory（`StaticPool` 共享连接）替代 PostgreSQL，并通过 `app.dependency_overrides` 替换 `get_db` 和 `get_current_user`。写新测试时直接使用 `client` / `reviewer_client` fixture，无需手动配置 DB。
 
 ### Vite 代理与上传鉴权交互
 前端 `vite.config.ts` 将 `/api` 代理到 `localhost:8000`。但 `/uploads/*` 路径不走 API 代理，而是被 `AuthorizedUploadsMiddleware` 拦截做 JWT 校验。前端访问上传文件时需在请求头携带 `Authorization: Bearer <token>`。
+
+### 后端 DB 会话模式
+当前 `get_db()` 返回的是**同步** SQLAlchemy `Session`。路由函数中 `db: Session = Depends(get_db)` 执行同步 ORM 操作。`audit_pipeline.py` 已改为 `async def`，内部 CPU 密集操作用 `asyncio.to_thread()` 包裹，但 DB 操作仍在事件循环中同步执行。新增高并发路由时应注意此限制。
 
 ### HTML 消毒双配置
 - `sanitizeReportHtml()` — 报告内容，白名单含富文本标签（table/img 等）
@@ -313,12 +329,20 @@ cd frontend && npx vitest run --reporter=verbose  # 详细输出
 ## 12. 核心架构说明
 
 ### 双流水线
-1. **抽取流水线**（`extraction_pipeline.py`）：文件上传 → PDF/DOCX 解析 → 5 阶段预处理 → LLM 结构化抽取 → 按类型分发到 5 张 `extracted_*` 表
-2. **审核流水线**（`audit_pipeline.py`）：抽取完成后触发 → 三通道并行审核：
+1. **抽取流水线**（`extraction_pipeline.py`）：文件上传 → PDF/DOCX 解析 → 5 阶段预处理 → `extraction_dispatcher`（数值+文本双通道）→ LLM 结构化抽取 → `extraction_persistence`（5 张 `extracted_*` 表落库）→ 链式触发审核流水线
+2. **审核流水线**（`audit_pipeline.py`）：抽取完成后触发 → `data_resolver` 从 SQL 表构建 `StandardizedReportData` → 三通道并行审核：
    - **RulesEngine**（`rules_engine.py` + `rules/`）：DSL 规则 + 装饰器注册规则（15 类）+ 遗留引擎
    - **DBValidator**（`db_validator.py`）：数据库级校验
    - **TextAuditor**（`text_auditor.py`）：AI 文本审核
-   → 结果聚合 → LLM 批量复核（5 并发信号量）→ 生成 `audit_issue`
+   → `result_aggregator` 差异合并 → LLM 批量复核（5 并发信号量）→ 生成 `audit_issue`
+
+### 钩稽比对
+- `routers/reconciliation.py` 提供跨报告数据交叉比对端点，校验同一基金不同期间数据的一致性
+
+### 规则引擎注册机制
+- `rules/registry.py` 提供 `@register_rule(category, codes)` 装饰器，规则函数签名统一为 `(RuleContext) → list[IssueCandidate]`
+- `rules_engine.py` 是 80 行薄调度层：先跑 DSL 规则，再跑注册规则（可按类别/禁用码过滤）
+- `legacy_engine.py` 末尾用循环批量注册 30+ 规则，新规则应使用装饰器注册
 
 ### 双 LLM 策略
 - **审核模型**（`get_audit_client`）：高精度、低温度（temp≈0.1），用于抽取和审核，要求 JSON 输出稳定、数值准确
@@ -348,7 +372,7 @@ cd frontend && npx vitest run --reporter=verbose  # 详细输出
 | 4 | 自动化测试覆盖严重不足 | 🔴 严重 | 全局 | 核心服务（audit_pipeline/extraction_pipeline/legacy_engine/db_validator/text_auditor 等共 ~5632 行）零直接测试。前端 19 个测试仅覆盖 3 个工具模块，0 个组件测试 |
 | 5 | Issue 状态机缺乏转换校验 | 🟠 高 | `routers/issues.py:75-77` | 仅有目标状态白名单校验（6 选 1），无 from→to 转换合法性校验。任何 Issue 可从任意状态跳到任意状态，`已消除` 状态也不在白名单中无法恢复 |
 | 6 | `legacy_engine.py` 仍是 God Object | 🟠 高 | `services/rules/legacy_engine.py` | 1520 行，30+ 规则函数横跨 7 种规则类别，内部有与 `utils.py` 重复的工具函数（`_parse_num`/`_approx_eq` 等），末尾用循环批量注册而非装饰器 |
-| 7 | `AuditWorkbenchView.vue` 过大 | 🟠 高 | `views/AuditWorkbenchView.vue` | 实际 1813 行（style 871 行占 48%），含硬编码 Mock 数据 ~100 行、重复样式定义（`.robot-confidence` 和 `.row-tolerance td` 各出现 2-3 次） |
+| 7 | `AuditWorkbenchView.vue` 仍偏大 | 🟠 高 | `views/AuditWorkbenchView.vue` | 已拆分 `useAuditWorkbench.ts` composable，但视图文件仍含大量样式和硬编码 Mock 数据（`mockData.ts`），重复样式定义需清理 |
 | 8 | `rate_limiter.py` 异常捕获不全 | 🟠 高 | `core/rate_limiter.py:44` | `except RuntimeError` 无法捕获 `redis.exceptions.ConnectionError`（Redis 连接中断时），会导致请求 500 而非降级放行 |
 | 9 | Pipeline 中同步 DB 操作仍在事件循环 | 🟡 中 | `services/audit_pipeline.py` | `run_audit_pipeline` 虽已改为 async + `asyncio.to_thread()`，但 DB 操作（SQLAlchemy 同步 ORM 的 `db.query`/`db.commit`）仍在事件循环中执行，高并发下可能成为瓶颈 |
 | 10 | `.env` 使用已废弃的 `SCAN_PROCESSED_DIR` | 🟡 中 | `backend/.env:31` | `.env` 配置了废弃字段 `SCAN_PROCESSED_DIR` 而非 `SCAN_TARGET_DIR`，依赖 `config.py` 的隐式回退兼容逻辑 |

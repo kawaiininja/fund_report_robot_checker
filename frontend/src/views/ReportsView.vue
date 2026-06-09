@@ -6,7 +6,8 @@
  */
 import { ref, onMounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { listReports, uploadReports, exportReports, downloadReport, triggerAudit, getTaskProgress } from '@/api/report'
+import { listReports, uploadReports, exportReports, downloadReport, triggerAudit, getTaskProgress, clearAllData } from '@/api/report'
+import { useAuditStore } from '@/stores/audit'
 import { inject } from 'vue'
 
 const router = useRouter()
@@ -315,6 +316,49 @@ async function handleBatchAudit() {
   // 延迟刷新列表
   setTimeout(loadReports, 3000)
 }
+
+// ---- 清空全部数据 ----
+const showClearConfirm = ref(false)
+const clearConfirmText = ref('')
+const clearing = ref(false)
+const auditStore = useAuditStore()
+
+function handleClearAllClick() {
+  clearConfirmText.value = ''
+  showClearConfirm.value = true
+}
+
+async function handleClearAllConfirm() {
+  if (clearConfirmText.value !== '确认清空') {
+    toast?.error?.('请输入"确认清空"以继续')
+    return
+  }
+  clearing.value = true
+  try {
+    const result = await clearAllData()
+    if (result.success) {
+      toast?.success?.(result.message)
+      // 重置审核工作台状态
+      auditStore.resetState()
+      // 重置分页并刷新列表
+      currentPage.value = 1
+      await loadReports()
+    } else {
+      toast?.error?.(result.message || '清空失败')
+    }
+  } catch (e: any) {
+    const status = e?.response?.status
+    if (status === 403) {
+      toast?.error?.('权限不足，仅管理员可执行清空操作')
+    } else {
+      const msg = e?.response?.data?.detail?.message || e?.response?.data?.message || '清空数据失败'
+      toast?.error?.(msg)
+    }
+  } finally {
+    clearing.value = false
+    showClearConfirm.value = false
+  }
+}
 </script>
 
 <template>
@@ -326,6 +370,7 @@ async function handleBatchAudit() {
           <button class="btn btn-sm" :disabled="selectedCount === 0 || batchAuditing" @click="handleBatchAudit">{{ batchAuditing ? '审核中...' : `🔍 批量审核 (${selectedCount})` }}</button>
           <button class="btn" :disabled="exporting" @click="handleExport">{{ exporting ? '导出中...' : '📊 导出列表' }}</button>
           <button class="btn btn-primary" @click="showUploadModal = true">📥 批量上传</button>
+          <button class="btn btn-danger" @click="handleClearAllClick">🗑️ 清空数据</button>
         </div>
       </div>
 
@@ -497,6 +542,44 @@ async function handleBatchAudit() {
           <button class="btn" :disabled="uploading" @click="showUploadModal = false">取消</button>
           <button class="btn btn-primary" :disabled="uploadQueue.length === 0 || uploading" @click="startUpload">
             {{ uploading ? '上传中...' : `确认上传 (${uploadQueue.length})` }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 清空数据二次确认弹窗 -->
+    <div v-if="showClearConfirm" class="modal-overlay active" @click.self="!clearing && (showClearConfirm = false)">
+      <div class="modal" style="max-width: 460px;">
+        <div class="modal-header">⚠️ 清空全部数据</div>
+        <div class="modal-body">
+          <p style="margin-bottom: 12px; color: var(--text-sub);">
+            此操作将<strong style="color: var(--danger, #e74c3c);">永久删除</strong>报告中心和审核工作台的所有数据，包括：
+          </p>
+          <ul style="margin: 0 0 16px 20px; color: var(--text-sub); line-height: 1.8;">
+            <li>全部报告及其文件</li>
+            <li>全部审核问题</li>
+            <li>全部审核会话与对话记录</li>
+            <li>全部结构化抽取数据</li>
+            <li>全部审核任务及进度缓存</li>
+          </ul>
+          <p style="margin-bottom: 8px; font-weight: 500;">请输入 <code style="color: var(--danger, #e74c3c); font-weight: 600;">确认清空</code> 以继续：</p>
+          <input
+            v-model="clearConfirmText"
+            type="text"
+            placeholder="请输入 确认清空"
+            class="filter-input"
+            style="width: 100%;"
+            @keyup.enter="handleClearAllConfirm"
+          />
+        </div>
+        <div class="modal-footer">
+          <button class="btn" :disabled="clearing" @click="showClearConfirm = false">取消</button>
+          <button
+            class="btn btn-danger"
+            :disabled="clearConfirmText !== '确认清空' || clearing"
+            @click="handleClearAllConfirm"
+          >
+            {{ clearing ? '清空中...' : '确认清空' }}
           </button>
         </div>
       </div>

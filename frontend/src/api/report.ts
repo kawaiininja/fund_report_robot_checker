@@ -368,3 +368,25 @@ export async function batchExportDocs(params?: { tab?: string; ids?: string[]; f
   })
   return res.data
 }
+
+// ---- 清空全部数据 ----
+export interface ClearAllResult {
+  success: boolean
+  message: string
+  deleted: {
+    sessions: number
+    file_urls_cleaned: number
+  }
+}
+
+export async function clearAllData(): Promise<ClearAllResult> {
+  const res = await client.delete('/reports/clear-all')
+  return {
+    success: res.data.success,
+    message: res.data.message,
+    deleted: {
+      sessions: res.data.deleted?.sessions ?? 0,
+      fileUrlsCleaned: res.data.deleted?.file_urls_cleaned ?? 0,
+    },
+  }
+}
