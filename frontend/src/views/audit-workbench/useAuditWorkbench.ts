@@ -26,7 +26,7 @@ export function useAuditWorkbench() {
 
   // ---- 本地 UI 状态 ----
   const contentRef = ref<HTMLElement | null>(null)
-  const expandedNodes = ref<Set<string>>(new Set(['sec1', 'sec2', 'sec3']))
+  const expandedNodes = ref<Set<string>>(new Set(['sec2', 'sec3', 'sec4', 'sec5']))
   const activeRightTab = ref<RightTabKey>('issues')
   const zoomLevel = ref(100)
   const viewMode = ref<'original' | 'structured' | 'compare'>('original')
@@ -196,27 +196,60 @@ export function useAuditWorkbench() {
 
   function selectNode(id: string) {
     auditStore.selectSection(id)
-    
-    // 联动定位：如果该章节的 DOM 元素在当前正文区域已渲染，直接平滑滚动定位
-    const el = contentRef.value?.querySelector(`[data-node-id="${id}"]`)
-    if (el) {
-      el.scrollIntoView({ behavior: 'smooth', block: 'start' })
-      
-      // 添加微妙的高亮闪烁动画
-      el.classList.remove('highlight-flash')
-      void (el as HTMLElement).offsetWidth // 触发重绘
-      el.classList.add('highlight-flash')
-    } else {
-      // 否则，从后端单独拉取该章节的 HTML 内容，并在渲染后滚动到顶部
-      if (reportId.value) {
-        auditStore.loadContent(reportId.value, id).then(() => {
-          nextTick(() => {
-            if (contentRef.value) {
-              contentRef.value.scrollTop = 0
-            }
-          })
-        })
+
+    // 自动展开该节点的所有祖先节点，使目录树中可见
+    const expandAncestors = (nodes: any[], targetId: string, path: string[] = []): string[] | null => {
+      for (const node of nodes) {
+        if (node.id === targetId) return path
+        if (node.children?.length) {
+          const found = expandAncestors(node.children, targetId, [...path, node.id])
+          if (found) return found
+        }
       }
+      return null
+    }
+    const ancestors = expandAncestors(auditStore.documentTree, id)
+    if (ancestors) {
+      for (const ancestorId of ancestors) {
+        expandedNodes.value.add(ancestorId)
+      }
+    }
+
+    // 如果节点有子节点，切换展开/折叠
+    const findNode = (nodes: any[], targetId: string): any | null => {
+      for (const node of nodes) {
+        if (node.id === targetId) return node
+        if (node.children?.length) {
+          const found = findNode(node.children, targetId)
+          if (found) return found
+        }
+      }
+      return null
+    }
+    const node = findNode(auditStore.documentTree, id)
+    if (node?.children?.length) {
+      toggleNode(id)
+    }
+
+    // 联动定位：在原文视图中查找对应 DOM 元素并滚动
+    const scrollToSection = () => {
+      const el = contentRef.value?.querySelector(`[data-node-id="${id}"]`)
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'start' })
+        el.classList.remove('highlight-flash')
+        void (el as HTMLElement).offsetWidth
+        el.classList.add('highlight-flash')
+      }
+    }
+
+    // 如果当前是原文视图且内容已渲染，直接滚动
+    if (viewMode.value === 'original' && auditStore.contentHtml) {
+      nextTick(() => scrollToSection())
+    } else if (viewMode.value === 'original' && reportId.value) {
+      // 内容未加载，先加载完整文档再滚动
+      auditStore.loadContent(reportId.value).then(() => {
+        nextTick(() => scrollToSection())
+      })
     }
   }
 
@@ -282,7 +315,7 @@ export function useAuditWorkbench() {
       const isExpanded = expandedNodes.value.has(node.id)
       const isActive = auditStore.selectedSectionId === node.id
       const issueCount = auditStore.issues.filter((i) => i.section === node.id).length
-      result.push({ ...node, hasChildren, isExpanded, isActive, issueCount, level })
+      result.push({ ...node, hasChildren, isExpanded, isActive, issueCount, level, pageNumber: node.pageNumber || node.page_number })
       if (hasChildren && isExpanded) {
         result.push(...renderTree(node.children, level + 1))
       }

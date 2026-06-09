@@ -9,6 +9,7 @@ import { inject, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { useAuditWorkbench } from './audit-workbench/useAuditWorkbench'
 import { clearAllData } from '@/api/report'
+import { sanitizeReportHtml } from '@/utils/sanitize'
 import SubmitReviewModal from './audit-workbench/SubmitReviewModal.vue'
 import VersionHistoryModal from './audit-workbench/VersionHistoryModal.vue'
 
@@ -106,10 +107,13 @@ async function handleClearAllConfirm() {
             class="tree-node"
             :class="{ active: node.isActive }"
             :style="{ paddingLeft: 12 + node.level * 16 + 'px' }"
-            @click="node.hasChildren ? toggleNode(node.id) : selectNode(node.id)"
+            @click="selectNode(node.id)"
+            :title="node.title"
           >
-            <span v-if="node.hasChildren" class="tree-toggle">{{ node.isExpanded ? '▾' : '▸' }}</span>
+            <span v-if="node.hasChildren" class="tree-toggle" @click.stop="toggleNode(node.id)">{{ node.isExpanded ? '▾' : '▸' }}</span>
+            <span v-else class="tree-dot">●</span>
             <span class="tree-title">{{ node.title }}</span>
+            <span class="tree-page" v-if="node.pageNumber">P{{ node.pageNumber }}</span>
             <span v-if="node.issueCount" class="tree-badge" :class="{ 'badge-danger': node.issueCount > 0 }">{{ node.issueCount }}</span>
           </div>
         </template>
@@ -170,7 +174,7 @@ async function handleClearAllConfirm() {
         <div class="doc-page" :style="{ transform: `scale(${zoomLevel / 100})`, transformOrigin: 'top center' }">
           <div class="doc-title">{{ reportTitle }}</div>
           <div v-if="viewMode === 'original'" >
-            <div v-if="auditStore.contentHtml" v-html="auditStore.contentHtml"></div>
+            <div v-if="auditStore.contentHtml" v-html="sanitizeReportHtml(auditStore.contentHtml)"></div>
             <div v-else class="doc-empty">选择左侧章节查看正文内容</div>
           </div>
           <div v-else-if="viewMode === 'structured'" class="structured-view">
@@ -498,8 +502,10 @@ async function handleClearAllConfirm() {
 .tree-node { padding: 6px 12px; cursor: pointer; display: flex; align-items: center; gap: 6px; border-radius: 4px; margin: 2px 0; font-size: 13px; }
 .tree-node:hover { background: var(--bg-base); }
 .tree-node.active { background: #DBEAFE; color: var(--primary); }
-.tree-toggle { width: 14px; font-size: 10px; color: var(--text-sub); }
+.tree-toggle { width: 14px; font-size: 10px; color: var(--text-sub); cursor: pointer; flex-shrink: 0; }
+.tree-dot { font-size: 5px; color: var(--text-sub); width: 14px; text-align: center; flex-shrink: 0; line-height: 1; }
 .tree-title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tree-page { font-size: 10px; color: var(--text-sub); opacity: 0.6; flex-shrink: 0; margin-left: 2px; }
 .tree-badge { font-size: 11px; padding: 1px 5px; border-radius: 8px; background: var(--text-sub); color: white; min-width: 18px; text-align: center; }
 .tree-badge.badge-danger { background: var(--danger); }
 
