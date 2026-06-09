@@ -8,8 +8,8 @@ import { ref, onMounted, watch } from 'vue'
 import { listUsers, listAuditLogs } from '@/api/admin'
 import { getScannerStatus, configureScanner, startScanner, stopScanner, scanNow } from '@/api/scanner'
 import type { ScannerStatus as ScannerStatusType } from '@/api/scanner'
-import { listFunds, createFund, updateFund, deleteFund } from '@/api/fund'
-import type { FundItem } from '@/api/fund'
+import { listFunds, createFund, updateFund, deleteFund, getFundFilters, importFunds } from '@/api/fund'
+import type { FundItem, FundFilters as FundFiltersType } from '@/api/fund'
 import { inject } from 'vue'
 
 const toast: any = inject('toast')
@@ -66,13 +66,18 @@ const funds = ref<FundItem[]>([])
 const fundTotal = ref(0)
 const fundPage = ref(1)
 const fundSearch = ref('')
+const fundTypeFilter = ref('')
+const fundStageFilter = ref('')
 const fundLoading = ref(false)
+const fundFilters = ref<FundFiltersType>({ types: [], stages: [] })
 const showFundFormModal = ref(false)
 const editingFund = ref<Partial<FundItem> & { code: string; name: string; type: string } | null>(null)
 const fundFormMode = ref<'add' | 'edit'>('add')
 const fundSubmitting = ref(false)
 const showDeleteConfirmModal = ref(false)
 const deletingFund = ref<FundItem | null>(null)
+const fundImporting = ref(false)
+const fundFileInput = ref<HTMLInputElement | null>(null)
 
 // 数据源配置
 const dataSources = ref([
@@ -256,7 +261,7 @@ onMounted(() => {
 watch(activeTab, (tab) => {
   if (tab === 'users' && users.value.length === 0) loadUsers()
   if (tab === 'logs' && auditLogs.value.length === 0) loadAuditLogs()
-  if (tab === 'funds') loadFunds()
+  if (tab === 'funds') { loadFunds(); loadFundFilters() }
   if (tab === 'scanner') loadScannerStatus()
 })
 
@@ -269,6 +274,8 @@ async function loadFunds() {
   try {
     const data = await listFunds({
       search: fundSearch.value || undefined,
+      type: fundTypeFilter.value || undefined,
+      stage: fundStageFilter.value || undefined,
       page: fundPage.value,
       pageSize: 20,
     })
@@ -281,7 +288,20 @@ async function loadFunds() {
   }
 }
 
+async function loadFundFilters() {
+  try {
+    fundFilters.value = await getFundFilters()
+  } catch {
+    fundFilters.value = { types: [], stages: [] }
+  }
+}
+
 function handleFundSearch() {
+  fundPage.value = 1
+  loadFunds()
+}
+
+function handleFundFilterChange() {
   fundPage.value = 1
   loadFunds()
 }
@@ -299,6 +319,9 @@ function openEditFundModal(fund: FundItem) {
     code: fund.code,
     name: fund.name,
     type: fund.type || '',
+    stage: fund.stage || '',
+    established_date: fund.established_date || '',
+    last_operation_date: fund.last_operation_date || '',
   }
   showFundFormModal.value = true
 }
@@ -311,23 +334,24 @@ async function handleFundSubmit() {
   }
   fundSubmitting.value = true
   try {
+    const payload = {
+      code: editingFund.value.code,
+      name: editingFund.value.name,
+      type: editingFund.value.type || null,
+      stage: (editingFund.value as any).stage || null,
+      established_date: (editingFund.value as any).established_date || null,
+      last_operation_date: (editingFund.value as any).last_operation_date || null,
+    }
     if (fundFormMode.value === 'add') {
-      await createFund({
-        code: editingFund.value.code,
-        name: editingFund.value.name,
-        type: editingFund.value.type || null,
-      })
+      await createFund(payload)
       toast?.success?.('基金产品新增成功')
     } else {
-      await updateFund(editingFund.value.id!, {
-        code: editingFund.value.code,
-        name: editingFund.value.name,
-        type: editingFund.value.type || null,
-      })
+      await updateFund(editingFund.value.id!, payload)
       toast?.success?.('基金产品更新成功')
     }
     showFundFormModal.value = false
     loadFunds()
+    loadFundFilters()
   } catch (e: any) {
     const msg = e?.response?.data?.detail || '操作失败'
     toast?.error?.(msg)
@@ -349,9 +373,34 @@ async function handleDeleteFund() {
     showDeleteConfirmModal.value = false
     deletingFund.value = null
     loadFunds()
+    loadFundFilters()
   } catch (e: any) {
     const msg = e?.response?.data?.detail || '删除失败'
     toast?.error?.(msg)
+  }
+}
+
+function handleImportClick() {
+  fundFileInput.value?.click()
+}
+
+async function handleFundImport(event: Event) {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  if (!file) return
+
+  fundImporting.value = true
+  try {
+    const result = await importFunds(file)
+    toast?.success?.(`导入完成：新增 ${result.created} 条，更新 ${result.updated} 条，跳过 ${result.skipped} 条`)
+    loadFunds()
+    loadFundFilters()
+  } catch (e: any) {
+    const msg = e?.response?.data?.detail || '导入失败'
+    toast?.error?.(msg)
+  } finally {
+    fundImporting.value = false
+    input.value = ''
   }
 }
 
@@ -485,17 +534,29 @@ async function handleScanNow() {
       <div class="card-header">
         <span class="card-title">基金产品列表 ({{ fundTotal }})</span>
         <div class="action-btns">
-          <div style="display: flex; gap: 6px; align-items: center;">
+          <div style="display: flex; gap: 6px; align-items: center; flex-wrap: wrap;">
             <input
               v-model="fundSearch"
               class="form-input"
               placeholder="搜索基金代码或名称..."
-              style="width: 220px; font-size: 12px; padding: 6px 10px;"
+              style="width: 180px; font-size: 12px; padding: 6px 10px;"
               @keydown.enter="handleFundSearch"
             />
+            <select v-model="fundTypeFilter" class="form-select fund-filter-select" @change="handleFundFilterChange">
+              <option value="">全部类型</option>
+              <option v-for="t in fundFilters.types" :key="t" :value="t">{{ t }}</option>
+            </select>
+            <select v-model="fundStageFilter" class="form-select fund-filter-select" @change="handleFundFilterChange">
+              <option value="">全部阶段</option>
+              <option v-for="s in fundFilters.stages" :key="s" :value="s">{{ s }}</option>
+            </select>
             <button class="btn btn-sm" @click="handleFundSearch">🔍 搜索</button>
           </div>
-          <button class="btn btn-primary" @click="openAddFundModal">+ 新增产品</button>
+          <div style="display: flex; gap: 6px;">
+            <button class="btn" :disabled="fundImporting" @click="handleImportClick">{{ fundImporting ? '导入中...' : '📥 导入Excel' }}</button>
+            <input ref="fundFileInput" type="file" accept=".xlsx,.xls" style="display: none;" @change="handleFundImport" />
+            <button class="btn btn-primary" @click="openAddFundModal">+ 新增产品</button>
+          </div>
         </div>
       </div>
       <div v-if="fundLoading" style="text-align: center; padding: 40px; color: var(--text-sub);">加载中...</div>
@@ -503,24 +564,31 @@ async function handleScanNow() {
         <table>
           <thead>
             <tr>
-              <th>基金代码</th>
+              <th style="width: 90px;">基金代码</th>
               <th>基金名称</th>
-              <th>基金类型</th>
-              <th>创建时间</th>
-              <th>修改时间</th>
-              <th>操作</th>
+              <th style="width: 100px;">投资类型</th>
+              <th style="width: 80px;">产品阶段</th>
+              <th style="width: 100px;">成立日</th>
+              <th style="width: 100px;">最后运作日</th>
+              <th style="width: 110px;">操作</th>
             </tr>
           </thead>
           <tbody>
             <tr v-if="funds.length === 0">
-              <td colspan="6" style="text-align: center; color: var(--text-sub); padding: 40px;">暂无基金产品数据</td>
+              <td colspan="7" style="text-align: center; color: var(--text-sub); padding: 40px;">暂无基金产品数据</td>
             </tr>
             <tr v-for="fund in funds" :key="fund.id">
               <td><span class="mono">{{ fund.code }}</span></td>
-              <td>{{ fund.name }}</td>
+              <td><span class="fund-name-cell" :title="fund.name">{{ fund.name }}</span></td>
               <td><span v-if="fund.type" class="tag tag-info">{{ fund.type }}</span><span v-else style="color: var(--text-sub);">—</span></td>
-              <td><span class="mono">{{ fund.created_at ? new Date(fund.created_at).toLocaleDateString('zh-CN') : '—' }}</span></td>
-              <td><span class="mono">{{ fund.updated_at ? new Date(fund.updated_at).toLocaleString('zh-CN') : '—' }}</span></td>
+              <td>
+                <span v-if="fund.stage === '已成立'" class="tag tag-success">{{ fund.stage }}</span>
+                <span v-else-if="fund.stage === '已清盘' || fund.stage === '已终止'" class="tag tag-skip">{{ fund.stage }}</span>
+                <span v-else-if="fund.stage" class="tag">{{ fund.stage }}</span>
+                <span v-else style="color: var(--text-sub);">—</span>
+              </td>
+              <td><span class="mono">{{ fund.established_date || '—' }}</span></td>
+              <td><span class="mono">{{ fund.last_operation_date || '—' }}</span></td>
               <td>
                 <div class="action-btns">
                   <button class="btn btn-sm" @click="openEditFundModal(fund)">编辑</button>
@@ -947,7 +1015,7 @@ async function handleScanNow() {
 
     <!-- 产品新增/编辑弹窗 -->
     <div v-if="showFundFormModal" class="modal-overlay active" @click.self="showFundFormModal = false">
-      <div class="modal" style="width: 480px;">
+      <div class="modal" style="width: 520px;">
         <div class="modal-header">{{ fundFormMode === 'add' ? '📊 新增基金产品' : '✏️ 编辑基金产品' }}</div>
         <div class="modal-body" v-if="editingFund">
           <div class="form-row">
@@ -959,19 +1027,45 @@ async function handleScanNow() {
             <label class="form-label">基金名称 <span style="color: #EF4444;">*</span></label>
             <input v-model="editingFund.name" class="form-input" placeholder="如 华夏成长混合" />
           </div>
-          <div class="form-row">
-            <label class="form-label">基金类型</label>
-            <select v-model="editingFund.type" class="form-select">
-              <option value="">请选择</option>
-              <option>股票型</option>
-              <option>混合型</option>
-              <option>债券型</option>
-              <option>指数型</option>
-              <option>货币型</option>
-              <option>QDII</option>
-              <option>FOF</option>
-              <option>另类投资</option>
-            </select>
+          <div style="display: flex; gap: 12px;">
+            <div class="form-row" style="flex: 1;">
+              <label class="form-label">投资类型</label>
+              <select v-model="editingFund.type" class="form-select">
+                <option value="">请选择</option>
+                <option v-for="t in fundFilters.types" :key="t" :value="t">{{ t }}</option>
+                <option>股票型</option>
+                <option>混合型</option>
+                <option>债券型</option>
+                <option>指数型</option>
+                <option>货币型</option>
+                <option>QDII</option>
+                <option>FOF</option>
+                <option>基金中基金</option>
+                <option>REITS基金</option>
+                <option>同业存单基金</option>
+                <option>商品基金（黄金）</option>
+                <option>另类投资</option>
+              </select>
+            </div>
+            <div class="form-row" style="flex: 1;">
+              <label class="form-label">产品阶段</label>
+              <select v-model="editingFund.stage" class="form-select">
+                <option value="">请选择</option>
+                <option>已成立</option>
+                <option>已清盘</option>
+                <option>已终止</option>
+              </select>
+            </div>
+          </div>
+          <div style="display: flex; gap: 12px;">
+            <div class="form-row" style="flex: 1;">
+              <label class="form-label">产品成立日</label>
+              <input v-model="editingFund.established_date" class="form-input" type="date" />
+            </div>
+            <div class="form-row" style="flex: 1;">
+              <label class="form-label">最后运作日</label>
+              <input v-model="editingFund.last_operation_date" class="form-input" type="date" />
+            </div>
           </div>
         </div>
         <div class="modal-footer">
@@ -1227,5 +1321,39 @@ async function handleScanNow() {
   padding: 1px 4px;
   border-radius: 3px;
   font-size: 12px;
+}
+
+.fund-filter-select {
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 12px;
+  font-family: inherit;
+  outline: none;
+  background: white;
+  max-width: 120px;
+}
+
+.fund-filter-select:focus {
+  border-color: var(--primary);
+}
+
+.fund-name-cell {
+  display: inline-block;
+  max-width: 360px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: middle;
+}
+
+.tag-success {
+  background: #DCFCE7;
+  color: #166534;
+}
+
+.tag-skip {
+  background: #F3F4F6;
+  color: #6B7280;
 }
 </style>

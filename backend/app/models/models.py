@@ -1,7 +1,7 @@
 """ORM 模型 —— 与设计文档 §8 数据库核心表结构对应"""
 
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 
 from sqlalchemy import (
     Boolean,
@@ -54,8 +54,11 @@ class Fund(Base):
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
     )
     code: Mapped[str] = mapped_column(String(10), unique=True, nullable=False)
-    name: Mapped[str] = mapped_column(String(100), nullable=False)
-    type: Mapped[str | None] = mapped_column(String(20))
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    type: Mapped[str | None] = mapped_column(String(30))
+    stage: Mapped[str | None] = mapped_column(String(20), comment="产品阶段：已成立/已清盘/已终止")
+    established_date: Mapped[date | None] = mapped_column(comment="产品成立日")
+    last_operation_date: Mapped[date | None] = mapped_column(comment="最后运作日")
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
