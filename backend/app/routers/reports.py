@@ -33,43 +33,24 @@ from ..services.export import (
     batch_count_issues as _batch_count_issues,
     reports_csv_stream as _reports_csv_stream,
 )
-from ..utils.filename_parser import extract_html_section
+from ..utils.filename_parser import extract_html_section, DocumentClassifier
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
-# 文件名解析模式：{fund_code}_{report_type}_{rest}.pdf/.docx
-_FILENAME_PATTERN = re.compile(
-    r"^(?P<code>\d{4,8})_(?P<rtype>annual|semi|q[1-4])_(?P<rest>.*?)\.(pdf|docx)$",
-    re.IGNORECASE,
-)
-_REPORT_TYPE_PERIOD_END = {
-    "annual": "12-31",
-    "semi": "06-30",
-    "q1": "03-31",
-    "q2": "06-30",
-    "q3": "09-30",
-    "q4": "12-31",
-}
-
-
 def _parse_upload_filename(filename: str) -> dict:
-    """从上传文件名推断 fund_code/report_type/period_end"""
-    if not filename:
+    """从上传文件名推断 fund_code/report_type/period_end
+
+    复用 DocumentClassifier 的严格+模糊匹配逻辑，与文件夹扫描保持一致。
+    """
+    classification = DocumentClassifier.classify_by_filename(filename)
+    if not classification:
         return {}
-    m = _FILENAME_PATTERN.match(filename.strip())
-    if not m:
-        return {}
-    rtype = m.group("rtype").lower()
-    rest = m.group("rest")
-    year_match = re.search(r"(20\d{2})", rest)
-    year = year_match.group(1) if year_match else str(datetime.now().year)
-    md = _REPORT_TYPE_PERIOD_END.get(rtype, "12-31")
     return {
-        "fund_code": m.group("code"),
-        "report_type": rtype,
-        "period_end": f"{year}-{md}",
+        "fund_code": classification.get("fund_code"),
+        "report_type": classification.get("report_type"),
+        "period_end": classification.get("period_end"),
     }
 
 

@@ -28,6 +28,7 @@ function mapIssue(data: any): Issue {
     createdAt: data.created_at,
     diffValue: data.diff_value,
     aiSuggestion: data.ai_suggestion,
+    fundType: data.fund_type ?? null,
   }
 }
 

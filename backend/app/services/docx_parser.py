@@ -55,17 +55,21 @@ def parse_docx(file_path: str) -> dict:
         tag = child.tag.split("}")[-1] if "}" in child.tag else child.tag
         if tag == "p":
             # 从 w:r/w:t 元素提取文本（避免 bookmark/smartTag 等嵌套元素重复）
+            # 按文档顺序遍历，确保 w:tab/w:br 出现在正确的位置。
             full_text_parts = []
             for run in child.findall(".//" + qn("w:r")):
-                for t_elem in run.findall(qn("w:t")):
-                    if t_elem.text:
-                        full_text_parts.append(t_elem.text)
-                # 也处理 w:tab 和 w:br
-                for tab in run.findall(qn("w:tab")):
-                    full_text_parts.append("\t")
-                for br in run.findall(qn("w:br")):
-                    full_text_parts.append("\n")
-            full_text = "".join(full_text_parts).strip()
+                for elem in run:
+                    tag = elem.tag.split("}")[-1] if "}" in elem.tag else elem.tag
+                    if tag == "t" and elem.text:
+                        full_text_parts.append(elem.text)
+                    elif tag == "tab":
+                        full_text_parts.append("\t")
+                    elif tag == "br":
+                        full_text_parts.append("\n")
+            # 保留行内制表符，仅去除首尾空白；若结果只含空白则视为空行。
+            full_text = "".join(full_text_parts).strip(" \n\r")
+            if full_text and full_text.replace("\t", "").replace("\n", "").replace(" ", "") == "":
+                full_text = ""
 
             if not full_text:
                 continue
@@ -149,18 +153,28 @@ def _heading_level(style_name: str) -> int:
     if not style_name:
         return 0
 
-    # 标准样式: Heading 1, Heading 2, ...
+    # 标准样式: Heading 1, Heading 2, Heading2, ...
     if style_name.startswith("Heading"):
         try:
-            level = int(style_name.split()[-1])
+            suffix = style_name[len("Heading"):].strip()
+            level = int(suffix)
             return min(level, 5)
         except (ValueError, IndexError):
             pass
 
-    # 中文样式名: 标题 1, 标题 2, ...
+    # 中文样式名: 标题 1, 标题 2, 标题2, ...
     if "标题" in style_name:
         try:
-            level = int(style_name.split()[-1])
+            suffix = style_name.split("标题")[-1].strip()
+            level = int(suffix)
+            return min(level, 5)
+        except (ValueError, IndexError):
+            pass
+
+    # XBRL 基金报告样式: XBRLTitle1, XBRLTitle2, ...
+    if "XBRLTitle" in style_name:
+        try:
+            level = int(style_name.replace("XBRLTitle", ""))
             return min(level, 5)
         except (ValueError, IndexError):
             pass

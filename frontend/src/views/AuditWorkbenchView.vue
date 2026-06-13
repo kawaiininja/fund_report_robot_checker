@@ -18,9 +18,9 @@ const router = useRouter()
 
 const {
   // 状态
-  contentRef, expandedNodes, activeRightTab, zoomLevel, viewMode,
+  contentRef, activeRightTab, zoomLevel, viewMode,
   searchVisible, searchText, searchMatches, currentMatchIndex,
-  mockMode, loadError, reportId, downloading,
+  mockMode, loadError, downloading,
   showSubmitModal, submitting, showVersionHistory, versionHistory,
   compareSources, compareResults, crossPeriods, crossResults, textChecks,
   // 计算属性
@@ -34,6 +34,7 @@ const {
   // Store
   auditStore, appStore,
 } = useAuditWorkbench()
+void contentRef // 仅作为模板 ref 使用
 
 // ---- 清空数据 ----
 const showClearConfirm = ref(false)

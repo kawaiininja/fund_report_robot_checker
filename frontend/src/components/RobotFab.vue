@@ -69,7 +69,7 @@ function handleDrag(e: MouseEvent) {
   setPosition(newLeft, newTop)
 }
 
-function stopDrag(e: MouseEvent) {
+function stopDrag(_e: MouseEvent) {
   isDragging.value = false
   document.removeEventListener('mousemove', handleDrag)
   document.removeEventListener('mouseup', stopDrag)
@@ -127,7 +127,7 @@ function handleTouchDrag(e: TouchEvent) {
   setPosition(newLeft, newTop)
 }
 
-function stopTouchDrag(e: TouchEvent) {
+function stopTouchDrag(_e: TouchEvent) {
   isDragging.value = false
   document.removeEventListener('touchmove', handleTouchDrag)
   document.removeEventListener('touchend', stopTouchDrag)

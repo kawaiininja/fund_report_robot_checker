@@ -1,5 +1,4 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import axios from 'axios'
 
 // Mock axios module before importing client
 vi.mock('axios', async () => {
@@ -37,7 +36,7 @@ describe('API Client', () => {
   it('request interceptor injects Bearer token from localStorage', async () => {
     localStorage.setItem('access_token', 'test-jwt-token')
 
-    const { default: client } = await import('@/api/client')
+    await import('@/api/client')
 
     // Simulate the request interceptor logic
     const config = { headers: {} as Record<string, string> }

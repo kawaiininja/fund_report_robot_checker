@@ -24,10 +24,11 @@ export interface DoneData {
 
 export type RobotChatEventData = SessionData | ThinkingData | ChunkData | DoneData
 
-export interface RobotChatEvent {
-  type: 'session' | 'thinking' | 'chunk' | 'done'
-  data: RobotChatEventData
-}
+export type RobotChatEvent =
+  | { type: 'session'; data: SessionData }
+  | { type: 'thinking'; data: ThinkingData }
+  | { type: 'chunk'; data: ChunkData }
+  | { type: 'done'; data: DoneData }
 
 export async function sendRobotMessage(
   sessionId: string | null,

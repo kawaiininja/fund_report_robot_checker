@@ -81,7 +81,7 @@ function selectCategory(id: string) {
   loadRules()
 }
 
-function selectSubCategory(parentId: string, childId: string) {
+function selectSubCategory(_parentId: string, childId: string) {
   activeCategory.value = childId
   currentPage.value = 1
   loadRules()

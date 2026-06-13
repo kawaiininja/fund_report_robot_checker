@@ -267,7 +267,6 @@ onMounted(async () => {
         }
       } else {
         const total = d.reports?.total || 0
-        const pending = d.reports?.pending || 0
         const auditing = d.reports?.auditing || 0
         const completed = d.reports?.completed || 0
         pipelineStages.value = [

@@ -96,3 +96,4 @@ output/
 # ===== Alembic 生成缓存 =====
 backend/alembic/__pycache__/
 backend/alembic/versions/__pycache__/
+.gstack/

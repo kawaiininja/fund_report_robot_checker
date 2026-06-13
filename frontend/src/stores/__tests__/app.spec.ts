@@ -9,7 +9,7 @@ vi.mock('@/api/auth', () => ({
 }))
 
 import { useAppStore } from '@/stores/app'
-import { login as mockLogin, getCurrentUser as mockGetCurrentUser } from '@/api/auth'
+import { login as mockLogin } from '@/api/auth'
 
 describe('useAppStore', () => {
   beforeEach(() => {

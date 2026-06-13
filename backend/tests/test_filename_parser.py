@@ -8,6 +8,9 @@ from app.utils.filename_parser import (
     FUND_TYPE_FOLDER_MAP,
     fund_type_to_folder,
     DocumentClassifier,
+    _resolve_report_type_by_keyword,
+    _extract_fund_code,
+    _extract_year,
 )
 
 
@@ -140,3 +143,103 @@ class TestMappingCompleteness:
     def test_all_report_types_have_labels(self):
         for rtype in REPORT_TYPE_PERIOD_END:
             assert rtype in REPORT_TYPE_LABELS, f"{rtype} missing from REPORT_TYPE_LABELS"
+
+
+class TestFuzzyFilenameMatching:
+    """文件名模糊匹配测试"""
+
+    def test_annual_keyword(self):
+        result = DocumentClassifier.classify_by_filename("华夏成长000001_2025年年度报告.docx")
+        assert result["fund_code"] == "000001"
+        assert result["report_type"] == "annual"
+        assert result["report_type_label"] == "年报"
+        assert result["period_end"] == "2025-12-31"
+        assert result["year"] == "2025"
+
+    def test_annual_alias_nianbao(self):
+        result = DocumentClassifier.classify_by_filename("000001_2025年报.pdf")
+        assert result["fund_code"] == "000001"
+        assert result["report_type"] == "annual"
+        assert result["period_end"] == "2025-12-31"
+
+    def test_semi_keyword(self):
+        result = DocumentClassifier.classify_by_filename("2026年中期报告_040008.pdf")
+        assert result["fund_code"] == "040008"
+        assert result["report_type"] == "semi"
+        assert result["report_type_label"] == "半年报"
+        assert result["period_end"] == "2026-06-30"
+
+    def test_semi_alias_bannianbao(self):
+        result = DocumentClassifier.classify_by_filename("040008_2025半年报.docx")
+        assert result["fund_code"] == "040008"
+        assert result["report_type"] == "semi"
+        assert result["period_end"] == "2025-06-30"
+
+    def test_quarterly_keyword_defaults_to_q1(self):
+        result = DocumentClassifier.classify_by_filename("某基金123456_2025年季度报告.docx")
+        assert result["fund_code"] == "123456"
+        assert result["report_type"] == "q1"
+        assert result["report_type_label"] == "一季报"
+        assert result["period_end"] == "2025-03-31"
+
+    def test_quarterly_specific_quarter(self):
+        result = DocumentClassifier.classify_by_filename("2025年二季度报告_000011.pdf")
+        assert result["fund_code"] == "000011"
+        assert result["report_type"] == "q2"
+        assert result["report_type_label"] == "二季报"
+        assert result["period_end"] == "2025-06-30"
+
+    def test_quarterly_q_notation(self):
+        result = DocumentClassifier.classify_by_filename("000011_q3_2025年季度报告.docx")
+        assert result["fund_code"] == "000011"
+        assert result["report_type"] == "q3"
+        assert result["period_end"] == "2025-09-30"
+
+    def test_fund_code_extracted_from_any_position(self):
+        result = DocumentClassifier.classify_by_filename("年度报告_2024_998877.pdf")
+        assert result["fund_code"] == "998877"
+        assert result["report_type"] == "annual"
+
+    def test_year_defaults_to_current_when_missing(self):
+        result = DocumentClassifier.classify_by_filename("000001_年度报告.docx")
+        assert result["year"] == str(__import__("datetime").datetime.now().year)
+        assert result["report_type"] == "annual"
+
+    def test_priority_annual_over_quarterly(self):
+        """多关键词同时出现时，年度报告优先级高于季度报告"""
+        result = DocumentClassifier.classify_by_filename("000001_2025年年度报告及季度报告.pdf")
+        assert result["report_type"] == "annual"
+        assert result["period_end"] == "2025-12-31"
+
+    def test_priority_semi_over_quarterly(self):
+        """多关键词同时出现时，中期报告优先级高于季度报告"""
+        result = DocumentClassifier.classify_by_filename("000001_2025年中期报告季度报告.pdf")
+        assert result["report_type"] == "semi"
+        assert result["period_end"] == "2025-06-30"
+
+    def test_no_keyword_returns_empty(self):
+        assert DocumentClassifier.classify_by_filename("random_file.txt") == {}
+        assert DocumentClassifier.classify_by_filename("some_report_2025.pdf") == {}
+
+    def test_resolve_report_type_by_keyword_priority(self):
+        assert _resolve_report_type_by_keyword("年度报告")[0] == "annual"
+        assert _resolve_report_type_by_keyword("中期报告")[0] == "semi"
+        assert _resolve_report_type_by_keyword("季度报告")[0] == "q1"
+        assert _resolve_report_type_by_keyword("二季度报告")[0] == "q2"
+        assert _resolve_report_type_by_keyword("年度报告及季度报告")[0] == "annual"
+
+    def test_extract_fund_code(self):
+        assert _extract_fund_code("华夏成长000001年度报告.pdf") == "000001"
+        assert _extract_fund_code("12345678_年报.pdf") == "12345678"
+        assert _extract_fund_code("年报.pdf") is None
+
+    def test_extract_year(self):
+        assert _extract_year("2025年年报.pdf") == "2025"
+        assert _extract_year("年报.pdf") == str(__import__("datetime").datetime.now().year)
+
+    def test_strict_regex_still_works(self):
+        """旧严格命名格式继续兼容"""
+        result = DocumentClassifier.classify_by_filename("040008_annual_2025.pdf")
+        assert result["fund_code"] == "040008"
+        assert result["report_type"] == "annual"
+        assert result["period_end"] == "2025-12-31"

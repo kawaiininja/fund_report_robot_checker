@@ -82,23 +82,6 @@ const costData = ref([
   { label: '退回修改', value: '↓42%', icon: '📉' },
 ])
 
-// 基金类型审核表现
-const fundTypeData = ref([
-  { type: '混合型', reports: 520, passRate: 82.3, avgTime: '5:48' },
-  { type: '债券型', reports: 380, passRate: 85.1, avgTime: '4:22' },
-  { type: '股票型', reports: 290, passRate: 79.8, avgTime: '6:15' },
-  { type: '指数ETF', reports: 245, passRate: 88.6, avgTime: '3:55' },
-  { type: 'QDII', reports: 180, passRate: 76.4, avgTime: '7:32' },
-  { type: 'FOF', reports: 95, passRate: 84.2, avgTime: '5:10' },
-])
-
-const severityColors: Record<string, string> = {
-  danger: '#EF4444',
-  warning: '#F59E0B',
-  info: '#3B82F6',
-  skip: '#6B7280',
-}
-
 function generateHeatmap() {
   const data: number[][] = []
   for (let d = 0; d < 7; d++) {

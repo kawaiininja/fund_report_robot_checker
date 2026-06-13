@@ -13,6 +13,7 @@ Word 文档结构化程度高，无需 PDF 的跨行合并/去噪声等复杂处
 import re
 from .preprocessor import (
     LogicalParagraph,
+    Section,
     StructuredSection,
     Stage4Output,
     SECTION_PATTERNS,
@@ -77,8 +78,6 @@ def preprocess_docx_parse_result(parse_result: dict, report_id: str = "") -> Sta
 
 def _build_sections_from_docx(parse_result: dict, paragraphs: list[LogicalParagraph]) -> list:
     """利用 Word 样式识别的章节构建 Section 列表"""
-    from .preprocessor import Section
-
     docx_sections = parse_result.get("sections", [])
 
     # 仅当 Word 样式识别到多个有意义的章节时使用
@@ -201,7 +200,24 @@ def _build_stage4_output(
         for i, sec in enumerate(sections):
             section_para_indices[sec.id] = i * chunk_size
 
+    # 如果第一个章节标题之前有正文（封面、日期、免责声明等），
+    # 将其归入一个合成的“封面”章节，避免前置内容丢失。
+    first_heading_idx = min(section_para_indices.values()) if section_para_indices else 0
+    if first_heading_idx > 0:
+        front_matter = Section(
+            id="sec_front_matter",
+            title="封面",
+            level=1,
+            parent_id=None,
+            page_number=1,
+        )
+        sections = [front_matter] + list(sections)
+        section_para_indices[front_matter.id] = -1
+
     sorted_sections = sorted(sections, key=lambda s: section_para_indices.get(s.id, 0))
+
+    # 尝试从目录条目提取编号，用于丰富章节标题
+    toc_title_map = _extract_toc_title_map(parse_result, sorted_sections)
 
     # 构建表格位置映射：根据文档 body 中表格的位置确定其属于哪个章节
     table_section_map = _map_tables_to_sections(parse_result, sorted_sections, section_para_indices)
@@ -213,7 +229,11 @@ def _build_stage4_output(
         if i + 1 < len(sorted_sections):
             next_idx = section_para_indices.get(sorted_sections[i + 1].id, len(paragraphs))
 
-        sec_paras = paragraphs[start_idx + 1:next_idx] if start_idx + 1 < next_idx else []
+        if start_idx < 0:
+            # 合成封面章节：包含第一个标题之前的所有段落
+            sec_paras = paragraphs[:next_idx]
+        else:
+            sec_paras = paragraphs[start_idx + 1:next_idx] if start_idx + 1 < next_idx else []
         full_text = "\n".join(p.text for p in sec_paras)
 
         # 附加该章节内的表格数据
@@ -228,9 +248,12 @@ def _build_stage4_output(
         char_start = sec_paras[0].start_offset if sec_paras else 0
         char_end = sec_paras[-1].end_offset if sec_paras else 0
 
+        # 使用目录编号丰富标题（如将“重要提示”提升为“1.1 重要提示”）
+        enriched_title = toc_title_map.get(sec.id, sec.title)
+
         structured.append(StructuredSection(
             id=sec.id,
-            title=sec.title,
+            title=enriched_title,
             level=sec.level,
             parent_id=sec.parent_id,
             paragraphs=sec_paras,
@@ -250,6 +273,94 @@ def _build_stage4_output(
             "source_format": "docx",
         },
     )
+
+
+def _extract_toc_title_map(parse_result: dict, sections: list) -> dict[str, str]:
+    """
+    从 Word 目录（TOC）段落中提取编号，建立 section.id -> 编号标题 的映射。
+
+    基金年度报告通常把章节编号只写在目录条目里（如“§1 重要提示及目录\t2”），
+    而正文标题段落（XBRLTitle1/2）只保留标题文本。本函数在保留正文匹配稳定性的
+    前提下，用目录信息回填编号，使文档树能显示“§1 重要提示及目录”。
+
+    为避免“7.1 资产负债表”这类编号被错误挂到深层层级（如报表附注里的
+    “资产负债表”小节），额外校验目录条目隐含的层级与 section.level 一致。
+    """
+    def _toc_level(number: str) -> int:
+        """由编号推断层级：§N→1, N.N→2, N.N.N→3, ..."""
+        if number.startswith("§"):
+            return 1
+        return number.count(".") + 1
+
+    # 1. 收集目录候选条目
+    toc_entries: list[dict] = []
+    for para in parse_result.get("paragraphs", []):
+        text = para.get("text", "").strip()
+        style = para.get("style", "")
+        if not text or "\t" not in text:
+            continue
+
+        parts = text.split("\t")
+        title_part = parts[0].strip()
+        page_part = parts[-1].strip()
+        if not title_part or not page_part or not re.search(r"\d", page_part):
+            continue
+
+        # 目录条目标题部分必须以编号开头：§N、N.N、N.N.N
+        m = re.match(r"^(§\s*\d+|\d+(?:\.\d+)+)\s+(.+)$", title_part)
+        if not m:
+            continue
+
+        # 样式特征：显式 toc 样式，或纯数字样式 ID（常见于中文基金报告）
+        is_toc_style = bool(re.search(r"toc|TOC|目录", style)) or (style.isdigit() and len(style) <= 3)
+        if not is_toc_style and not title_part.startswith("§"):
+            continue
+
+        toc_entries.append({
+            "number": m.group(1).strip(),
+            "title": m.group(2).strip(),
+            "full_title": title_part,
+            "level": _toc_level(m.group(1).strip()),
+        })
+
+    if not toc_entries:
+        return {}
+
+    # 2. 为每个 section 找到最佳匹配的目录条目
+    title_map: dict[str, str] = {}
+    for sec in sections:
+        sec_title = sec.title.strip()
+        best_match = None
+        best_score = 0
+
+        for entry in toc_entries:
+            # 层级必须一致，避免把高层级编号挂到深层小节
+            if entry["level"] != sec.level:
+                continue
+
+            entry_title = entry["title"]
+            # 去掉目录条目可能存在的省略号后缀
+            if entry_title.endswith("..."):
+                entry_title = entry_title[:-3].rstrip()
+
+            # 评分：完全匹配 > 互相开头匹配 > 一方包含另一方
+            if entry_title == sec_title:
+                score = 1000
+            elif sec_title.startswith(entry_title) or entry_title.startswith(sec_title):
+                score = 500 + min(len(entry_title), len(sec_title))
+            elif entry_title in sec_title or sec_title in entry_title:
+                score = 100 + min(len(entry_title), len(sec_title))
+            else:
+                continue
+
+            if score > best_score:
+                best_score = score
+                best_match = entry
+
+        if best_match and best_score >= 500:
+            title_map[sec.id] = best_match["full_title"]
+
+    return title_map
 
 
 def _map_tables_to_sections(

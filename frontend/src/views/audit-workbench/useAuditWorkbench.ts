@@ -22,7 +22,6 @@ export function useAuditWorkbench() {
   const router = useRouter()
   const auditStore = useAuditStore()
   const appStore = useAppStore()
-  const toast: any = undefined // 由组件注入
 
   // ---- 本地 UI 状态 ----
   const contentRef = ref<HTMLElement | null>(null)

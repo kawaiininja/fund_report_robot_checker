@@ -785,14 +785,14 @@ async function handleScanNow() {
             </tbody>
           </table>
         </div>
-        <div v-else style="color: var(--text-sub); font-size: 13px;">未发现符合条件的新文件（需符合 基金代码_报告类型_*.docx/pdf 命名规则）</div>
+        <div v-else style="color: var(--text-sub); font-size: 13px;">未发现符合条件的新文件（文件名需包含“年度报告”“中期报告”或“季度报告”任一关键词）</div>
       </div>
       <!-- 使用说明 -->
       <div class="scanner-help">
         <div style="font-weight: 600; margin-bottom: 6px;">使用说明</div>
         <ul>
-          <li>文件名需符合 <code class="mono">{基金代码}_{报告类型}_*.docx/pdf</code> 格式，例如 <code class="mono">000001_annual_华夏成长2025年年度报告.docx</code></li>
-          <li>基金代码：4-8位数字；报告类型：<code>annual</code>(年报)、<code>semi</code>(半年报)、<code>q1</code>-<code>q4</code>(季报)</li>
+          <li>文件名只需包含 <code>年度报告</code>、<code>中期报告</code> 或 <code>季度报告</code> 任一关键词即可被识别，例如 <code class="mono">华夏成长000001_2025年年度报告.docx</code>、<code class="mono">2026年中期报告_040008.pdf</code></li>
+          <li>系统会自动提取文件名中的基金代码（4-8位数字）与年份（20XX）；季度报告未标明具体季度时默认按一季度处理</li>
           <li>基金代码需在系统中已登记，否则文件会被跳过</li>
           <li>已处理文件不会重复触发审核</li>
         </ul>
