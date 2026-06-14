@@ -528,6 +528,7 @@ async function handleClearAllConfirm() {
 .doc-page th, .doc-page td { border: 1px solid var(--border); padding: 8px 12px; text-align: left; }
 .doc-page th { background-color: #F8FAFC; font-weight: 600; color: var(--text-main); }
 .doc-page tr:hover { background-color: #F8FAFC; }
+.doc-page img { max-width: 100%; height: auto; display: block; margin: 12px auto; }
 .doc-title { text-align: center; font-size: 20px; font-weight: 700; margin-bottom: 24px; color: var(--text-main); }
 .doc-empty { text-align: center; color: var(--text-sub); padding: 40px; }
 .search-info { font-size: 12px; color: var(--text-sub); white-space: nowrap; }

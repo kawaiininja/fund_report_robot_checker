@@ -94,14 +94,18 @@ def _build_sections_from_docx(parse_result: dict, paragraphs: list[LogicalParagr
         return sections
 
     # 回退：用正则从段落文本中识别章节标题
-    # 基金报告常见格式：§1重要提示、§2基金产品概况、3.1主要财务指标
+    # 基金报告常见格式：§1重要提示、3.1主要财务指标、一、重要提示、（一）主要财务指标
     FUND_SECTION_PATTERNS = [
         # §N + 中文标题（一级章节）
-        re.compile(r"^§(\d+)\s*[\u4e00-\u9fff]"),
-        # N.N + 中文标题（二级章节，如 "3.1主要财务指标"）
-        re.compile(r"^(\d+\.\d+)\s*[\u4e00-\u9fff]"),
-        # N.N.N + 中文标题（三级，如 "3.2.1基金份额净值增长率"）
-        re.compile(r"^(\d+\.\d+\.\d+)\s*[\u4e00-\u9fff]"),
+        re.compile(r"^§\d+\s*[\u4e00-\u9fff]"),
+        # 第N节/部分/章 + 中文标题
+        re.compile(r"^第\s*[一二三四五六七八九十\d]+\s*[节部分章]\s*[\u4e00-\u9fff]?"),
+        # 中文一级序号：一、二、三…
+        re.compile(r"^[一二三四五六七八九十]+[、.．]\s*[\u4e00-\u9fff]"),
+        # 中文二级序号：（一）（二）…
+        re.compile(r"^[（(][一二三四五六七八九十]+[)）]\s*[\u4e00-\u9fff]"),
+        # N.N(.N)... + 中文标题（二级/三级，如 "3.1主要财务指标"）
+        re.compile(r"^\d+(?:\.\d+){0,2}\s*[、.．]?\s*[\u4e00-\u9fff]"),
     ]
 
     sections = []
@@ -139,8 +143,21 @@ def _build_sections_from_docx(parse_result: dict, paragraphs: list[LogicalParagr
                     break
 
         if is_section:
-            # 截取标题（去掉过长的正文内容，只保留前50字符）
-            title = text[:50].split("\n")[0].split("\t")[0].strip()
+            # 截取标题（去掉过长的正文内容，只保留前80字符）
+            title = text[:80].split("\n")[0].split("\t")[0].strip()
+            # 根据匹配到的模式推断更合理的层级
+            if re.match(r"^[一二三四五六七八九十]+[、.．]", text):
+                level = 1
+            elif re.match(r"^[（(][一二三四五六七八九十]+[)）]", text):
+                level = 2
+            elif re.match(r"^第\s*[一二三四五六七八九十\d]+\s*[节部分章]", text):
+                level = 1
+            elif re.match(r"^§\d+", text):
+                level = 1
+            elif re.match(r"^\d+\.\d+\.\d+", text):
+                level = 3
+            elif re.match(r"^\d+\.\d+", text):
+                level = 2
             sec_id = f"sec{len(sections) + 1}"
             sections.append(Section(
                 id=sec_id,
@@ -219,6 +236,9 @@ def _build_stage4_output(
     # 尝试从目录条目提取编号，用于丰富章节标题
     toc_title_map = _extract_toc_title_map(parse_result, sorted_sections)
 
+    # 对无目录编号的章节，按层级自动生成编号（季报常见无编号标题）
+    auto_number_map = _auto_number_sections(sorted_sections)
+
     # 构建表格位置映射：根据文档 body 中表格的位置确定其属于哪个章节
     table_section_map = _map_tables_to_sections(parse_result, sorted_sections, section_para_indices)
 
@@ -248,8 +268,8 @@ def _build_stage4_output(
         char_start = sec_paras[0].start_offset if sec_paras else 0
         char_end = sec_paras[-1].end_offset if sec_paras else 0
 
-        # 使用目录编号丰富标题（如将“重要提示”提升为“1.1 重要提示”）
-        enriched_title = toc_title_map.get(sec.id, sec.title)
+        # 使用目录编号丰富标题；无目录编号时自动按层级生成编号
+        enriched_title = toc_title_map.get(sec.id, auto_number_map.get(sec.id, sec.title))
 
         structured.append(StructuredSection(
             id=sec.id,
@@ -283,12 +303,18 @@ def _extract_toc_title_map(parse_result: dict, sections: list) -> dict[str, str]
     而正文标题段落（XBRLTitle1/2）只保留标题文本。本函数在保留正文匹配稳定性的
     前提下，用目录信息回填编号，使文档树能显示“§1 重要提示及目录”。
 
-    为避免“7.1 资产负债表”这类编号被错误挂到深层层级（如报表附注里的
-    “资产负债表”小节），额外校验目录条目隐含的层级与 section.level 一致。
+    季报、中报可能采用中文序号（“一、重要提示”）或空格分隔页码，这里一并兼容。
     """
     def _toc_level(number: str) -> int:
-        """由编号推断层级：§N→1, N.N→2, N.N.N→3, ..."""
+        """由编号推断层级：§N→1, 一、→1, （一）→2, N.N→2, N.N.N→3"""
+        number = number.strip()
         if number.startswith("§"):
+            return 1
+        if re.match(r"^[一二三四五六七八九十]+[、.．]", number):
+            return 1
+        if re.match(r"^[（(][一二三四五六七八九十]+[)）]", number):
+            return 2
+        if re.match(r"^第\s*[一二三四五六七八九十\d]+\s*[节部分章]", number):
             return 1
         return number.count(".") + 1
 
@@ -297,23 +323,36 @@ def _extract_toc_title_map(parse_result: dict, sections: list) -> dict[str, str]
     for para in parse_result.get("paragraphs", []):
         text = para.get("text", "").strip()
         style = para.get("style", "")
-        if not text or "\t" not in text:
+        if not text:
             continue
 
-        parts = text.split("\t")
+        # 支持制表符或 2 个以上空格作为分隔符
+        parts = re.split(r"\t|\s{2,}", text)
+        if len(parts) < 2:
+            continue
         title_part = parts[0].strip()
         page_part = parts[-1].strip()
-        if not title_part or not page_part or not re.search(r"\d", page_part):
+        if not title_part or not page_part:
             continue
 
-        # 目录条目标题部分必须以编号开头：§N、N.N、N.N.N
-        m = re.match(r"^(§\s*\d+|\d+(?:\.\d+)+)\s+(.+)$", title_part)
+        # 目录条目标题部分支持多种编号：§N、N.N、N.N.N、一、（一）、第1节、第一节
+        m = re.match(
+            r"^(§\s*\d+|\d+(?:\.\d+)*\s*[、.．]?|[（(][一二三四五六七八九十]+[)）][、.．]?|[一二三四五六七八九十]+[、.．]|第\s*[一二三四五六七八九十\d]+\s*[节部分章])\s*(.+)$",
+            title_part,
+        )
         if not m:
             continue
 
-        # 样式特征：显式 toc 样式，或纯数字样式 ID（常见于中文基金报告）
-        is_toc_style = bool(re.search(r"toc|TOC|目录", style)) or (style.isdigit() and len(style) <= 3)
-        if not is_toc_style and not title_part.startswith("§"):
+        # 样式特征：显式 toc 样式，或纯数字样式 ID（常见于中文基金报告），
+        # 或标题本身以常见编号开头
+        is_toc_style = (
+            bool(re.search(r"toc|TOC|目录", style))
+            or (style.isdigit() and len(style) <= 3)
+        )
+        looks_like_numbered = bool(
+            re.match(r"^(§\d+|\d+(?:\.\d+)*[、.．]?|[一二三四五六七八九十]+[、.．]|[（(][一二三四五六七八九十]+[)）]|第[一二三四五六七八九十\d]+[节部分章])", title_part)
+        )
+        if not is_toc_style and not looks_like_numbered:
             continue
 
         toc_entries.append({
@@ -334,8 +373,8 @@ def _extract_toc_title_map(parse_result: dict, sections: list) -> dict[str, str]
         best_score = 0
 
         for entry in toc_entries:
-            # 层级必须一致，避免把高层级编号挂到深层小节
-            if entry["level"] != sec.level:
+            # 层级允许上下浮动一级，兼容季报层级较浅的情况
+            if abs(entry["level"] - sec.level) > 1:
                 continue
 
             entry_title = entry["title"]
@@ -361,6 +400,71 @@ def _extract_toc_title_map(parse_result: dict, sections: list) -> dict[str, str]
             title_map[sec.id] = best_match["full_title"]
 
     return title_map
+
+
+def _auto_number_sections(sections: list) -> dict[str, str]:
+    """
+    为没有目录/样式编号的章节标题自动生成层级编号。
+
+    规则：
+      - 一级：一、二、三…
+      - 二级：（一）（二）（三）…
+      - 三级及以上：1. 2. 3. …
+    标题本身已含编号（§N、N.N、中文序号等）时不覆盖；
+    合成封面章节不参与编号。
+    """
+    counters: dict[tuple[str | None, int], int] = {}
+    result: dict[str, str] = {}
+    for sec in sections:
+        if sec.id == "sec_front_matter" or sec.title == "封面":
+            result[sec.id] = sec.title
+            continue
+        if _has_number_prefix(sec.title):
+            result[sec.id] = sec.title
+            continue
+        key = (sec.parent_id, sec.level)
+        counters[key] = counters.get(key, 0) + 1
+        idx = counters[key]
+        result[sec.id] = _format_section_number(idx, sec.level) + sec.title
+    return result
+
+
+def _has_number_prefix(title: str) -> bool:
+    """判断标题是否已以编号开头。"""
+    return bool(re.match(
+        r"^(§\s*\d+|\d+(?:\.\d+)*\s*[、.．]?|[一二三四五六七八九十]+[、.．]|[（(][一二三四五六七八九十]+[)）]|第\s*[一二三四五六七八九十\d]+\s*[节部分章])",
+        title.strip(),
+    ))
+
+
+def _format_section_number(index: int, level: int) -> str:
+    """根据层级和序号生成编号前缀。"""
+    if level == 1:
+        return f"{_arabic_to_chinese(index)}、"
+    if level == 2:
+        return f"（{_arabic_to_chinese(index)}）"
+    return f"{index}. "
+
+
+def _arabic_to_chinese(num: int) -> str:
+    """将 1-99 的阿拉伯数字转为中文数字。"""
+    if num <= 0:
+        return str(num)
+    units = ["", "十", "百"]
+    digits = "零一二三四五六七八九"
+    if num < 10:
+        return digits[num]
+    if num < 20:
+        return "十" + (digits[num % 10] if num % 10 else "")
+    parts = []
+    s = str(num)
+    for i, ch in enumerate(s):
+        n = int(ch)
+        if n == 0 and parts and parts[-1] != "零":
+            parts.append("零")
+        elif n != 0:
+            parts.append(digits[n] + units[len(s) - i - 1])
+    return "".join(parts).rstrip("零")
 
 
 def _map_tables_to_sections(

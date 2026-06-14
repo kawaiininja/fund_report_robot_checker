@@ -59,7 +59,7 @@ def _extract_fund_code(filename: str) -> str | None:
     启发式规则：
     1. 优先选择 6 位数字（国内基金代码常见长度）。
     2. 多个候选时优先排除 20XX 年份。
-    3. 无 6 位候选时选择最长的非年份候选。
+    3. 无有效候选时返回 None，避免把年份误当基金代码。
     """
     matches = _FUND_CODE_RE.findall(filename)
     if not matches:
@@ -70,14 +70,14 @@ def _extract_fund_code(filename: str) -> str | None:
     if six_digit:
         # 6 位中排除明显年份（20XX）的候选
         non_year_six = [m for m in six_digit if not (len(m) == 4 and m.startswith("20"))]
-        return non_year_six[0] if non_year_six else six_digit[0]
+        return non_year_six[0] if non_year_six else None
 
     # 无 6 位候选时，优先最长且非 20XX 的匹配
     by_length = sorted(matches, key=len, reverse=True)
     non_year = [m for m in by_length if not (len(m) == 4 and m.startswith("20"))]
     if non_year:
         return non_year[0]
-    return matches[0]
+    return None
 
 
 def _extract_year(filename: str) -> str:

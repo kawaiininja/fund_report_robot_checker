@@ -10,6 +10,7 @@
 import os
 import logging
 import asyncio
+import hashlib
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -137,9 +138,10 @@ class FolderScanner:
                 if file_path.suffix.lower() not in self.file_extensions:
                     continue
 
-                # 计算文件指纹
+                # 计算文件指纹（使用哈希避免路径过长导致 scan_log.file_hash 越界）
                 stat = file_path.stat()
-                fingerprint = f"{file_path}:{stat.st_mtime}:{stat.st_size}"
+                fingerprint_raw = f"{file_path}:{stat.st_mtime}:{stat.st_size}"
+                fingerprint = hashlib.md5(fingerprint_raw.encode("utf-8")).hexdigest()
 
                 # 跳过本轮/历史已处理（搬运并处理完成后才写入）
                 if fingerprint in self._processed_files:
@@ -460,6 +462,42 @@ def update_scan_log_stage(task_id: str, status: str | None = None, sub_stage: st
         db.close()
 
 
+def _resolve_fund(db, classification: dict, filename: str):
+    """按基金代码 -> 基金名称 -> 未知基金 的优先级解析基金。
+
+    扫描程序不再因为文件名中缺少基金代码而拒绝文件；只要报告类型/期末日期
+    可被识别，就会尝试继续处理。
+    """
+    from ..models.models import Fund
+
+    fund_code = classification.get("fund_code")
+    if fund_code:
+        fund = db.query(Fund).filter(Fund.code == fund_code).first()
+        if fund:
+            return fund
+
+    # 基金代码缺失或无效时，尝试用基金名称做子串匹配
+    funds = db.query(Fund).all()
+    for f in funds:
+        if f.name and f.name in filename:
+            return f
+
+    # 兜底：使用未知基金占位，确保 Report 仍能创建
+    unknown = db.query(Fund).filter(Fund.code == "UNKNOWN").first()
+    if unknown:
+        return unknown
+
+    unknown = Fund(
+        code="UNKNOWN",
+        name="未识别基金",
+        type="未分类",
+    )
+    db.add(unknown)
+    db.commit()
+    db.refresh(unknown)
+    return unknown
+
+
 def _process_one_file_sync(file_info: dict) -> dict | None:
     """
     同步处理单个扫描文件（在线程池中执行，避免阻塞事件循环）。
@@ -484,24 +522,18 @@ def _process_one_file_sync(file_info: dict) -> dict | None:
         if not scanner or not scanner.target_dir:
             raise ValueError("未配置目标目录")
 
-        fund_code = classification.get("fund_code")
         report_type = classification.get("report_type")
         period_end = classification.get("period_end")
 
-        if not fund_code or not report_type or not period_end:
-            reason = f"分类信息不完整: fund_code={fund_code}, report_type={report_type}, period_end={period_end}"
+        # 仅校验报告类型和期末日期；不再强制要求文件名中包含基金代码
+        if not report_type or not period_end:
+            reason = f"分类信息不完整: report_type={report_type}, period_end={period_end}"
             logger.warning(f"文件{reason}，跳过: {filename}")
             _write_scan_log(db, file_info, status="skipped", doc_type=file_type, error_message=reason)
             scanner.remember_processed(file_info)
             return None
 
-        fund = db.query(Fund).filter(Fund.code == fund_code).first()
-        if not fund:
-            reason = f"基金代码未找到: {fund_code}"
-            logger.warning(f"{reason}，跳过文件: {filename}")
-            _write_scan_log(db, file_info, status="skipped", doc_type=file_type, error_message=reason)
-            scanner.remember_processed(file_info)
-            return None
+        fund = _resolve_fund(db, classification, filename)
 
         # #1 文件读取：监控目录 → 目标目录
         dest_path = scanner.move_to_target(source_path, fund_type_to_folder(fund.type))
@@ -521,7 +553,7 @@ def _process_one_file_sync(file_info: dict) -> dict | None:
         if existing:
             if existing.status in ("审核中", "待审核", "待提取"):
                 reason = (
-                    f"报告审核中/待审核: fund={fund_code}, type={report_type}, "
+                    f"报告审核中/待审核: fund={fund.name}({fund.code}), type={report_type}, "
                     f"period={period_end}, status={existing.status}"
                 )
                 logger.info(f"{reason}，跳过文件: {filename}")
@@ -531,7 +563,7 @@ def _process_one_file_sync(file_info: dict) -> dict | None:
             version = "修订稿"
             parent_version_id = existing.id
             logger.info(
-                f"报告已存在: fund={fund_code}, type={report_type}, period={period_end}, "
+                f"报告已存在: fund={fund.name}({fund.code}), type={report_type}, period={period_end}, "
                 f"自动创建修订稿（父版本={existing.id}）"
             )
 

@@ -12,7 +12,10 @@ Word 文档结构化程度高，段落/表格可直接提取，
 
 import os
 import logging
+from typing import Any
 from pathlib import Path
+
+from .docx_numbering import load_style_numbering, compute_display_number
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +44,9 @@ def parse_docx(file_path: str) -> dict:
 
     doc = Document(file_path)
 
+    # 加载样式级列表编号定义，用于还原 Word 实际渲染的标题编号
+    style_numbering = load_style_numbering(file_path)
+
     raw_lines = []
     page_map = {}
     tables = []
@@ -48,6 +54,7 @@ def parse_docx(file_path: str) -> dict:
     body_order = []  # 记录 body 元素顺序：[("para", idx), ("table", idx), ...]
     line_idx = 0
     table_idx = 0
+    numbering_counters: dict[str, list[int]] = {}
 
     # ---- 按 body 元素顺序遍历（段落与表格交替出现） ----
     from docx.oxml.ns import qn
@@ -83,11 +90,15 @@ def parse_docx(file_path: str) -> dict:
                     style_name = pStyle.get(qn("w:val"), "")
 
             level = _heading_level(style_name)
+            display_number = compute_display_number(
+                child, style_name, style_numbering, numbering_counters, qn
+            )
             raw_lines.append(full_text)
             page_map[line_idx] = 1
 
             paragraphs.append({
                 "text": full_text,
+                "display_number": display_number,
                 "style": style_name,
                 "level": level,
                 "line_index": line_idx,
@@ -193,9 +204,13 @@ def _identify_sections(paragraphs: list[dict]) -> list[dict]:
     for para in paragraphs:
         level = para.get("level", 0)
         if level > 0:
+            title = para["text"]
+            display_number = para.get("display_number", "")
+            if display_number:
+                title = f"{display_number} {title}".strip()
             sections.append({
                 "id": f"sec{len(sections) + 1}",
-                "title": para["text"],
+                "title": title,
                 "level": level,
                 "line_index": para["line_index"],
             })

@@ -428,9 +428,8 @@ async def run_audit_pipeline(
 
             update_task_progress(task_id, "doc_extract", 1.0, 0)
 
-            # 构建文档树 + HTML 正文
+            # 构建文档树
             document_tree = []
-            content_parts = []
             for sec in structured.sections:
                 node = {
                     "id": sec.id,
@@ -449,30 +448,37 @@ async def run_audit_pipeline(
                 else:
                     document_tree.append(node)
 
-                safe_title = html_lib.escape(sec.title or "")
-                content_parts.append(
-                    f'<div data-node-id="{html_lib.escape(str(sec.id))}">'
-                    f'<h{sec.level + 1}>{safe_title}</h{sec.level + 1}>'
+            # DOCX 使用原生高保真 HTML 转换；PDF 保持原有文本流水线
+            if file_type == "docx":
+                from .docx_html_converter import convert_docx_to_html
+                content_html = await asyncio.to_thread(
+                    convert_docx_to_html, file_path_str, structured.sections
                 )
-                
-                # 支持表格结构：按块切分，支持 markdown 表格解析成 HTML 表格
-                blocks = (sec.full_text or "").split("\n\n")
-                for block in blocks:
-                    block_strip = block.strip()
-                    if not block_strip:
-                        continue
-                    lines = block_strip.split("\n")
-                    if len(lines) >= 2 and all(l.strip().startswith("|") and l.strip().endswith("|") for l in lines):
-                        table_html = _markdown_table_to_html(block_strip)
-                        content_parts.append(table_html)
-                    else:
-                        for line in block_strip.split("\n"):
-                            line_clean = line.strip()
-                            if line_clean:
-                                content_parts.append(f"<p>{html_lib.escape(line_clean)}</p>")
-                content_parts.append("</div>")
-
-            content_html = "\n".join(content_parts)
+            else:
+                content_parts = []
+                for sec in structured.sections:
+                    safe_title = html_lib.escape(sec.title or "")
+                    content_parts.append(
+                        f'<div data-node-id="{html_lib.escape(str(sec.id))}">'
+                        f'<h{sec.level + 1}>{safe_title}</h{sec.level + 1}>'
+                    )
+                    # 支持表格结构：按块切分，支持 markdown 表格解析成 HTML 表格
+                    blocks = (sec.full_text or "").split("\n\n")
+                    for block in blocks:
+                        block_strip = block.strip()
+                        if not block_strip:
+                            continue
+                        lines = block_strip.split("\n")
+                        if len(lines) >= 2 and all(l.strip().startswith("|") and l.strip().endswith("|") for l in lines):
+                            table_html = _markdown_table_to_html(block_strip)
+                            content_parts.append(table_html)
+                        else:
+                            for line in block_strip.split("\n"):
+                                line_clean = line.strip()
+                                if line_clean:
+                                    content_parts.append(f"<p>{html_lib.escape(line_clean)}</p>")
+                    content_parts.append("</div>")
+                content_html = "\n".join(content_parts)
 
             # 大字段存入独立列，parsed_structure 仅保留元数据（H-5 修复）
             report.raw_text = raw_text

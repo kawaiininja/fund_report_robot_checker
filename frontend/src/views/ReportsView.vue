@@ -66,6 +66,18 @@ function statusClass(status: string) {
   return map[status] || 'tag-skip'
 }
 
+function reportTypeLabel(type: string) {
+  const map: Record<string, string> = {
+    annual: '年报',
+    semi: '中报',
+    q1: '季报',
+    q2: '季报',
+    q3: '季报',
+    q4: '季报',
+  }
+  return map[type] || type
+}
+
 function versionClass(version: string) {
   const map: Record<string, string> = {
     '初稿': 'tag-info',
@@ -436,7 +448,7 @@ async function handleClearAllConfirm() {
               <td><input type="checkbox" v-model="r.selected" @change="checkSelection" /></td>
               <td>{{ r.fundName }}</td>
               <td><span class="mono">{{ r.fundCode }}</span></td>
-              <td>{{ r.reportType }}</td>
+              <td>{{ reportTypeLabel(r.reportType) }}</td>
               <td>{{ r.periodEnd }}</td>
               <td>
                 <span class="version-tag" :class="versionClass(r.version)" @click="toggleVersionChain(r.id)">
