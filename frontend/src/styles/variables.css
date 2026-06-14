@@ -26,6 +26,7 @@
 
   /* 布局 */
   --sidebar-width: 220px;
+  --sidebar-collapsed-width: 56px;
   --header-height: 56px;
 
   /* 审文（数字员工）色系 */

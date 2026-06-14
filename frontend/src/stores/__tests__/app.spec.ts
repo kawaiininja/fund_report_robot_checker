@@ -78,4 +78,21 @@ describe('useAppStore', () => {
     expect(paths).toContain('/audit')
     expect(paths).toContain('/admin')
   })
+
+  it('toggleSidebar toggles collapsed state', () => {
+    const store = useAppStore()
+    expect(store.sidebarCollapsed).toBe(false)
+    store.toggleSidebar()
+    expect(store.sidebarCollapsed).toBe(true)
+    store.toggleSidebar()
+    expect(store.sidebarCollapsed).toBe(false)
+  })
+
+  it('setSidebarCollapsed updates collapsed state directly', () => {
+    const store = useAppStore()
+    store.setSidebarCollapsed(true)
+    expect(store.sidebarCollapsed).toBe(true)
+    store.setSidebarCollapsed(false)
+    expect(store.sidebarCollapsed).toBe(false)
+  })
 })

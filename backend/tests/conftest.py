@@ -205,7 +205,6 @@ def seed_fund(db: Session, code: str = "040008", name: str = "华安策略优选
         code=code,
         name=name,
         type="混合型",
-        manager="测试经理",
     )
     db.add(fund)
     db.commit()

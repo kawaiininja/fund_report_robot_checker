@@ -43,6 +43,17 @@ export const useAppStore = defineStore('app', () => {
     robotPosition.value = { left, top }
   }
 
+  // 侧边栏折叠
+  const sidebarCollapsed = ref(false)
+
+  function toggleSidebar() {
+    sidebarCollapsed.value = !sidebarCollapsed.value
+  }
+
+  function setSidebarCollapsed(value: boolean) {
+    sidebarCollapsed.value = value
+  }
+
   function setUser(user: CurrentUser) {
     currentUser.value = user
     isLoggedIn.value = true
@@ -100,5 +111,8 @@ export const useAppStore = defineStore('app', () => {
     initUser,
     robotPosition,
     updateRobotPosition,
+    sidebarCollapsed,
+    toggleSidebar,
+    setSidebarCollapsed,
   }
 })
