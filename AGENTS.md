@@ -172,21 +172,35 @@ backend/
 │   ├── schemas/            # Pydantic DTO（按领域拆分）
 │   ├── routers/            # 17 个 API 路由模块，统一挂在 /api 下
 │   ├── services/           # 业务逻辑层
-│   │   ├── audit_pipeline.py
-│   │   ├── extraction_pipeline.py
-│   │   ├── extraction_dispatcher.py
-│   │   ├── extraction_persistence.py
-│   │   ├── data_resolver.py
-│   │   ├── rules_engine.py
+│   │   ├── audit_pipeline.py     # 审核流水线主入口
+│   │   ├── extraction_pipeline.py # 抽取流水线主入口
+│   │   ├── extraction_dispatcher.py # 数值+文本双通道调度
+│   │   ├── extraction_persistence.py # 5 张 extracted_* 表落库
+│   │   ├── data_resolver.py      # SQL→StandardizedReportData
+│   │   ├── rules_engine.py       # 规则引擎薄调度层
 │   │   ├── rules/          # 规则实现子包
-│   │   │   ├── registry.py
-│   │   │   ├── legacy_engine.py
-│   │   │   ├── dsl_rules.py
-│   │   │   └── ...
-│   │   ├── db_validator.py
-│   │   ├── text_auditor.py
-│   │   ├── result_aggregator.py
-│   │   ├── export.py
+│   │   │   ├── registry.py       # @register_rule 装饰器
+│   │   │   ├── legacy_engine.py  # 历史规则大单体（新规则勿加此）
+│   │   │   ├── dsl_rules.py      # DSL 动态规则
+│   │   │   ├── basic.py          # 基础规则
+│   │   │   ├── conditions.py     # 条件规则
+│   │   │   ├── fund_type_rules.py # 基金类型规则
+│   │   │   ├── supplemental.py   # 补充规则
+│   │   │   └── utils.py         # 规则工具函数
+│   │   ├── db_validator.py       # 数据库级校验通道
+│   │   ├── text_auditor.py       # AI 文本审核通道
+│   │   ├── result_aggregator.py  # 三通道差异合并
+│   │   ├── export.py             # Excel/报告导出
+│   │   ├── docx_parser.py        # DOCX 基础解析
+│   │   ├── docx_preprocessor.py  # DOCX 预处理（5 阶段）
+│   │   ├── docx_html_converter.py # DOCX→HTML 高保真转换
+│   │   ├── docx_numbering.py     # Word 编号样式计算
+│   │   ├── dsl_engine.py         # DSL 规则执行引擎
+│   │   ├── rule_models.py        # 规则数据模型
+│   │   ├── pipeline_metrics.py   # 流水线性能指标
+│   │   ├── report_template.py    # 报告模板
+│   │   ├── robot_service.py      # 审文对话服务
+│   │   ├── audit_logger.py       # 审计日志服务
 │   │   └── prompts/        # LLM Prompt 模板
 │   └── utils/
 │       └── filename_parser.py
@@ -211,6 +225,9 @@ frontend/src/
 │   ├── client.ts           # Axios 实例 + JWT 注入 + 401 刷新队列
 │   ├── robot.ts            # SSE 流式对话（原生 fetch）
 │   ├── auth.ts / report.ts / issue.ts / rule.ts / ...
+│   ├── admin.ts / analytics.ts / audit_task.ts / doc.ts
+│   ├── extraction_profile.ts / fund.ts / scan_task.ts
+│   ├── scanner.ts / search.ts
 │   └── __tests__/client.spec.ts
 ├── views/
 │   ├── LoginView.vue
@@ -261,6 +278,8 @@ frontend/src/
 - `/api/rule-config`
 - `/api/funds`
 - `/api/health`
+
+> **注意**：路由前缀存在两种模式——大部分路由使用 `prefix="/api"`（路由内部定义子路径如 `/auth/login`、`/reports/`），但部分路由直接使用嵌套前缀如 `prefix="/api/search"`、`prefix="/api/scan-tasks"` 等。新增路由时请参考 `main.py` 中已有同领域路由的 prefix 写法保持一致。
 
 ---
 
@@ -439,6 +458,7 @@ npm scripts（来自 `frontend/package.json`）：
 - `backend/tests/test_analytics.py`
 - `backend/tests/test_audit_pipeline_units.py`
 - `backend/tests/test_auth.py`
+- `backend/tests/test_docx_html_converter.py`
 - `backend/tests/test_docx_preprocessor.py`
 - `backend/tests/test_e2e_pipeline.py`
 - `backend/tests/test_extraction_pipeline.py`
@@ -548,13 +568,18 @@ npm scripts（来自 `frontend/package.json`）：
 
 1. **抽取流水线**（`extraction_pipeline.py`）
    - 文件上传 → PDF/DOCX 解析 → 5 阶段预处理 → `extraction_dispatcher`（数值+文本双通道）→ LLM 结构化抽取 → `extraction_persistence`（5 张 `extracted_*` 表落库）→ 链式触发审核流水线。
+   - **DOCX 解析双路径**：
+     - 新路径：`docx_preprocessor.py`（5 阶段预处理）→ `docx_html_converter.py`（DOCX→HTML 高保真转换，直接遍历 Word XML 保留段落样式/内联格式/表格/合并单元格/图片）→ `docx_numbering.py`（编号样式计算）。
+     - 旧路径：纯文本 → Markdown → HTML 二次转换（已弃用，仍保留于 `extraction.py` / `parser.py` / `preprocessor.py` 旧文件中）。
+   - PDF 仍使用 `pdfplumber` 提取文本后走 Markdown→HTML 路径。
 
 2. **审核流水线**（`audit_pipeline.py`）
    - 抽取完成后触发 → `data_resolver` 从 SQL 表构建 `StandardizedReportData` → 三通道并行审核：
      - **RulesEngine**（`rules_engine.py` + `rules/`）：DSL 规则 + 装饰器注册规则 + 遗留引擎
      - **DBValidator**（`db_validator.py`）：数据库级校验
      - **TextAuditor**（`text_auditor.py`）：AI 文本审核
-   - → `result_aggregator` 差异合并 → LLM 批量复核 → 生成 `audit_issue`。
+   - → `result_aggregator` 差异合并 → LLM 批量复核（`_LLM_REVIEW_CONCURRENCY=5` 并发，`_LLM_REVIEW_TIMEOUT_SEC=300s` 超时）→ 生成 `audit_issue`。
+   - `pipeline_metrics.py` 收集流水线各阶段性能指标。
 
 ### 规则引擎
 
@@ -570,8 +595,16 @@ npm scripts（来自 `frontend/package.json`）：
 ### 文件扫描器
 
 - 若 `SCAN_WATCH_DIR` 非空，启动时自动运行文件系统扫描循环。
-- 使用 `watchdog` + `DocumentClassifier` 按文件名解析基金代码和报告类型。
-- 命中文件可自动触发解析或移动到目标目录。
+- 文件名解析优先使用严格格式 `{基金代码}_{报告类型}_{其余信息}.pdf/.docx`；不匹配时进入关键词模糊匹配。
+- 模糊匹配仅要求文件名中出现 `年度报告`、`半年度报告/中期报告/半年报`、`季度报告/季报` 等报告类型关键词即可命中。
+- 扫描处理不再强制校验文件名中的基金代码：若基金代码缺失/无效，会尝试按基金名称子串匹配数据库；仍无法匹配时使用 `UNKNOWN` 占位基金，确保文件可以继续入库并触发抽取/审核流水线。
+
+### DOCX 预处理与转换（新增）
+
+- `docx_preprocessor.py`：5 阶段预处理管道（标题规范化→列表修复→表格修复→格式清理→HTML 生成）。
+- `docx_html_converter.py`：`DocxHtmlConverter` 类直接遍历 Word XML（lxml），生成高保真 HTML，保留段落样式、run 级内联格式、表格结构、合并单元格和图片，替代旧的"纯文本→Markdown→HTML"二次转换，大幅减少原文内容丢失。
+- `docx_numbering.py`：解析 Word 编号样式定义（`abstractNum` / `num`），计算 `w:ilvl` 层级下的显示编号，供 `docx_html_converter.py` 注入有序列表序号。
+- 三个模块协同工作：`docx_preprocessor` 负责"修"（修复 Word 生成的畸形 XML），`docx_html_converter` 负责"转"（XML→HTML），`docx_numbering` 负责"算"（编号计算）。
 
 ### 钩稽比对
 

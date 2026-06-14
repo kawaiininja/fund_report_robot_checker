@@ -79,6 +79,14 @@ const throughputTrend = ref<number[]>([3, 5, 4, 6, 8, 7, 5, 9, 6, 4, 7, 8])
 
 // 待办任务
 const pendingTasks = ref<any[]>([])
+// 待处理问题列表
+const pendingIssuesList = ref<any[]>([])
+
+// 根据 activeTaskTab 返回当前应显示的任务列表
+const currentTaskList = computed(() => {
+  if (activeTaskTab.value === 'processing') return pendingIssuesList.value
+  return pendingTasks.value
+})
 
 // 待处理问题 severity 分布（来自后端）
 const pendingIssueSeverity = ref({ danger: 0, warning: 0, info: 0 })
@@ -225,6 +233,22 @@ function escapeHtml(value: unknown): string {
     .replace(/'/g, '&#39;')
 }
 
+/** 待办任务项点击：根据当前 tab 跳转对应详情页 */
+function handleTaskClick(task: any) {
+  if (activeTaskTab.value === 'processing') {
+    // 待处理问题 → 跳转审核工作台，定位到该报告
+    router.push(task.reportId ? `/audit?reportId=${task.reportId}` : '/issues')
+  } else {
+    // 待审核报告 → 跳转审核工作台
+    if (task.reportId) router.push(`/audit?reportId=${task.reportId}`)
+  }
+}
+
+/** "查看全部"按钮：跳转问题中心 */
+function handleViewAll() {
+  router.push('/issues')
+}
+
 onMounted(async () => {
   loading.value = true
   try {
@@ -326,6 +350,16 @@ onMounted(async () => {
 
     if (issuesData.status === 'fulfilled') {
       kpiData.value.pendingIssues = issuesData.value.total
+
+      // 存储"待处理问题"列表
+      pendingIssuesList.value = issuesData.value.items.map((issue: any) => ({
+        title: `${issue.sectionTitle || issue.section || '未知章节'} - ${issue.description?.slice(0, 40) || issue.title || ''}`,
+        type: issue.severity === 'danger' ? '严重' : issue.severity === 'warning' ? '警告' : '提示',
+        uploadTime: issue.createdAt ? new Date(issue.createdAt).toLocaleDateString('zh-CN') : '',
+        severity: issue.severity,
+        issueId: issue.id,
+        reportId: issue.reportId,
+      }))
 
       activityLogs.value = issuesData.value.items.slice(0, 5).map((issue: any) => {
         const now = new Date()
@@ -557,24 +591,28 @@ function throughputAreaPoints(): string {
         <div class="card" style="margin-bottom: 16px;">
           <div class="card-header">
             <span class="card-title">🚨 待办任务</span>
-            <button class="btn btn-sm" @click="$router.push('/audit')">查看全部</button>
+            <button class="btn btn-sm" @click="handleViewAll">查看全部</button>
           </div>
           <div class="tab-bar">
             <span class="tab-item" :class="{ active: activeTaskTab === 'pending' }" @click="activeTaskTab = 'pending'">待审核报告 ({{ pendingTasks.length }})</span>
             <span class="tab-item" :class="{ active: activeTaskTab === 'processing' }" @click="activeTaskTab = 'processing'">待处理问题 ({{ kpiData.pendingIssues }})</span>
-            <span class="tab-item" :class="{ active: activeTaskTab === 'review' }" @click="activeTaskTab = 'review'">待复核 ({{ batchOverview.paused }})</span>
           </div>
           <div class="task-list">
-            <div v-if="pendingTasks.length > 0">
-              <div v-for="task in pendingTasks" :key="task.title" class="task-item" @click="task.reportId && router.push(`/audit?reportId=${task.reportId}`)">
+            <div v-if="currentTaskList.length > 0">
+              <div v-for="task in currentTaskList" :key="task.title" class="task-item" tabindex="0" role="link" :aria-label="task.title" @click="handleTaskClick(task)" @keydown.enter="handleTaskClick(task)">
                 <div class="task-info">
                   <div class="task-title">{{ task.title }}</div>
-                  <div class="task-meta">{{ task.type }} · 上传 {{ task.uploadTime }} · 截止 {{ task.deadline }}</div>
+                  <div class="task-meta">{{ task.type }} · 上传 {{ task.uploadTime }}<template v-if="task.deadline"> · 截止 {{ task.deadline }}</template></div>
                 </div>
                 <div class="task-badges">
-                  <span class="tag tag-danger" v-if="pendingIssueSeverity.danger > 0">严重 {{ pendingIssueSeverity.danger }}</span>
-                  <span class="tag tag-warning" v-if="pendingIssueSeverity.warning > 0">警告 {{ pendingIssueSeverity.warning }}</span>
-                  <span class="tag tag-info" v-if="pendingIssueSeverity.info > 0">提示 {{ pendingIssueSeverity.info }}</span>
+                  <span v-if="task.severity === 'danger'" class="tag tag-danger">严重</span>
+                  <span v-else-if="task.severity === 'warning'" class="tag tag-warning">警告</span>
+                  <span v-else-if="task.severity === 'info'" class="tag tag-info">提示</span>
+                  <template v-else>
+                    <span class="tag tag-danger" v-if="pendingIssueSeverity.danger > 0">严重 {{ pendingIssueSeverity.danger }}</span>
+                    <span class="tag tag-warning" v-if="pendingIssueSeverity.warning > 0">警告 {{ pendingIssueSeverity.warning }}</span>
+                    <span class="tag tag-info" v-if="pendingIssueSeverity.info > 0">提示 {{ pendingIssueSeverity.info }}</span>
+                  </template>
                 </div>
               </div>
             </div>
