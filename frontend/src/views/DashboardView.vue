@@ -333,7 +333,7 @@ onMounted(async () => {
 
     if (summaryData.status === 'fulfilled') {
       const s = summaryData.value
-      kpiData.value.ruleHitRate = Math.round((1 - s.danger_rate) * 100)
+      kpiData.value.ruleHitRate = Math.round((1 - s.dangerRate) * 100)
     }
 
     if (reportsData.status === 'fulfilled' && reportsData.value.items) {
@@ -453,7 +453,7 @@ function throughputAreaPoints(): string {
         </div>
         <div class="r-chips">
           <span class="r-chip" @click="appStore?.toggleRobotChat?.()">💬 与审文对话</span>
-          <span class="r-chip" @click="$router.push('/audit')">🚨 先看严重问题</span>
+          <span class="r-chip" @click="$router.push('/issues?severity=danger')">🚨 先看严重问题</span>
           <span class="r-chip" @click="$router.push('/analytics')">📝 生成今日简报</span>
           <span class="r-chip">⏳ 审文马上完工</span>
         </div>

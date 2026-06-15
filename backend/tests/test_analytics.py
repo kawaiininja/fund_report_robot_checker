@@ -1,6 +1,8 @@
 """统计接口测试"""
 
-from tests.conftest import seed_fund, seed_report, seed_issue
+from datetime import datetime, timedelta, timezone
+
+from tests.conftest import seed_audit_session, seed_fund, seed_report, seed_issue, seed_rule, seed_user
 
 
 class TestDashboard:
@@ -34,6 +36,80 @@ class TestDashboard:
         assert data["pending_issues"]["warning"] == 1
         assert data["issues"]["total"] == 3
 
+    def test_dashboard_throughput_by_session_completion(self, client, db):
+        """throughput_trend 按 AuditSession.completed_at 统计"""
+        fund = seed_fund(db)
+        user = seed_user(db)
+        report = seed_report(db, fund, status="审核完成")
+        now = datetime.now()
+        today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        seed_audit_session(
+            db,
+            report,
+            user,
+            started_at=today_start + timedelta(hours=9),
+            completed_at=today_start + timedelta(hours=10),
+        )
+
+        resp = client.get("/api/analytics/dashboard")
+        assert resp.status_code == 200
+        assert resp.json()["throughput_trend"][-1] == 1
+
+
+class TestIssueDistribution:
+    def test_issue_distribution_stacked_by_source(self, client, db):
+        fund = seed_fund(db)
+        report = seed_report(db, fund)
+        seed_issue(db, report, severity="danger", issue_source="rule")
+        seed_issue(db, report, severity="warning", issue_source="data_validator")
+        seed_issue(db, report, severity="info", issue_source="ai_audit")
+        seed_issue(db, report, severity="warning", element_type="format")
+
+        resp = client.get("/api/analytics/issue-distribution")
+        assert resp.status_code == 200
+        data = resp.json()
+        types = {item["type"] for item in data["stacked_by_source"]}
+        assert "数值比对" in types
+        assert "文字表述" in types
+        assert "格式规范" in types
+        assert "跨期比对" in types
+        assert sum(item["danger"] + item["warning"] + item["info"] for item in data["stacked_by_source"]) == 4
+
+    def test_issue_distribution_exclude_closed(self, client, db):
+        fund = seed_fund(db)
+        report = seed_report(db, fund)
+        seed_issue(db, report, severity="danger", status="待处理")
+        seed_issue(db, report, severity="warning", status="已关闭")
+
+        resp_all = client.get("/api/analytics/issue-distribution", params={"exclude_closed": False})
+        resp_open = client.get("/api/analytics/issue-distribution", params={"exclude_closed": True})
+        assert resp_all.status_code == 200
+        assert resp_open.status_code == 200
+        total_all = sum(resp_all.json()["distribution"].values())
+        total_open = sum(resp_open.json()["distribution"].values())
+        assert total_all == 2
+        assert total_open == 1
+
+
+class TestRulePerformance:
+    def test_rule_performance_returns_rule_metadata(self, client, db):
+        fund = seed_fund(db)
+        report = seed_report(db, fund)
+        rule_a = seed_rule(db, code="R-A001", name="规则A")
+        rule_b = seed_rule(db, code="R-B001", name="规则B")
+        seed_issue(db, report, rule_id=rule_a.id)
+        seed_issue(db, report, rule_id=rule_a.id)
+        seed_issue(db, report, rule_id=rule_b.id)
+
+        resp = client.get("/api/analytics/rule-performance")
+        assert resp.status_code == 200
+        top_rules = resp.json()["top_rules"]
+        assert len(top_rules) == 2
+        assert top_rules[0]["rule_code"] == "R-A001"
+        assert top_rules[0]["rule_name"] == "规则A"
+        assert top_rules[0]["hits"] == 2
+        assert top_rules[1]["hits"] == 1
+
 
 class TestSummary:
     def test_summary_empty(self, client):
@@ -43,6 +119,22 @@ class TestSummary:
         data = resp.json()
         assert data["danger_rate"] == 0.0
         assert data["total_reports"] == 0
+        assert data["period_reports"] == 0
+        assert data["period_danger_handled"] == 0
+        assert "human_machine_confirm_rate" in data
+
+    def test_summary_deltas(self, client, db):
+        """deltas 字段存在且为数字"""
+        fund = seed_fund(db)
+        seed_report(db, fund, status="审核完成")
+
+        resp = client.get("/api/analytics/summary")
+        assert resp.status_code == 200
+        deltas = resp.json()["deltas"]
+        assert isinstance(deltas["reports_delta_pct"], (int, float))
+        assert isinstance(deltas["auto_pass_delta_pp"], (int, float))
+        assert isinstance(deltas["duration_delta_sec"], (int, float))
+        assert isinstance(deltas["agree_delta_pp"], (int, float))
 
     def test_summary_with_issues(self, client, db):
         """正确计算 danger_rate"""
@@ -58,12 +150,115 @@ class TestSummary:
         # 1 danger / 4 total = 0.25
         assert data["danger_rate"] == 0.25
         assert data["total_issues"] == 4
+        assert data["period_issues"] == 4
+
+    def test_summary_with_quarter(self, client, db):
+        """季度筛选时 period_* 只统计该季度内数据"""
+        fund = seed_fund(db)
+        report = seed_report(db, fund, status="审核完成")
+        issue = seed_issue(db, report, severity="danger", status="已确认")
+        issue.created_at = datetime(2026, 2, 15)
+        issue.handled_at = datetime(2026, 2, 20)
+        db.add(issue)
+        db.commit()
+
+        resp = client.get("/api/analytics/summary", params={"quarter": "2026Q1"})
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["period_reports"] >= 0
+        assert data["period_danger_count"] == 1
+        assert data["period_danger_handled"] == 1
+        assert data["intercept_rate"] == 100.0
+        assert "deltas" in data
+
+    def test_summary_quarter_filter(self, client, db):
+        """period_reports 只统计所选季度内的报告"""
+        fund = seed_fund(db)
+        in_q = seed_report(db, fund, status="审核完成")
+        out_q = seed_report(db, fund, status="审核完成")
+        in_q.created_at = datetime(2026, 1, 10)
+        out_q.created_at = datetime(2026, 4, 10)
+        db.add_all([in_q, out_q])
+        db.commit()
+
+        resp = client.get("/api/analytics/summary", params={"quarter": "2026Q1"})
+        assert resp.status_code == 200
+        assert resp.json()["period_reports"] == 1
 
 
 class TestTrend:
     def test_trend_default(self, client):
-        """趋势接口默认返回 30 天（注：使用 PostgreSQL date_trunc，SQLite 下会 500）"""
+        """趋势接口默认返回 30 天"""
         resp = client.get("/api/analytics/trend")
-        # date_trunc 是 PostgreSQL 专用函数，SQLite 不支持
-        # 此测试仅验证路由注册正确，实际逻辑需 PostgreSQL 环境验证
-        assert resp.status_code in (200, 500)
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["period"] == "days"
+        assert data["days"] == 30
+        assert isinstance(data["data"], list)
+
+    def test_trend_auto_pass(self, client, db):
+        """auto_pass 不超过 count"""
+        fund = seed_fund(db)
+        clean = seed_report(db, fund, status="审核完成")
+        dirty = seed_report(db, fund, status="审核完成")
+        seed_issue(db, dirty, severity="warning")
+        today = datetime.now().replace(hour=12, minute=0, second=0, microsecond=0)
+        clean.created_at = today
+        dirty.created_at = today
+        db.add_all([clean, dirty])
+        db.commit()
+
+        resp = client.get("/api/analytics/trend", params={"days": 7})
+        assert resp.status_code == 200
+        for point in resp.json()["data"]:
+            assert point["auto_pass"] <= point["count"]
+
+
+class TestCostSavings:
+    def test_cost_savings_fields(self, client, db):
+        fund = seed_fund(db)
+        seed_report(db, fund, status="审核完成")
+
+        resp = client.get("/api/analytics/cost-savings")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["saved_hours"] >= 0
+        assert 0 <= data["speedup_pct"] <= 100
+        assert "non_danger_ratio_pct" in data
+
+
+class TestRobotPerformance:
+    def test_robot_performance_dimensions(self, client):
+        resp = client.get("/api/analytics/robot-performance")
+        assert resp.status_code == 200
+        labels = [d["label"] for d in resp.json()["dimensions"]]
+        assert labels == ["多源比对", "文档内", "跨期", "跨文档", "文字合规", "表述匹配"]
+        for dim in resp.json()["dimensions"]:
+            assert dim["value"] >= 50
+
+
+class TestGrowthTimeline:
+    def test_growth_timeline_empty(self, client):
+        resp = client.get("/api/analytics/growth-timeline")
+        assert resp.status_code == 200
+        assert "events" in resp.json()
+        assert isinstance(resp.json()["events"], list)
+
+
+class TestValidationSummary:
+    def test_validation_summary_fund_filter(self, client, db):
+        fund_a = seed_fund(db, code="040008", name="基金A")
+        fund_b = seed_fund(db, code="040009", name="基金B")
+        report_a = seed_report(db, fund_a)
+        report_b = seed_report(db, fund_b)
+        seed_issue(db, report_a, severity="danger")
+        seed_issue(db, report_a, severity="warning")
+        seed_issue(db, report_b, severity="info")
+
+        resp_all = client.get("/api/analytics/validation-summary")
+        resp_a = client.get("/api/analytics/validation-summary", params={"fund_code": "040008"})
+        assert resp_all.status_code == 200
+        assert resp_a.status_code == 200
+        assert resp_all.json()["total"] == 3
+        assert resp_a.json()["total"] == 2
+        assert resp_a.json()["by_severity"]["danger"] == 1
