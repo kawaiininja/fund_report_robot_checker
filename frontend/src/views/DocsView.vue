@@ -7,6 +7,7 @@
 import { ref, onMounted, watch, computed } from 'vue'
 import { useRouter } from 'vue-router'
 import { listReports, uploadReports, batchExportDocs } from '@/api/report'
+import { useQuickPagination } from '@/composables/useQuickPagination'
 import { inject } from 'vue'
 
 const router = useRouter()
@@ -196,6 +197,16 @@ async function loadDocs() {
 onMounted(() => {
   loadDocs()
 })
+
+// 快捷分页：9 个连续页码按钮 + 可点击省略号
+const docPagination = useQuickPagination({
+  total,
+  currentPage,
+  pageSize,
+  loading,
+  onLoad: () => loadDocs(),
+})
+const { totalPages: docTotalPages, pageNumbers: docPageNumbers, goToPage: goToDocPage, handleGap: handleDocGap } = docPagination
 
 watch(() => activeTab.value, () => {
   currentPage.value = 1
@@ -416,12 +427,30 @@ async function handleDocDownload(doc: any) {
       </div>
 
       <!-- 分页 -->
-      <div v-if="activeTab === 'periodic'" class="pagination">
-        <div class="page-info">共 {{ total }} 条，第 {{ currentPage }} / {{ Math.ceil(total / pageSize) || 1 }} 页</div>
+      <div v-if="activeTab === 'periodic'" class="pagination pagination-quick">
+        <div class="page-info">共 {{ total }} 条，第 {{ currentPage }} / {{ docTotalPages }} 页</div>
         <div class="page-btns">
-          <button class="btn btn-sm" :disabled="currentPage <= 1" @click="currentPage--; loadDocs()">上一页</button>
-          <button class="btn btn-sm active">{{ currentPage }}</button>
-          <button class="btn btn-sm" :disabled="currentPage >= Math.ceil(total / pageSize)" @click="currentPage++; loadDocs()">下一页</button>
+          <button class="btn btn-sm" :disabled="currentPage <= 1 || loading" @click="goToDocPage(currentPage - 1)">上一页</button>
+          <template v-for="(p, idx) in docPageNumbers" :key="idx">
+            <span
+              v-if="p === 'prev-gap' || p === 'next-gap'"
+              class="page-ellipsis page-ellipsis-clickable"
+              :title="p === 'prev-gap' ? '向前跳转' : '向后跳转'"
+              tabindex="0"
+              role="button"
+              :aria-label="p === 'prev-gap' ? '向前跳转' : '向后跳转'"
+              @click="handleDocGap(p as 'prev-gap' | 'next-gap')"
+              @keydown.enter="handleDocGap(p as 'prev-gap' | 'next-gap')"
+            >…</span>
+            <button
+              v-else
+              class="btn btn-sm page-num-btn"
+              :class="{ 'page-num-active': p === currentPage }"
+              :disabled="loading"
+              @click="goToDocPage(p as number)"
+            >{{ p }}</button>
+          </template>
+          <button class="btn btn-sm" :disabled="currentPage >= docTotalPages || loading" @click="goToDocPage(currentPage + 1)">下一页</button>
         </div>
       </div>
     </div>
@@ -643,6 +672,43 @@ async function handleDocDownload(doc: any) {
 .page-info { font-size: 12px; color: var(--text-sub); }
 .page-btns { display: flex; gap: 4px; }
 .page-btns .btn.active { background: var(--primary); color: white; border-color: var(--primary); }
+
+/* 快捷页码按钮 */
+.page-num-btn {
+  min-width: 32px;
+  padding: 4px 8px;
+  text-align: center;
+  font-size: 12px;
+}
+
+.page-num-active {
+  background: var(--primary);
+  color: white;
+  border-color: var(--primary);
+  cursor: default;
+}
+
+.page-ellipsis {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  color: var(--text-sub);
+  font-size: 12px;
+  user-select: none;
+}
+
+.page-ellipsis-clickable {
+  cursor: pointer;
+  padding: 2px 4px;
+  border-radius: 4px;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.page-ellipsis-clickable:hover {
+  background: var(--bg-base, #F3F4F6);
+  color: var(--primary);
+}
 
 .upload-zone {
   border: 2px dashed var(--border);

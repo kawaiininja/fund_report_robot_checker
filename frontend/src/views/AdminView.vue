@@ -10,6 +10,7 @@ import { getScannerStatus, configureScanner, startScanner, stopScanner, scanNow 
 import type { ScannerStatus as ScannerStatusType } from '@/api/scanner'
 import { listFunds, createFund, updateFund, deleteFund, getFundFilters, importFunds } from '@/api/fund'
 import type { FundItem, FundFilters as FundFiltersType } from '@/api/fund'
+import { useQuickPagination } from '@/composables/useQuickPagination'
 import { inject } from 'vue'
 
 const toast: any = inject('toast')
@@ -62,6 +63,7 @@ const scanNowResult = ref<any>(null)
 const showScannerConfigModal = ref(false)
 
 // 产品管理
+const FUND_PAGE_SIZE = 9
 const funds = ref<FundItem[]>([])
 const fundTotal = ref(0)
 const fundPage = ref(1)
@@ -277,10 +279,24 @@ async function loadFunds() {
       type: fundTypeFilter.value || undefined,
       stage: fundStageFilter.value || undefined,
       page: fundPage.value,
-      pageSize: 20,
+      pageSize: FUND_PAGE_SIZE,
     })
     funds.value = data.items || []
     fundTotal.value = data.total || 0
+    // 越界保护：若当前页超出总页数（如删除/筛选后），回退到最后一页
+    const totalPages = Math.ceil(fundTotal.value / FUND_PAGE_SIZE) || 1
+    if (fundPage.value > totalPages) {
+      fundPage.value = totalPages
+      const retry = await listFunds({
+        search: fundSearch.value || undefined,
+        type: fundTypeFilter.value || undefined,
+        stage: fundStageFilter.value || undefined,
+        page: fundPage.value,
+        pageSize: FUND_PAGE_SIZE,
+      })
+      funds.value = retry.items || []
+      fundTotal.value = retry.total || 0
+    }
   } catch (e) {
     console.error('加载基金列表失败', e)
   } finally {
@@ -295,6 +311,16 @@ async function loadFundFilters() {
     fundFilters.value = { types: [], stages: [] }
   }
 }
+
+// 产品管理分页：复用 useQuickPagination composable（9 个连续页码按钮 + 可点击省略号）
+const fundPageSizeRef = ref(FUND_PAGE_SIZE)
+const { totalPages: fundTotalPages, pageNumbers: fundPageNumbers, goToPage: goToFundPage, handleGap: handleFundPageGap } = useQuickPagination({
+  total: fundTotal,
+  currentPage: fundPage,
+  pageSize: fundPageSizeRef,
+  loading: fundLoading,
+  onLoad: () => loadFunds(),
+})
 
 function handleFundSearch() {
   fundPage.value = 1
@@ -599,12 +625,30 @@ async function handleScanNow() {
           </tbody>
         </table>
       </div>
-      <div class="pagination" style="display: flex; justify-content: space-between; padding-top: 12px; border-top: 1px solid var(--border); margin-top: 8px;">
-        <div style="font-size: 12px; color: var(--text-sub);">共 {{ fundTotal }} 条</div>
-        <div style="display: flex; gap: 4px;">
-          <button class="btn btn-sm" :disabled="fundPage <= 1" @click="fundPage--; loadFunds()">上一页</button>
-          <button class="btn btn-sm active" style="background: var(--primary); color: white; border-color: var(--primary);">{{ fundPage }}</button>
-          <button class="btn btn-sm" :disabled="funds.length < 20" @click="fundPage++; loadFunds()">下一页</button>
+      <div class="pagination pagination-fund">
+        <div class="pagination-info">共 {{ fundTotal }} 条 / {{ fundTotalPages }} 页，每页 {{ FUND_PAGE_SIZE }} 条</div>
+        <div class="pagination-controls">
+          <button class="btn btn-sm" :disabled="fundPage <= 1 || fundLoading" @click="goToFundPage(fundPage - 1)">上一页</button>
+          <template v-for="(p, idx) in fundPageNumbers" :key="idx">
+            <span
+              v-if="p === 'prev-gap' || p === 'next-gap'"
+              class="pagination-ellipsis pagination-ellipsis-clickable"
+              :title="p === 'prev-gap' ? '向前跳转' : '向后跳转'"
+              tabindex="0"
+              role="button"
+              :aria-label="p === 'prev-gap' ? '向前跳转' : '向后跳转'"
+              @click="handleFundPageGap(p as 'prev-gap' | 'next-gap')"
+              @keydown.enter="handleFundPageGap(p as 'prev-gap' | 'next-gap')"
+            >…</span>
+            <button
+              v-else
+              class="btn btn-sm pagination-page-btn"
+              :class="{ 'pagination-page-active': p === fundPage }"
+              :disabled="fundLoading"
+              @click="goToFundPage(p as number)"
+            >{{ p }}</button>
+          </template>
+          <button class="btn btn-sm" :disabled="fundPage >= fundTotalPages || fundLoading" @click="goToFundPage(fundPage + 1)">下一页</button>
         </div>
       </div>
     </div>
@@ -1355,5 +1399,62 @@ async function handleScanNow() {
 .tag-skip {
   background: #F3F4F6;
   color: #6B7280;
+}
+
+/* 产品管理分页 */
+.pagination-fund {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+  margin-top: 8px;
+}
+
+.pagination-info {
+  font-size: 12px;
+  color: var(--text-sub);
+}
+
+.pagination-controls {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+}
+
+.pagination-page-btn {
+  min-width: 32px;
+  padding: 4px 8px;
+  text-align: center;
+  font-size: 12px;
+}
+
+.pagination-page-active {
+  background: var(--primary);
+  color: white;
+  border-color: var(--primary);
+  cursor: default;
+}
+
+.pagination-ellipsis {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  color: var(--text-sub);
+  font-size: 12px;
+  user-select: none;
+}
+
+.pagination-ellipsis-clickable {
+  cursor: pointer;
+  padding: 2px 4px;
+  border-radius: 4px;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.pagination-ellipsis-clickable:hover {
+  background: var(--bg-base, #F3F4F6);
+  color: var(--primary);
 }
 </style>

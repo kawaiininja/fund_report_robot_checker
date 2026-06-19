@@ -8,6 +8,7 @@ import { ref, onMounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { listReports, uploadReports, exportReports, downloadReport, triggerAudit, getTaskProgress, clearAllData } from '@/api/report'
 import { useAuditStore } from '@/stores/audit'
+import { useQuickPagination } from '@/composables/useQuickPagination'
 import { inject } from 'vue'
 
 const router = useRouter()
@@ -134,10 +135,18 @@ function goToAudit(reportId: string) {
 }
 
 function changePage(page: number) {
-  if (page < 1 || page > Math.ceil(total.value / pageSize.value)) return
-  currentPage.value = page
-  loadReports()
+  reportPagination.goToPage(page)
 }
+
+// 快捷分页：9 个连续页码按钮 + 可点击省略号
+const reportPagination = useQuickPagination({
+  total,
+  currentPage,
+  pageSize,
+  loading,
+  onLoad: () => loadReports(),
+})
+const { totalPages: reportTotalPages, pageNumbers: reportPageNumbers, handleGap: handleReportGap } = reportPagination
 
 // ---- 上传功能 ----
 interface UploadItem {
@@ -504,12 +513,30 @@ async function handleClearAllConfirm() {
       </div>
 
       <!-- 分页 -->
-      <div class="pagination">
-        <div class="page-info">共 {{ total }} 条，第 {{ currentPage }} / {{ Math.ceil(total / pageSize) || 1 }} 页</div>
+      <div class="pagination pagination-quick">
+        <div class="page-info">共 {{ total }} 条，第 {{ currentPage }} / {{ reportTotalPages }} 页</div>
         <div class="page-btns">
-          <button class="btn btn-sm" :disabled="currentPage <= 1" @click="changePage(currentPage - 1)">上一页</button>
-          <button class="btn btn-sm active">{{ currentPage }}</button>
-          <button class="btn btn-sm" :disabled="currentPage >= Math.ceil(total / pageSize)" @click="changePage(currentPage + 1)">下一页</button>
+          <button class="btn btn-sm" :disabled="currentPage <= 1 || loading" @click="changePage(currentPage - 1)">上一页</button>
+          <template v-for="(p, idx) in reportPageNumbers" :key="idx">
+            <span
+              v-if="p === 'prev-gap' || p === 'next-gap'"
+              class="page-ellipsis page-ellipsis-clickable"
+              :title="p === 'prev-gap' ? '向前跳转' : '向后跳转'"
+              tabindex="0"
+              role="button"
+              :aria-label="p === 'prev-gap' ? '向前跳转' : '向后跳转'"
+              @click="handleReportGap(p as 'prev-gap' | 'next-gap')"
+              @keydown.enter="handleReportGap(p as 'prev-gap' | 'next-gap')"
+            >…</span>
+            <button
+              v-else
+              class="btn btn-sm page-num-btn"
+              :class="{ 'page-num-active': p === currentPage }"
+              :disabled="loading"
+              @click="changePage(p as number)"
+            >{{ p }}</button>
+          </template>
+          <button class="btn btn-sm" :disabled="currentPage >= reportTotalPages || loading" @click="changePage(currentPage + 1)">下一页</button>
         </div>
       </div>
     </div>
@@ -747,6 +774,43 @@ async function handleClearAllConfirm() {
   background: var(--primary);
   color: white;
   border-color: var(--primary);
+}
+
+/* 快捷页码按钮 */
+.page-num-btn {
+  min-width: 32px;
+  padding: 4px 8px;
+  text-align: center;
+  font-size: 12px;
+}
+
+.page-num-active {
+  background: var(--primary);
+  color: white;
+  border-color: var(--primary);
+  cursor: default;
+}
+
+.page-ellipsis {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  color: var(--text-sub);
+  font-size: 12px;
+  user-select: none;
+}
+
+.page-ellipsis-clickable {
+  cursor: pointer;
+  padding: 2px 4px;
+  border-radius: 4px;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.page-ellipsis-clickable:hover {
+  background: var(--bg-base, #F3F4F6);
+  color: var(--primary);
 }
 
 .upload-zone {
