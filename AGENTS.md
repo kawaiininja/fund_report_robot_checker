@@ -9,27 +9,30 @@
 ### 启动服务（本地开发）
 
 ```bash
-# 1. 启动 PostgreSQL 与 Redis（任选其一）
-docker-compose up -d postgres redis          # 使用项目自带 Compose（服务名：postgres / redis）
-# 或复用已有容器：docker start <postgres-container> <redis-container>
+# 1. 启动 PostgreSQL 与 Redis
+#    优先复用已有独立容器（推荐，容器名见 docker ps -a）：
+docker start audit-postgres audit-redis
+#    或使用项目自带 Compose（注意：docker-compose.yml 用了 ${VAR:?} 必填语法，
+#    需先 export，否则会报错退出）：
+export POSTGRES_USER=audit POSTGRES_PASSWORD=auditpwd123 JWT_SECRET=dev-secret-change-in-production
+docker-compose up -d postgres redis
 
-# 2. 启动后端（首次需安装依赖、执行迁移、导入种子数据）
+# 2. 启动后端（.env 已存在则直接读取使用，禁止覆盖）
 cd backend
-cp .env.example .env                         # 编辑 .env，至少填入 LLM_API_KEY
-pip install -r requirements.txt
-alembic upgrade head
-python -m app.seed
+pip install -r requirements.txt              # 首次运行
+alembic upgrade head                          # 首次运行
+python -m app.seed                            # 首次运行
 uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 
 # 3. 启动前端
 cd frontend
-npm install
+npm install                                   # 首次运行
 npm run dev                                   # 端口 5173，自动代理 /api 到 localhost:8000
 ```
 
 访问 http://localhost:5173 即可使用。
 
-**关闭**：后端/前端各自 `Ctrl+C`；容器侧 `docker-compose stop` 保留数据卷，`docker-compose down -v` 清空数据库。
+**关闭**：后端/前端各自 `Ctrl+C`；容器侧 `docker stop audit-postgres audit-redis`（独立容器）或 `docker-compose stop`（compose 容器，保留数据卷），`docker-compose down -v` 清空数据库。
 
 ### 构建与测试
 
@@ -300,24 +303,7 @@ frontend/src/
 
 前置依赖：Node.js ≥ 18、Python ≥ 3.12、PostgreSQL 16、Redis 7、LLM API Key。
 
-```bash
-# 1. 数据库与 Redis
-docker-compose up -d postgres redis
-
-# 2. 后端
-cd backend
-cp .env.example .env
-# 编辑 .env：必填 LLM_API_KEY；开发数据库可保持默认或按需修改
-pip install -r requirements.txt
-alembic upgrade head
-python -m app.seed
-uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
-
-# 3. 前端
-cd frontend
-npm install
-npm run dev
-```
+本地开发的完整启动步骤见本文档顶部 **Quick Reference > 启动服务（本地开发）**（权威版本），此处不再重复。要点：优先复用已有独立容器 `audit-postgres`/`audit-redis`；`.env` 已存在则直接读取，禁止覆盖。
 
 ### Docker 开发启动
 
@@ -559,6 +545,8 @@ npm scripts（来自 `frontend/package.json`）：
 
 > **重要注意**：`backend/.env.example` 与 `README.md` 中仍使用 `DEBUG=true`，但 `backend/app/core/config.py` 实际读取的字段是 `APP_DEBUG`。开发时应使用 `APP_DEBUG=true`，否则配置项不会生效。
 
+> **当前 `.env` 实际配置**：LLM provider 为 Moonshot（`LLM_API_BASE=https://api.moonshot.cn/v1`，`LLM_MODEL=kimi-k2.6`）；`LLM_CHAT_*` 留空，故对话模型回退到审核模型。修改 LLM 相关代码或排查 AI 功能时，注意 provider 是 Moonshot 而非上方表格中的 OpenAI 默认值。
+
 > **安全提示**：生产环境必须将 `APP_DEBUG` 设为 `false`，并将 `JWT_SECRET` 替换为强随机密钥。`config.py` 会在非调试环境下校验并拒绝使用默认弱密钥。
 
 ---
@@ -652,18 +640,6 @@ npm scripts（来自 `frontend/package.json`）：
 - Issue 状态机已增加 `validate_status_transition` 校验（`routers/issues.py:108`）。
 - `rate_limiter.py` 已在 Redis 不可用时降级放行并记录警告日志。
 - `file_safety.py` 已支持 `uploads/docs/` 子目录并通过 `relative_to(UPLOAD_ROOT)` 校验。
-
----
-
-## 14. 常用服务地址
-
-| 服务 | 地址 |
-|------|------|
-| 后端 API | http://localhost:8000 |
-| API 文档（Swagger） | http://localhost:8000/docs |
-| API 文档（ReDoc） | http://localhost:8000/redoc |
-| 前端开发服务器 | http://localhost:5173 |
-| 数据库 | postgresql://audit:auditpwd123@localhost:5432/auditdb |
 
 ---
 

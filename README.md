@@ -130,6 +130,6 @@ docker-compose down -v       # 停止容器并删除数据卷（清空数据库�
 | `JWT_SECRET` | JWT 签名密钥 | `dev-secret-change-in-production` |
 | `UPLOAD_DIR` | 上传文件存储目录 | `/tmp/audit-uploads` |
 | `SCAN_WATCH_DIR` | 自动扫描监控目录（空则不启用） | 空 |
-| `DEBUG` | 调试模式 | `true` |
+| `APP_DEBUG` | 调试模式 | `true` |
 
-> 生产环境须将 `DEBUG` 设为 `false`，并更换强随机 `JWT_SECRET`。
+> 生产环境须将 `APP_DEBUG` 设为 `false`，并更换强随机 `JWT_SECRET`。

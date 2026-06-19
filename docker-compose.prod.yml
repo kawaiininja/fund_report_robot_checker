@@ -5,6 +5,8 @@
 #   POSTGRES_USER, POSTGRES_PASSWORD, JWT_SECRET, LLM_API_KEY
 #   示例：export POSTGRES_USER=audit POSTGRES_PASSWORD=$(openssl rand -hex 16) JWT_SECRET=$(openssl rand -hex 32) LLM_API_KEY=sk-xxx
 
+name: audit-report-worker
+
 services:
   api:
     build: ./backend
