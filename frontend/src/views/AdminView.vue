@@ -557,31 +557,30 @@ async function handleScanNow() {
 
     <!-- 产品管理 -->
     <div v-if="activeTab === 'funds'" class="card">
-      <div class="card-header">
+      <div class="card-header fund-header">
         <span class="card-title">基金产品列表 ({{ fundTotal }})</span>
-        <div class="action-btns">
-          <div style="display: flex; gap: 6px; align-items: center; flex-wrap: wrap;">
+        <div class="fund-toolbar">
+          <div class="fund-toolbar-left">
             <input
               v-model="fundSearch"
-              class="form-input"
+              class="fund-search-input"
               placeholder="搜索基金代码或名称..."
-              style="width: 180px; font-size: 12px; padding: 6px 10px;"
               @keydown.enter="handleFundSearch"
             />
-            <select v-model="fundTypeFilter" class="form-select fund-filter-select" @change="handleFundFilterChange">
+            <select v-model="fundTypeFilter" class="fund-filter-select" @change="handleFundFilterChange">
               <option value="">全部类型</option>
               <option v-for="t in fundFilters.types" :key="t" :value="t">{{ t }}</option>
             </select>
-            <select v-model="fundStageFilter" class="form-select fund-filter-select" @change="handleFundFilterChange">
+            <select v-model="fundStageFilter" class="fund-filter-select" @change="handleFundFilterChange">
               <option value="">全部阶段</option>
               <option v-for="s in fundFilters.stages" :key="s" :value="s">{{ s }}</option>
             </select>
             <button class="btn btn-sm" @click="handleFundSearch">🔍 搜索</button>
           </div>
-          <div style="display: flex; gap: 6px;">
-            <button class="btn" :disabled="fundImporting" @click="handleImportClick">{{ fundImporting ? '导入中...' : '📥 导入Excel' }}</button>
+          <div class="fund-toolbar-right">
+            <button class="btn btn-sm" :disabled="fundImporting" @click="handleImportClick">{{ fundImporting ? '⏳ 导入中...' : '📥 导入Excel' }}</button>
             <input ref="fundFileInput" type="file" accept=".xlsx,.xls" style="display: none;" @change="handleFundImport" />
-            <button class="btn btn-primary" @click="openAddFundModal">+ 新增产品</button>
+            <button class="btn btn-sm btn-primary" @click="openAddFundModal">＋ 新增产品</button>
           </div>
         </div>
       </div>
@@ -1367,19 +1366,81 @@ async function handleScanNow() {
   font-size: 12px;
 }
 
-.fund-filter-select {
-  padding: 6px 8px;
+.fund-header {
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.fund-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.fund-toolbar-left,
+.fund-toolbar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.fund-search-input {
+  width: 200px;
+  padding: 4px 10px;
   border: 1px solid var(--border);
-  border-radius: 6px;
+  border-radius: var(--radius-md);
   font-size: 12px;
   font-family: inherit;
   outline: none;
   background: white;
+  height: 28px;
+  box-sizing: border-box;
+}
+
+.fund-search-input:focus {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.1);
+}
+
+.fund-filter-select {
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  font-size: 12px;
+  font-family: inherit;
+  outline: none;
+  background: white;
+  height: 28px;
   max-width: 120px;
+  box-sizing: border-box;
+  cursor: pointer;
 }
 
 .fund-filter-select:focus {
   border-color: var(--primary);
+}
+
+/* 响应式：窄屏时工具栏整体换行，搜索区与按钮区各自堆叠 */
+@media (max-width: 768px) {
+  .fund-toolbar {
+    width: 100%;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  .fund-toolbar-left,
+  .fund-toolbar-right {
+    width: 100%;
+  }
+
+  .fund-search-input {
+    width: 100%;
+    flex: 1;
+  }
 }
 
 .fund-name-cell {
