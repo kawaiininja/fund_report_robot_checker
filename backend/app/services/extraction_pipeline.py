@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from ..core.config import settings
 from ..models.models import AuditSession, Report, User
 from ..routers.tasks import fail_task, init_task, update_task_progress
-from .audit_pipeline import _attach_child, run_audit_pipeline
+from .audit_pipeline import _build_document_tree, run_audit_pipeline
 from .scanner import update_scan_log_stage
 
 logger = logging.getLogger(__name__)
@@ -156,19 +156,7 @@ async def _run_extraction_pipeline_body(task_id: str, report_id: str) -> str | N
         update_task_progress(task_id, "info_extract", 0.35)
         update_scan_log_stage(task_id, sub_stage="llm_extraction")
 
-        document_tree = []
-        for sec in structured.sections:
-            node = {"id": sec.id, "title": sec.title, "level": sec.level, "children": []}
-            if sec.parent_id:
-                attached = False
-                for parent in document_tree:
-                    if _attach_child(parent, sec.parent_id, node):
-                        attached = True
-                        break
-                if not attached:
-                    document_tree.append(node)
-            else:
-                document_tree.append(node)
+        document_tree = _build_document_tree(structured.sections)
 
         # DOCX 使用原生高保真 HTML 转换，保留格式、表格、图片；PDF 保持原有文本流水线
         if file_type == "docx":

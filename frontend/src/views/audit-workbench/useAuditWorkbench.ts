@@ -232,12 +232,40 @@ export function useAuditWorkbench() {
 
     // 联动定位：在原文视图中查找对应 DOM 元素并滚动
     const scrollToSection = () => {
-      const el = contentRef.value?.querySelector(`[data-node-id="${id}"]`)
-      if (el) {
+      const flashEl = (el: Element) => {
         el.scrollIntoView({ behavior: 'smooth', block: 'start' })
         el.classList.remove('highlight-flash')
         void (el as HTMLElement).offsetWidth
         el.classList.add('highlight-flash')
+      }
+      const tryScroll = (targetId: string): boolean => {
+        const el = contentRef.value?.querySelector(`[data-node-id="${targetId}"]`)
+        if (el) {
+          flashEl(el)
+          return true
+        }
+        return false
+      }
+
+      // 精确匹配优先
+      if (tryScroll(id)) return
+
+      // 降级：按文档树深度优先顺序找最近的存在锚点（不受展开状态影响）
+      const collectIds = (nodes: any[], acc: string[] = []): string[] => {
+        for (const n of nodes) {
+          acc.push(n.id)
+          if (n.children?.length) collectIds(n.children, acc)
+        }
+        return acc
+      }
+      const allIds = collectIds(auditStore.documentTree)
+      const curIdx = allIds.indexOf(id)
+      if (curIdx === -1) return
+      for (let dist = 1; dist < allIds.length; dist++) {
+        const prev = curIdx - dist >= 0 ? allIds[curIdx - dist] : null
+        const next = curIdx + dist < allIds.length ? allIds[curIdx + dist] : null
+        if (prev && tryScroll(prev)) return
+        if (next && tryScroll(next)) return
       }
     }
 

@@ -39,6 +39,33 @@ def _attach_child(parent: dict, target_id: str, child: dict) -> bool:
     return False
 
 
+def _build_document_tree(sections) -> list[dict]:
+    """由扁平 sections 构建层级文档树（顺序无关）。
+
+    先建立 id→node 索引，再按 parent_id 挂载子节点，确保即使 sections
+    顺序被打乱（子节点先于父节点出现）也能正确嵌套；parent_id 指向不
+    存在的节点时，该节点作为根节点处理，避免层级坍塌。
+    """
+    nodes_by_id: dict[str, dict] = {}
+    for sec in sections:
+        nodes_by_id[sec.id] = {
+            "id": sec.id,
+            "title": sec.title,
+            "level": sec.level,
+            "children": [],
+        }
+
+    roots: list[dict] = []
+    for sec in sections:
+        node = nodes_by_id[sec.id]
+        parent_id = getattr(sec, "parent_id", None)
+        if parent_id and parent_id in nodes_by_id:
+            nodes_by_id[parent_id]["children"].append(node)
+        else:
+            roots.append(node)
+    return roots
+
+
 async def _review_single_issue(
     candidate,
     structured,
@@ -428,25 +455,8 @@ async def run_audit_pipeline(
 
             update_task_progress(task_id, "doc_extract", 1.0, 0)
 
-            # 构建文档树
-            document_tree = []
-            for sec in structured.sections:
-                node = {
-                    "id": sec.id,
-                    "title": sec.title,
-                    "level": sec.level,
-                    "children": [],
-                }
-                if sec.parent_id:
-                    attached = False
-                    for parent in document_tree:
-                        if _attach_child(parent, sec.parent_id, node):
-                            attached = True
-                            break
-                    if not attached:
-                        document_tree.append(node)
-                else:
-                    document_tree.append(node)
+            # 构建文档树（顺序无关：先建索引再挂载，避免子节点先于父节点导致层级坍塌）
+            document_tree = _build_document_tree(structured.sections)
 
             # DOCX 使用原生高保真 HTML 转换；PDF 保持原有文本流水线
             if file_type == "docx":

@@ -33,7 +33,7 @@ class DocxHtmlConverter:
         self.docx_path = docx_path
         self.doc = Document(docx_path)
         self.sections = sections or []
-        self._section_idx = 0
+        self._matched_section_ids: set[str] = set()
         self._html_parts: list[str] = []
         self._numbering_counters: dict[str, list[int]] = {}
         self._style_numbering = load_style_numbering(docx_path)
@@ -41,7 +41,7 @@ class DocxHtmlConverter:
     def convert(self) -> str:
         """执行转换，返回完整 HTML 字符串（按章节包裹 <div data-node-id>）。"""
         self._html_parts = []
-        self._section_idx = 0
+        self._matched_section_ids = set()
         current_section_id: str | None = None
 
         for element in self.doc.element.body:
@@ -81,17 +81,12 @@ class DocxHtmlConverter:
         sec_meta: tuple[str, int] | None = None
         data_attr = ""
         matched_sec = None
-        if level > 0 and self._section_idx < len(self.sections):
-            # 允许跳过不在正文标题中出现的章节（如合成的“封面”），
-            # 从当前位置向后查找第一个匹配的章节。
-            for idx in range(self._section_idx, len(self.sections)):
-                sec = self.sections[idx]
-                if self._titles_match(text, sec.title):
-                    data_attr = f' data-node-id="{html.escape(str(sec.id))}"'
-                    sec_meta = (str(sec.id), sec.level)
-                    self._section_idx = idx + 1
-                    matched_sec = sec
-                    break
+        if level > 0:
+            matched_sec = self._find_best_section(text, level)
+            if matched_sec is not None:
+                data_attr = f' data-node-id="{html.escape(str(matched_sec.id))}"'
+                sec_meta = (str(matched_sec.id), matched_sec.level)
+                self._matched_section_ids.add(str(matched_sec.id))
 
         inner = self._para_inner_html(p_element)
         if not inner.strip():
@@ -434,6 +429,54 @@ class DocxHtmlConverter:
             parts.append(t.text or "")
         return "".join(parts).strip()
 
+    def _find_best_section(self, para_text: str, para_level: int) -> Any | None:
+        """在所有未匹配 sections 中查找与段落标题最匹配的章节（顺序无关）。
+
+        评分规则（降序优先）：
+          1. level 一致优于不一致
+          2. 标题完全相等 > 后缀匹配 > 互相包含
+          3. 短标题（规范化后 <4 字符）禁止“互相包含”匹配，避免短标题误匹配
+        """
+        norm_para = self._normalize_title(para_text)
+        if not norm_para:
+            return None
+
+        best_sec = None
+        best_score = 0
+        for sec in self.sections:
+            sec_id = str(sec.id)
+            if sec_id in self._matched_section_ids:
+                continue
+            norm_sec = self._normalize_title(sec.title)
+            if not norm_sec:
+                continue
+
+            score = 0
+            if norm_para == norm_sec:
+                score = 1000
+            elif norm_para.endswith(norm_sec) or norm_sec.endswith(norm_para):
+                score = 500 + min(len(norm_para), len(norm_sec))
+            elif len(norm_para) >= 4 and len(norm_sec) >= 4 and (
+                norm_para in norm_sec or norm_sec in norm_para
+            ):
+                score = 100 + min(len(norm_para), len(norm_sec))
+
+            if score == 0:
+                continue
+
+            # level 一致加分（允许 ±1 容差，兼容 docx_preprocessor 的层级推断差异）
+            level_diff = abs(sec.level - para_level)
+            if level_diff == 0:
+                score += 50
+            elif level_diff == 1:
+                score += 20
+
+            if score > best_score:
+                best_score = score
+                best_sec = sec
+
+        return best_sec
+
     def _titles_match(self, para_text: str, sec_title: str) -> bool:
         """判断段落标题是否与章节标题匹配（忽略空白和编号差异）。"""
         a = self._normalize_title(para_text)
@@ -445,8 +488,8 @@ class DocxHtmlConverter:
         # 允许正文标题包含章节标题开头（如 "3.1 主要财务指标" 匹配 "主要财务指标"）
         if a.endswith(b) or b.endswith(a):
             return True
-        # 允许互相包含
-        if a in b or b in a:
+        # 互相包含仅对足够长的标题放行，避免短标题误匹配
+        if len(a) >= 4 and len(b) >= 4 and (a in b or b in a):
             return True
         return False
 
