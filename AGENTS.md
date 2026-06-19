@@ -79,6 +79,17 @@ cd backend && python -m app.seed            # 导入开发种子数据
 - **架构模式**：前后端分离，FastAPI（后端）+ Vue 3（前端）。
 - **当前版本**：后端 API `v1.1.0`（`backend/app/main.py`），前端 `package.json` 版本为 `0.0.0`。
 
+### 设计文档参考（`docs/`）
+
+动手前若需要业务或架构背景，优先查阅以下文档（只读，勿改）：
+
+- `docs/PRD_v1.md` — 产品需求规格（功能边界、用户故事）。
+- `docs/TDD_v3.md` — 技术设计文档（架构决策、模块划分）。
+- `docs/architecture.md` — 系统架构说明。
+- `docs/data_extract_rules.md` / `docs/data_check_rules.md` — 抽取规则与校验规则的业务定义（规则引擎实现的依据）。
+- `docs/report_scanner_plan.md` — 文件扫描器设计计划。
+- `backend/config/reconciliation_rules.yaml` — 钩稽比对规则配置（`reconciliation` 路由消费）。
+
 ---
 
 ## 2. 技术栈
@@ -526,6 +537,7 @@ npm scripts（来自 `frontend/package.json`）：
 |------|------|--------|
 | `DATABASE_URL` | PostgreSQL 连接串 | `postgresql://user:pass@localhost:5432/auditdb` |
 | `REDIS_URL` | Redis 连接串 | `redis://localhost:6379/0` |
+| `TASK_PROGRESS_TTL_SECONDS` | 任务进度缓存 TTL（多 Worker 下必须配置 Redis） | 86400 |
 | `LLM_API_KEY` | 审核模型 API 密钥（**必填**） | 空 |
 | `LLM_API_BASE` | 审核模型 API 地址 | `https://api.openai.com/v1` |
 | `LLM_MODEL` | 审核模型（精度优先） | `gpt-4o` |
