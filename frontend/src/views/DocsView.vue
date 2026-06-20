@@ -153,6 +153,25 @@ function versionStyle(version: string) {
   return 'tag-skip'
 }
 
+// 报告类型强制中文化：英文代码标识符一律转为中文显示，已是中文的透传
+const REPORT_TYPE_CN_MAP: Record<string, string> = {
+  annual: '年度报告',
+  semi: '半年度报告',
+  quarterly: '季度报告',
+  q1: '第一季度报告',
+  q2: '第二季度报告',
+  q3: '第三季度报告',
+  q4: '第四季度报告',
+}
+
+function reportTypeLabel(type: string): string {
+  if (!type) return '—'
+  // 已是中文直接返回
+  if (/[\u4e00-\u9fa5]/.test(type)) return type
+  const lower = type.toLowerCase()
+  return REPORT_TYPE_CN_MAP[lower] || type
+}
+
 async function loadDocs() {
   if (activeTab.value !== 'periodic') {
     // 其他Tab使用Mock数据
@@ -171,13 +190,14 @@ async function loadDocs() {
     const data = await listReports({
       page: currentPage.value,
       pageSize: pageSize.value,
-      status: filters.value.status || undefined,
+      // 定期报告模块仅展示审核状态为"已完成"的报告
+      status: '已完成',
     })
     docs.value = data.items.map(r => ({
       id: r.id,
-      name: `${r.fund?.code || '—'}_${r.fund?.name || '未知'}_${r.periodEnd}_${r.reportType}.pdf`,
+      name: `${r.fund?.code || '—'}_${r.fund?.name || '未知'}_${r.periodEnd}_${reportTypeLabel(r.reportType)}.pdf`,
       fund: r.fund?.name || '未知基金',
-      type: r.reportType,
+      type: reportTypeLabel(r.reportType),
       version: r.version,
       size: '—',
       uploadTime: r.createdAt ? new Date(r.createdAt).toLocaleString('zh-CN') : '—',
@@ -213,8 +233,14 @@ watch(() => activeTab.value, () => {
   loadDocs()
 })
 
-function goToAudit(reportId: string) {
-  router.push(`/audit?reportId=${reportId}`)
+// ---- 文档预览 ----
+function handleDocPreview(doc: any) {
+  // 定期报告跳转审核工作台只读视图，其他 Tab 暂用 toast 提示
+  if (activeTab.value === 'periodic' && doc.id) {
+    router.push(`/audit?reportId=${doc.id}`)
+  } else {
+    toast?.success?.('预览已打开')
+  }
 }
 
 // ---- 上传功能 ----
@@ -364,10 +390,6 @@ async function handleDocDownload(doc: any) {
           <option value="">全部基金</option>
           <option v-for="f in fundOptions" :key="f">{{ f }}</option>
         </select>
-        <select v-model="filters.status" @change="loadDocs">
-          <option value="">全部状态</option>
-          <option>待审核</option><option>审核中</option><option>审核完成</option><option>已归档</option>
-        </select>
         <select v-model="filters.timeRange">
           <option value="">时间范围</option>
           <option v-for="t in timeRangeOptions" :key="t">{{ t }}</option>
@@ -415,9 +437,7 @@ async function handleDocDownload(doc: any) {
               <td>{{ doc.uploadTime }}</td>
               <td>
                 <div class="action-btns">
-                  <button v-if="activeTab === 'periodic'" class="btn btn-sm" @click="goToAudit(doc.id)">{{ doc.auditStatus === '审核完成' ? '查看' : '审核' }}</button>
-                  <button class="btn btn-sm" @click="toast?.success?.('预览已打开')">👁 预览</button>
-                  <button v-if="activeTab === 'periodic'" class="btn btn-sm" @click="toast?.success?.('比对已开始')">⚖️ 比对</button>
+                  <button class="btn btn-sm" @click="handleDocPreview(doc)">👁 预览</button>
                   <button class="btn btn-sm" @click="handleDocDownload(doc)">下载</button>
                 </div>
               </td>
