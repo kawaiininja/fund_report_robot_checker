@@ -70,6 +70,12 @@ const router = createRouter({
       meta: { title: '规则与知识库', icon: '📐' },
     },
     {
+      path: '/funds',
+      name: 'Funds',
+      component: () => import('@/views/FundsView.vue'),
+      meta: { title: '产品管理', icon: '📊', requiredRole: 'admin' },
+    },
+    {
       path: '/analytics',
       name: 'Analytics',
       component: () => import('@/views/AnalyticsView.vue'),
