@@ -48,7 +48,10 @@ class UFARulesSnapshot:
     load_warnings: list[str] = field(default_factory=list)
 
     def get_reconciliation_rules(self, scope: str = "current") -> list[ReconciliationRule]:
-        excel_rules = self.reconciliation_by_scope.get(scope, [])
+        from app.services.ufa.issue_presentation import resolve_reconciliation_scope
+
+        sheet = resolve_reconciliation_scope(scope)
+        excel_rules = self.reconciliation_by_scope.get(sheet, [])
         if scope == "current":
             return [*builtin_reconciliation_rules(), *excel_rules]
         return list(excel_rules)

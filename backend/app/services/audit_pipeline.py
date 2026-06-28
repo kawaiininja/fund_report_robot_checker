@@ -756,7 +756,7 @@ async def run_audit_pipeline(
                 description=candidate.description,
                 rule_id=rule_id,
                 highlight_pos={"type": highlight_type, "nodeId": candidate.node_id} if candidate.node_id else None,
-                diff_value="",
+                diff_value=candidate.diff_value or "",
                 ai_suggestion=ai_suggestion,
                 status="待处理",
                 issue_source="data_validator" if is_channel_u else None,

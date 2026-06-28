@@ -120,10 +120,10 @@ Make Channel U results understandable and actionable for auditors.
 ### Tasks
 
 - [x] Add a Rules page action to trigger UFA rule reload.
-- [ ] Show Channel U issue source/type in the workbench.
+- [x] Show Channel U issue source/type in the workbench.
 - [x] Verify click-to-table behavior for `highlight_pos = {"type": "table", "nodeId": "table_N"}` (unit tests; manual UI check pending).
-- [ ] Translate UFA addresses and formulas into business-friendly descriptions.
-- [ ] Clearly show skipped/missing-data warnings.
+- [x] Translate UFA addresses and formulas into business-friendly descriptions.
+- [x] Clearly show skipped/missing-data warnings.
 
 ### Exit Criteria
 
@@ -139,9 +139,9 @@ Make the implementation robust for real production usage and historical reconcil
 
 ### Tasks
 
-- [ ] Preserve quarterly periods such as `2025Q1`, `2025Q2`, `2025Q3`, `2025Q4`.
-- [ ] Implement cross-period run lookup for prior annual/semi/quarterly reports.
-- [ ] Implement new-fund skip logic using `Fund.established_date`.
+- [x] Preserve quarterly periods such as `2025Q1`, `2025Q2`, `2025Q3`, `2025Q4`.
+- [x] Implement cross-period run lookup for prior annual/semi/quarterly reports (engine + Channel U cross-scope run).
+- [x] Implement new-fund skip logic using `Fund.established_date`.
 - [ ] Add retention or cleanup strategy for high-volume `ufa_field_value` rows.
 - [ ] Add E2E tests with representative annual, semi-annual, and quarterly DOCX samples.
 - [ ] Resolve existing full-suite blocker: `reports.py` line-count test or related router decomposition.
@@ -154,4 +154,4 @@ Make the implementation robust for real production usage and historical reconcil
 
 ## Immediate Next Step
 
-Complete remaining Phase 4 workbench UX (Channel U issue labeling, business-friendly descriptions, skipped-data warnings) and run manual audit workbench highlight verification with a real DOCX report. Then proceed to Phase 5 cross-period hardening.
+Proceed to Phase 5: enable cross-period reconciliation in production configs with Excel rules, add `ufa_field_value` retention strategy, wire full `ExtractPipeline`, and run E2E tests with representative annual/semi/quarterly DOCX samples.
