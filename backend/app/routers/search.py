@@ -50,7 +50,7 @@ def global_search(
         results["funds"].append({
             "id": str(f.id),
             "title": f"{f.code} {f.name}",
-            "subtitle": f"{f.type or '未知类型'} · {f.manager or '未知管理人'}",
+            "subtitle": f"{f.type or '未知类型'}",
             "type": "fund",
             "code": f.code,
         })

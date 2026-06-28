@@ -32,6 +32,7 @@ export interface Report {
     info: number
     skip: number
   }
+  handler: string | null
   createdAt: string | null
 }
 
@@ -57,6 +58,7 @@ export interface Issue {
   createdAt: string | null
   diffValue?: string | null
   aiSuggestion?: string | null
+  fundType?: string | null
 }
 
 export interface IssueListResponse {
@@ -93,6 +95,7 @@ function mapReport(data: any): Report {
     fileUrl: data.file_url ?? null,
     documentTree: data.document_tree || [],
     issueSummary: data.issue_summary || { danger: 0, warning: 0, info: 0, skip: 0 },
+    handler: data.handler ?? null,
     createdAt: data.created_at,
   }
 }
@@ -114,10 +117,16 @@ function mapIssue(data: any): Issue {
     createdAt: data.created_at,
     diffValue: data.diff_value,
     aiSuggestion: data.ai_suggestion,
+    fundType: data.fund_type ?? null,
   }
 }
 
 // ---- 报告列表 ----
+export async function getCurrentAuditingReport(): Promise<{ reportId: string | null }> {
+  const res = await client.get('/reports/current-auditing')
+  return { reportId: res.data.report_id ?? null }
+}
+
 export async function listReports(params?: {
   status?: string
   fundId?: string
@@ -182,6 +191,54 @@ export async function getIssues(reportId: string, params?: {
   }
 }
 
+export interface ReconciliationMatrixRow {
+  ruleCode: string
+  field: string
+  left: { source: string; field: string; value: number | null }
+  right: { source: string; field: string; value: number | null }
+  delta: number | null
+  status: 'pass' | 'fail' | 'skip'
+}
+
+export interface CrossPeriodRow {
+  field: string
+  currentValue: string | number | null
+  previousValue: string | number | null
+  ruleCode: string
+  status: string
+  level: string
+}
+
+export async function getReconciliationMatrix(reportId: string): Promise<ReconciliationMatrixRow[]> {
+  const res = await client.get(`/reports/${reportId}/reconciliation-matrix`)
+  return (res.data.rows || []).map((r: any) => ({
+    ruleCode: r.rule_code,
+    field: r.field,
+    left: r.left,
+    right: r.right,
+    delta: r.delta,
+    status: r.status,
+  }))
+}
+
+export async function getCrossPeriod(reportId: string): Promise<{
+  previousReportId: string | null
+  rows: CrossPeriodRow[]
+}> {
+  const res = await client.get(`/reports/${reportId}/cross-period`)
+  return {
+    previousReportId: res.data.previous_report_id,
+    rows: (res.data.rows || []).map((r: any) => ({
+      field: r.field,
+      currentValue: r.current_value,
+      previousValue: r.previous_value,
+      ruleCode: r.rule_code,
+      status: r.status,
+      level: r.level,
+    })),
+  }
+}
+
 export async function triggerAudit(reportId: string, options?: {
   forceRerun?: boolean
   ruleScope?: string[]
@@ -214,23 +271,107 @@ export interface UploadItem {
   meta?: UploadMeta
 }
 
-// 从文件名推断元数据，与后端 _parse_upload_filename 保持一致
-const FILENAME_RE = /^(\d{4,8})_(annual|semi|q[1-4])_(.*?)\.(pdf|docx?)$/i
+// 从文件名推断元数据，与后端 DocumentClassifier.classify_by_filename 保持一致
+// 支持严格格式 + 中文关键词模糊匹配
+const STRICT_FILENAME_RE = /^(\d{4,8})_(annual|semi|q[1-4])_(.*?)\.(pdf|docx?)$/i
 const PERIOD_END_MAP: Record<string, string> = {
   annual: '12-31', semi: '06-30', q1: '03-31', q2: '06-30', q3: '09-30', q4: '12-31',
 }
-function inferMetaFromFilename(filename: string): UploadMeta {
-  const m = (filename || '').match(FILENAME_RE)
-  if (!m) return {}
-  const [, code, rtypeRaw, rest] = m
-  const rtype = rtypeRaw.toLowerCase()
-  const yearMatch = rest.match(/(20\d{2})/)
-  const year = yearMatch ? yearMatch[1] : String(new Date().getFullYear())
-  return {
-    fundCode: code,
-    reportType: rtype,
-    periodEnd: `${year}-${PERIOD_END_MAP[rtype] || '12-31'}`,
+
+// 单一有序交替正则：更具体模式排前面，避免子串误匹配
+// 半年度报告/半年报 必须在 年度报告/年报 之前
+const FUZZY_REPORT_TYPE_RE = /半年度报告|半年报|中期报告|年度报告|年报|季度报告|季报/i
+const FUZZY_REPORT_TYPE_MAP: Record<string, { rtype: string; md: string | null }> = {
+  年度报告: { rtype: 'annual', md: '12-31' },
+  年报: { rtype: 'annual', md: '12-31' },
+  中期报告: { rtype: 'semi', md: '06-30' },
+  半年度报告: { rtype: 'semi', md: '06-30' },
+  半年报: { rtype: 'semi', md: '06-30' },
+  季度报告: { rtype: 'quarterly', md: null },
+  季报: { rtype: 'quarterly', md: null },
+}
+
+// 季度报告内部具体季度识别规则（优先级降序）
+const QUARTER_PATTERNS: Array<{ pattern: RegExp; rtype: string; md: string }> = [
+  { pattern: /q4|第4季度|四季度|4季度/i, rtype: 'q4', md: '12-31' },
+  { pattern: /q3|第3季度|三季度|3季度/i, rtype: 'q3', md: '09-30' },
+  { pattern: /q2|第2季度|二季度|2季度/i, rtype: 'q2', md: '06-30' },
+  { pattern: /q1|第1季度|一季度|1季度/i, rtype: 'q1', md: '03-31' },
+]
+
+function extractFundCode(filename: string): string | undefined {
+  const matches: string[] = []
+  const re = /\d{4,8}/g
+  let m: RegExpExecArray | null
+  while ((m = re.exec(filename)) !== null) {
+    matches.push(m[0])
   }
+  if (matches.length === 0) return undefined
+
+  // 优先 6 位基金代码，并排除 20XX 年份
+  const sixDigit = matches.filter(x => x.length === 6)
+  if (sixDigit.length > 0) {
+    const nonYearSix = sixDigit.filter(x => !(x.length === 4 && x.startsWith('20')))
+    return nonYearSix[0] || sixDigit[0]
+  }
+
+  const byLength = [...matches].sort((a, b) => b.length - a.length)
+  const nonYear = byLength.filter(x => !(x.length === 4 && x.startsWith('20')))
+  return nonYear[0] || matches[0]
+}
+
+function inferMetaFromFilename(filename: string): UploadMeta {
+  const name = (filename || '').trim()
+  if (!name) return {}
+
+  // 1. 先尝试严格正则（向后兼容）
+  const strictMatch = name.match(STRICT_FILENAME_RE)
+  if (strictMatch) {
+    const [, code, rtypeRaw, rest] = strictMatch
+    const rtype = rtypeRaw.toLowerCase()
+    const yearMatch = rest.match(/(20\d{2})/)
+    const year = yearMatch ? yearMatch[1] : String(new Date().getFullYear())
+    return {
+      fundCode: code,
+      reportType: rtype,
+      periodEnd: `${year}-${PERIOD_END_MAP[rtype] || '12-31'}`,
+    }
+  }
+
+  // 2. 严格匹配失败，使用关键词模糊匹配
+  const fuzzyMatch = name.match(FUZZY_REPORT_TYPE_RE)
+  if (fuzzyMatch) {
+    const matched = fuzzyMatch[0]
+    const meta = FUZZY_REPORT_TYPE_MAP[matched]
+    if (meta) {
+      let rtype = meta.rtype
+      let md = meta.md
+
+      if (rtype === 'quarterly') {
+        // 尝试识别具体季度，无法识别时默认 q1
+        const quarter = QUARTER_PATTERNS.find(q => q.pattern.test(name))
+        if (quarter) {
+          rtype = quarter.rtype
+          md = quarter.md
+        } else {
+          rtype = 'q1'
+          md = '03-31'
+        }
+      }
+
+      const fundCode = extractFundCode(name)
+      const yearMatch = name.match(/(20\d{2})/)
+      const year = yearMatch ? yearMatch[1] : String(new Date().getFullYear())
+
+      return {
+        fundCode,
+        reportType: rtype,
+        periodEnd: `${year}-${md || '12-31'}`,
+      }
+    }
+  }
+
+  return {}
 }
 
 /**
@@ -314,4 +455,26 @@ export async function batchExportDocs(params?: { tab?: string; ids?: string[]; f
     responseType: 'blob',
   })
   return res.data
+}
+
+// ---- 清空全部数据 ----
+export interface ClearAllResult {
+  success: boolean
+  message: string
+  deleted: {
+    sessions: number
+    fileUrlsCleaned: number
+  }
+}
+
+export async function clearAllData(): Promise<ClearAllResult> {
+  const res = await client.delete('/reports/clear-all')
+  return {
+    success: res.data.success,
+    message: res.data.message,
+    deleted: {
+      sessions: res.data.deleted?.sessions ?? 0,
+      fileUrlsCleaned: res.data.deleted?.file_urls_cleaned ?? 0,
+    },
+  }
 }

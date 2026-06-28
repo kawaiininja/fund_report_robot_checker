@@ -1,0 +1,222 @@
+"""钩稽比对 API — 多源比对、跨期比对、校验摘要。"""
+
+from __future__ import annotations
+
+import uuid
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel
+from sqlalchemy.orm import Session
+
+from ..core.database import get_db
+from ..core.security import get_current_user
+from ..models.models import AuditIssue, Report, Rule
+from ..services.data_resolver import load_standardized_data
+from ..services.db_validator import DBValidator
+from ..services.rules.utils import approx_eq, parse_num
+
+router = APIRouter()
+
+
+class MatrixRow(BaseModel):
+    rule_code: str
+    field: str
+    left: dict[str, Any]
+    right: dict[str, Any]
+    delta: float | None
+    status: str  # pass | fail | skip
+
+
+class ReconciliationMatrixOut(BaseModel):
+    report_id: str
+    rows: list[MatrixRow]
+
+
+class CrossPeriodRow(BaseModel):
+    field: str
+    current_value: str | float | None
+    previous_value: str | float | None
+    rule_code: str
+    status: str
+    level: str
+
+
+class CrossPeriodOut(BaseModel):
+    report_id: str
+    previous_report_id: str | None
+    rows: list[CrossPeriodRow]
+
+
+class ValidationSummaryOut(BaseModel):
+    report_id: str
+    total_issues: int
+    by_severity: dict[str, int]
+    by_priority: dict[str, int]
+    p0_rules: list[str]
+
+
+def _priority_for_code(code: str) -> str:
+    if code.startswith("G-00") and code in ("G-001", "G-003", "G-004", "G-023", "G-044"):
+        return "P0"
+    if code.startswith("CY-") or code in ("G-015", "G-041", "G-042", "G-043", "G-055", "MM-001", "QR-006"):
+        return "P1"
+    return "P2"
+
+
+@router.get("/reports/{report_id}/validation-summary", response_model=ValidationSummaryOut)
+def validation_summary(
+    report_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    _user=Depends(get_current_user),
+):
+    report = db.query(Report).filter(Report.id == report_id).first()
+    if not report:
+        raise HTTPException(404, "报告不存在")
+    issues = db.query(AuditIssue).filter(AuditIssue.report_id == report_id).all()
+    by_sev: dict[str, int] = {}
+    by_pri: dict[str, int] = {}
+    p0: list[str] = []
+    for iss in issues:
+        code = iss.rule.code if iss.rule else "UNKNOWN"
+        by_sev[iss.severity] = by_sev.get(iss.severity, 0) + 1
+        pri = _priority_for_code(code)
+        by_pri[pri] = by_pri.get(pri, 0) + 1
+        if pri == "P0":
+            p0.append(code)
+    return ValidationSummaryOut(
+        report_id=str(report_id),
+        total_issues=len(issues),
+        by_severity=by_sev,
+        by_priority=by_pri,
+        p0_rules=sorted(set(p0)),
+    )
+
+
+@router.get("/reports/{report_id}/reconciliation-matrix", response_model=ReconciliationMatrixOut)
+def reconciliation_matrix(
+    report_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    _user=Depends(get_current_user),
+):
+    report = db.query(Report).filter(Report.id == report_id).first()
+    if not report:
+        raise HTTPException(404, "报告不存在")
+    extracted = (report.parsed_structure or {}).get("extracted_data") or {}
+    sections = (report.parsed_structure or {}).get("sections") or []
+    std = load_standardized_data(db, report_id, extracted_data=extracted, sections=sections)
+
+    rows: list[MatrixRow] = []
+    fi = std.financial_indicators.get("class_a") or std.financial_indicators.get("total")
+    nav_end = fi.nav_end if fi else None
+    bs_equity = std.balance_sheet.total_equity
+    if nav_end is not None and bs_equity is not None:
+        delta = nav_end - bs_equity
+        rows.append(MatrixRow(
+            rule_code="G-051",
+            field="期末基金资产净值",
+            left={"source": "§3", "field": "nav_end", "value": nav_end},
+            right={"source": "balance_sheet", "field": "total_equity", "value": bs_equity},
+            delta=delta,
+            status="pass" if approx_eq(nav_end, bs_equity, abs_tol=1.0) else "fail",
+        ))
+
+    sc = std.share_changes.get("class_a") or std.share_changes.get("total")
+    nav_ps = fi.nav_per_share_end if fi else None
+    shares = sc.closing_shares if sc else None
+    if nav_ps and shares and nav_end:
+        calc = nav_ps * shares
+        delta = calc - nav_end
+        rows.append(MatrixRow(
+            rule_code="G-044",
+            field="份额×净值=净资产",
+            left={"source": "calc", "field": "nav*shares", "value": calc},
+            right={"source": "§3", "field": "nav_end", "value": nav_end},
+            delta=delta,
+            status="pass" if approx_eq(calc, nav_end, abs_tol=0.1) else "fail",
+        ))
+
+    eq_end = std.equity_changes.closing_net_assets
+    if eq_end is not None and bs_equity is not None:
+        rows.append(MatrixRow(
+            rule_code="G-023",
+            field="净资产变动表期末",
+            left={"source": "equity_changes", "field": "closing_net_assets", "value": eq_end},
+            right={"source": "balance_sheet", "field": "total_equity", "value": bs_equity},
+            delta=eq_end - bs_equity,
+            status="pass" if approx_eq(eq_end, bs_equity, abs_tol=1.0) else "fail",
+        ))
+
+    port = std.portfolio.total_fair_value
+    assets = std.balance_sheet.total_assets
+    if port and assets:
+        rows.append(MatrixRow(
+            rule_code="EQ-001",
+            field="投资组合合计",
+            left={"source": "portfolio", "field": "total", "value": port},
+            right={"source": "balance_sheet", "field": "total_assets", "value": assets},
+            delta=port - assets,
+            status="pass" if approx_eq(port, assets, rel_tol=0.01, abs_tol=10000) else "fail",
+        ))
+
+    return ReconciliationMatrixOut(report_id=str(report_id), rows=rows)
+
+
+@router.get("/reports/{report_id}/cross-period", response_model=CrossPeriodOut)
+def cross_period(
+    report_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    _user=Depends(get_current_user),
+):
+    report = db.query(Report).filter(Report.id == report_id).first()
+    if not report:
+        raise HTTPException(404, "报告不存在")
+    extracted = (report.parsed_structure or {}).get("extracted_data") or {}
+    validator = DBValidator(db)
+    prev = validator._find_previous_report(report)
+    rows: list[CrossPeriodRow] = []
+
+    if not prev:
+        return CrossPeriodOut(report_id=str(report_id), previous_report_id=None, rows=rows)
+
+    prev_extracted = (prev.parsed_structure or {}).get("extracted_data") or {}
+    curr_sc = extracted.get("share_changes", {})
+    prev_sc = prev_extracted.get("share_changes", {})
+
+    for ck, label in [("class_a", "A类"), ("class_c", "C类"), ("total", "合计")]:
+        c = curr_sc.get(ck, {}) if isinstance(curr_sc.get(ck), dict) else {}
+        p = prev_sc.get(ck, {}) if isinstance(prev_sc.get(ck), dict) else {}
+        o = parse_num(c.get("opening_shares"))
+        cl = parse_num(p.get("closing_shares"))
+        if o is not None and cl is not None:
+            rows.append(CrossPeriodRow(
+                field=f"{label}期初份额",
+                current_value=o,
+                previous_value=cl,
+                rule_code="CY-001",
+                status="pass" if o == cl else "fail",
+                level="danger" if o != cl else "info",
+            ))
+
+    curr_fi = extracted.get("financial_indicators", {})
+    prev_fi = prev_extracted.get("financial_indicators", {})
+    for ck in ["class_a", "total"]:
+        c = curr_fi.get(ck, {}) if isinstance(curr_fi.get(ck), dict) else {}
+        p = prev_fi.get(ck, {}) if isinstance(prev_fi.get(ck), dict) else {}
+        cn = parse_num(c.get("nav_end"))
+        pn = parse_num(p.get("nav_end"))
+        if cn is not None and pn is not None:
+            rows.append(CrossPeriodRow(
+                field=f"{ck}期末资产净值",
+                current_value=cn,
+                previous_value=pn,
+                rule_code="CY-002",
+                status="pass" if approx_eq(cn, pn, rel_tol=0.0001, abs_tol=1.0) else "fail",
+                level="warning",
+            ))
+
+    return CrossPeriodOut(
+        report_id=str(report_id),
+        previous_report_id=str(prev.id),
+        rows=rows,
+    )

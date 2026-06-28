@@ -12,7 +12,7 @@ const RICH_TEXT_CONFIG: DomPurifyConfig = {
     'blockquote', 'code', 'pre',
     'section'
   ],
-  ALLOWED_ATTR: ['class', 'id', 'data-section', 'data-paragraph', 'data-issue-id', 'href', 'title', 'target', 'rel', 'colspan', 'rowspan'],
+  ALLOWED_ATTR: ['class', 'id', 'data-section', 'data-paragraph', 'data-issue-id', 'data-issue-ids', 'data-node-id', 'href', 'title', 'target', 'rel', 'colspan', 'rowspan'],
   ALLOWED_URI_REGEXP: /^(?:(?:https?|mailto):|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i,
   KEEP_CONTENT: true,
   RETURN_TRUSTED_TYPE: false,

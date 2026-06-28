@@ -61,7 +61,7 @@ const reviewers = ref<{ id: string; name: string }[]>([])
 async function fetchReviewers() {
   try {
     const resp = await client.get('/admin/users', { params: { role: 'reviewer' } })
-    reviewers.value = resp.items || []
+    reviewers.value = resp.data.items || []
   } catch {
     reviewers.value = [
       { id: 'reviewer1', name: '张合规' },

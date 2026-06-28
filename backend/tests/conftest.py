@@ -16,7 +16,7 @@ from sqlalchemy.orm import sessionmaker, Session
 
 from app.core.database import Base, get_db
 from app.core.security import get_current_user
-from app.models.models import User, Fund, Report, AuditIssue
+from app.models.models import User, Fund, Report, AuditIssue, Rule, AuditSession
 from app.main import app
 
 from sqlalchemy.pool import StaticPool
@@ -205,7 +205,6 @@ def seed_fund(db: Session, code: str = "040008", name: str = "华安策略优选
         code=code,
         name=name,
         type="混合型",
-        manager="测试经理",
     )
     db.add(fund)
     db.commit()
@@ -239,6 +238,9 @@ def seed_issue(
     severity: str = "warning",
     status: str = "待处理",
     title: str = "测试问题",
+    issue_source: str | None = None,
+    element_type: str | None = None,
+    rule_id=None,
 ) -> AuditIssue:
     issue = AuditIssue(
         id=uuid.uuid4(),
@@ -249,8 +251,50 @@ def seed_issue(
         title=title,
         description="测试描述",
         status=status,
+        issue_source=issue_source,
+        element_type=element_type,
+        rule_id=rule_id,
     )
     db.add(issue)
     db.commit()
     db.refresh(issue)
     return issue
+
+
+def seed_rule(
+    db: Session,
+    code: str = "R-TEST01",
+    name: str = "测试规则",
+    category: str = "净值校验",
+) -> Rule:
+    rule = Rule(
+        id=uuid.uuid4(),
+        category=category,
+        code=code,
+        name=name,
+        enabled=True,
+    )
+    db.add(rule)
+    db.commit()
+    db.refresh(rule)
+    return rule
+
+
+def seed_audit_session(
+    db: Session,
+    report: Report,
+    operator: User,
+    completed_at: datetime | None = None,
+    started_at: datetime | None = None,
+) -> AuditSession:
+    session = AuditSession(
+        id=uuid.uuid4(),
+        report_id=report.id,
+        operator=operator.id,
+        started_at=started_at or datetime.now(timezone.utc),
+        completed_at=completed_at,
+    )
+    db.add(session)
+    db.commit()
+    db.refresh(session)
+    return session

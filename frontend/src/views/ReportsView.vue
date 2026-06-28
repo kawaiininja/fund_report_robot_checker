@@ -6,7 +6,9 @@
  */
 import { ref, onMounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { listReports, uploadReports, exportReports, downloadReport, triggerAudit, getTaskProgress } from '@/api/report'
+import { listReports, uploadReports, exportReports, downloadReport, triggerAudit, getTaskProgress, clearAllData } from '@/api/report'
+import { useAuditStore } from '@/stores/audit'
+import { useQuickPagination } from '@/composables/useQuickPagination'
 import { inject } from 'vue'
 
 const router = useRouter()
@@ -55,12 +57,26 @@ function checkSelection() {
 function statusClass(status: string) {
   const map: Record<string, string> = {
     '待审核': 'tag-info',
+    '待提取': 'tag-info',
     '审核中': 'tag-warning',
+    '待复核': 'tag-warning',
     '审核完成': 'tag-success',
     '已完成': 'tag-success',
     '已归档': 'tag-skip',
   }
   return map[status] || 'tag-skip'
+}
+
+function reportTypeLabel(type: string) {
+  const map: Record<string, string> = {
+    annual: '年报',
+    semi: '中报',
+    q1: '季报',
+    q2: '季报',
+    q3: '季报',
+    q4: '季报',
+  }
+  return map[type] || type
 }
 
 function versionClass(version: string) {
@@ -88,7 +104,11 @@ async function loadReports() {
       fundName: r.fund?.name || '未知基金',
       fundCode: r.fund?.code || '—',
       issues: r.issueSummary || { danger: 0, warning: 0, info: 0 },
-      progress: r.status === '审核完成' || r.status === '已完成' ? 100 : r.status === '审核中' ? 50 : 0,
+      progress: ['审核完成', '已完成'].includes(r.status) ? 100
+        : r.status === '待复核' ? 90
+        : r.status === '审核中' ? 70
+        : r.status === '待提取' ? 40
+        : 0,
       handler: r.handler || '—',
       selected: false,
     }))
@@ -115,10 +135,18 @@ function goToAudit(reportId: string) {
 }
 
 function changePage(page: number) {
-  if (page < 1 || page > Math.ceil(total.value / pageSize.value)) return
-  currentPage.value = page
-  loadReports()
+  reportPagination.goToPage(page)
 }
+
+// 快捷分页：9 个连续页码按钮 + 可点击省略号
+const reportPagination = useQuickPagination({
+  total,
+  currentPage,
+  pageSize,
+  loading,
+  onLoad: () => loadReports(),
+})
+const { totalPages: reportTotalPages, pageNumbers: reportPageNumbers, handleGap: handleReportGap } = reportPagination
 
 // ---- 上传功能 ----
 interface UploadItem {
@@ -309,6 +337,49 @@ async function handleBatchAudit() {
   // 延迟刷新列表
   setTimeout(loadReports, 3000)
 }
+
+// ---- 清空全部数据 ----
+const showClearConfirm = ref(false)
+const clearConfirmText = ref('')
+const clearing = ref(false)
+const auditStore = useAuditStore()
+
+function handleClearAllClick() {
+  clearConfirmText.value = ''
+  showClearConfirm.value = true
+}
+
+async function handleClearAllConfirm() {
+  if (clearConfirmText.value !== '确认清空') {
+    toast?.error?.('请输入"确认清空"以继续')
+    return
+  }
+  clearing.value = true
+  try {
+    const result = await clearAllData()
+    if (result.success) {
+      toast?.success?.(result.message)
+      // 重置审核工作台状态
+      auditStore.resetState()
+      // 重置分页并刷新列表
+      currentPage.value = 1
+      await loadReports()
+    } else {
+      toast?.error?.(result.message || '清空失败')
+    }
+  } catch (e: any) {
+    const status = e?.response?.status
+    if (status === 403) {
+      toast?.error?.('权限不足，仅管理员可执行清空操作')
+    } else {
+      const msg = e?.response?.data?.detail?.message || e?.response?.data?.message || '清空数据失败'
+      toast?.error?.(msg)
+    }
+  } finally {
+    clearing.value = false
+    showClearConfirm.value = false
+  }
+}
 </script>
 
 <template>
@@ -320,6 +391,7 @@ async function handleBatchAudit() {
           <button class="btn btn-sm" :disabled="selectedCount === 0 || batchAuditing" @click="handleBatchAudit">{{ batchAuditing ? '审核中...' : `🔍 批量审核 (${selectedCount})` }}</button>
           <button class="btn" :disabled="exporting" @click="handleExport">{{ exporting ? '导出中...' : '📊 导出列表' }}</button>
           <button class="btn btn-primary" @click="showUploadModal = true">📥 批量上传</button>
+          <button class="btn btn-danger" @click="handleClearAllClick">🗑️ 清空数据</button>
         </div>
       </div>
 
@@ -337,8 +409,10 @@ async function handleBatchAudit() {
         </select>
         <select v-model="filters.status">
           <option value="">全部状态</option>
+          <option>待提取</option>
           <option>待审核</option>
           <option>审核中</option>
+          <option>待复核</option>
           <option>审核完成</option>
           <option>已完成</option>
           <option>已归档</option>
@@ -383,7 +457,7 @@ async function handleBatchAudit() {
               <td><input type="checkbox" v-model="r.selected" @change="checkSelection" /></td>
               <td>{{ r.fundName }}</td>
               <td><span class="mono">{{ r.fundCode }}</span></td>
-              <td>{{ r.reportType }}</td>
+              <td>{{ reportTypeLabel(r.reportType) }}</td>
               <td>{{ r.periodEnd }}</td>
               <td>
                 <span class="version-tag" :class="versionClass(r.version)" @click="toggleVersionChain(r.id)">
@@ -429,8 +503,8 @@ async function handleBatchAudit() {
                 <div class="action-btns">
                   <button v-if="r.status === '待审核'" class="btn btn-sm btn-primary" :disabled="auditingIds.includes(r.id)" @click="handleTriggerAudit(r.id)">{{ auditingIds.includes(r.id) ? '启动中...' : '🔍 开始审核' }}</button>
                   <button v-if="r.status === '审核中'" class="btn btn-sm btn-primary" :disabled="auditingIds.includes(r.id)" @click="handleTriggerAudit(r.id)">{{ auditingIds.includes(r.id) ? '启动中...' : '🔄 重新审核' }}</button>
-                  <button class="btn btn-sm" @click="goToAudit(r.id)">{{ r.status === '审核完成' || r.status === '已完成' || r.status === '已归档' ? '查看' : '进入审核' }}</button>
-                  <button v-if="r.status === '审核完成' || r.status === '已完成' || r.status === '已归档'" class="btn btn-sm" :disabled="downloadingId === r.id" @click="handleDownload(r.id, r.fundName)">{{ downloadingId === r.id ? '下载中...' : '📥 下载' }}</button>
+                  <button class="btn btn-sm" @click="goToAudit(r.id)">{{ ['审核完成', '已完成', '已归档'].includes(r.status) ? '查看' : r.status === '待复核' ? '复核' : '进入审核' }}</button>
+                  <button v-if="['审核完成', '已完成', '已归档', '待复核'].includes(r.status)" class="btn btn-sm" :disabled="downloadingId === r.id" @click="handleDownload(r.id, r.fundName)">{{ downloadingId === r.id ? '下载中...' : '📥 下载' }}</button>
                 </div>
               </td>
             </tr>
@@ -439,12 +513,30 @@ async function handleBatchAudit() {
       </div>
 
       <!-- 分页 -->
-      <div class="pagination">
-        <div class="page-info">共 {{ total }} 条，第 {{ currentPage }} / {{ Math.ceil(total / pageSize) || 1 }} 页</div>
+      <div class="pagination pagination-quick">
+        <div class="page-info">共 {{ total }} 条，第 {{ currentPage }} / {{ reportTotalPages }} 页</div>
         <div class="page-btns">
-          <button class="btn btn-sm" :disabled="currentPage <= 1" @click="changePage(currentPage - 1)">上一页</button>
-          <button class="btn btn-sm active">{{ currentPage }}</button>
-          <button class="btn btn-sm" :disabled="currentPage >= Math.ceil(total / pageSize)" @click="changePage(currentPage + 1)">下一页</button>
+          <button class="btn btn-sm" :disabled="currentPage <= 1 || loading" @click="changePage(currentPage - 1)">上一页</button>
+          <template v-for="(p, idx) in reportPageNumbers" :key="idx">
+            <span
+              v-if="p === 'prev-gap' || p === 'next-gap'"
+              class="page-ellipsis page-ellipsis-clickable"
+              :title="p === 'prev-gap' ? '向前跳转' : '向后跳转'"
+              tabindex="0"
+              role="button"
+              :aria-label="p === 'prev-gap' ? '向前跳转' : '向后跳转'"
+              @click="handleReportGap(p as 'prev-gap' | 'next-gap')"
+              @keydown.enter="handleReportGap(p as 'prev-gap' | 'next-gap')"
+            >…</span>
+            <button
+              v-else
+              class="btn btn-sm page-num-btn"
+              :class="{ 'page-num-active': p === currentPage }"
+              :disabled="loading"
+              @click="changePage(p as number)"
+            >{{ p }}</button>
+          </template>
+          <button class="btn btn-sm" :disabled="currentPage >= reportTotalPages || loading" @click="changePage(currentPage + 1)">下一页</button>
         </div>
       </div>
     </div>
@@ -489,6 +581,44 @@ async function handleBatchAudit() {
           <button class="btn" :disabled="uploading" @click="showUploadModal = false">取消</button>
           <button class="btn btn-primary" :disabled="uploadQueue.length === 0 || uploading" @click="startUpload">
             {{ uploading ? '上传中...' : `确认上传 (${uploadQueue.length})` }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 清空数据二次确认弹窗 -->
+    <div v-if="showClearConfirm" class="modal-overlay active" @click.self="!clearing && (showClearConfirm = false)">
+      <div class="modal" style="max-width: 460px;">
+        <div class="modal-header">⚠️ 清空全部数据</div>
+        <div class="modal-body">
+          <p style="margin-bottom: 12px; color: var(--text-sub);">
+            此操作将<strong style="color: var(--danger, #e74c3c);">永久删除</strong>报告中心和审核工作台的所有数据，包括：
+          </p>
+          <ul style="margin: 0 0 16px 20px; color: var(--text-sub); line-height: 1.8;">
+            <li>全部报告及其文件</li>
+            <li>全部审核问题</li>
+            <li>全部审核会话与对话记录</li>
+            <li>全部结构化抽取数据</li>
+            <li>全部审核任务及进度缓存</li>
+          </ul>
+          <p style="margin-bottom: 8px; font-weight: 500;">请输入 <code style="color: var(--danger, #e74c3c); font-weight: 600;">确认清空</code> 以继续：</p>
+          <input
+            v-model="clearConfirmText"
+            type="text"
+            placeholder="请输入 确认清空"
+            class="filter-input"
+            style="width: 100%;"
+            @keyup.enter="handleClearAllConfirm"
+          />
+        </div>
+        <div class="modal-footer">
+          <button class="btn" :disabled="clearing" @click="showClearConfirm = false">取消</button>
+          <button
+            class="btn btn-danger"
+            :disabled="clearConfirmText !== '确认清空' || clearing"
+            @click="handleClearAllConfirm"
+          >
+            {{ clearing ? '清空中...' : '确认清空' }}
           </button>
         </div>
       </div>
@@ -644,6 +774,43 @@ async function handleBatchAudit() {
   background: var(--primary);
   color: white;
   border-color: var(--primary);
+}
+
+/* 快捷页码按钮 */
+.page-num-btn {
+  min-width: 32px;
+  padding: 4px 8px;
+  text-align: center;
+  font-size: 12px;
+}
+
+.page-num-active {
+  background: var(--primary);
+  color: white;
+  border-color: var(--primary);
+  cursor: default;
+}
+
+.page-ellipsis {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  color: var(--text-sub);
+  font-size: 12px;
+  user-select: none;
+}
+
+.page-ellipsis-clickable {
+  cursor: pointer;
+  padding: 2px 4px;
+  border-radius: 4px;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.page-ellipsis-clickable:hover {
+  background: var(--bg-base, #F3F4F6);
+  color: var(--primary);
 }
 
 .upload-zone {

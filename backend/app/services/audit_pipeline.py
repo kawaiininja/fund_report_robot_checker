@@ -2,16 +2,24 @@
 
 从 reports.py 提取的核心审核管道逻辑，职责单一：
 解析 → 预处理 → 结构化提取 → 三通道审核 → LLM 并发复核 → 结果入库
+
+性能备注(2026-05): Pipeline 内部 CPU 密集操作已用 asyncio.to_thread() 包裹，
+但同步 SQLAlchemy ORM 操作(db.query/commit)仍在事件循环中执行。
+在当前并发量下（单 worker + BackgroundTasks）影响有限，
+若未来需要高并发，应：(1) 迁移到 async SQLAlchemy session，或
+(2) 将整个 pipeline 包装到 asyncio.to_thread() 中在线程池执行。
 """
 
 import asyncio
 import html as html_lib
 import logging
 import uuid
+from types import SimpleNamespace
 from datetime import datetime, timezone
 
 from ..core.config import settings
 from ..models.models import AuditIssue, AuditSession, Report, Rule
+from .scanner import update_scan_log_stage
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +37,33 @@ def _attach_child(parent: dict, target_id: str, child: dict) -> bool:
         if _attach_child(sub, target_id, child):
             return True
     return False
+
+
+def _build_document_tree(sections) -> list[dict]:
+    """由扁平 sections 构建层级文档树（顺序无关）。
+
+    先建立 id→node 索引，再按 parent_id 挂载子节点，确保即使 sections
+    顺序被打乱（子节点先于父节点出现）也能正确嵌套；parent_id 指向不
+    存在的节点时，该节点作为根节点处理，避免层级坍塌。
+    """
+    nodes_by_id: dict[str, dict] = {}
+    for sec in sections:
+        nodes_by_id[sec.id] = {
+            "id": sec.id,
+            "title": sec.title,
+            "level": sec.level,
+            "children": [],
+        }
+
+    roots: list[dict] = []
+    for sec in sections:
+        node = nodes_by_id[sec.id]
+        parent_id = getattr(sec, "parent_id", None)
+        if parent_id and parent_id in nodes_by_id:
+            nodes_by_id[parent_id]["children"].append(node)
+        else:
+            roots.append(node)
+    return roots
 
 
 async def _review_single_issue(
@@ -128,6 +163,56 @@ async def _batch_llm_review(
     return results
 
 
+def _markdown_table_to_html(markdown_text: str) -> str:
+    """将 Markdown 格式的表格转换为 HTML <table> 元素"""
+    import html as html_lib
+    import re
+    lines = markdown_text.strip().split("\n")
+    if not lines:
+        return ""
+        
+    html_parts = ["<table class='doc-table'>"]
+    in_thead = False
+    in_tbody = False
+    
+    for line in lines:
+        line_strip = line.strip()
+        if not line_strip.startswith("|") or not line_strip.endswith("|"):
+            continue
+            
+        cols = [c.strip() for c in line_strip.split("|")[1:-1]]
+        
+        # 检查是否为分隔行 (如 | --- | --- |)
+        if all(re.match(r"^:?-+:?$", c) for c in cols):
+            if in_thead:
+                html_parts.append("</thead>")
+                in_thead = False
+            continue
+            
+        if not in_thead and not in_tbody and len(html_parts) == 1:
+            html_parts.append("<thead>")
+            in_thead = True
+            row_html = "<tr>" + "".join(f"<th>{html_lib.escape(c)}</th>" for c in cols) + "</tr>"
+            html_parts.append(row_html)
+        else:
+            if not in_tbody:
+                if in_thead:
+                    html_parts.append("</thead>")
+                    in_thead = False
+                html_parts.append("<tbody>")
+                in_tbody = True
+            row_html = "<tr>" + "".join(f"<td>{html_lib.escape(c)}</td>" for c in cols) + "</tr>"
+            html_parts.append(row_html)
+            
+    if in_thead:
+        html_parts.append("</thead>")
+    if in_tbody:
+        html_parts.append("</tbody>")
+        
+    html_parts.append("</table>")
+    return "\n".join(html_parts)
+
+
 async def run_audit_pipeline(
     task_id: str,
     report_id: str,
@@ -135,6 +220,7 @@ async def run_audit_pipeline(
     force_rerun: bool = False,
     rule_scope: list[str] | None = None,
     llm_review: bool = True,
+    audit_only: bool = False,
 ) -> None:
     """后台审核 Pipeline（从 reports.py 提取）
 
@@ -178,6 +264,7 @@ async def run_audit_pipeline(
 
     # 立即初始化任务条目，避免后续 fail_task 在 _task_store 未创建时静默失效
     init_task(task_id)
+    update_scan_log_stage(task_id, status="validating", sub_stage="audit_init")
 
     db = SessionLocal()
     try:
@@ -187,258 +274,319 @@ async def run_audit_pipeline(
             _rollback_report_status()
             return
 
-        # ---- Stage 1: 文件类型检测与路由 ----
-        update_task_progress(task_id, "doc_parse", 0.1)
-        logger.info("[Pipeline] Stage 1: 文件类型检测与路由开始")
 
-        file_type = "pdf"
-        file_path_str = None
-
-        if report.parsed_structure:
-            file_type = report.parsed_structure.get("source_format", "pdf")
-
-        if report.file_url:
-            try:
-                from ..core.file_safety import safe_resolve_upload_path
-                try:
-                    file_path_obj = safe_resolve_upload_path(report.file_url)
-                except Exception:
-                    file_path_obj = None
-
-                if file_path_obj and file_path_obj.exists():
-                    file_path_str = str(file_path_obj)
-                    if not report.parsed_structure:
-                        file_type = detect_file_type(file_path_str)
-                else:
-                    if not report.parsed_structure:
-                        fail_task(task_id, f"文件不存在: {report.file_url}")
-                        _rollback_report_status()
-                        return
-            except Exception as e:
-                fail_task(task_id, f"文件类型检测失败: {str(e)}")
-                _rollback_report_status()
-                return
-
-        if not file_path_str and not report.parsed_structure:
-            fail_task(task_id, "无文件路径且无缓存数据")
-            _rollback_report_status()
-            return
-
-        update_task_progress(task_id, "doc_parse", 1.0, 0)
-        logger.info(f"[Pipeline] Stage 1 完成: file_type={file_type}")
-
-        # ---- Stage 2: 模板匹配与预处理 ----
-        update_task_progress(task_id, "preprocess", 0.2)
-        logger.info("[Pipeline] Stage 2: 模板匹配与预处理开始")
-
-        try:
-            fund_type = report.fund.type if report.fund else ""
-            template = ReportTemplateRegistry.match(report.report_type, fund_type)
-        except ValueError as e:
-            fail_task(task_id, f"模板匹配失败: {str(e)}")
-            _rollback_report_status()
-            return
-
-        data_rules_override = None
-        text_audit_override = None
-        try:
-            from ..models.models import ExtractionProfile
-            profile = db.query(ExtractionProfile).filter(
-                ExtractionProfile.doc_type == report.report_type,
-                ExtractionProfile.enabled == True,
-            ).first()
-            if profile:
-                data_rules_override = profile.data_rules
-                text_audit_override = profile.text_sections
-                logger.info(f"[Pipeline] Stage 2: 加载 ExtractionProfile: doc_type={profile.doc_type}")
-        except Exception as e:
-            logger.debug(f"[Pipeline] Stage 2: ExtractionProfile 查询跳过: {e}")
-
-        preprocessing_ctx = PreprocessingContext.from_template(
-            template=template,
-            report_type=report.report_type,
-            fund_type=fund_type,
-            data_rules=data_rules_override,
-            text_audit_scope=text_audit_override,
+        skip_extraction = audit_only and bool(
+            report.parsed_structure and report.parsed_structure.get("sections")
         )
-
-        if report.parsed_structure and report.parsed_structure.get("document_tree"):
-            cached_sections = report.parsed_structure.get("document_tree", [])
-            preprocessing_ctx.apply_section_matching(cached_sections)
-
-        update_task_progress(task_id, "preprocess", 1.0, 0)
-        logger.info(f"[Pipeline] Stage 2 完成: template={template.template_id}({template.display_name}), "
-                     f"section_map={len(preprocessing_ctx.section_map)} matched, "
-                     f"missing_required={len(preprocessing_ctx.missing_required)}")
-
-        # ---- Stage 2.5: 文本提取与结构化 ----
-        raw_text = ""
-        _skip_preprocess = False
-
-        # 优先从独立列读取（H-5），回退到 parsed_structure 兼容旧数据
-        if report.raw_text:
-            raw_text = report.raw_text
-        elif report.parsed_structure:
-            raw_text = report.parsed_structure.get("raw_text", "")
-
-        if not raw_text and file_path_str:
-            if file_type == "docx":
-                update_task_progress(task_id, "doc_extract", 0.25)
-                structured = await asyncio.to_thread(preprocess_docx, file_path_str, report_id)
-                raw_text = ""
-                for sec in structured.sections:
-                    raw_text += sec.full_text + "\n"
-                _skip_preprocess = True
-            else:
-                update_task_progress(task_id, "doc_extract", 0.25)
-                parse_result = await asyncio.to_thread(parse_pdf, file_path_str)
-                raw_text = parse_result["raw_text"]
-                _skip_preprocess = False
-
-        if not raw_text and not _skip_preprocess:
-            fail_task(task_id, "无法获取文本内容")
-            _rollback_report_status()
-            return
-
-        if not _skip_preprocess:
-            update_task_progress(task_id, "doc_extract", 0.3)
-            logger.info("[Pipeline] Stage 2.5: PDF 5阶段预处理管道开始")
-            structured = await asyncio.to_thread(preprocess, raw_text, report_id=report_id)
-            logger.info(f"[Pipeline] Stage 2.5 完成: {len(structured.sections)} sections")
-        else:
-            logger.info("[Pipeline] Stage 2.5: Word 文本提取完成（已在解析时预处理）")
-
-        parsed_sections_for_match = [{"title": sec.title, "id": sec.id} for sec in structured.sections]
-        preprocessing_ctx.apply_section_matching(parsed_sections_for_match)
-
-        update_task_progress(task_id, "doc_extract", 1.0, 0)
-
-        # 构建文档树 + HTML 正文
-        document_tree = []
-        content_parts = []
-        for sec in structured.sections:
-            node = {
-                "id": sec.id,
-                "title": sec.title,
-                "level": sec.level,
-                "children": [],
-            }
-            if sec.parent_id:
-                attached = False
-                for parent in document_tree:
-                    if _attach_child(parent, sec.parent_id, node):
-                        attached = True
-                        break
-                if not attached:
-                    document_tree.append(node)
-            else:
-                document_tree.append(node)
-
-            safe_title = html_lib.escape(sec.title or "")
-            content_parts.append(
-                f'<div data-node-id="{html_lib.escape(str(sec.id))}">'
-                f'<h{sec.level + 1}>{safe_title}</h{sec.level + 1}>'
-            )
-            for para in sec.paragraphs:
-                content_parts.append(f"<p>{html_lib.escape(para.text or '')}</p>")
-            content_parts.append("</div>")
-
-        content_html = "\n".join(content_parts)
-
-        # 大字段存入独立列，parsed_structure 仅保留元数据（H-5 修复）
-        report.raw_text = raw_text
-        report.content_html = content_html
-        report.parsed_structure = {
-            "document_tree": [n for n in document_tree],
-            "total_chars": structured.metadata.get("total_chars", 0),
-            "total_sections": len(structured.sections),
-            "source_format": file_type,
-            "template_id": preprocessing_ctx.template.template_id,
-            "template_display_name": preprocessing_ctx.template.display_name,
-            "section_framework": preprocessing_ctx.section_framework,
-        }
-        db.commit()
-
-        # ---- Stage 2.5: LLM 结构化数据提取 ----
-        update_task_progress(task_id, "llm_extraction", 0.4)
-
-        # 缓存 sections 序列化结果，避免重复 model_dump()
+        structured = None
+        preprocessing_ctx = None
         _cached_sections_dict: list[dict] | None = None
 
         def _get_sections_dict() -> list[dict]:
             nonlocal _cached_sections_dict
             if _cached_sections_dict is None:
-                _cached_sections_dict = [s.model_dump() for s in structured.sections]
+                if structured is not None and hasattr(structured, "sections"):
+                    if structured.sections and hasattr(structured.sections[0], "model_dump"):
+                        _cached_sections_dict = [s.model_dump() for s in structured.sections]
+                    else:
+                        _cached_sections_dict = [
+                            {
+                                "id": s.id,
+                                "title": s.title,
+                                "full_text": s.full_text,
+                                "paragraphs": [{"text": p.text} for p in s.paragraphs],
+                            }
+                            for s in structured.sections
+                        ]
+                elif report.parsed_structure and report.parsed_structure.get("sections"):
+                    _cached_sections_dict = report.parsed_structure["sections"]
+                else:
+                    _cached_sections_dict = []
             return _cached_sections_dict
 
-        if settings.LLM_API_KEY:
-            try:
-                sections_dict = _get_sections_dict()
-                extraction_result = await extract_structured_data(
-                    sections=sections_dict,
-                    raw_text=raw_text,
-                    report_type=report.report_type,
-                )
-
-                extracted_data = extraction_result.to_parsed_structure_data()
-                if extracted_data:
-                    report.parsed_structure["extracted_data"] = extracted_data
-
-                    warnings = validate_extraction_data(extracted_data)
-                    if warnings:
-                        report.parsed_structure["extraction_warnings"] = warnings
-                        logger.warning(f"提取数据校验警告: {warnings}")
-
-                    db.commit()
-                    logger.info(f"LLM 结构化提取完成: {extraction_result.success_count}/5 成功, "
-                                f"tokens={extraction_result.total_tokens}")
-                else:
-                    logger.warning("LLM 结构化提取: 无有效数据")
-
-            except Exception as e:
-                logger.error(f"LLM 结构化提取异常（不阻塞后续流程）: {e}", exc_info=True)
+        if skip_extraction:
+            update_task_progress(task_id, "parallel_audit", 0.5)
+            logger.info("[Pipeline] audit_only: 跳过提取阶段，直接进入审文审核")
+            sections_data = report.parsed_structure.get("sections", [])
+            structured = SimpleNamespace(
+                sections=[
+                    SimpleNamespace(
+                        id=s.get("id"),
+                        title=s.get("title"),
+                        full_text=s.get("full_text", ""),
+                        paragraphs=[SimpleNamespace(text=p.get("text", "")) for p in s.get("paragraphs", [])],
+                    )
+                    for s in sections_data
+                ]
+            )
+            fund_type = report.fund.type if report.fund else ""
+            template = ReportTemplateRegistry.match(report.report_type, fund_type)
+            preprocessing_ctx = PreprocessingContext.from_template(
+                template=template,
+                report_type=report.report_type,
+                fund_type=fund_type,
+            )
         else:
-            logger.info("LLM_API_KEY 未配置，跳过结构化数据提取")
+            # ---- Stage 1: 文件类型检测与路由 ----
+            update_task_progress(task_id, "doc_parse", 0.1)
+            update_scan_log_stage(task_id, sub_stage="doc_parse")
+            logger.info("[Pipeline] Stage 1: 文件类型检测与路由开始")
 
-        update_task_progress(task_id, "llm_extraction", 1.0)
+            file_type = "pdf"
+            file_path_str = None
 
-        # ---- Stage 3: 内容提取调度 ----
-        update_task_progress(task_id, "content_extraction", 0.45)
-        logger.info("[Pipeline] Stage 3: 内容提取调度开始")
+            if report.parsed_structure:
+                file_type = report.parsed_structure.get("source_format", "pdf")
 
-        from ..services.extraction_dispatcher import ExtractionDispatcher
-        from ..core.llm_client import get_audit_client
+            if report.file_url:
+                try:
+                    from ..core.file_safety import safe_resolve_upload_path
+                    try:
+                        file_path_obj = safe_resolve_upload_path(report.file_url)
+                    except Exception:
+                        file_path_obj = None
 
-        extraction_output = None
-        try:
-            llm_for_extraction = None
-            if settings.LLM_API_KEY:
-                llm_for_extraction = get_audit_client()
+                    if file_path_obj and file_path_obj.exists():
+                        file_path_str = str(file_path_obj)
+                        if not report.parsed_structure:
+                            file_type = detect_file_type(file_path_str)
+                    else:
+                        if not report.parsed_structure:
+                            fail_task(task_id, f"文件不存在: {report.file_url}")
+                            _rollback_report_status()
+                            return
+                except Exception as e:
+                    fail_task(task_id, f"文件类型检测失败: {str(e)}")
+                    _rollback_report_status()
+                    return
 
-            sections_for_extraction = _get_sections_dict()
-            extraction_output = await ExtractionDispatcher.dispatch(
-                sections=sections_for_extraction,
-                preprocessing_ctx=preprocessing_ctx,
-                llm_client=llm_for_extraction,
+            if not file_path_str and not report.parsed_structure:
+                fail_task(task_id, "无文件路径且无缓存数据")
+                _rollback_report_status()
+                return
+
+            update_task_progress(task_id, "doc_parse", 1.0, 0)
+            logger.info(f"[Pipeline] Stage 1 完成: file_type={file_type}")
+
+            # ---- Stage 2: 模板匹配与预处理 ----
+            update_task_progress(task_id, "preprocess", 0.2)
+            update_scan_log_stage(task_id, sub_stage="preprocess")
+            logger.info("[Pipeline] Stage 2: 模板匹配与预处理开始")
+
+            try:
+                fund_type = report.fund.type if report.fund else ""
+                template = ReportTemplateRegistry.match(report.report_type, fund_type)
+            except ValueError as e:
+                fail_task(task_id, f"模板匹配失败: {str(e)}")
+                _rollback_report_status()
+                return
+
+            data_rules_override = None
+            text_audit_override = None
+            try:
+                from ..models.models import ExtractionProfile
+                profile = db.query(ExtractionProfile).filter(
+                    ExtractionProfile.doc_type == report.report_type,
+                    ExtractionProfile.enabled == True,
+                ).first()
+                if profile:
+                    data_rules_override = profile.data_rules
+                    text_audit_override = profile.text_sections
+                    logger.info(f"[Pipeline] Stage 2: 加载 ExtractionProfile: doc_type={profile.doc_type}")
+            except Exception as e:
+                logger.debug(f"[Pipeline] Stage 2: ExtractionProfile 查询跳过: {e}")
+
+            preprocessing_ctx = PreprocessingContext.from_template(
+                template=template,
+                report_type=report.report_type,
+                fund_type=fund_type,
+                data_rules=data_rules_override,
+                text_audit_scope=text_audit_override,
             )
 
-            if extraction_output:
-                report.parsed_structure["extraction_output"] = extraction_output.to_dict()
-                db.commit()
-                logger.info(
-                    f"[Pipeline] Stage 3 完成: "
-                    f"numerical={extraction_output.total_numerical_values} values "
-                    f"({len(extraction_output.failed_checks)} failed), "
-                    f"text={extraction_output.total_text_findings} findings"
+            if report.parsed_structure and report.parsed_structure.get("document_tree"):
+                cached_sections = report.parsed_structure.get("document_tree", [])
+                preprocessing_ctx.apply_section_matching(cached_sections)
+
+            update_task_progress(task_id, "preprocess", 1.0, 0)
+            logger.info(f"[Pipeline] Stage 2 完成: template={template.template_id}({template.display_name}), "
+                         f"section_map={len(preprocessing_ctx.section_map)} matched, "
+                         f"missing_required={len(preprocessing_ctx.missing_required)}")
+
+            # ---- Stage 2.5: 文本提取与结构化 ----
+            raw_text = ""
+            _skip_preprocess = False
+
+            # 优先从独立列读取（H-5），回退到 parsed_structure 兼容旧数据
+            if report.raw_text:
+                raw_text = report.raw_text
+            elif report.parsed_structure:
+                raw_text = report.parsed_structure.get("raw_text", "")
+
+            if not raw_text and file_path_str:
+                if file_type == "docx":
+                    update_task_progress(task_id, "doc_extract", 0.25)
+                    structured = await asyncio.to_thread(preprocess_docx, file_path_str, report_id)
+                    raw_text = ""
+                    for sec in structured.sections:
+                        raw_text += sec.full_text + "\n"
+                    _skip_preprocess = True
+                else:
+                    update_task_progress(task_id, "doc_extract", 0.25)
+                    parse_result = await asyncio.to_thread(parse_pdf, file_path_str)
+                    raw_text = parse_result["raw_text"]
+                    _skip_preprocess = False
+
+            if not raw_text and not _skip_preprocess:
+                fail_task(task_id, "无法获取文本内容")
+                _rollback_report_status()
+                return
+
+            if not _skip_preprocess:
+                update_task_progress(task_id, "doc_extract", 0.3)
+                logger.info("[Pipeline] Stage 2.5: PDF 5阶段预处理管道开始")
+                structured = await asyncio.to_thread(preprocess, raw_text, report_id=report_id)
+                logger.info(f"[Pipeline] Stage 2.5 完成: {len(structured.sections)} sections")
+            else:
+                logger.info("[Pipeline] Stage 2.5: Word 文本提取完成（已在解析时预处理）")
+
+            parsed_sections_for_match = [{"title": sec.title, "id": sec.id} for sec in structured.sections]
+            preprocessing_ctx.apply_section_matching(parsed_sections_for_match)
+
+            update_task_progress(task_id, "doc_extract", 1.0, 0)
+
+            # 构建文档树（顺序无关：先建索引再挂载，避免子节点先于父节点导致层级坍塌）
+            document_tree = _build_document_tree(structured.sections)
+
+            # DOCX 使用原生高保真 HTML 转换；PDF 保持原有文本流水线
+            if file_type == "docx":
+                from .docx_html_converter import convert_docx_to_html
+                content_html = await asyncio.to_thread(
+                    convert_docx_to_html, file_path_str, structured.sections
+                )
+            else:
+                content_parts = []
+                for sec in structured.sections:
+                    safe_title = html_lib.escape(sec.title or "")
+                    content_parts.append(
+                        f'<div data-node-id="{html_lib.escape(str(sec.id))}">'
+                        f'<h{sec.level + 1}>{safe_title}</h{sec.level + 1}>'
+                    )
+                    # 支持表格结构：按块切分，支持 markdown 表格解析成 HTML 表格
+                    blocks = (sec.full_text or "").split("\n\n")
+                    for block in blocks:
+                        block_strip = block.strip()
+                        if not block_strip:
+                            continue
+                        lines = block_strip.split("\n")
+                        if len(lines) >= 2 and all(l.strip().startswith("|") and l.strip().endswith("|") for l in lines):
+                            table_html = _markdown_table_to_html(block_strip)
+                            content_parts.append(table_html)
+                        else:
+                            for line in block_strip.split("\n"):
+                                line_clean = line.strip()
+                                if line_clean:
+                                    content_parts.append(f"<p>{html_lib.escape(line_clean)}</p>")
+                    content_parts.append("</div>")
+                content_html = "\n".join(content_parts)
+
+            # 大字段存入独立列，parsed_structure 仅保留元数据（H-5 修复）
+            report.raw_text = raw_text
+            report.content_html = content_html
+            report.parsed_structure = {
+                "document_tree": [n for n in document_tree],
+                "total_chars": structured.metadata.get("total_chars", 0),
+                "total_sections": len(structured.sections),
+                "source_format": file_type,
+                "template_id": preprocessing_ctx.template.template_id,
+                "template_display_name": preprocessing_ctx.template.display_name,
+                "section_framework": preprocessing_ctx.section_framework,
+            }
+            db.commit()
+
+            # ---- Stage 2.5: LLM 结构化数据提取 ----
+            update_task_progress(task_id, "llm_extraction", 0.4)
+            update_scan_log_stage(task_id, sub_stage="llm_extraction")
+
+            # 缓存 sections 序列化结果，避免重复 model_dump()
+            _cached_sections_dict: list[dict] | None = None
+
+            def _get_sections_dict() -> list[dict]:
+                nonlocal _cached_sections_dict
+                if _cached_sections_dict is None:
+                    _cached_sections_dict = [s.model_dump() for s in structured.sections]
+                return _cached_sections_dict
+
+            if settings.LLM_API_KEY:
+                try:
+                    sections_dict = _get_sections_dict()
+                    extraction_result = await extract_structured_data(
+                        sections=sections_dict,
+                        raw_text=raw_text,
+                        report_type=report.report_type,
+                    )
+
+                    extracted_data = extraction_result.to_parsed_structure_data()
+                    if extracted_data:
+                        report.parsed_structure["extracted_data"] = extracted_data
+
+                        warnings = validate_extraction_data(extracted_data)
+                        if warnings:
+                            report.parsed_structure["extraction_warnings"] = warnings
+                            logger.warning(f"提取数据校验警告: {warnings}")
+
+                        db.commit()
+                        logger.info(f"LLM 结构化提取完成: {extraction_result.success_count}/5 成功, "
+                                    f"tokens={extraction_result.total_tokens}")
+                    else:
+                        logger.warning("LLM 结构化提取: 无有效数据")
+
+                except Exception as e:
+                    logger.error(f"LLM 结构化提取异常（不阻塞后续流程）: {e}", exc_info=True)
+            else:
+                logger.info("LLM_API_KEY 未配置，跳过结构化数据提取")
+
+            update_task_progress(task_id, "llm_extraction", 1.0)
+
+            # ---- Stage 3: 内容提取调度 ----
+            update_task_progress(task_id, "content_extraction", 0.45)
+            update_scan_log_stage(task_id, sub_stage="content_extraction")
+            logger.info("[Pipeline] Stage 3: 内容提取调度开始")
+
+            from ..services.extraction_dispatcher import ExtractionDispatcher
+            from ..core.llm_client import get_audit_client
+
+            extraction_output = None
+            try:
+                llm_for_extraction = None
+                if settings.LLM_API_KEY:
+                    llm_for_extraction = get_audit_client()
+
+                sections_for_extraction = _get_sections_dict()
+                extraction_output = await ExtractionDispatcher.dispatch(
+                    sections=sections_for_extraction,
+                    preprocessing_ctx=preprocessing_ctx,
+                    llm_client=llm_for_extraction,
                 )
 
-        except Exception as e:
-            logger.error(f"[Pipeline] Stage 3 内容提取异常（不阻塞后续流程）: {e}", exc_info=True)
+                if extraction_output:
+                    report.parsed_structure["extraction_output"] = extraction_output.to_dict()
+                    db.commit()
+                    logger.info(
+                        f"[Pipeline] Stage 3 完成: "
+                        f"numerical={extraction_output.total_numerical_values} values "
+                        f"({len(extraction_output.failed_checks)} failed), "
+                        f"text={extraction_output.total_text_findings} findings"
+                    )
 
-        update_task_progress(task_id, "content_extraction", 1.0)
+            except Exception as e:
+                logger.error(f"[Pipeline] Stage 3 内容提取异常（不阻塞后续流程）: {e}", exc_info=True)
 
-        # ---- Stage 3.5: 三通道审核 ----
-        update_task_progress(task_id, "rules_engine", 0.5)
+            update_task_progress(task_id, "content_extraction", 1.0)
+
+        # ---- Stage 3.5: 双子任务并行审核 ----
+        update_task_progress(task_id, "parallel_audit", 0.5)
+        update_scan_log_stage(task_id, sub_stage="parallel_audit")
 
         if force_rerun:
             db.query(AuditIssue).filter(AuditIssue.report_id == report_id).delete()
@@ -447,53 +595,129 @@ async def run_audit_pipeline(
         if report.parsed_structure:
             extracted_data = report.parsed_structure.get("extracted_data")
 
-        # --- 通道 A: 规则引擎 ---
-        ctx = RuleContext(
-            report_id=report_id,
-            report_type=report.report_type,
-            sections=_get_sections_dict(),
-            extracted_data=extracted_data,
-        )
-        issue_candidates = run_rules(ctx)
-        logger.info(f"[Pipeline] 通道A（规则引擎）: {len(issue_candidates)} issues")
+        sections_dict_for_audit = _get_sections_dict()
 
-        # --- 通道 B: DB 验证 ---
-        db_issues: list[IssueCandidate] = []
-        if extracted_data:
+        # --- 子任务 N: 数值钩稽核对（通道A + 通道B）---
+        async def _run_numeric_subtask() -> list[IssueCandidate]:
+            """数值类审核：规则引擎 + DB验证，不依赖LLM"""
+            numeric_issues: list[IssueCandidate] = []
+
+            # 通道 A: 规则引擎
             try:
-                db_result = run_db_validation(report_id, extracted_data)
-                db_issues = db_result.issues
-                logger.info(f"[Pipeline] 通道B（DB验证）: {len(db_issues)} issues, checked={db_result.checked_fields}")
+                from ..services.data_resolver import load_standardized_data
+
+                disabled_codes = [
+                    r.code for r in db.query(Rule).filter(Rule.enabled == False).all()  # noqa: E712
+                ]
+                std_data = await asyncio.to_thread(
+                    load_standardized_data,
+                    db,
+                    report_id,
+                    extracted_data=extracted_data,
+                    sections=sections_dict_for_audit,
+                )
+                ctx = RuleContext(
+                    report_id=report_id,
+                    report_type=report.report_type,
+                    sections=sections_dict_for_audit,
+                    extracted_data=extracted_data,
+                    standardized_data=std_data,
+                    disabled_rule_codes=disabled_codes,
+                )
+                rule_issues = await asyncio.to_thread(run_rules, ctx)
+                numeric_issues.extend(rule_issues)
+                logger.info(f"[Pipeline] 通道A（规则引擎）: {len(rule_issues)} issues")
             except Exception as e:
-                logger.error(f"DB 验证异常（不阻塞流程）: {e}", exc_info=True)
-        issue_candidates.extend(db_issues)
+                logger.error(f"[Pipeline] 通道A异常（不阻塞）: {e}", exc_info=True)
 
-        # --- 通道 C: 文字类 AI 审核 ---
-        text_issues: list[dict] = []
-        if settings.LLM_API_KEY:
+            # 通道 B: DB 验证
+            if extracted_data:
+                try:
+                    db_result = await asyncio.to_thread(run_db_validation, report_id, extracted_data)
+                    db_issues = db_result.issues
+                    numeric_issues.extend(db_issues)
+                    logger.info(f"[Pipeline] 通道B（DB验证）: {len(db_issues)} issues, checked={db_result.checked_fields}")
+                except Exception as e:
+                    logger.error(f"[Pipeline] 通道B异常（不阻塞）: {e}", exc_info=True)
+
+            # 通道 U: UFA 底稿提取与确定性数据稽核（DOCX only）
             try:
-                sections_dict_for_audit = _get_sections_dict()
+                from ..services.channel_u_service import run_channel_u
+
+                channel_u = run_channel_u(
+                    db=db,
+                    report=report,
+                    file_path=file_path_str,
+                    disabled_rule_codes=disabled_codes,
+                )
+                if channel_u:
+                    numeric_issues.extend(channel_u.issues)
+                    logger.info(
+                        "[Pipeline] 通道U（UFA稽核）: %s issues, summary=%s",
+                        len(channel_u.issues),
+                        channel_u.summary,
+                    )
+            except Exception as e:
+                logger.error(f"[Pipeline] 通道U异常（不阻塞）: {e}", exc_info=True)
+
+            update_task_progress(task_id, "parallel_audit", 0.7,
+                                 extra={"subtask_numeric": {"status": "completed", "issues": len(numeric_issues)}})
+            return numeric_issues
+
+        # --- 子任务 T: 文字类 AI 校验（通道C）---
+        async def _run_text_subtask() -> list[IssueCandidate]:
+            """文字类审核：LLM逐章节审核，含单章节重试"""
+            text_issues: list[IssueCandidate] = []
+
+            if not settings.LLM_API_KEY:
+                logger.info("[Pipeline] LLM_API_KEY 未配置，跳过文字类AI审核")
+                update_task_progress(task_id, "parallel_audit", 0.7,
+                                     extra={"subtask_text": {"status": "skipped", "issues": 0}})
+                return text_issues
+
+            try:
                 text_issues_raw = await run_text_audit(
                     sections=sections_dict_for_audit,
                     extracted_data=extracted_data,
                 )
                 for ti in text_issues_raw:
-                    issue_candidates.append(IssueCandidate(
+                    confidence = ti.get("confidence", 1.0)
+                    severity = ti.get("severity", "warning")
+                    # 置信度低于0.6的自动降级为info
+                    if confidence < 0.6 and severity == "danger":
+                        severity = "info"
+                    elif confidence < 0.6 and severity == "warning":
+                        severity = "info"
+                    text_issues.append(IssueCandidate(
                         rule_code=ti.get("rule_code", "TEXT-UNKNOWN"),
-                        severity=ti.get("severity", "warning"),
+                        severity=severity,
                         section_id=ti.get("section_id", "sec1"),
                         title=ti.get("title", "文字审核问题"),
                         description=ti.get("description", ""),
                     ))
                 logger.info(f"[Pipeline] 通道C（文字AI审核）: {len(text_issues_raw)} issues")
             except Exception as e:
-                logger.error(f"文字 AI 审核异常（不阻塞流程）: {e}", exc_info=True)
+                logger.error(f"[Pipeline] 通道C异常（不阻塞）: {e}", exc_info=True)
 
-        update_task_progress(task_id, "rules_engine", 1.0, len(issue_candidates))
-        logger.info(f"[Pipeline] Stage 3 完成（三通道合计）: {len(issue_candidates)} issues")
+            update_task_progress(task_id, "parallel_audit", 0.7,
+                                 extra={"subtask_text": {"status": "completed", "issues": len(text_issues)}})
+            return text_issues
+
+        # --- 并行执行双子任务 ---
+        numeric_result, text_result = await asyncio.gather(
+            _run_numeric_subtask(),
+            _run_text_subtask(),
+        )
+
+        issue_candidates = list(numeric_result) + list(text_result)
+
+        update_task_progress(task_id, "parallel_audit", 1.0, len(issue_candidates))
+        logger.info(f"[Pipeline] Stage 3.5 完成（并行双子任务合计）: "
+                     f"numeric={len(numeric_result)}, text={len(text_result)}, total={len(issue_candidates)}")
 
         # ---- Stage 4: 问题入库 + LLM 并发复核 ----
         update_task_progress(task_id, "llm_review", 0.8)
+        update_scan_log_stage(task_id, sub_stage="llm_review")
 
         rule_map = {r.code: r for r in db.query(Rule).all()}
 
@@ -521,6 +745,8 @@ async def run_audit_pipeline(
 
             ai_suggestion = review_result.get("ai_suggestion")
 
+            highlight_type = "table" if candidate.node_id.startswith("table_") else "text"
+            is_channel_u = candidate.rule_code.startswith("UFA-")
             issue = AuditIssue(
                 report_id=uuid.UUID(report_id),
                 severity=candidate.severity,
@@ -529,22 +755,25 @@ async def run_audit_pipeline(
                 title=candidate.title,
                 description=candidate.description,
                 rule_id=rule_id,
-                highlight_pos={"type": "text", "nodeId": candidate.node_id} if candidate.node_id else None,
+                highlight_pos={"type": highlight_type, "nodeId": candidate.node_id} if candidate.node_id else None,
                 diff_value="",
                 ai_suggestion=ai_suggestion,
                 status="待处理",
+                issue_source="data_validator" if is_channel_u else None,
+                element_type="data" if is_channel_u else None,
             )
             db.add(issue)
             saved_count += 1
 
         # ---- Stage 5: 完成 ----
-        report.status = "审核完成"
-        logger.info(f"[Pipeline] Stage 5 完成: status=审核完成, saved_count={saved_count}")
+        report.status = "待复核"
+        update_scan_log_stage(task_id, status="completed", sub_stage="done")
+        logger.info(f"[Pipeline] Stage 5 完成: status=待复核, saved_count={saved_count}")
 
         session = db.query(AuditSession).filter(AuditSession.id == session_id).first()
         if session:
             session.completed_at = datetime.now(timezone.utc)
-            session.robot_verdict = f"审核完成，发现 {saved_count} 个问题"
+            session.robot_verdict = f"审文完成，待人工复核，发现 {saved_count} 个问题"
             session.confidence = 0.80
 
         db.commit()

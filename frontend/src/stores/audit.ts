@@ -226,6 +226,27 @@ export const useAuditStore = defineStore('audit', () => {
     error.value = null
   }
 
+  function resetState() {
+    report.value = null
+    documentTree.value = []
+    selectedSectionId.value = null
+    contentHtml.value = ''
+    contentTotalSections.value = 0
+    contentTotalChars.value = 0
+    issues.value = []
+    selectedIssueId.value = null
+    issuesTotal.value = 0
+    auditRunning.value = false
+    auditTaskId.value = null
+    auditStages.value = []
+    auditProgress.value = 0
+    robotSessionId.value = null
+    robotMessages.value = []
+    robotLoading.value = false
+    loading.value = false
+    error.value = null
+  }
+
   return {
     // state
     report,
@@ -257,5 +278,6 @@ export const useAuditStore = defineStore('audit', () => {
     selectSection,
     selectIssue,
     clearError,
+    resetState,
   }
 })

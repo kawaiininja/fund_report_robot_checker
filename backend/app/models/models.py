@@ -1,7 +1,7 @@
 """ORM 模型 —— 与设计文档 §8 数据库核心表结构对应"""
 
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 
 from sqlalchemy import (
     Boolean,
@@ -54,11 +54,16 @@ class Fund(Base):
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
     )
     code: Mapped[str] = mapped_column(String(10), unique=True, nullable=False)
-    name: Mapped[str] = mapped_column(String(100), nullable=False)
-    type: Mapped[str | None] = mapped_column(String(20))
-    manager: Mapped[str | None] = mapped_column(String(50))
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    type: Mapped[str | None] = mapped_column(String(30))
+    stage: Mapped[str | None] = mapped_column(String(20), comment="产品阶段：已成立/已清盘/已终止")
+    established_date: Mapped[date | None] = mapped_column(comment="产品成立日")
+    last_operation_date: Mapped[date | None] = mapped_column(comment="最后运作日")
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
+    )
+    updated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), onupdate=func.now()
     )
 
     # Relationships
@@ -349,10 +354,12 @@ class ScanLog(Base):
     file_size: Mapped[int] = mapped_column(Integer, default=0)
     file_hash: Mapped[str] = mapped_column(String(64), default="")
     status: Mapped[str] = mapped_column(String(20), default="pending", nullable=False)
+    sub_stage: Mapped[str | None] = mapped_column(String(30))
     doc_type: Mapped[str] = mapped_column(String(50), default="", index=True)
     confidence: Mapped[str | None] = mapped_column(String(10))
     error_message: Mapped[str | None] = mapped_column(Text)
     task_id: Mapped[str | None] = mapped_column(String(36))
+    file_info_json: Mapped[dict | None] = mapped_column(JSONB)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
@@ -462,3 +469,186 @@ class RuleConfig(Base):
 
     def __repr__(self):
         return f"<RuleConfig {self.rule_code} {self.name}>"
+
+
+class ExtractedBasicInfo(Base):
+    __tablename__ = "extracted_basic_info"
+    __table_args__ = (Index("ix_extracted_basic_info_report_id", "report_id"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    report_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("report.id"), nullable=False)
+    file_path: Mapped[str] = mapped_column(Text, default="")
+    file_name: Mapped[str] = mapped_column(String(255), default="")
+    fund_code: Mapped[str] = mapped_column(String(20), default="")
+    fund_name: Mapped[str] = mapped_column(String(200), default="")
+    report_date: Mapped[str] = mapped_column(String(20), default="")
+    fund_type: Mapped[str] = mapped_column(String(50), default="")
+    share_class: Mapped[str] = mapped_column(String(50), default="")
+    report_type: Mapped[str] = mapped_column(String(50), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ExtractedFinancialIndicator(Base):
+    __tablename__ = "extracted_financial_indicators"
+    __table_args__ = (Index("ix_extracted_financial_report_id", "report_id"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    report_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("report.id"), nullable=False)
+    fund_code: Mapped[str] = mapped_column(String(20), default="")
+    fund_name: Mapped[str] = mapped_column(String(200), default="")
+    report_date: Mapped[str] = mapped_column(String(20), default="")
+    share_class: Mapped[str] = mapped_column(String(50), default="")
+    indicator_name: Mapped[str] = mapped_column(String(200), default="")
+    amounts: Mapped[str] = mapped_column(Text, default="")
+    percentages: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ExtractedNavPerformance(Base):
+    __tablename__ = "extracted_nav_performance"
+    __table_args__ = (Index("ix_extracted_nav_report_id", "report_id"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    report_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("report.id"), nullable=False)
+    fund_code: Mapped[str] = mapped_column(String(20), default="")
+    fund_name: Mapped[str] = mapped_column(String(200), default="")
+    report_date: Mapped[str] = mapped_column(String(20), default="")
+    share_class: Mapped[str] = mapped_column(String(50), default="")
+    period: Mapped[str] = mapped_column(String(50), default="")
+    nav_growth_rate: Mapped[str] = mapped_column(String(50), default="")
+    nav_growth_rate_std: Mapped[str] = mapped_column(String(50), default="")
+    benchmark_return: Mapped[str] = mapped_column(String(50), default="")
+    benchmark_return_std: Mapped[str] = mapped_column(String(50), default="")
+    difference_1: Mapped[str] = mapped_column(String(50), default="")
+    difference_2: Mapped[str] = mapped_column(String(50), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ExtractedPortfolio(Base):
+    __tablename__ = "extracted_portfolio"
+    __table_args__ = (Index("ix_extracted_portfolio_report_id", "report_id"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    report_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("report.id"), nullable=False)
+    fund_code: Mapped[str] = mapped_column(String(20), default="")
+    fund_name: Mapped[str] = mapped_column(String(200), default="")
+    report_date: Mapped[str] = mapped_column(String(20), default="")
+    share_class: Mapped[str] = mapped_column(String(50), default="")
+    item: Mapped[str] = mapped_column(String(200), default="")
+    amount: Mapped[str] = mapped_column(String(100), default="")
+    percentage: Mapped[str] = mapped_column(String(50), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ExtractedShareChange(Base):
+    __tablename__ = "extracted_share_changes"
+    __table_args__ = (Index("ix_extracted_share_report_id", "report_id"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    report_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("report.id"), nullable=False)
+    fund_code: Mapped[str] = mapped_column(String(20), default="")
+    fund_name: Mapped[str] = mapped_column(String(200), default="")
+    report_date: Mapped[str] = mapped_column(String(20), default="")
+    share_class: Mapped[str] = mapped_column(String(50), default="")
+    begin_share: Mapped[str] = mapped_column(String(100), default="")
+    end_share: Mapped[str] = mapped_column(String(100), default="")
+    subscription_share: Mapped[str] = mapped_column(String(100), default="")
+    redemption_share: Mapped[str] = mapped_column(String(100), default="")
+    change_amount: Mapped[str] = mapped_column(String(100), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class UFAExtractionRun(Base):
+    """Channel U 单次 UFA 提取运行元数据。"""
+    __tablename__ = "ufa_extraction_run"
+    __table_args__ = (
+        Index("ix_ufa_extract_run_report_id", "report_id"),
+        Index("ix_ufa_extract_run_query", "fund_code", "report_type", "period"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    report_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("report.id", ondelete="CASCADE"), nullable=False)
+    fund_code: Mapped[str] = mapped_column(String(20), default="")
+    report_type: Mapped[str] = mapped_column(String(50), default="")
+    period: Mapped[str] = mapped_column(String(20), default="")
+    source_file: Mapped[str] = mapped_column(Text, default="")
+    status: Mapped[str] = mapped_column(String(20), default="success")
+    summary: Mapped[dict | None] = mapped_column(JSONB)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    field_values = relationship("UFAFieldValue", back_populates="run", cascade="all, delete-orphan")
+    reconciliation_runs = relationship("UFAReconciliationRun", back_populates="extract_run", cascade="all, delete-orphan")
+
+
+class UFAFieldValue(Base):
+    """Channel U 明细底稿值，保留来源表格坐标以便后续高亮回溯。"""
+    __tablename__ = "ufa_field_value"
+    __table_args__ = (
+        Index("ix_ufa_field_val_run_addr", "run_id", "ufa_address"),
+        Index("ix_ufa_field_val_report_id", "report_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    run_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("ufa_extraction_run.id", ondelete="CASCADE"), nullable=False)
+    report_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("report.id", ondelete="CASCADE"), nullable=False)
+    category: Mapped[str] = mapped_column(String(50), default="")
+    ufa_address: Mapped[str] = mapped_column(String(255), default="")
+    label: Mapped[str] = mapped_column(String(255), default="")
+    raw_value: Mapped[str] = mapped_column(Text, default="")
+    numeric_value: Mapped[float | None] = mapped_column(Numeric(20, 6))
+    source_table_index: Mapped[int | None] = mapped_column(Integer)
+    source_row: Mapped[int | None] = mapped_column(Integer)
+    source_col: Mapped[int | None] = mapped_column(Integer)
+    extra: Mapped[dict | None] = mapped_column(JSONB)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    run = relationship("UFAExtractionRun", back_populates="field_values")
+
+
+class UFAReconciliationRun(Base):
+    """Channel U 校验运行摘要。"""
+    __tablename__ = "ufa_reconciliation_run"
+    __table_args__ = (
+        Index("ix_ufa_recon_run_extract_run_id", "extract_run_id"),
+        Index("ix_ufa_recon_run_report_id", "report_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    extract_run_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("ufa_extraction_run.id", ondelete="CASCADE"), nullable=False)
+    report_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("report.id", ondelete="CASCADE"), nullable=False)
+    scope: Mapped[str] = mapped_column(String(20), default="current")
+    status: Mapped[str] = mapped_column(String(20), default="success")
+    rules_total: Mapped[int] = mapped_column(Integer, default=0)
+    rules_passed: Mapped[int] = mapped_column(Integer, default=0)
+    rules_failed: Mapped[int] = mapped_column(Integer, default=0)
+    rules_skipped: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    extract_run = relationship("UFAExtractionRun", back_populates="reconciliation_runs")
+    results = relationship("UFAReconciliationResult", back_populates="run", cascade="all, delete-orphan")
+
+
+class UFAReconciliationResult(Base):
+    """Channel U 单条校验结果。"""
+    __tablename__ = "ufa_reconciliation_result"
+    __table_args__ = (
+        Index("ix_ufa_recon_result_run_id", "run_id"),
+        Index("ix_ufa_recon_result_status", "status"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    run_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("ufa_reconciliation_run.id", ondelete="CASCADE"), nullable=False)
+    rule_code: Mapped[str] = mapped_column(String(50), default="")
+    rule_name: Mapped[str] = mapped_column(String(255), default="")
+    formula: Mapped[str] = mapped_column(Text, default="")
+    status: Mapped[str] = mapped_column(String(30), default="pass")
+    severity: Mapped[str] = mapped_column(String(20), default="warning")
+    left_value: Mapped[str | None] = mapped_column(Text)
+    right_value: Mapped[str | None] = mapped_column(Text)
+    diff_value: Mapped[str | None] = mapped_column(Text)
+    message: Mapped[str | None] = mapped_column(Text)
+    source_table_index: Mapped[int | None] = mapped_column(Integer)
+    extra: Mapped[dict | None] = mapped_column(JSONB)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    run = relationship("UFAReconciliationRun", back_populates="results")

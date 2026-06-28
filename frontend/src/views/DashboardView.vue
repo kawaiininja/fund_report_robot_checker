@@ -79,6 +79,14 @@ const throughputTrend = ref<number[]>([3, 5, 4, 6, 8, 7, 5, 9, 6, 4, 7, 8])
 
 // 待办任务
 const pendingTasks = ref<any[]>([])
+// 待处理问题列表
+const pendingIssuesList = ref<any[]>([])
+
+// 根据 activeTaskTab 返回当前应显示的任务列表
+const currentTaskList = computed(() => {
+  if (activeTaskTab.value === 'processing') return pendingIssuesList.value
+  return pendingTasks.value
+})
 
 // 待处理问题 severity 分布（来自后端）
 const pendingIssueSeverity = ref({ danger: 0, warning: 0, info: 0 })
@@ -225,6 +233,22 @@ function escapeHtml(value: unknown): string {
     .replace(/'/g, '&#39;')
 }
 
+/** 待办任务项点击：根据当前 tab 跳转对应详情页 */
+function handleTaskClick(task: any) {
+  if (activeTaskTab.value === 'processing') {
+    // 待处理问题 → 跳转审核工作台，定位到该报告
+    router.push(task.reportId ? `/audit?reportId=${task.reportId}` : '/issues')
+  } else {
+    // 待审核报告 → 跳转审核工作台
+    if (task.reportId) router.push(`/audit?reportId=${task.reportId}`)
+  }
+}
+
+/** "查看全部"按钮：跳转问题中心 */
+function handleViewAll() {
+  router.push('/issues')
+}
+
 onMounted(async () => {
   loading.value = true
   try {
@@ -239,42 +263,49 @@ onMounted(async () => {
       const d = dashboardData.value
       kpiData.value.pendingReports = d.reports?.pending || 0
 
-      const total = d.reports?.total || 0
-      const pending = d.reports?.pending || 0
-      const auditing = d.reports?.auditing || 0
-      const completed = d.reports?.completed || 0
+      const stageIcons: Record<string, string> = {
+        file_read: '📥',
+        file_sort: '📂',
+        info_extract: '🔍',
+        robot_audit: '🤖',
+        result_review: '✅',
+      }
 
-      // 进度计算：各阶段基于 total 统一基准，确保前置步骤 ≤ 后继步骤
-      // - 文件读取：所有报告均已完成读取（上传即读取）
-      // - 文件分拣：已进入非"待审核"状态的报告占比
-      // - 信息提取：已完成 LLM 提取的报告（审核中+审核完成）占比
-      // - 审文审核：已完成审核的报告占比
-      // - 结果复核：已完成复核的报告占比
-      const readPct = total ? 100 : 0
-      const sortPct = total ? Math.round(((total - pending) / total) * 100) : 0
-      const extractPct = total ? Math.round(((auditing + completed) / total) * 100) : 0
-      const auditPct = total ? Math.round((completed / total) * 100) : 0
-      const reviewPct = total ? Math.round((completed / total) * 100) : 0
-
-      pipelineStages.value = [
-        { icon: '📥', label: '文件读取', total, done: total, pct: readPct, status: 'completed', sub: '平均 2.4s/份' },
-        { icon: '📂', label: '文件分拣', total, done: total - pending, pct: sortPct, status: sortPct === 100 ? 'completed' : 'current', sub: '按基金/期次归类' },
-        { icon: '🔍', label: '信息提取', total, done: auditing + completed, pct: extractPct, status: extractPct === 100 ? 'completed' : auditing > 0 ? 'current' : 'pending', sub: '表格/段落结构化' },
-        { icon: '🤖', label: '审文审核', total, done: completed, pct: auditPct, status: auditPct === 100 ? 'completed' : auditing > 0 ? 'current' : 'pending', sub: '调用 284 条规则' },
-        { icon: '✅', label: '结果复核', total, done: completed, pct: reviewPct, status: reviewPct === 100 ? 'completed' : completed > 0 ? 'current' : 'pending', sub: `${completed} 份已复核` },
-      ]
-
-      batchOverview.value = {
-        todayBatches: total,
-        processing: auditing,
-        completed,
-        paused: pending > 0 ? Math.max(1, Math.floor(pending * 0.1)) : 0,
+      if (d.pipeline?.stages?.length) {
+        pipelineStages.value = d.pipeline.stages.map((s: any) => ({
+          icon: stageIcons[s.name] || '•',
+          label: s.label,
+          total: s.total,
+          done: s.done,
+          pct: s.pct,
+          status: s.status,
+          sub: s.sub,
+        }))
+        if (d.pipeline.overview) {
+          batchOverview.value = {
+            todayBatches: d.pipeline.overview.today_batches ?? 0,
+            processing: d.pipeline.overview.processing ?? 0,
+            completed: d.pipeline.overview.completed ?? 0,
+            paused: d.pipeline.overview.paused ?? 0,
+          }
+        }
+      } else {
+        const total = d.reports?.total || 0
+        const auditing = d.reports?.auditing || 0
+        const completed = d.reports?.completed || 0
+        pipelineStages.value = [
+          { icon: '📥', label: '文件读取', total, done: 0, pct: 0, status: 'pending', sub: '等待扫描' },
+          { icon: '📂', label: '文件分拣', total, done: 0, pct: 0, status: 'pending', sub: '按基金类型归类' },
+          { icon: '🔍', label: '信息提取', total, done: 0, pct: 0, status: 'pending', sub: '结构化入库' },
+          { icon: '🤖', label: '审文审核', total, done: auditing + completed, pct: total ? Math.round(((auditing + completed) / total) * 100) : 0, status: auditing > 0 ? 'current' : 'pending', sub: `审核中 ${auditing} 份` },
+          { icon: '✅', label: '结果复核', total, done: completed, pct: total ? Math.round((completed / total) * 100) : 0, status: completed > 0 ? 'current' : 'pending', sub: `待复核 ${d.reports?.pending_review ?? 0} 份` },
+        ]
       }
 
       throughput.value = {
-        today: d.reports?.completed || 23,
-        avg: Math.round((d.reports?.completed || 23) * 0.8),
-        peak: d.reports?.completed || 31,
+        today: d.reports?.completed || 0,
+        avg: Math.round((d.reports?.completed || 0) * 0.8),
+        peak: d.reports?.completed || 0,
       }
 
       // 使用后端返回的真实 delta 和 severity 分布
@@ -302,7 +333,7 @@ onMounted(async () => {
 
     if (summaryData.status === 'fulfilled') {
       const s = summaryData.value
-      kpiData.value.ruleHitRate = Math.round((1 - s.danger_rate) * 100)
+      kpiData.value.ruleHitRate = Math.round((1 - s.dangerRate) * 100)
     }
 
     if (reportsData.status === 'fulfilled' && reportsData.value.items) {
@@ -319,6 +350,16 @@ onMounted(async () => {
 
     if (issuesData.status === 'fulfilled') {
       kpiData.value.pendingIssues = issuesData.value.total
+
+      // 存储"待处理问题"列表
+      pendingIssuesList.value = issuesData.value.items.map((issue: any) => ({
+        title: `${issue.sectionTitle || issue.section || '未知章节'} - ${issue.description?.slice(0, 40) || issue.title || ''}`,
+        type: issue.severity === 'danger' ? '严重' : issue.severity === 'warning' ? '警告' : '提示',
+        uploadTime: issue.createdAt ? new Date(issue.createdAt).toLocaleDateString('zh-CN') : '',
+        severity: issue.severity,
+        issueId: issue.id,
+        reportId: issue.reportId,
+      }))
 
       activityLogs.value = issuesData.value.items.slice(0, 5).map((issue: any) => {
         const now = new Date()
@@ -412,7 +453,7 @@ function throughputAreaPoints(): string {
         </div>
         <div class="r-chips">
           <span class="r-chip" @click="appStore?.toggleRobotChat?.()">💬 与审文对话</span>
-          <span class="r-chip" @click="$router.push('/audit')">🚨 先看严重问题</span>
+          <span class="r-chip" @click="$router.push('/issues?severity=danger')">🚨 先看严重问题</span>
           <span class="r-chip" @click="$router.push('/analytics')">📝 生成今日简报</span>
           <span class="r-chip">⏳ 审文马上完工</span>
         </div>
@@ -493,13 +534,13 @@ function throughputAreaPoints(): string {
             {{ stage.icon }}
             <span v-if="stage.status === 'current' || stage.status === 'completed'" class="p-pulse" :style="{ animationDelay: i * 0.3 + 's' }"></span>
           </div>
-          <div class="p-name" :style="stage.status === 'current' ? 'color: var(--robot)' : stage.status === 'completed' ? 'color: var(--success)' : ''">{{ stage.label }}</div>
+          <div class="p-name" :style="stage.status === 'current' ? 'color: var(--robot)' : stage.status === 'completed' ? 'color: var(--success)' : ''" :class="{ 'p-name-link': stage.label === '结果复核' }" :tabindex="stage.label === '结果复核' ? 0 : undefined" :role="stage.label === '结果复核' ? 'link' : undefined" :aria-label="stage.label === '结果复核' ? '前往报告中心' : undefined" @click="stage.label === '结果复核' && $router.push('/reports')" @keydown.enter="stage.label === '结果复核' && $router.push('/reports')">{{ stage.label }}{{ stage.label === '结果复核' ? ' →' : '' }}</div>
           <div class="p-progress">
             <div class="p-progress-fill" :class="stage.status === 'current' ? 'p-progress-robot' : stage.status === 'completed' ? 'p-progress-green' : ''" :style="{ width: stage.pct + '%' }"></div>
           </div>
           <div class="p-meta"><strong>{{ stage.done }}</strong> 份 · {{ stage.pct }}%</div>
           <div class="p-sub">{{ stage.sub }}</div>
-          <button v-if="stage.label === '结果复核' && stage.done > 0" class="btn btn-sm btn-primary" style="margin-top: 6px;" @click="$router.push('/reports')">进入报告中心 →</button>
+
         </div>
       </div>
 
@@ -550,24 +591,28 @@ function throughputAreaPoints(): string {
         <div class="card" style="margin-bottom: 16px;">
           <div class="card-header">
             <span class="card-title">🚨 待办任务</span>
-            <button class="btn btn-sm" @click="$router.push('/audit')">查看全部</button>
+            <button class="btn btn-sm" @click="handleViewAll">查看全部</button>
           </div>
           <div class="tab-bar">
             <span class="tab-item" :class="{ active: activeTaskTab === 'pending' }" @click="activeTaskTab = 'pending'">待审核报告 ({{ pendingTasks.length }})</span>
             <span class="tab-item" :class="{ active: activeTaskTab === 'processing' }" @click="activeTaskTab = 'processing'">待处理问题 ({{ kpiData.pendingIssues }})</span>
-            <span class="tab-item" :class="{ active: activeTaskTab === 'review' }" @click="activeTaskTab = 'review'">待复核 ({{ batchOverview.completed }})</span>
           </div>
           <div class="task-list">
-            <div v-if="pendingTasks.length > 0">
-              <div v-for="task in pendingTasks" :key="task.title" class="task-item" @click="task.reportId && router.push(`/audit?reportId=${task.reportId}`)">
+            <div v-if="currentTaskList.length > 0">
+              <div v-for="task in currentTaskList" :key="task.title" class="task-item" tabindex="0" role="link" :aria-label="task.title" @click="handleTaskClick(task)" @keydown.enter="handleTaskClick(task)">
                 <div class="task-info">
                   <div class="task-title">{{ task.title }}</div>
-                  <div class="task-meta">{{ task.type }} · 上传 {{ task.uploadTime }} · 截止 {{ task.deadline }}</div>
+                  <div class="task-meta">{{ task.type }} · 上传 {{ task.uploadTime }}<template v-if="task.deadline"> · 截止 {{ task.deadline }}</template></div>
                 </div>
                 <div class="task-badges">
-                  <span class="tag tag-danger" v-if="pendingIssueSeverity.danger > 0">严重 {{ pendingIssueSeverity.danger }}</span>
-                  <span class="tag tag-warning" v-if="pendingIssueSeverity.warning > 0">警告 {{ pendingIssueSeverity.warning }}</span>
-                  <span class="tag tag-info" v-if="pendingIssueSeverity.info > 0">提示 {{ pendingIssueSeverity.info }}</span>
+                  <span v-if="task.severity === 'danger'" class="tag tag-danger">严重</span>
+                  <span v-else-if="task.severity === 'warning'" class="tag tag-warning">警告</span>
+                  <span v-else-if="task.severity === 'info'" class="tag tag-info">提示</span>
+                  <template v-else>
+                    <span class="tag tag-danger" v-if="pendingIssueSeverity.danger > 0">严重 {{ pendingIssueSeverity.danger }}</span>
+                    <span class="tag tag-warning" v-if="pendingIssueSeverity.warning > 0">警告 {{ pendingIssueSeverity.warning }}</span>
+                    <span class="tag tag-info" v-if="pendingIssueSeverity.info > 0">提示 {{ pendingIssueSeverity.info }}</span>
+                  </template>
                 </div>
               </div>
             </div>
@@ -887,6 +932,17 @@ function throughputAreaPoints(): string {
   font-size: 12px;
   font-weight: 500;
   color: var(--text-sub);
+}
+
+.p-name-link {
+  cursor: pointer;
+  color: var(--primary);
+  transition: color 0.15s;
+}
+
+.p-name-link:hover {
+  color: #4F46E5;
+  text-decoration: underline;
 }
 
 .p-progress {

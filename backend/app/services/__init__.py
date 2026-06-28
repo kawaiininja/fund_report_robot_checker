@@ -8,4 +8,5 @@ from .extraction import extract_structured_data, extract_single_task, Extraction
 from .audit_logger import log_action
 from .db_validator import run_db_validation, DBValidator, DBValidationResult
 from .text_auditor import run_text_audit
-from .scanner import FolderScanner, DocumentClassifier, configure_scanner, get_scanner, start_scan_loop, stop_scan_loop
+from .scanner import FolderScanner, configure_scanner, get_scanner, start_scan_loop, stop_scan_loop
+from ..utils.filename_parser import DocumentClassifier

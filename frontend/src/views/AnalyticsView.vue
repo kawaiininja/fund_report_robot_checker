@@ -4,48 +4,98 @@
  * 完整版：6个KPI + 审核趋势双线图 + 问题分布 + 人机PK + 雷达图 + 热力图 + 时间线 + 成本卡
  * 已对接真实 API
  */
-import { ref, computed, onMounted } from 'vue'
-import { getSummary, getTrend, getRulePerformance } from '@/api/analytics'
-import { inject } from 'vue'
+import { ref, computed, onMounted, watch, inject } from 'vue'
+import { getSummary, getTrend, getRulePerformance, getIssueDistribution, getRobotPerformance, getHeatmap, getCostSavings, getGrowthTimeline } from '@/api/analytics'
+import type { TrendPoint, IssueSeverityStack } from '@/api/analytics'
+
+/** 安全除法，避免除零产生 NaN */
+function safeDivide(numerator: number, denominator: number, fallback: number = 0): number {
+  return denominator === 0 ? fallback : numerator / denominator
+}
 
 const toast: any = inject('toast')
 
 const timeRange = ref('30d')
-const selectedQuarter = ref('2026Q1')
+const selectedQuarter = ref('')
+
+/** 动态生成最近 8 个季度选项 */
+const quarterOptions = computed(() => {
+  const now = new Date()
+  const options: string[] = []
+  for (let i = 0; i < 8; i++) {
+    const d = new Date(now.getFullYear(), now.getMonth() - i * 3, 1)
+    const y = d.getFullYear()
+    const q = Math.floor(d.getMonth() / 3) + 1
+    options.push(`${y}Q${q}`)
+  }
+  // 去重
+  return [...new Set(options)]
+})
+
+/** 格式化季度显示 */
+function formatQuarter(q: string): string {
+  if (!q) return '近30天'
+  const match = q.match(/^(\d{4})Q([1-4])$/)
+  if (!match) return q
+  return `${match[1]} Q${match[2]}`
+}
 const loading = ref(false)
 
-// KPI 数据 (6个)
+// KPI 数据 (6个) — 全部从 API 获取
 const kpiData = ref({
   totalReports: 0,
-  autoPassRate: 78.6,
-  avgDuration: '6:12',
+  periodReports: 0,
+  autoPassRate: 0,
+  avgDuration: '0:00',
   dangerIntercept: 0,
-  humanMachineAgree: 87.6,
+  humanMachineConfirmRate: 0,
   savedHours: 0,
 })
 
-// 趋势图数据
-const trendData = ref<any[]>([])
+// KPI 环比 delta — 从 API 获取
+const kpiDeltas = ref({
+  reportsDeltaPct: 0,
+  autoPassDeltaPp: 0,
+  durationDeltaSec: 0,
+  agreeDeltaPp: 0,
+})
 
-// 问题严重度按类型堆叠数据
-const stackedData = ref([
-  { type: '数值比对', danger: 18, warning: 52, info: 67 },
-  { type: '文字表述', danger: 8, warning: 35, info: 43 },
-  { type: '格式规范', danger: 3, warning: 22, info: 37 },
-  { type: '跨期比对', danger: 12, warning: 28, info: 18 },
-])
+// 绩效评级 & 拦截率 & 等效分析师数
+const perfRating = ref('-')
+const interceptRate = ref(0)
+const analystEquiv = ref(0)
+
+// 趋势图数据
+const trendData = ref<TrendPoint[]>([])
+
+const trendDaysMap: Record<string, number> = { '7d': 7, '30d': 30, '90d': 90 }
+
+const trendMax = computed(() =>
+  Math.max(1, ...trendData.value.map(d => Math.max(d.count, d.autoPass))),
+)
+
+function trendY(val: number): number {
+  return 190 - (val / trendMax.value) * 170
+}
+
+function trendX(index: number): number {
+  return 50 + index * (440 / Math.max(trendData.value.length - 1, 1))
+}
+
+// 问题严重度按类型堆叠数据 — 从 API 获取
+const stackedData = ref<IssueSeverityStack[]>([])
 
 // Top规则
 const topRules = ref<any[]>([])
 
 // 雷达图数据
 const radarData = ref([
-  { label: '多源比对', value: 98 },
-  { label: '文档内', value: 95 },
-  { label: '跨期', value: 93 },
-  { label: '跨文档', value: 88 },
-  { label: '文字合规', value: 86 },
-  { label: '表述匹配', value: 91 },
+  { label: '多源比对', value: 0 },
+  { label: '文档内', value: 0 },
+  { label: '跨期', value: 0 },
+  { label: '跨文档', value: 0 },
+  { label: '文字合规', value: 0 },
+  { label: '表述匹配', value: 0 },
 ])
 
 // 热力图数据 (7天x24小时)
@@ -53,18 +103,7 @@ const heatmapData = ref<number[][]>([])
 const weekDays = ['周一', '周二', '周三', '周四', '周五', '周六', '周日']
 
 // 成长时间线（含系统动态）
-const timeline = ref([
-  { date: '2026-05', event: '新增货币型基金规则，偏离度/久期/收益率校验规则 R-0601~R-0605 上线', type: 'update' },
-  { date: '2026-05', event: '审文模型升级 v2.3，合规检查准确率提升 5%，误报率降低 3%', type: 'update' },
-  { date: '2026-05', event: '季报模板更新至 v3.2', type: 'update' },
-  { date: '2026-05', event: '数值校验规则 R-0415/R-0416/R-0417 上线', type: 'update' },
-  { date: '2026-04', event: '审文模型升级 v2.2，跨期比对准确率提升 8%', type: 'update' },
-  { date: '2026-04', event: '服役 2 周年，累计审核 10,000+ 份', type: 'milestone' },
-  { date: '2025-08', event: 'v0.9 文字合规引擎升级', type: 'milestone' },
-  { date: '2025-03', event: 'R-0412 容差优化，误报率下降 40%', type: 'milestone' },
-  { date: '2024-09', event: '学习亚新规，更新合规规则库', type: 'milestone' },
-  { date: '2024-05', event: 'v1.0 上线，跨文档语义校验能力', type: 'milestone' },
-])
+const timeline = ref<any[]>([])
 
 /** 时间线默认折叠，仅展示前 5 条 */
 const timelineExpanded = ref(false)
@@ -76,47 +115,14 @@ const hasMoreTimeline = computed(() => timeline.value.length > 5)
 
 // 成本节省数据
 const costData = ref([
-  { label: '累计节省', value: '2,840h', icon: '⏱️' },
-  { label: '折合金额', value: '¥156.2万', icon: '💰' },
-  { label: '交付提速', value: '↑68%', icon: '🚀' },
-  { label: '退回修改', value: '↓42%', icon: '📉' },
+  { label: '累计节省', value: '0h', icon: '⏱️' },
+  { label: '折合金额', value: '¥0万', icon: '💰' },
+  { label: '交付提速', value: '↑0%', icon: '🚀' },
+  { label: '非严重问题占比', value: '↓0%', icon: '📉' },
 ])
 
-// 基金类型审核表现
-const fundTypeData = ref([
-  { type: '混合型', reports: 520, passRate: 82.3, avgTime: '5:48' },
-  { type: '债券型', reports: 380, passRate: 85.1, avgTime: '4:22' },
-  { type: '股票型', reports: 290, passRate: 79.8, avgTime: '6:15' },
-  { type: '指数ETF', reports: 245, passRate: 88.6, avgTime: '3:55' },
-  { type: 'QDII', reports: 180, passRate: 76.4, avgTime: '7:32' },
-  { type: 'FOF', reports: 95, passRate: 84.2, avgTime: '5:10' },
-])
-
-const severityColors: Record<string, string> = {
-  danger: '#EF4444',
-  warning: '#F59E0B',
-  info: '#3B82F6',
-  skip: '#6B7280',
-}
-
-function generateHeatmap() {
-  const data: number[][] = []
-  for (let d = 0; d < 7; d++) {
-    const row: number[] = []
-    for (let h = 0; h < 24; h++) {
-      // 工作日工作时间高，其余低
-      const isWorkday = d < 5
-      const isWorkHour = h >= 8 && h <= 18
-      let val = 0
-      if (isWorkday && isWorkHour) val = Math.floor(Math.random() * 40) + 20
-      else if (isWorkday) val = Math.floor(Math.random() * 15)
-      else val = Math.floor(Math.random() * 8)
-      row.push(val)
-    }
-    data.push(row)
-  }
-  heatmapData.value = data
-}
+// AI 洞察文案
+const aiInsight = ref('数据加载中…')
 
 function heatColor(val: number): string {
   if (val === 0) return '#F3F4F6'
@@ -126,44 +132,180 @@ function heatColor(val: number): string {
   return '#4338CA'
 }
 
-onMounted(async () => {
-  loading.value = true
-  generateHeatmap()
+/** 格式化 delta 趋势标签 */
+function formatDelta(value: number, suffix: string = ''): string {
+  if (value === 0) return '-'
+  const sign = value > 0 ? '↑' : '↓'
+  return `${sign} ${Math.abs(value)}${suffix}`
+}
+
+/** 用时 delta：秒数减少为正向（绿色 down） */
+function durationDeltaClass(sec: number): 'up' | 'down' {
+  return sec >= 0 ? 'down' : 'up'
+}
+
+async function loadTrend() {
+  const quarterParam = selectedQuarter.value || undefined
+  const days = trendDaysMap[timeRange.value] ?? 30
   try {
-    const [summaryRes, trendRes, perfRes] = await Promise.allSettled([
-      getSummary(),
-      getTrend(30),
+    const res = await getTrend(days, quarterParam)
+    trendData.value = res.data
+  } catch (e) {
+    console.error('加载趋势数据失败', e)
+  }
+}
+
+/** 加载所有统计数据（支持季度筛选） */
+async function loadData() {
+  loading.value = true
+  try {
+    const quarterParam = selectedQuarter.value || undefined
+    const [summaryRes, trendRes, perfRes, distRes, radarRes, heatmapRes, costRes, timelineRes] = await Promise.allSettled([
+      getSummary(quarterParam),
+      getTrend(trendDaysMap[timeRange.value] ?? 30, quarterParam),
       getRulePerformance(),
+      getIssueDistribution(),
+      getRobotPerformance(),
+      getHeatmap(),
+      getCostSavings(),
+      getGrowthTimeline(),
     ])
 
+    // ---- KPI 数据 ----
     if (summaryRes.status === 'fulfilled') {
       const s = summaryRes.value
-      kpiData.value.totalReports = s.total_reports || 0
-      kpiData.value.dangerIntercept = s.danger_count || 0
-      kpiData.value.savedHours = Math.round((s.total_reports || 0) * 1.54)
+      kpiData.value.totalReports = s.totalReports
+      kpiData.value.periodReports = s.periodReports
+      kpiData.value.autoPassRate = s.autoPassRate
+      kpiData.value.avgDuration = s.avgDuration
+      kpiData.value.dangerIntercept = s.periodDangerHandled
+      kpiData.value.humanMachineConfirmRate = s.humanMachineConfirmRate
+      kpiData.value.savedHours = s.savedHours
+
+      perfRating.value = s.perfRating
+      interceptRate.value = s.interceptRate
+      analystEquiv.value = s.analystEquiv
+
+      kpiDeltas.value = {
+        reportsDeltaPct: s.deltas.reportsDeltaPct,
+        autoPassDeltaPp: s.deltas.autoPassDeltaPp,
+        durationDeltaSec: s.deltas.durationDeltaSec,
+        agreeDeltaPp: s.deltas.agreeDeltaPp,
+      }
     }
 
+    // ---- 趋势图 ----
     if (trendRes.status === 'fulfilled') {
-      trendData.value = (trendRes.value.data || []).map((d: any) => ({
-        date: d.date ? d.date.substring(5, 10) : '',
-        count: d.count || 0,
-        autoPass: Math.round((d.count || 0) * 0.786),
+      trendData.value = trendRes.value.data
+    }
+
+    // ---- 问题严重度按类型堆叠 ----
+    if (distRes.status === 'fulfilled') {
+      if (distRes.value.stackedBySource.length > 0) {
+        stackedData.value = distRes.value.stackedBySource
+      }
+    }
+
+    // ---- Top 规则 ----
+    if (perfRes.status === 'fulfilled') {
+      topRules.value = perfRes.value.topRules.map((r) => ({
+        id: r.ruleCode || r.ruleId,
+        name: r.ruleName || '未知规则',
+        hits: r.hits,
       }))
     }
 
-    if (perfRes.status === 'fulfilled') {
-      topRules.value = (perfRes.value.top_rules || []).map((r: any) => ({
-        id: r.rule_code || r.rule_id,
-        name: r.rule_name || '未知规则',
-        hits: r.hits || 0,
-      }))
+    // ---- 雷达图 ----
+    if (radarRes.status === 'fulfilled') {
+      radarData.value = radarRes.value.dimensions
     }
+
+    // ---- 热力图 ----
+    if (heatmapRes.status === 'fulfilled') {
+      heatmapData.value = heatmapRes.value
+    }
+
+    // ---- 成本节省卡 ----
+    if (costRes.status === 'fulfilled') {
+      const c = costRes.value
+      costData.value = [
+        { label: '累计节省', value: `${c.savedHours.toLocaleString()}h`, icon: '⏱️' },
+        { label: '折合金额', value: `¥${c.savedAmountWan}万`, icon: '💰' },
+        { label: '交付提速', value: `↑${c.speedupPct}%`, icon: '🚀' },
+        { label: '非严重问题占比', value: `${c.nonDangerRatioPct}%`, icon: '📉' },
+      ]
+    }
+
+    // ---- 成长时间线 ----
+    if (timelineRes.status === 'fulfilled') {
+      timeline.value = timelineRes.value.events
+    }
+
+    // ---- AI 洞察文案（基于真实趋势数据生成）----
+    generateInsight()
+
   } catch (e) {
     console.error('加载统计数据失败', e)
   } finally {
     loading.value = false
   }
+}
+
+onMounted(() => {
+  loadData()
 })
+
+// 季度切换时重新加载数据
+watch(selectedQuarter, () => {
+  loadData()
+})
+
+watch(timeRange, () => {
+  if (!selectedQuarter.value) {
+    loadTrend()
+  }
+})
+
+function onTimeRangeClick(range: string) {
+  if (selectedQuarter.value) {
+    toast?.info?.('季度模式下趋势按所选季度展示')
+    return
+  }
+  timeRange.value = range
+}
+
+/** 基于趋势数据生成 AI 洞察文案 */
+function generateInsight() {
+  if (trendData.value.length < 2) {
+    aiInsight.value = '数据积累中，暂无足够趋势信息。'
+    return
+  }
+  const recent = trendData.value.slice(-7)
+  const totalRecent = recent.reduce((s, d) => s + d.count, 0)
+  const autoPassRecent = recent.reduce((s, d) => s + d.autoPass, 0)
+  const avgRate = totalRecent > 0 ? Math.round(autoPassRecent / totalRecent * 100) : 0
+
+  const prev = trendData.value.slice(-14, -7)
+  const totalPrev = prev.reduce((s, d) => s + d.count, 0)
+  const changePct = totalPrev > 0 ? Math.round((totalRecent - totalPrev) / totalPrev * 100) : 0
+
+  const parts: string[] = []
+  if (changePct !== 0) {
+    parts.push(`近7天审核量环比${changePct > 0 ? '上升' : '下降'}${Math.abs(changePct)}%`)
+  }
+  parts.push(`自动通过率${avgRate}%`)
+  if (avgRate >= 75) {
+    parts.push('表现稳定')
+  }
+  // 检查周末审核量
+  if (heatmapData.value.length > 0) {
+    const weekendTotal = heatmapData.value.slice(5).flat().reduce((s, v) => s + v, 0)
+    if (weekendTotal === 0) {
+      parts.push('周末无审核活动，建议优化排程')
+    }
+  }
+  aiInsight.value = parts.join('，') + '。'
+}
 </script>
 
 <template>
@@ -180,49 +322,48 @@ onMounted(async () => {
       <div class="hero-right">
         <div class="perf-rating">
           <span class="rating-label">绩效评级</span>
-          <span class="rating-value">A+</span>
+          <span class="rating-value">{{ perfRating }}</span>
         </div>
         <select v-model="selectedQuarter" style="padding: 4px 10px; border: 1px solid var(--border); border-radius: 4px; font-size: 12px;">
-          <option value="2026Q1">2026 Q1</option>
-          <option value="2025Q4">2025 Q4</option>
-          <option value="2025Q3">2025 Q3</option>
-          <option value="2025Q2">2025 Q2</option>
+          <option value="">近30天</option>
+          <option v-for="q in quarterOptions" :key="q" :value="q">{{ formatQuarter(q) }}</option>
         </select>
-        <button class="btn btn-sm" @click="toast?.success?.('报表导出已开始')">📤 导出报表</button>
+        <button class="btn btn-sm btn-disabled" disabled title="开发中">📤 导出报表</button>
       </div>
     </div>
 
     <!-- 6个 KPI -->
     <div class="kpi-grid kpi-grid-6">
       <div class="kpi-card">
-        <div class="kpi-label">📄 累计审核</div>
-        <div class="kpi-value">{{ kpiData.totalReports }}</div>
-        <div class="kpi-trend up">↑ 18.4%</div>
+        <div class="kpi-label">📄 本周期审核</div>
+        <div class="kpi-value">{{ kpiData.periodReports }}</div>
+        <div class="kpi-trend" :class="kpiDeltas.reportsDeltaPct >= 0 ? 'up' : 'down'">{{ formatDelta(kpiDeltas.reportsDeltaPct, '%') }}</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-label">✅ 自动通过率</div>
         <div class="kpi-value">{{ kpiData.autoPassRate }}%</div>
-        <div class="kpi-trend up">↑ 3.2pp</div>
+        <div class="kpi-trend" :class="kpiDeltas.autoPassDeltaPp >= 0 ? 'up' : 'down'">{{ formatDelta(kpiDeltas.autoPassDeltaPp, 'pp') }}</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-label">⏱️ 平均审核用时</div>
         <div class="kpi-value">{{ kpiData.avgDuration }}</div>
-        <div class="kpi-trend down">↓ 47s</div>
+        <div class="kpi-trend" :class="durationDeltaClass(kpiDeltas.durationDeltaSec)">{{ formatDelta(kpiDeltas.durationDeltaSec, 's') }}</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-label">🚨 严重问题拦截</div>
         <div class="kpi-value">{{ kpiData.dangerIntercept }}</div>
-        <div class="kpi-trend up">拦截度 96.4%</div>
+        <div class="kpi-trend up">拦截度 {{ interceptRate }}%</div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-label">🤝 人机一致率</div>
-        <div class="kpi-value">{{ kpiData.humanMachineAgree }}%</div>
-        <div class="kpi-trend up">↑ 1.8pp</div>
+        <div class="kpi-label">🤝 人工确认率</div>
+        <div class="kpi-value">{{ kpiData.humanMachineConfirmRate }}%</div>
+        <div class="kpi-sub">已处理问题中标记为「已确认」的比例</div>
+        <div class="kpi-trend" :class="kpiDeltas.agreeDeltaPp >= 0 ? 'up' : 'down'">{{ formatDelta(kpiDeltas.agreeDeltaPp, 'pp') }}</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-label">⏰ 节省工时</div>
         <div class="kpi-value">{{ kpiData.savedHours }}h</div>
-        <div class="kpi-trend up">≈16位分析师</div>
+        <div class="kpi-trend up">≈{{ analystEquiv }}位分析师</div>
       </div>
     </div>
 
@@ -232,7 +373,14 @@ onMounted(async () => {
         <div class="card-header">
           <span class="card-title">📈 审核量趋势</span>
           <div class="time-btns">
-            <button v-for="t in ['7天','30天','90天']" :key="t" class="btn btn-sm" :class="{ 'btn-primary': timeRange === t.replace('天','d') }" @click="timeRange = t.replace('天','d')">{{ t }}</button>
+            <button
+              v-for="t in ['7天','30天','90天']"
+              :key="t"
+              class="btn btn-sm"
+              :class="{ 'btn-primary': timeRange === t.replace('天','d'), 'btn-disabled': !!selectedQuarter }"
+              :disabled="!!selectedQuarter"
+              @click="onTimeRangeClick(t.replace('天','d'))"
+            >{{ t }}</button>
           </div>
         </div>
         <div class="chart-body">
@@ -242,16 +390,16 @@ onMounted(async () => {
               <line v-for="i in 5" :key="'g'+i" x1="40" :y1="10 + (i-1)*36" x2="490" :y2="10 + (i-1)*36" stroke="#E2E8F0" stroke-width="0.5" />
               <!-- 自动通过线 -->
               <polyline
-                :points="trendData.map((d, i) => `${50 + i * (440 / Math.max(trendData.length - 1, 1))} ${190 - d.autoPass * 5}`).join(' ')"
+                :points="trendData.map((d, i) => `${trendX(i)} ${trendY(d.autoPass)}`).join(' ')"
                 fill="none" stroke="#10B981" stroke-width="1.5" stroke-dasharray="4 2"
               />
               <!-- 总审核量线 -->
               <polyline
-                :points="trendData.map((d, i) => `${50 + i * (440 / Math.max(trendData.length - 1, 1))} ${190 - d.count * 5}`).join(' ')"
+                :points="trendData.map((d, i) => `${trendX(i)} ${trendY(d.count)}`).join(' ')"
                 fill="none" stroke="#6366F1" stroke-width="2"
               />
-              <circle v-for="(d, i) in trendData" :key="'a'+i" :cx="50 + i * (440 / Math.max(trendData.length - 1, 1))" :cy="190 - d.count * 5" r="2.5" fill="#6366F1" />
-              <text v-for="(d, i) in trendData.filter((_, idx) => idx % Math.max(Math.ceil(trendData.length / 6), 1) === 0)" :key="'x'+i" :x="50 + trendData.indexOf(d) * (440 / Math.max(trendData.length - 1, 1))" y="198" text-anchor="middle" font-size="9" fill="#94A3B8">{{ d.date }}</text>
+              <circle v-for="(d, i) in trendData" :key="'a'+i" :cx="trendX(i)" :cy="trendY(d.count)" r="2.5" fill="#6366F1" />
+              <text v-for="(d, i) in trendData.filter((_, idx) => idx % Math.max(Math.ceil(trendData.length / 6), 1) === 0)" :key="'x'+i" :x="trendX(trendData.indexOf(d))" y="198" text-anchor="middle" font-size="9" fill="#94A3B8">{{ d.date }}</text>
             </svg>
           </div>
           <div v-else style="text-align: center; padding: 60px; color: var(--text-sub);">暂无趋势数据</div>
@@ -261,28 +409,35 @@ onMounted(async () => {
           </div>
           <div class="robot-thinking-note">
             <span class="rtn-icon">🤖</span>
-            <span>近30天审核量环比上升12%，自动通过率稳定在78%以上，周末审核量较低，建议优化排程。</span>
+            <span>{{ aiInsight }}</span>
           </div>
         </div>
       </div>
 
-      <div class="card chart-card">
+      <div class="card chart-card severity-card">
         <div class="card-header">
           <span class="card-title">📊 问题严重度按类型分布</span>
+          <span class="severity-summary">共 {{ stackedData.reduce((s, i) => s + (i.danger || 0) + (i.warning || 0) + (i.info || 0), 0) }} 个问题</span>
         </div>
-        <div class="chart-body">
+        <div class="chart-body severity-chart-body">
           <div class="stacked-chart">
             <div v-for="item in stackedData" :key="item.type" class="stacked-row">
               <span class="stacked-label">{{ item.type }}</span>
               <div class="stacked-bar-wrap">
-                <div class="stacked-segment stacked-danger" :style="{ width: (item.danger / (item.danger + item.warning + item.info) * 100) + '%' }">{{ item.danger }}</div>
-                <div class="stacked-segment stacked-warning" :style="{ width: (item.warning / (item.danger + item.warning + item.info) * 100) + '%' }">{{ item.warning }}</div>
-                <div class="stacked-segment stacked-info" :style="{ width: (item.info / (item.danger + item.warning + item.info) * 100) + '%' }">{{ item.info }}</div>
+                <div class="stacked-segment stacked-danger" :style="{ width: (safeDivide(item.danger, item.danger + item.warning + item.info) * 100) + '%' }">
+                  <span class="segment-value" v-if="item.danger > 0">{{ item.danger }}</span>
+                </div>
+                <div class="stacked-segment stacked-warning" :style="{ width: (safeDivide(item.warning, item.danger + item.warning + item.info) * 100) + '%' }">
+                  <span class="segment-value" v-if="item.warning > 0">{{ item.warning }}</span>
+                </div>
+                <div class="stacked-segment stacked-info" :style="{ width: (safeDivide(item.info, item.danger + item.warning + item.info) * 100) + '%' }">
+                  <span class="segment-value" v-if="item.info > 0">{{ item.info }}</span>
+                </div>
               </div>
               <span class="stacked-total">{{ item.danger + item.warning + item.info }}</span>
             </div>
           </div>
-          <div class="chart-legend" style="margin-top: 12px;">
+          <div class="severity-legend">
             <span class="legend-item"><span class="legend-dot" style="background: #EF4444;"></span> 严重</span>
             <span class="legend-item"><span class="legend-dot" style="background: #F59E0B;"></span> 警告</span>
             <span class="legend-item"><span class="legend-dot" style="background: #3B82F6;"></span> 提示</span>
@@ -445,6 +600,18 @@ onMounted(async () => {
 .kpi-trend {
   font-size: 11px;
   margin-top: 4px;
+}
+
+.kpi-sub {
+  font-size: 10px;
+  color: var(--text-sub);
+  margin-top: 2px;
+  line-height: 1.3;
+}
+
+.btn-disabled:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 .kpi-trend.up { color: var(--danger); }
@@ -698,6 +865,7 @@ onMounted(async () => {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  padding: 2px 0;
 }
 
 .stacked-row {
@@ -707,31 +875,38 @@ onMounted(async () => {
 }
 
 .stacked-label {
-  width: 70px;
+  width: 64px;
   font-size: 12px;
   text-align: right;
   flex-shrink: 0;
-  color: var(--text-sub);
+  color: var(--text-main);
+  font-weight: 500;
 }
 
 .stacked-bar-wrap {
   flex: 1;
   display: flex;
-  height: 22px;
+  height: 24px;
   border-radius: 4px;
   overflow: hidden;
   background: var(--bg-base);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.04);
 }
 
 .stacked-segment {
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 10px;
   font-weight: 600;
   color: white;
   min-width: 20px;
-  transition: width 0.3s;
+  transition: width 0.3s ease;
+}
+
+.segment-value {
+  font-size: 11px;
+  line-height: 1;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.15);
 }
 
 .stacked-danger { background: #EF4444; }
@@ -740,10 +915,40 @@ onMounted(async () => {
 
 .stacked-total {
   font-size: 12px;
-  font-weight: 600;
+  font-weight: 700;
   color: var(--text-main);
-  min-width: 30px;
+  min-width: 28px;
   text-align: right;
+}
+
+/* 严重度分布卡片专属样式 */
+.severity-card {
+  min-height: auto;
+  display: flex;
+  flex-direction: column;
+}
+
+.severity-chart-body {
+  flex: 1;
+  padding: 12px 16px 16px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+}
+
+.severity-summary {
+  font-size: 11px;
+  color: var(--text-sub);
+  font-weight: 400;
+}
+
+.severity-legend {
+  display: flex;
+  gap: 16px;
+  justify-content: center;
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
 }
 
 /* 迷你柱状图 */
@@ -807,5 +1012,64 @@ onMounted(async () => {
 .rtn-icon {
   flex-shrink: 0;
   font-size: 14px;
+}
+
+/* 响应式适配 */
+@media (max-width: 1024px) {
+  .chart-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .stacked-chart {
+    gap: 14px;
+  }
+
+  .stacked-label {
+    width: 64px;
+    font-size: 12px;
+  }
+
+  .stacked-bar-wrap {
+    height: 28px;
+  }
+
+  .severity-legend {
+    gap: 16px;
+    margin-top: 18px;
+    padding-top: 12px;
+  }
+}
+
+@media (max-width: 640px) {
+  .stacked-row {
+    gap: 8px;
+  }
+
+  .stacked-label {
+    width: 56px;
+    font-size: 11px;
+  }
+
+  .stacked-bar-wrap {
+    height: 24px;
+  }
+
+  .stacked-segment {
+    min-width: 22px;
+  }
+
+  .segment-value {
+    font-size: 10px;
+  }
+
+  .stacked-total {
+    font-size: 12px;
+    min-width: 28px;
+  }
+
+  .severity-legend {
+    gap: 12px;
+    flex-wrap: wrap;
+  }
 }
 </style>

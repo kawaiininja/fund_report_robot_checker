@@ -57,15 +57,15 @@ class TestH1_ArchitectureRefactor:
         assert "trigger_audit" in route_names
 
     def test_scanner_uses_services_pipeline(self):
-        """scanner.py 应从 services/audit_pipeline 导入 run_audit_pipeline"""
+        """scanner.py 应从 services/extraction_pipeline 导入 run_extraction_pipeline"""
         import app.services.scanner as scanner_module
 
         source = inspect.getsource(scanner_module)
         assert "from ..routers.reports import _run_audit_pipeline" not in source, (
-            "scanner.py 仍从 reports.py 导入 _run_audit_pipeline，应改为从 services.audit_pipeline 导入"
+            "scanner.py 仍从 reports.py 导入 _run_audit_pipeline，应改为从 services 导入"
         )
-        assert "from ..services.audit_pipeline import run_audit_pipeline" in source, (
-            "scanner.py 应从 services.audit_pipeline 导入 run_audit_pipeline"
+        assert "from ..services.extraction_pipeline import run_extraction_pipeline" in source, (
+            "scanner.py 应从 services.extraction_pipeline 导入 run_extraction_pipeline"
         )
 
     def test_reports_router_line_count_reduced(self):

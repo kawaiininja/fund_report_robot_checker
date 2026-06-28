@@ -5,9 +5,11 @@
  * 已对接真实 API
  */
 import { ref, computed, onMounted, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import { listIssues, updateIssueStatus } from '@/api/issue'
 import { inject } from 'vue'
 
+const route = useRoute()
 const toast: any = inject('toast')
 const currentPage = ref(1)
 const pageSize = ref(10)
@@ -59,8 +61,23 @@ async function loadIssues() {
 }
 
 onMounted(() => {
+  const querySeverity = route.query.severity as string
+  if (querySeverity) {
+    filters.value.severity = querySeverity
+  }
   loadIssues()
 })
+
+watch(
+  () => route.query.severity,
+  (severity) => {
+    if (typeof severity === 'string') {
+      filters.value.severity = severity
+      currentPage.value = 1
+      loadIssues()
+    }
+  },
+)
 
 watch(() => [filters.value.status, filters.value.severity, filters.value.type, filters.value.fundType], () => {
   currentPage.value = 1

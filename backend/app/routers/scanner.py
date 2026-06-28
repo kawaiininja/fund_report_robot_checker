@@ -1,17 +1,23 @@
 """扫描任务路由 — 文件夹扫描配置与控制"""
 
+import asyncio
+import logging
+
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 from ..core.security import require_role
 from ..models.models import User
 
+logger = logging.getLogger(__name__)
+
 router = APIRouter()
 
 
 class ScannerConfigIn(BaseModel):
     watch_dir: str
-    processed_dir: str | None = None
+    target_dir: str | None = None
+    processed_dir: str | None = None  # 已废弃，等同 target_dir
     interval_seconds: int = 60
 
 
@@ -31,11 +37,13 @@ async def configure_scanner_endpoint(
 
     scanner = configure_scanner(
         watch_dir=body.watch_dir,
+        target_dir=body.target_dir,
         processed_dir=body.processed_dir,
     )
     return {
         "watch_dir": str(scanner.watch_dir),
-        "processed_dir": str(scanner.processed_dir) if scanner.processed_dir else None,
+        "target_dir": str(scanner.target_dir) if scanner.target_dir else None,
+        "processed_dir": str(scanner.target_dir) if scanner.target_dir else None,
         "status": "configured",
     }
 
@@ -85,16 +93,20 @@ async def scanner_status(
 async def scan_now(
     current_user: User = Depends(require_role("admin")),
 ):
-    """手动触发一次扫描"""
-    from ..services.scanner import get_scanner
+    """手动触发一次扫描并异步处理新文件"""
+    from ..services.scanner import get_scanner, _process_new_files
 
     scanner = get_scanner()
     if not scanner:
         raise HTTPException(status_code=400, detail={"code": "NOT_CONFIGURED", "message": "请先配置扫描目录"})
 
-    new_files = scanner.scan()
+    new_files = await asyncio.to_thread(scanner.scan)
+    if new_files:
+        asyncio.create_task(_process_new_files(new_files))
+
     return {
         "discovered_files": len(new_files),
+        "processing": len(new_files) > 0,
         "files": [
             {
                 "filename": f["filename"],
@@ -103,4 +115,26 @@ async def scan_now(
             }
             for f in new_files
         ],
+    }
+
+
+@router.post("/scanner/reset")
+async def reset_scanner(
+    current_user: User = Depends(require_role("admin")),
+):
+    """重置扫描器已处理文件列表，允许重新扫描所有文件"""
+    from ..services.scanner import get_scanner
+
+    scanner = get_scanner()
+    if not scanner:
+        raise HTTPException(status_code=400, detail={"code": "NOT_CONFIGURED", "message": "请先配置扫描目录"})
+
+    previous_count = len(scanner._processed_files)
+    scanner._processed_files.clear()
+    logger.info(f"扫描器指纹已重置，清除 {previous_count} 条记录")
+
+    return {
+        "status": "reset",
+        "previous_processed_count": previous_count,
+        "message": f"已清除 {previous_count} 条已处理记录，下次扫描将重新发现所有文件",
     }

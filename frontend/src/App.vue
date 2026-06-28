@@ -20,6 +20,9 @@ onMounted(() => {
 
 const isLoginPage = computed(() => route.path === '/login')
 
+// ---- 侧边栏折叠 ----
+const isCollapsed = computed(() => appStore.sidebarCollapsed)
+
 // ---- 全局搜索 ----
 const globalSearch = ref('')
 const searchResults = ref<any[]>([])
@@ -142,10 +145,23 @@ async function handleChangePassword() {
   <!-- 主应用布局 -->
   <div v-else class="app">
     <!-- 左侧侧边栏 -->
-    <aside class="sidebar">
+    <aside
+      class="sidebar"
+      :class="{ collapsed: isCollapsed }"
+    >
+      <button
+        class="sidebar-toggle"
+        :class="{ collapsed: isCollapsed }"
+        type="button"
+        :aria-label="appStore.sidebarCollapsed ? '展开导航栏' : '折叠导航栏'"
+        @click.stop="appStore.toggleSidebar"
+      >
+        <span class="toggle-icon">◀</span>
+      </button>
+
       <div class="robot-brand">
         <div class="r-avatar">🤖</div>
-        <div>
+        <div class="brand-text">
           <div class="r-name">审文 · 数字员工</div>
           <div class="r-sub">● 在线 · 定期报告审核机器人</div>
         </div>
@@ -157,9 +173,10 @@ async function handleChangePassword() {
           :to="item.path"
           class="nav-item"
           :class="{ active: route.path === item.path, separator: item.name === 'admin' }"
+          :title="isCollapsed ? item.title : ''"
         >
           <span class="icon">{{ item.icon }}</span>
-          <span>{{ item.title }}</span>
+          <span class="nav-title">{{ item.title }}</span>
           <span v-if="item.badge" class="nav-badge">{{ item.badge }}</span>
         </router-link>
       </nav>
@@ -195,17 +212,13 @@ async function handleChangePassword() {
               </template>
             </div>
           </div>
-          <div class="system-status">
-            <span class="status-dot success"></span> 估值系统正常
-            <span class="status-dot success"></span> TA系统正常
-            <span class="status-dot warning"></span> 指数行情系统延迟
-          </div>
-          <div class="user-info" @click="showUserMenu = !showUserMenu" style="position: relative;">
+          <div class="user-info" @click="showUserMenu = !showUserMenu" tabindex="0" aria-label="用户菜单" @keydown.enter="showUserMenu = !showUserMenu" @blur="closeUserMenu" style="position: relative;">
             <div class="avatar">{{ appStore.currentUser?.displayName?.[0] || '?' }}</div>
             <div>
               <div class="user-name">{{ appStore.currentUser?.displayName || '未登录' }}</div>
               <div class="user-role">{{ appStore.currentUser?.role || '' }}</div>
             </div>
+            <span class="user-menu-arrow" :class="{ open: showUserMenu }">▾</span>
             <!-- 用户下拉菜单 -->
             <div v-if="showUserMenu" class="user-dropdown">
               <div class="user-dropdown-header">
@@ -272,6 +285,48 @@ async function handleChangePassword() {
   display: flex;
   flex-direction: column;
   flex-shrink: 0;
+  position: relative;
+  transition: width 0.25s cubic-bezier(0.4, 0, 0.2, 1);
+  overflow: visible;
+}
+
+.sidebar.collapsed {
+  width: var(--sidebar-collapsed-width);
+}
+
+.sidebar-toggle {
+  position: absolute;
+  top: 18px;
+  right: -12px;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: white;
+  color: var(--primary);
+  border: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  box-shadow: var(--shadow-md);
+  z-index: 101;
+  padding: 0;
+  transition: transform 0.25s ease, right 0.25s ease;
+  font-size: 11px;
+}
+
+.sidebar-toggle:hover {
+  background: #F8FAFC;
+  transform: scale(1.1);
+}
+
+.sidebar-toggle .toggle-icon {
+  display: inline-block;
+  transition: transform 0.25s ease;
+}
+
+.sidebar.collapsed .sidebar-toggle .toggle-icon {
+  transform: rotate(180deg);
 }
 
 .robot-brand {
@@ -281,6 +336,24 @@ async function handleChangePassword() {
   gap: 10px;
   border-bottom: 1px solid rgba(255, 255, 255, 0.12);
   background: linear-gradient(135deg, rgba(99, 102, 241, 0.35), rgba(6, 182, 212, 0.25));
+  transition: padding 0.25s cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+.sidebar.collapsed .robot-brand {
+  padding: 14px 0;
+  justify-content: center;
+}
+
+.robot-brand .brand-text {
+  transition: opacity 0.2s ease, width 0.25s ease;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.sidebar.collapsed .robot-brand .brand-text {
+  opacity: 0;
+  width: 0;
+  pointer-events: none;
 }
 
 .robot-brand .r-avatar {
@@ -344,10 +417,11 @@ async function handleChangePassword() {
   display: flex;
   align-items: center;
   gap: 10px;
-  transition: all 0.2s;
+  transition: background 0.2s, padding 0.25s cubic-bezier(0.4, 0, 0.2, 1);
   border-left: 3px solid transparent;
   color: white;
   text-decoration: none;
+  position: relative;
 }
 
 .nav-item:hover {
@@ -369,6 +443,30 @@ async function handleChangePassword() {
   width: 18px;
   text-align: center;
   font-size: 14px;
+  flex-shrink: 0;
+}
+
+.nav-item .nav-title {
+  transition: opacity 0.2s ease, width 0.25s ease;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.sidebar.collapsed .nav-item {
+  padding: 12px 0;
+  justify-content: center;
+}
+
+.sidebar.collapsed .nav-item .nav-title,
+.sidebar.collapsed .nav-item .nav-badge {
+  opacity: 0;
+  width: 0;
+  pointer-events: none;
+}
+
+.sidebar.collapsed .nav-item.active {
+  border-left-color: transparent;
+  background: rgba(255, 255, 255, 0.2);
 }
 
 .nav-badge {
@@ -378,6 +476,7 @@ async function handleChangePassword() {
   font-size: 11px;
   padding: 1px 6px;
   border-radius: 10px;
+  flex-shrink: 0;
 }
 
 .sidebar-footer {
@@ -385,6 +484,16 @@ async function handleChangePassword() {
   border-top: 1px solid rgba(255, 255, 255, 0.1);
   font-size: 11px;
   opacity: 0.7;
+  transition: opacity 0.2s ease, height 0.25s ease, padding 0.25s ease;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.sidebar.collapsed .sidebar-footer {
+  opacity: 0;
+  height: 0;
+  padding: 0 16px;
+  pointer-events: none;
 }
 
 .header {
@@ -462,7 +571,7 @@ async function handleChangePassword() {
 }
 
 .search-box input {
-  width: 240px;
+  width: 320px;
   padding: 6px 12px 6px 32px;
   border: 1px solid var(--border);
   border-radius: 6px;
@@ -477,14 +586,6 @@ async function handleChangePassword() {
   left: 10px;
   top: 50%;
   transform: translateY(-50%);
-  font-size: 12px;
-}
-
-.system-status {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  color: var(--text-sub);
   font-size: 12px;
 }
 
@@ -516,6 +617,17 @@ async function handleChangePassword() {
 .user-role {
   font-size: 11px;
   color: var(--text-sub);
+}
+
+.user-menu-arrow {
+  font-size: 12px;
+  color: var(--text-sub);
+  transition: transform 0.2s;
+  margin-left: 2px;
+}
+
+.user-menu-arrow.open {
+  transform: rotate(180deg);
 }
 
 /* 搜索下拉 */

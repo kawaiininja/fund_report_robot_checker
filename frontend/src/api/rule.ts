@@ -14,6 +14,11 @@ export interface Rule {
   severity: string
   enabled: boolean
   createdAt: string | null
+  scope?: string
+  hits?: number
+  version?: string
+  hitRate?: string
+  status?: string
 }
 
 export interface RuleListResponse {
@@ -35,6 +40,11 @@ function mapRule(data: any): Rule {
     severity: data.severity,
     enabled: data.enabled,
     createdAt: data.created_at,
+    scope: data.scope,
+    hits: data.hits,
+    version: data.version,
+    hitRate: data.hit_rate,
+    status: data.status,
   }
 }
 

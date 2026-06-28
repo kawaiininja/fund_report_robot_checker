@@ -1,8 +1,9 @@
 """
 扫描任务路由
-手动触发扫描、查询扫描日志、纠正文档分类
+手动触发扫描、查询扫描日志、纠正文档分类、重试失败记录
 """
 
+import asyncio
 import logging
 from typing import Optional
 from uuid import UUID
@@ -37,6 +38,7 @@ class ScanLogItem(BaseModel):
     file_path: str
     file_size: int
     status: str
+    sub_stage: Optional[str] = None
     doc_type: Optional[str] = None
     confidence: Optional[str] = None
     task_id: Optional[str] = None
@@ -65,7 +67,8 @@ def trigger_scan(
 ):
     """手动触发一次文件夹扫描"""
     try:
-        from ..services.scanner import FolderScanner, DocumentClassifier, get_scanner
+        from ..services.scanner import FolderScanner, get_scanner
+        from ..utils.filename_parser import DocumentClassifier
         scanner = get_scanner()
         if not scanner:
             raise HTTPException(status_code=400, detail="文件夹扫描器未配置，请先配置 SCAN_WATCH_DIR")
@@ -132,6 +135,7 @@ def list_scan_logs(
                 "file_path": l.file_path,
                 "file_size": l.file_size,
                 "status": l.status,
+                "sub_stage": l.sub_stage,
                 "doc_type": l.doc_type,
                 "confidence": l.confidence,
                 "task_id": l.task_id,
@@ -189,3 +193,107 @@ def update_scan_classification(
     )
 
     return {"id": log_id, "doc_type": body.doc_type, "message": "分类已更新"}
+
+
+class RetryResponse(BaseModel):
+    id: str
+    status: str
+    task_id: Optional[str] = None
+    message: str
+
+
+@router.post("/{log_id}/retry", response_model=RetryResponse)
+async def retry_scan_log(
+    log_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_role("admin", "reviewer")),
+):
+    """重试失败的扫描记录
+
+    从 ScanLog.file_info_json 恢复原始文件信息，重新触发处理流程。
+    仅允许重试 status 为 error 或 skipped 的记录。
+    """
+    try:
+        uid = UUID(log_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="无效的日志ID")
+
+    log = db.query(ScanLog).filter(ScanLog.id == uid).first()
+    if not log:
+        raise HTTPException(status_code=404, detail="扫描日志不存在")
+
+    if log.status not in ("error", "skipped"):
+        raise HTTPException(
+            status_code=400,
+            detail=f"仅可重试失败或跳过的记录，当前状态: {log.status}",
+        )
+
+    # 从 file_info_json 恢复原始文件信息
+    file_info = log.file_info_json
+    if not file_info:
+        # 回退：从 ScanLog 字段重建最简 file_info
+        file_info = {
+            "file_path": log.file_path,
+            "filename": log.file_name,
+            "file_size": log.file_size,
+            "fingerprint": log.file_hash,
+            "file_type": "pdf" if log.file_name.lower().endswith(".pdf") else "docx",
+            "classification": {},
+        }
+
+    # 校验源文件是否仍存在
+    from pathlib import Path
+    source_path = file_info.get("file_path") or file_info.get("source_path", "")
+    if source_path and not Path(source_path).exists():
+        raise HTTPException(
+            status_code=400,
+            detail=f"源文件已不存在: {source_path}",
+        )
+
+    # 更新状态为重试中
+    log.status = "pending"
+    log.sub_stage = "retrying"
+    log.error_message = None
+    db.commit()
+
+    # 重新触发处理流程
+    from ..services.scanner import _process_one_file_sync
+    from ..services.extraction_pipeline import run_extraction_pipeline
+
+    try:
+        params = await asyncio.to_thread(_process_one_file_sync, file_info)
+        if params:
+            # 处理成功，触发 Pipeline
+            asyncio.create_task(
+                run_extraction_pipeline(
+                    task_id=params["task_id"],
+                    report_id=params["report_id"],
+                )
+            )
+            log_audit_action(
+                user_id=current_user.id,
+                action="retry_scan_log",
+                target_type="scan_log",
+                target_id=log_id,
+                new_value={"status": "retrying", "task_id": params["task_id"]},
+            )
+            return {
+                "id": log_id,
+                "status": "retrying",
+                "task_id": params["task_id"],
+                "message": "重试已触发，正在处理",
+            }
+        else:
+            # 处理失败（_process_one_file_sync 内部已写 scan_log）
+            return {
+                "id": log_id,
+                "status": "failed",
+                "task_id": None,
+                "message": "重试处理失败，请检查日志",
+            }
+    except Exception as exc:
+        logger.exception(f"重试扫描记录失败: {log_id}")
+        log.status = "error"
+        log.error_message = str(exc)
+        db.commit()
+        raise HTTPException(status_code=500, detail=f"重试失败: {exc}")

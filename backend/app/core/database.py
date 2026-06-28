@@ -7,7 +7,7 @@ from .config import settings
 
 engine = create_engine(
     settings.DATABASE_URL,
-    echo=settings.DEBUG,
+    echo=settings.APP_DEBUG,
     pool_size=10,
     max_overflow=20,
     pool_recycle=1800,

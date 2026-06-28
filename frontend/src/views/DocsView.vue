@@ -7,6 +7,7 @@
 import { ref, onMounted, watch, computed } from 'vue'
 import { useRouter } from 'vue-router'
 import { listReports, uploadReports, batchExportDocs } from '@/api/report'
+import { useQuickPagination } from '@/composables/useQuickPagination'
 import { inject } from 'vue'
 
 const router = useRouter()
@@ -152,6 +153,25 @@ function versionStyle(version: string) {
   return 'tag-skip'
 }
 
+// 报告类型强制中文化：英文代码标识符一律转为中文显示，已是中文的透传
+const REPORT_TYPE_CN_MAP: Record<string, string> = {
+  annual: '年度报告',
+  semi: '半年度报告',
+  quarterly: '季度报告',
+  q1: '第一季度报告',
+  q2: '第二季度报告',
+  q3: '第三季度报告',
+  q4: '第四季度报告',
+}
+
+function reportTypeLabel(type: string): string {
+  if (!type) return '—'
+  // 已是中文直接返回
+  if (/[\u4e00-\u9fa5]/.test(type)) return type
+  const lower = type.toLowerCase()
+  return REPORT_TYPE_CN_MAP[lower] || type
+}
+
 async function loadDocs() {
   if (activeTab.value !== 'periodic') {
     // 其他Tab使用Mock数据
@@ -170,13 +190,14 @@ async function loadDocs() {
     const data = await listReports({
       page: currentPage.value,
       pageSize: pageSize.value,
-      status: filters.value.status || undefined,
+      // 定期报告模块仅展示审核状态为"已完成"的报告
+      status: '已完成',
     })
     docs.value = data.items.map(r => ({
       id: r.id,
-      name: `${r.fund?.code || '—'}_${r.fund?.name || '未知'}_${r.periodEnd}_${r.reportType}.pdf`,
+      name: `${r.fund?.code || '—'}_${r.fund?.name || '未知'}_${r.periodEnd}_${reportTypeLabel(r.reportType)}.pdf`,
       fund: r.fund?.name || '未知基金',
-      type: r.reportType,
+      type: reportTypeLabel(r.reportType),
       version: r.version,
       size: '—',
       uploadTime: r.createdAt ? new Date(r.createdAt).toLocaleString('zh-CN') : '—',
@@ -197,13 +218,29 @@ onMounted(() => {
   loadDocs()
 })
 
+// 快捷分页：9 个连续页码按钮 + 可点击省略号
+const docPagination = useQuickPagination({
+  total,
+  currentPage,
+  pageSize,
+  loading,
+  onLoad: () => loadDocs(),
+})
+const { totalPages: docTotalPages, pageNumbers: docPageNumbers, goToPage: goToDocPage, handleGap: handleDocGap } = docPagination
+
 watch(() => activeTab.value, () => {
   currentPage.value = 1
   loadDocs()
 })
 
-function goToAudit(reportId: string) {
-  router.push(`/audit?reportId=${reportId}`)
+// ---- 文档预览 ----
+function handleDocPreview(doc: any) {
+  // 定期报告跳转审核工作台只读视图，其他 Tab 暂用 toast 提示
+  if (activeTab.value === 'periodic' && doc.id) {
+    router.push(`/audit?reportId=${doc.id}`)
+  } else {
+    toast?.success?.('预览已打开')
+  }
 }
 
 // ---- 上传功能 ----
@@ -353,10 +390,6 @@ async function handleDocDownload(doc: any) {
           <option value="">全部基金</option>
           <option v-for="f in fundOptions" :key="f">{{ f }}</option>
         </select>
-        <select v-model="filters.status" @change="loadDocs">
-          <option value="">全部状态</option>
-          <option>待审核</option><option>审核中</option><option>审核完成</option><option>已归档</option>
-        </select>
         <select v-model="filters.timeRange">
           <option value="">时间范围</option>
           <option v-for="t in timeRangeOptions" :key="t">{{ t }}</option>
@@ -404,9 +437,7 @@ async function handleDocDownload(doc: any) {
               <td>{{ doc.uploadTime }}</td>
               <td>
                 <div class="action-btns">
-                  <button v-if="activeTab === 'periodic'" class="btn btn-sm" @click="goToAudit(doc.id)">{{ doc.auditStatus === '审核完成' ? '查看' : '审核' }}</button>
-                  <button class="btn btn-sm" @click="toast?.success?.('预览已打开')">👁 预览</button>
-                  <button v-if="activeTab === 'periodic'" class="btn btn-sm" @click="toast?.success?.('比对已开始')">⚖️ 比对</button>
+                  <button class="btn btn-sm" @click="handleDocPreview(doc)">👁 预览</button>
                   <button class="btn btn-sm" @click="handleDocDownload(doc)">下载</button>
                 </div>
               </td>
@@ -416,12 +447,30 @@ async function handleDocDownload(doc: any) {
       </div>
 
       <!-- 分页 -->
-      <div v-if="activeTab === 'periodic'" class="pagination">
-        <div class="page-info">共 {{ total }} 条，第 {{ currentPage }} / {{ Math.ceil(total / pageSize) || 1 }} 页</div>
+      <div v-if="activeTab === 'periodic'" class="pagination pagination-quick">
+        <div class="page-info">共 {{ total }} 条，第 {{ currentPage }} / {{ docTotalPages }} 页</div>
         <div class="page-btns">
-          <button class="btn btn-sm" :disabled="currentPage <= 1" @click="currentPage--; loadDocs()">上一页</button>
-          <button class="btn btn-sm active">{{ currentPage }}</button>
-          <button class="btn btn-sm" :disabled="currentPage >= Math.ceil(total / pageSize)" @click="currentPage++; loadDocs()">下一页</button>
+          <button class="btn btn-sm" :disabled="currentPage <= 1 || loading" @click="goToDocPage(currentPage - 1)">上一页</button>
+          <template v-for="(p, idx) in docPageNumbers" :key="idx">
+            <span
+              v-if="p === 'prev-gap' || p === 'next-gap'"
+              class="page-ellipsis page-ellipsis-clickable"
+              :title="p === 'prev-gap' ? '向前跳转' : '向后跳转'"
+              tabindex="0"
+              role="button"
+              :aria-label="p === 'prev-gap' ? '向前跳转' : '向后跳转'"
+              @click="handleDocGap(p as 'prev-gap' | 'next-gap')"
+              @keydown.enter="handleDocGap(p as 'prev-gap' | 'next-gap')"
+            >…</span>
+            <button
+              v-else
+              class="btn btn-sm page-num-btn"
+              :class="{ 'page-num-active': p === currentPage }"
+              :disabled="loading"
+              @click="goToDocPage(p as number)"
+            >{{ p }}</button>
+          </template>
+          <button class="btn btn-sm" :disabled="currentPage >= docTotalPages || loading" @click="goToDocPage(currentPage + 1)">下一页</button>
         </div>
       </div>
     </div>
@@ -643,6 +692,43 @@ async function handleDocDownload(doc: any) {
 .page-info { font-size: 12px; color: var(--text-sub); }
 .page-btns { display: flex; gap: 4px; }
 .page-btns .btn.active { background: var(--primary); color: white; border-color: var(--primary); }
+
+/* 快捷页码按钮 */
+.page-num-btn {
+  min-width: 32px;
+  padding: 4px 8px;
+  text-align: center;
+  font-size: 12px;
+}
+
+.page-num-active {
+  background: var(--primary);
+  color: white;
+  border-color: var(--primary);
+  cursor: default;
+}
+
+.page-ellipsis {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  color: var(--text-sub);
+  font-size: 12px;
+  user-select: none;
+}
+
+.page-ellipsis-clickable {
+  cursor: pointer;
+  padding: 2px 4px;
+  border-radius: 4px;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.page-ellipsis-clickable:hover {
+  background: var(--bg-base, #F3F4F6);
+  color: var(--primary);
+}
 
 .upload-zone {
   border: 2px dashed var(--border);

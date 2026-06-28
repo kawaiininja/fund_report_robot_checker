@@ -2,7 +2,7 @@
 
 import uuid
 from app.core.database import SessionLocal
-from app.models.models import User, Fund, Report, AuditIssue, Rule
+from app.models.models import User, Fund, Report, AuditIssue, Rule, RuleConfig
 from app.core.security import get_password_hash
 
 
@@ -89,6 +89,44 @@ def seed():
             ),
         ]
         db.add_all(issues)
+
+        # DSL 动态规则种子
+        dsl_rules = [
+            RuleConfig(
+                id=uuid.UUID("50000000-0000-0000-0000-000000000001"),
+                rule_code="BD-005",
+                name="债券回购融资比例",
+                description="回购余额占净值比例不超过20%",
+                rule_type="dsl",
+                dsl_expression="thresholds.get('max_repo_ratio', 0.2)",
+                thresholds={"max_repo_ratio": 0.20},
+                enabled=True,
+                severity="warning",
+            ),
+            RuleConfig(
+                id=uuid.UUID("50000000-0000-0000-0000-000000000002"),
+                rule_code="MM-021-DSL",
+                name="平均剩余期限120天",
+                description="货币型基金平均剩余期限合规",
+                rule_type="dsl",
+                dsl_expression="True",
+                thresholds={"max_days": 120},
+                enabled=True,
+                severity="warning",
+            ),
+            RuleConfig(
+                id=uuid.UUID("50000000-0000-0000-0000-000000000003"),
+                rule_code="IDX-005-DSL",
+                name="跟踪误差阈值",
+                description="ETF跟踪误差年化阈值",
+                rule_type="dsl",
+                dsl_expression="False",
+                thresholds={"max_tracking_error": 0.02},
+                enabled=False,
+                severity="info",
+            ),
+        ]
+        db.add_all(dsl_rules)
 
         db.commit()
         print("Seed data inserted!")

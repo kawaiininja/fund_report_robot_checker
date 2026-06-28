@@ -18,7 +18,9 @@
   - 可选执行，LLM_API_KEY 未配置时跳过
 """
 
+import asyncio
 import logging
+import re
 from typing import Any
 
 from ..core.config import settings
@@ -86,12 +88,14 @@ _TEXT_AUDIT_PROMPT = """你是一名基金定期报告文字审核专家。请�
       "title": "问题标题",
       "description": "问题描述",
       "severity": "danger/warning/info",
+      "confidence": 0.85,
       "quote": "原文引用"
     }}
   ],
   "overall_assessment": "整体评价：合规/基本合规/需修改"
 }}
 
+confidence 为你对这条问题的确信程度（0-1），1.0 表示绝对确定，0.5 以下表示可能误报。
 如果没有发现问题，返回 {{"issues": [], "overall_assessment": "合规"}}"""
 
 
@@ -131,6 +135,7 @@ async def run_text_audit(
             "title": str,
             "description": str,
             "dimension": str,
+            "confidence": float,  # 新增：0-1，低于0.6的由pipeline降级
         }
     """
     from .rules_engine import IssueCandidate
@@ -143,8 +148,11 @@ async def run_text_audit(
     target_dimensions = dimensions or list(AUDIT_DIMENSIONS.keys())
 
     all_issues: list[IssueCandidate] = []
+    _section_retry_count = 0
+    _section_max_retries = 1
+    _section_timeout_sec = 120.0
 
-    # 逐章节审核
+    # 逐章节审核（含重试）
     for section in sections:
         section_id = section.get("id", "")
         section_title = section.get("title", "")
@@ -153,35 +161,77 @@ async def run_text_audit(
         if not full_text or len(full_text.strip()) < 50:
             continue  # 跳过空章节或极短章节
 
-        try:
-            section_issues = await _audit_single_section(
-                client, section_id, section_title, full_text,
-                target_dimensions, extracted_data,
-            )
-            all_issues.extend(section_issues)
-        except Exception as e:
-            logger.error(f"文字审核异常 section={section_id}: {e}", exc_info=True)
+        # 重试循环
+        for attempt in range(1 + _section_max_retries):
+            try:
+                section_issues = await asyncio.wait_for(
+                    _audit_single_section(
+                        client, section_id, section_title, full_text,
+                        target_dimensions, extracted_data,
+                    ),
+                    timeout=_section_timeout_sec,
+                )
+                all_issues.extend(section_issues)
+                break  # 成功则跳出重试循环
+            except asyncio.TimeoutError:
+                if attempt < _section_max_retries:
+                    _section_retry_count += 1
+                    logger.warning(f"文字审核超时 section={section_id}，第{attempt+1}次重试")
+                    continue
+                logger.error(f"文字审核超时 section={section_id}，已达最大重试次数，跳过")
+            except LLMClientError as e:
+                if attempt < _section_max_retries and e.status_code in (429, 500, 502, 503):
+                    _section_retry_count += 1
+                    wait = e.retry_after or 2.0
+                    logger.warning(f"文字审核LLM错误 section={section_id} status={e.status_code}，等待{wait}s后重试")
+                    await asyncio.sleep(wait)
+                    continue
+                logger.error(f"文字审核异常 section={section_id}: {e}")
+                break
+            except Exception as e:
+                logger.error(f"文字审核异常 section={section_id}: {e}", exc_info=True)
+                break
 
     # 全文交叉一致性审核（如果有多章节）
     if len(sections) > 1:
         try:
-            cross_issues = await _audit_cross_section_consistency(
-                client, sections, extracted_data,
+            cross_issues = await asyncio.wait_for(
+                _audit_cross_section_consistency(client, sections, extracted_data),
+                timeout=_section_timeout_sec,
             )
             all_issues.extend(cross_issues)
+        except asyncio.TimeoutError:
+            logger.error("交叉一致性审核超时，跳过")
         except Exception as e:
             logger.error(f"交叉审核异常: {e}", exc_info=True)
 
-    # 转为 dict 输出
+    # 转为 dict 输出（含 confidence 字段）
     result = []
     for issue in all_issues:
+        # 从 description 末尾提取 confidence（如果有的话）
+        confidence = 0.8  # 默认置信度
+        desc = issue.description or ""
+        conf_match = re.search(r"\[置信度[：:]\s*([\d.]+)\]", desc)
+        if conf_match:
+            try:
+                confidence = float(conf_match.group(1))
+                # 从 description 中移除置信度标记
+                desc = desc[:conf_match.start()].strip()
+            except ValueError:
+                pass
+
         result.append({
             "rule_code": issue.rule_code,
             "severity": issue.severity,
             "section_id": issue.section_id,
             "title": issue.title,
-            "description": issue.description,
+            "description": desc,
+            "dimension": getattr(issue, "_dimension", "text_compliance"),
+            "confidence": confidence,
         })
+
+    if _section_retry_count > 0:
+        logger.info(f"文字审核共重试 {_section_retry_count} 次章节调用")
 
     logger.info(f"文字类 AI 审核完成: {len(result)} 个问题")
     return result
@@ -240,15 +290,30 @@ async def _audit_single_section(
             if severity not in ("danger", "warning", "info"):
                 severity = dim_info["severity"]
 
-            results.append(IssueCandidate(
+            # 提取 confidence，默认 0.8
+            confidence = issue.get("confidence", 0.8)
+            try:
+                confidence = float(confidence)
+                confidence = max(0.0, min(1.0, confidence))
+            except (ValueError, TypeError):
+                confidence = 0.8
+
+            description = issue.get("description", "")
+            if issue.get("quote"):
+                description += f"\n原文引用: {issue['quote']}"
+            # 在 description 末尾附加置信度标记，供上层提取
+            description += f" [置信度: {confidence:.2f}]"
+
+            candidate = IssueCandidate(
                 rule_code=f"TEXT-{dimension.upper()[:3]}-{section_id}",
                 severity=severity,
                 section_id=section_id,
                 title=issue.get("title", f"文字审核问题: {dim_info['name']}"),
-                description=issue.get("description", "") + (
-                    f"\n原文引用: {issue.get('quote', '')}" if issue.get("quote") else ""
-                ),
-            ))
+                description=description,
+            )
+            # 附加 dimension 属性供 run_text_audit 使用
+            candidate._dimension = dimension
+            results.append(candidate)
 
         return results
 

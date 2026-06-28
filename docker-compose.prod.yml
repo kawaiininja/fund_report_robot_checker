@@ -5,6 +5,8 @@
 #   POSTGRES_USER, POSTGRES_PASSWORD, JWT_SECRET, LLM_API_KEY
 #   示例：export POSTGRES_USER=audit POSTGRES_PASSWORD=$(openssl rand -hex 16) JWT_SECRET=$(openssl rand -hex 32) LLM_API_KEY=sk-xxx
 
+name: audit-report-worker
+
 services:
   api:
     build: ./backend
@@ -18,7 +20,7 @@ services:
       - JWT_SECRET=${JWT_SECRET:?JWT_SECRET must be set}
       - LLM_API_KEY=${LLM_API_KEY:-}
       - REDIS_URL=redis://redis:6379/0
-      - DEBUG=false
+      - APP_DEBUG=false
     # 生产环境：不挂载源代码，不使用 --reload
     command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 4
     restart: unless-stopped

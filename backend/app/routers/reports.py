@@ -17,8 +17,10 @@ from pydantic import BaseModel as _PydBaseModel
 from ..core.config import settings
 from ..core.database import get_db
 from ..core.security import get_current_user, require_role
-from ..models.models import Report, AuditIssue, Fund, AuditSession, Rule, User
-from ..schemas.report import AuditRequest, ReportOut, ReportListOut, ReportContentOut, IssueSummary
+from ..models.models import (
+    Report, AuditIssue, Fund, AuditSession, Rule, User,
+)
+from ..schemas.report import AuditRequest, ReportOut, ReportListOut, ReportContentOut
 from ..schemas.issue import IssueOut, IssueListOut
 from ..routers.tasks import update_task_progress, complete_task, fail_task, init_task
 from ..services.audit_logger import log_action
@@ -28,84 +30,37 @@ from ..services.export import (
     batch_count_issues as _batch_count_issues,
     reports_csv_stream as _reports_csv_stream,
 )
+from ..services.report_cleanup import clear_all_reports_and_issues as _clear_all_reports_and_issues
+from ..services.report_helpers import (
+    make_download_url as _make_download_url,
+    parse_upload_filename as _parse_upload_filename,
+    report_to_out as _report_to_out,
+)
+from ..utils.filename_parser import extract_html_section
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
-# 文件名解析模式：{fund_code}_{report_type}_{rest}.pdf/.docx
-_FILENAME_PATTERN = re.compile(
-    r"^(?P<code>\d{4,8})_(?P<rtype>annual|semi|q[1-4])_(?P<rest>.*?)\.(pdf|docx)$",
-    re.IGNORECASE,
-)
-_REPORT_TYPE_PERIOD_END = {
-    "annual": "12-31",
-    "semi": "06-30",
-    "q1": "03-31",
-    "q2": "06-30",
-    "q3": "09-30",
-    "q4": "12-31",
-}
-
-
-def _parse_upload_filename(filename: str) -> dict:
-    """从上传文件名推断 fund_code/report_type/period_end"""
-    if not filename:
-        return {}
-    m = _FILENAME_PATTERN.match(filename.strip())
-    if not m:
-        return {}
-    rtype = m.group("rtype").lower()
-    rest = m.group("rest")
-    year_match = re.search(r"(20\d{2})", rest)
-    year = year_match.group(1) if year_match else str(datetime.now().year)
-    md = _REPORT_TYPE_PERIOD_END.get(rtype, "12-31")
-    return {
-        "fund_code": m.group("code"),
-        "report_type": rtype,
-        "period_end": f"{year}-{md}",
-    }
-
-
-def _make_download_url(report_id) -> str:
-    """生成报告对外下载 URL，避免泄露物理路径"""
-    return f"/api/reports/{report_id}/download"
-
-
-def _report_to_out(r: Report, issue_counts: dict | None = None) -> ReportOut:
-    """ORM 对象 → 输出 DTO"""
-    fund_out = None
-    if r.fund:
-        fund_out = {
-            "id": str(r.fund.id),
-            "code": r.fund.code,
-            "name": r.fund.name,
-            "type": r.fund.type,
-            "manager": r.fund.manager,
-        }
-
-    summary = IssueSummary(**issue_counts) if issue_counts else IssueSummary()
-
-    download_url = _make_download_url(r.id) if r.file_url else None
-
-    return ReportOut(
-        id=str(r.id),
-        fund=fund_out,
-        report_type=r.report_type,
-        period_end=str(r.period_end),
-        version=r.version,
-        status=r.status,
-        file_url=download_url,
-        document_tree=r.parsed_structure.get("document_tree", []) if r.parsed_structure else [],
-        issue_summary=summary,
-        created_at=r.created_at.isoformat() if r.created_at else None,
-    )
-
-
 _issue_to_out = IssueOut.from_orm_issue
 
 
 # ---- Endpoints ----
+
+
+@router.delete("/reports/clear-all")
+async def clear_all_reports_and_issues(
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_role("admin")),
+):
+    """清空报告中心和审核工作台的全部文档数据（仅 admin）。"""
+    return _clear_all_reports_and_issues(
+        db,
+        current_user,
+        ip_address=request.client.host if request else None,
+    )
+
 
 @router.get("/reports", response_model=ReportListOut)
 async def list_reports(
@@ -200,6 +155,28 @@ async def batch_export(
     )
 
 
+@router.get("/reports/current-auditing")
+async def get_current_auditing_report(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """获取当前应进入工作台的报告（优先审核中，其次待复核）"""
+    r = (
+        db.query(Report)
+        .filter(Report.status == "审核中")
+        .order_by(Report.created_at.desc())
+        .first()
+    )
+    if not r:
+        r = (
+            db.query(Report)
+            .filter(Report.status == "待复核")
+            .order_by(Report.created_at.desc())
+            .first()
+        )
+    return {"report_id": str(r.id) if r else None}
+
+
 @router.get("/reports/{report_id}", response_model=ReportOut)
 async def get_report(
     report_id: str,
@@ -239,6 +216,10 @@ async def get_report_content(
     content_html = r.content_html or r.parsed_structure.get("content_html", "")
     total_sections = len(r.parsed_structure.get("document_tree", []))
     total_chars = r.parsed_structure.get("total_chars", len(content_html))
+
+    # H-5 修复：如果指定了 section_id，仅返回该章节的正文内容 HTML 片段
+    if section_id:
+        content_html = extract_html_section(content_html, section_id)
 
     return ReportContentOut(
         report_id=str(r.id),
@@ -381,8 +362,8 @@ async def upload_report(
 @router.post("/reports/{report_id}/audit")
 async def trigger_audit(
     report_id: str,
+    background_tasks: BackgroundTasks,
     body: AuditRequest | None = None,
-    background_tasks: BackgroundTasks = None,
     request: Request = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(require_role("admin", "reviewer")),
@@ -581,8 +562,14 @@ async def submit_review(
     if not r:
         raise HTTPException(status_code=404, detail={"code": "REPORT_NOT_FOUND", "message": "报告不存在"})
 
+    if r.status != "待复核":
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "INVALID_STATUS", "message": "仅待复核状态的报告可提交复核结论"},
+        )
+
     old_status = r.status
-    r.status = "待复核"
+    r.status = "已完成"
 
     session = AuditSession(
         report_id=r.id,

@@ -62,12 +62,93 @@ class Top10Stock(BaseModel):
     def parse_numbers(cls, v):
         return _parse_num(v)
 
+class BalanceSheetData(BaseModel):
+    total_assets: Optional[float] = None
+    total_liabilities: Optional[float] = None
+    total_equity: Optional[float] = None
+    paid_in_capital: Optional[float] = None
+    other_comprehensive_income: Optional[float] = None
+    retained_earnings: Optional[float] = None
+    trading_financial_assets: Optional[float] = None
+    stock_investment: Optional[float] = None
+    bond_investment: Optional[float] = None
+    cash: Optional[float] = None
+    settlement_provision: Optional[float] = None
+
+    @field_validator("*", mode="before")
+    def parse_numbers(cls, v):
+        return _parse_num(v)
+
+
+class IncomeStatementData(BaseModel):
+    total_revenue: Optional[float] = None
+    total_cost: Optional[float] = None
+    total_profit: Optional[float] = None
+    net_profit: Optional[float] = None
+    income_tax: Optional[float] = None
+    comprehensive_income: Optional[float] = None
+    realized_income: Optional[float] = None
+    fair_value_change: Optional[float] = None
+    interest_income: Optional[float] = None
+    investment_income: Optional[float] = None
+
+    @field_validator("*", mode="before")
+    def parse_numbers(cls, v):
+        return _parse_num(v)
+
+
+class EquityChangeData(BaseModel):
+    opening_net_assets: Optional[float] = None
+    closing_net_assets: Optional[float] = None
+    comprehensive_income: Optional[float] = None
+    subscription_net: Optional[float] = None
+    redemption_net: Optional[float] = None
+    distributed_profit: Optional[float] = None
+
+    @field_validator("*", mode="before")
+    def parse_numbers(cls, v):
+        return _parse_num(v)
+
+
+class PortfolioSummary(BaseModel):
+    total_fair_value: Optional[float] = None
+    stock_investment: Optional[float] = None
+    bond_investment: Optional[float] = None
+    fixed_income_total: Optional[float] = None
+    items: Dict[str, Optional[float]] = Field(default_factory=dict)
+
+    @field_validator("total_fair_value", "stock_investment", "bond_investment", "fixed_income_total", mode="before")
+    def parse_numbers(cls, v):
+        return _parse_num(v)
+
+
+class HolderStructure(BaseModel):
+    institutional_shares: Optional[float] = None
+    individual_shares: Optional[float] = None
+    total_shares: Optional[float] = None
+    holder_count: Optional[float] = None
+    institutional_ratio: Optional[float] = None
+
+    @field_validator("*", mode="before")
+    def parse_numbers(cls, v):
+        return _parse_num(v)
+
+
 class StandardizedExtractedData(BaseModel):
     report_info: Dict[str, Any] = Field(default_factory=dict)
     financial_indicators: Dict[str, FinancialIndicatorClass] = Field(default_factory=dict)
     share_changes: Dict[str, ShareChangeClass] = Field(default_factory=dict)
     nav_performance: Dict[str, List[NavPerformancePeriod]] = Field(default_factory=dict)
     top10_stocks: List[Top10Stock] = Field(default_factory=list)
+    balance_sheet: BalanceSheetData = Field(default_factory=BalanceSheetData)
+    income_statement: IncomeStatementData = Field(default_factory=IncomeStatementData)
+    equity_changes: EquityChangeData = Field(default_factory=EquityChangeData)
+    portfolio: PortfolioSummary = Field(default_factory=PortfolioSummary)
+    holder_structure: Dict[str, HolderStructure] = Field(default_factory=dict)
+
+
+# 别名
+StandardizedReportData = StandardizedExtractedData
 
 class IssueCandidate(BaseModel):
     """规则引擎检出的问题候选"""
@@ -86,6 +167,8 @@ class RuleContext(BaseModel):
     sections: List[Dict[str, Any]] = Field(default_factory=list)  # StructuredSection 的 dict 形式
     extracted_data: Optional[Dict[str, Any]] = None  # LLM 提取的结构化数据
     standardized_data: Optional[StandardizedExtractedData] = None
+    rule_scope: Optional[List[str]] = None  # 限定执行的规则类别
+    disabled_rule_codes: Optional[List[str]] = None  # Rule 表禁用的 code
 
     class Config:
         arbitrary_types_allowed = True
@@ -161,3 +244,48 @@ class RuleContext(BaseModel):
                     results.append(sec)
                     break
         return results
+
+    @property
+    def report_data(self) -> Optional[StandardizedReportData]:
+        return self.standardized_data
+
+    def has_section(self, *keywords: str) -> bool:
+        for sec in self.sections:
+            title = sec.get("title", "")
+            if any(kw in title for kw in keywords):
+                return True
+        return False
+
+    def is_quarterly_report(self) -> bool:
+        rt = self.get_effective_report_type().lower()
+        return "季报" in rt or rt in ("q1", "q2", "q3", "q4")
+
+    def is_annual_or_semi(self) -> bool:
+        rt = self.get_effective_report_type().lower()
+        return any(x in rt for x in ("年报", "半年报", "中报")) or rt in ("annual", "semi")
+
+    def has_fund_type(self, *types: str) -> bool:
+        return self.get_fund_type() in types
+
+    def has_report_type(self, *types: str) -> bool:
+        rt = self.get_effective_report_type().lower()
+        return any(t.lower() in rt for t in types)
+
+    def missing_fields(self, *fields: str) -> List[str]:
+        missing: List[str] = []
+        std = self.standardized_data
+        if not std:
+            return list(fields)
+        for f in fields:
+            parts = f.split(".")
+            obj: Any = std
+            for p in parts:
+                if hasattr(obj, p):
+                    obj = getattr(obj, p)
+                else:
+                    missing.append(f)
+                    break
+            else:
+                if obj is None:
+                    missing.append(f)
+        return missing

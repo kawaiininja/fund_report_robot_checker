@@ -12,7 +12,10 @@ Word 文档结构化程度高，段落/表格可直接提取，
 
 import os
 import logging
+from typing import Any
 from pathlib import Path
+
+from .docx_numbering import load_style_numbering, compute_display_number
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +44,9 @@ def parse_docx(file_path: str) -> dict:
 
     doc = Document(file_path)
 
+    # 加载样式级列表编号定义，用于还原 Word 实际渲染的标题编号
+    style_numbering = load_style_numbering(file_path)
+
     raw_lines = []
     page_map = {}
     tables = []
@@ -48,6 +54,7 @@ def parse_docx(file_path: str) -> dict:
     body_order = []  # 记录 body 元素顺序：[("para", idx), ("table", idx), ...]
     line_idx = 0
     table_idx = 0
+    numbering_counters: dict[str, list[int]] = {}
 
     # ---- 按 body 元素顺序遍历（段落与表格交替出现） ----
     from docx.oxml.ns import qn
@@ -55,17 +62,21 @@ def parse_docx(file_path: str) -> dict:
         tag = child.tag.split("}")[-1] if "}" in child.tag else child.tag
         if tag == "p":
             # 从 w:r/w:t 元素提取文本（避免 bookmark/smartTag 等嵌套元素重复）
+            # 按文档顺序遍历，确保 w:tab/w:br 出现在正确的位置。
             full_text_parts = []
             for run in child.findall(".//" + qn("w:r")):
-                for t_elem in run.findall(qn("w:t")):
-                    if t_elem.text:
-                        full_text_parts.append(t_elem.text)
-                # 也处理 w:tab 和 w:br
-                for tab in run.findall(qn("w:tab")):
-                    full_text_parts.append("\t")
-                for br in run.findall(qn("w:br")):
-                    full_text_parts.append("\n")
-            full_text = "".join(full_text_parts).strip()
+                for elem in run:
+                    tag = elem.tag.split("}")[-1] if "}" in elem.tag else elem.tag
+                    if tag == "t" and elem.text:
+                        full_text_parts.append(elem.text)
+                    elif tag == "tab":
+                        full_text_parts.append("\t")
+                    elif tag == "br":
+                        full_text_parts.append("\n")
+            # 保留行内制表符，仅去除首尾空白；若结果只含空白则视为空行。
+            full_text = "".join(full_text_parts).strip(" \n\r")
+            if full_text and full_text.replace("\t", "").replace("\n", "").replace(" ", "") == "":
+                full_text = ""
 
             if not full_text:
                 continue
@@ -79,11 +90,15 @@ def parse_docx(file_path: str) -> dict:
                     style_name = pStyle.get(qn("w:val"), "")
 
             level = _heading_level(style_name)
+            display_number = compute_display_number(
+                child, style_name, style_numbering, numbering_counters, qn
+            )
             raw_lines.append(full_text)
             page_map[line_idx] = 1
 
             paragraphs.append({
                 "text": full_text,
+                "display_number": display_number,
                 "style": style_name,
                 "level": level,
                 "line_index": line_idx,
@@ -149,18 +164,28 @@ def _heading_level(style_name: str) -> int:
     if not style_name:
         return 0
 
-    # 标准样式: Heading 1, Heading 2, ...
+    # 标准样式: Heading 1, Heading 2, Heading2, ...
     if style_name.startswith("Heading"):
         try:
-            level = int(style_name.split()[-1])
+            suffix = style_name[len("Heading"):].strip()
+            level = int(suffix)
             return min(level, 5)
         except (ValueError, IndexError):
             pass
 
-    # 中文样式名: 标题 1, 标题 2, ...
+    # 中文样式名: 标题 1, 标题 2, 标题2, ...
     if "标题" in style_name:
         try:
-            level = int(style_name.split()[-1])
+            suffix = style_name.split("标题")[-1].strip()
+            level = int(suffix)
+            return min(level, 5)
+        except (ValueError, IndexError):
+            pass
+
+    # XBRL 基金报告样式: XBRLTitle1, XBRLTitle2, ...
+    if "XBRLTitle" in style_name:
+        try:
+            level = int(style_name.replace("XBRLTitle", ""))
             return min(level, 5)
         except (ValueError, IndexError):
             pass
@@ -179,9 +204,13 @@ def _identify_sections(paragraphs: list[dict]) -> list[dict]:
     for para in paragraphs:
         level = para.get("level", 0)
         if level > 0:
+            title = para["text"]
+            display_number = para.get("display_number", "")
+            if display_number:
+                title = f"{display_number} {title}".strip()
             sections.append({
                 "id": f"sec{len(sections) + 1}",
-                "title": para["text"],
+                "title": title,
                 "level": level,
                 "line_index": para["line_index"],
             })

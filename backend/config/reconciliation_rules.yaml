@@ -1,0 +1,361 @@
+# 钩稽规则清单 — 与 docs/校验钩稽规则.md 对齐
+# priority: P0=致命 P1=严重 P2=一般 P3=提示
+# applies_to: all | quarterly | annual_semi | equity | bond | index | money_market | qdii
+
+rules:
+  - code: G-001
+    name: 资产负债表恒等式
+    priority: P0
+    category: general
+    applies_to: [annual_semi]
+    required_fields: [balance_sheet]
+  - code: G-002
+    name: 净资产构成
+    priority: P1
+    category: general
+    applies_to: [annual_semi]
+  - code: G-003
+    name: 资产分项加总
+    priority: P0
+    category: general
+    applies_to: [annual_semi]
+  - code: G-004
+    name: 负债分项加总
+    priority: P0
+    category: general
+    applies_to: [annual_semi]
+  - code: G-005
+    name: 交易性金融资产细分加总
+    priority: P2
+    category: general
+    applies_to: [annual_semi]
+  - code: G-011
+    name: 营业总收入构成
+    priority: P2
+    category: general
+    applies_to: [annual_semi]
+  - code: G-012
+    name: 利润总额
+    priority: P1
+    category: general
+    applies_to: [annual_semi]
+  - code: G-013
+    name: 净利润减所得税
+    priority: P2
+    category: general
+    applies_to: [annual_semi]
+  - code: G-014
+    name: 综合收益总额
+    priority: P2
+    category: general
+    applies_to: [annual_semi]
+  - code: G-015
+    name: 本期利润分解
+    priority: P1
+    category: general
+    applies_to: [all]
+  - code: G-016
+    name: 本期已实现收益构成
+    priority: P2
+    category: general
+    applies_to: [annual_semi]
+  - code: G-021
+    name: 净资产变动表滚动
+    priority: P1
+    category: general
+    applies_to: [annual_semi]
+  - code: G-022
+    name: 实收基金变动
+    priority: P2
+    category: general
+    applies_to: [annual_semi]
+  - code: G-023
+    name: 净资产变动表与资产负债表勾稽
+    priority: P0
+    category: general
+    applies_to: [annual_semi]
+  - code: G-024
+    name: 未分配利润已实现部分
+    priority: P2
+    category: general
+    applies_to: [annual_semi]
+  - code: G-031
+    name: 份额变动勾稽
+    priority: P1
+    category: general
+    applies_to: [all]
+  - code: G-032
+    name: 各份额级别加总
+    priority: P1
+    category: general
+    applies_to: [all]
+  - code: G-033
+    name: 实收基金与份额面值
+    priority: P2
+    category: general
+    applies_to: [money_market]
+  - code: G-041
+    name: 资产负债表上年度末与上年年报
+    priority: P1
+    category: cross_period
+    applies_to: [annual_semi]
+  - code: G-042
+    name: 净资产变动表期初与上期末
+    priority: P1
+    category: cross_period
+    applies_to: [annual_semi]
+  - code: G-043
+    name: 季报期初份额与上期末
+    priority: P1
+    category: cross_period
+    applies_to: [quarterly]
+  - code: G-044
+    name: 份额净值乘份额等于净资产
+    priority: P0
+    category: general
+    applies_to: [all]
+  - code: G-051
+    name: 期末基金资产净值与资产负债表
+    priority: P1
+    category: general
+    applies_to: [all]
+  - code: G-052
+    name: 期末份额净值计算
+    priority: P2
+    category: general
+    applies_to: [all]
+  - code: G-053
+    name: 本期利润与利润表
+    priority: P1
+    category: general
+    applies_to: [all]
+  - code: G-054
+    name: 本期已实现收益
+    priority: P2
+    category: general
+    applies_to: [all]
+  - code: G-055
+    name: 可供分配利润孰低
+    priority: P1
+    category: general
+    applies_to: [all]
+  - code: G-056
+    name: 可供分配基金份额利润
+    priority: P2
+    category: general
+    applies_to: [all]
+  - code: EQ-001
+    name: 投资组合与资产总计
+    priority: P0
+    category: equity
+    applies_to: [equity, annual_semi]
+  - code: EQ-002
+    name: 权益投资与交易性金融资产股票
+    priority: P2
+    category: equity
+    applies_to: [equity]
+  - code: EQ-003
+    name: 行业分类合计
+    priority: P2
+    category: equity
+    applies_to: [equity]
+  - code: EQ-004
+    name: 前十股票合计
+    priority: P2
+    category: equity
+    applies_to: [equity]
+  - code: EQ-021
+    name: 净值增长率差值
+    priority: P2
+    category: equity
+    applies_to: [equity]
+  - code: EQ-022
+    name: 加权平均份额利润
+    priority: P2
+    category: equity
+    applies_to: [equity]
+  - code: BD-001
+    name: 固定收益与资产负债表
+    priority: P2
+    category: bond
+    applies_to: [bond]
+  - code: BD-005
+    name: 债券回购融资比例
+    priority: P2
+    category: bond
+    applies_to: [bond]
+  - code: IDX-001
+    name: ETF份额净值精度
+    priority: P1
+    category: index
+    applies_to: [index]
+  - code: IDX-005
+    name: 跟踪误差
+    priority: P2
+    category: index
+    applies_to: [index]
+  - code: MM-001
+    name: 货基净值恒为1
+    priority: P1
+    category: money_market
+    applies_to: [money_market]
+  - code: MM-011
+    name: 影子定价偏离度
+    priority: P2
+    category: money_market
+    applies_to: [money_market]
+  - code: MM-021
+    name: 平均剩余期限
+    priority: P2
+    category: money_market
+    applies_to: [money_market]
+  - code: QD-005
+    name: 境外资产比例
+    priority: P2
+    category: qdii
+    applies_to: [qdii]
+  - code: QR-001
+    name: 季报无完整财报
+    priority: P2
+    category: quarterly
+    applies_to: [quarterly]
+  - code: QR-002
+    name: 季报净资产计算
+    priority: P1
+    category: quarterly
+    applies_to: [quarterly]
+  - code: QR-003
+    name: 季报净值连续性
+    priority: P2
+    category: quarterly
+    applies_to: [quarterly]
+  - code: QR-006
+    name: 季报利润分解
+    priority: P1
+    category: quarterly
+    applies_to: [quarterly]
+  - code: AR-001
+    name: 年报审计意见
+    priority: P2
+    category: annual
+    applies_to: [annual_semi]
+  - code: AR-002
+    name: 年报比较期一致
+    priority: P1
+    category: annual
+    applies_to: [annual]
+  - code: HI-001
+    name: 持有人结构加总
+    priority: P2
+    category: holder
+    applies_to: [all]
+  - code: HI-002
+    name: 机构持有比例
+    priority: P2
+    category: holder
+    applies_to: [all]
+  - code: HI-003
+    name: 户均持有份额
+    priority: P3
+    category: holder
+    applies_to: [all]
+  - code: HI-005
+    name: 持有人区间一致
+    priority: P3
+    category: holder
+    applies_to: [all]
+  - code: CY-001
+    name: Q1期初份额与上年年报期末
+    priority: P1
+    category: cross_period
+    applies_to: [quarterly]
+  - code: CY-002
+    name: Q1期初净值与上年年报期末
+    priority: P1
+    category: cross_period
+    applies_to: [quarterly]
+  - code: CY-006
+    name: 全年利润与四季报之和
+    priority: P2
+    category: cross_period
+    applies_to: [annual]
+  - code: AR-003
+    name: 中报期初等于上年末
+    priority: P2
+    category: annual
+    applies_to: [annual_semi]
+  - code: AR-007
+    name: 年报披露时限
+    priority: P2
+    category: annual
+    applies_to: [annual]
+  - code: MM-002
+    name: 货基实收等于份额
+    priority: P1
+    category: money_market
+    applies_to: [money_market]
+  - code: MM-003
+    name: 货基无股票投资
+    priority: P2
+    category: money_market
+    applies_to: [money_market]
+  - code: MM-004
+    name: 货基无公允价值变动
+    priority: P2
+    category: money_market
+    applies_to: [money_market]
+  - code: MM-005
+    name: 货基利润等于已实现
+    priority: P1
+    category: money_market
+    applies_to: [money_market]
+  - code: MM-022
+    name: 货基回购比例
+    priority: P2
+    category: money_market
+    applies_to: [money_market]
+  - code: IDX-002
+    name: ETF份额变动
+    priority: P2
+    category: index
+    applies_to: [index]
+  - code: QD-001
+    name: 多币种货币资金
+    priority: P2
+    category: qdii
+    applies_to: [qdii]
+  - code: HI-004
+    name: 从业人员持有份额
+    priority: P2
+    category: holder
+    applies_to: [all]
+  - code: QR-004
+    name: 季报期初份额连续
+    priority: P2
+    category: quarterly
+    applies_to: [quarterly]
+  - code: QR-005
+    name: 季报未经审计合理性
+    priority: P3
+    category: quarterly
+    applies_to: [quarterly]
+  - code: QR-007
+    name: 季报其他资产加总
+    priority: P2
+    category: quarterly
+    applies_to: [quarterly]
+  - code: EQ-021b
+    name: 净值增长率差值(标准差)
+    priority: P2
+    category: equity
+    applies_to: [equity]
+  - code: EQ-COMPLIANCE
+    name: 权益类合规集中度
+    priority: P3
+    category: equity
+    applies_to: [equity]
+  - code: TEXT-CROSS-001
+    name: 文字跨章节一致性
+    priority: P3
+    category: disclosure
+    applies_to: [all]
