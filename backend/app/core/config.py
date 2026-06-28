@@ -55,6 +55,9 @@ class Settings(BaseSettings):
     APP_DEBUG: bool = False
     CORS_ORIGINS: list[str] = ["http://localhost:5173", "http://localhost:5174"]
 
+    # Channel U / UFA
+    UFA_RULES_DIR: str = ""
+
     @field_validator("APP_DEBUG", mode="before")
     @classmethod
     def parse_debug(cls, v):

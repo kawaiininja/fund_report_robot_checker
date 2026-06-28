@@ -1,8 +1,4 @@
-"""Channel U — UFA 数据提取与最小勾稽校验闭环。
-
-第一阶段只复用现有 ``backend/fund_extraction`` 规则提取器，保存 UFA 底稿，
-并执行少量确定性校验。完整 Excel AST 公式引擎后续可在本服务内替换/扩展。
-"""
+"""Channel U — UFA 数据提取与 AST 勾稽校验闭环。"""
 
 from __future__ import annotations
 
@@ -18,6 +14,7 @@ from sqlalchemy.orm import Session
 from fund_extraction.models import DocumentExtractionResult
 from fund_extraction.rule_extractor import FundDataRuleExtractor
 
+from ..core.config import settings
 from ..models.models import (
     Report,
     UFAExtractionRun,
@@ -26,24 +23,17 @@ from ..models.models import (
     UFAReconciliationRun,
 )
 from .rule_models import IssueCandidate
+from app.services.ufa.extraction_fields import (
+    build_extracted_fields,
+    builtin_reconciliation_rules,
+    field_rows_for_persistence,
+)
+from app.services.ufa.reconciliation.engine import ReconciliationEngine
+from app.services.ufa.reconciliation.models import ReconciliationRule
+from app.services.ufa.reconciliation.postgres_data_loader import PostgresDataLoader
+from app.services.ufa.reconciliation.postgres_sink import PostgresReconciliationSink
 
 logger = logging.getLogger(__name__)
-
-_TOLERANCE = Decimal("0.01")
-
-
-@dataclass
-class _ValidationRow:
-    rule_code: str
-    rule_name: str
-    status: str
-    severity: str = "warning"
-    formula: str = ""
-    left_value: str | None = None
-    right_value: str | None = None
-    diff_value: str | None = None
-    message: str | None = None
-    source_table_index: int | None = None
 
 
 @dataclass
@@ -60,33 +50,54 @@ def run_channel_u(
     report: Report,
     file_path: str | Path,
     disabled_rule_codes: Iterable[str] | None = None,
+    reconciliation_rules: Iterable[ReconciliationRule] | None = None,
 ) -> ChannelUResult | None:
-    """执行 Channel U 最小闭环，返回需要并入审核管道的问题候选。"""
+    """执行 Channel U 闭环，返回需要并入审核管道的问题候选。"""
     path = Path(file_path)
     if path.suffix.lower() != ".docx":
         logger.info("[Channel U] 非 DOCX 文件，跳过 UFA 提取: %s", path)
         return None
 
-    disabled = set(disabled_rule_codes or [])
     extraction = FundDataRuleExtractor().extract_file(path)
     extract_run = _persist_extraction_run(db, report, extraction)
-    field_count = _persist_field_values(db, report, extract_run, extraction)
-    validation_rows = [
-        row for row in _validate_extraction(extraction)
-        if row.rule_code not in disabled
-    ]
-    recon_run = _persist_reconciliation(db, report, extract_run, validation_rows)
-    issues = _validation_rows_to_issues(validation_rows)
+    extracted_fields = build_extracted_fields(extraction)
+    field_count = _persist_field_values(db, report, extract_run, extracted_fields, extraction)
+
+    rules = _resolve_reconciliation_rules(reconciliation_rules)
+    data_loader = PostgresDataLoader(db)
+    sink = PostgresReconciliationSink(db, report.id)
+    engine = ReconciliationEngine(data_loader=data_loader, sink=sink)
+    summary = engine.reconcile_run(
+        extract_run_id=str(extract_run.id),
+        rules=rules,
+        scope="current",
+        disabled_rule_codes=disabled_rule_codes,
+    )
+    engine.close()
+
+    recon_run = db.query(UFAReconciliationRun).filter(
+        UFAReconciliationRun.id == summary.recon_run_id
+    ).first()
+    if recon_run is None:
+        raise RuntimeError(f"reconciliation run missing: {summary.recon_run_id}")
+
+    _append_extraction_issue_rows(db, recon_run, extraction)
+    issues = _reconciliation_results_to_issues(
+        db.query(UFAReconciliationResult)
+        .filter(UFAReconciliationResult.run_id == recon_run.id)
+        .all()
+    )
 
     extract_run.summary = {
         **(extract_run.summary or {}),
         "fields_persisted": field_count,
         "issues": len(issues),
+        "reconciliation_engine": "ast",
     }
     db.flush()
 
     logger.info(
-        "[Channel U] 完成 report_id=%s fields=%s issues=%s",
+        "[Channel U] AST 完成 report_id=%s fields=%s issues=%s",
         report.id,
         field_count,
         len(issues),
@@ -103,6 +114,28 @@ def run_channel_u(
             "status": recon_run.status,
         },
     )
+
+
+def _resolve_reconciliation_rules(
+    override_rules: Iterable[ReconciliationRule] | None,
+) -> list[ReconciliationRule]:
+    if override_rules is not None:
+        return list(override_rules)
+
+    rules = list(builtin_reconciliation_rules())
+    rules_dir = (settings.UFA_RULES_DIR or "").strip()
+    if rules_dir:
+        from app.services.ufa.config.reconciliation_rules import ReconciliationRules
+
+        loader = ReconciliationRules(Path(rules_dir))
+        try:
+            loader.load()
+            excel_rules = loader.get_rules("current")
+            if excel_rules:
+                rules.extend(excel_rules)
+        except Exception as exc:
+            logger.warning("[Channel U] 加载 Excel 勾稽规则失败，继续使用内置规则: %s", exc)
+    return rules
 
 
 def _persist_extraction_run(
@@ -138,9 +171,12 @@ def _persist_field_values(
     db: Session,
     report: Report,
     run: UFAExtractionRun,
+    extracted_fields,
     extraction: DocumentExtractionResult,
 ) -> int:
-    rows = list(_field_rows(extraction))
+    rows = field_rows_for_persistence(extracted_fields)
+    if not rows:
+        rows = list(_legacy_field_rows(extraction))
     for row in rows:
         db.add(UFAFieldValue(
             run_id=run.id,
@@ -159,59 +195,24 @@ def _persist_field_values(
     return len(rows)
 
 
-def _persist_reconciliation(
+def _append_extraction_issue_rows(
     db: Session,
-    report: Report,
-    extract_run: UFAExtractionRun,
-    rows: list[_ValidationRow],
-) -> UFAReconciliationRun:
-    passed = sum(1 for row in rows if row.status == "pass")
-    failed = sum(1 for row in rows if row.status in {"failed", "evaluation_failed"})
-    skipped = sum(1 for row in rows if row.status == "skipped")
-    status = "failed" if failed else "partial" if skipped else "success"
-
-    run = UFAReconciliationRun(
-        extract_run_id=extract_run.id,
-        report_id=report.id,
-        scope="current",
-        status=status,
-        rules_total=len(rows),
-        rules_passed=passed,
-        rules_failed=failed,
-        rules_skipped=skipped,
-    )
-    db.add(run)
-    db.flush()
-
-    for row in rows:
-        db.add(UFAReconciliationResult(
-            run_id=run.id,
-            rule_code=row.rule_code,
-            rule_name=row.rule_name,
-            formula=row.formula,
-            status=row.status,
-            severity=row.severity,
-            left_value=row.left_value,
-            right_value=row.right_value,
-            diff_value=row.diff_value,
-            message=row.message,
-            source_table_index=row.source_table_index,
-        ))
-    db.flush()
-    return run
-
-
-def _validate_extraction(extraction: DocumentExtractionResult) -> list[_ValidationRow]:
-    rows: list[_ValidationRow] = []
-
+    recon_run: UFAReconciliationRun,
+    extraction: DocumentExtractionResult,
+) -> None:
     if extraction.errors:
-        rows.append(_ValidationRow(
+        db.add(UFAReconciliationResult(
+            run_id=recon_run.id,
             rule_code="UFA-EXTRACT-001",
             rule_name="UFA 提取过程异常",
+            formula="",
             status="evaluation_failed",
             severity="warning",
             message="；".join(extraction.errors),
         ))
+        recon_run.rules_total = (recon_run.rules_total or 0) + 1
+        recon_run.rules_skipped = (recon_run.rules_skipped or 0) + 1
+        recon_run.status = "partial"
 
     if not any((
         extraction.financial_indicators,
@@ -221,193 +222,47 @@ def _validate_extraction(extraction: DocumentExtractionResult) -> list[_Validati
         extraction.fund_expenses,
         extraction.holder_info,
     )):
-        rows.append(_ValidationRow(
+        db.add(UFAReconciliationResult(
+            run_id=recon_run.id,
             rule_code="UFA-EXTRACT-002",
             rule_name="UFA 未提取到有效底稿数据",
+            formula="",
             status="skipped",
             severity="warning",
             message="未能从报告中提取到可用于数据稽核的结构化字段",
         ))
-
-    rows.extend(_validate_share_changes(extraction))
-    rows.extend(_validate_holder_ratios(extraction))
-    rows.extend(_validate_nav_performance(extraction))
-    return rows
-
-
-def _validate_share_changes(extraction: DocumentExtractionResult) -> list[_ValidationRow]:
-    rows: list[_ValidationRow] = []
-    for idx, row in enumerate(extraction.share_changes, start=1):
-        begin = _to_decimal(row.begin_share)
-        subscription = _to_decimal(row.subscription_share) or Decimal("0")
-        redemption = _to_decimal(row.redemption_share) or Decimal("0")
-        change = _to_decimal(row.change_amount)
-        end = _to_decimal(row.end_share)
-        if begin is None or end is None:
-            continue
-
-        if change is not None:
-            left = begin + subscription - redemption + change
-            formula = "begin + subscription - redemption + change = end"
-        elif row.subscription_share or row.redemption_share:
-            left = begin + subscription - redemption
-            formula = "begin + subscription - redemption = end"
-        else:
-            continue
-
-        diff = left - end
-        status = "pass" if abs(diff) <= _TOLERANCE else "failed"
-        rows.append(_ValidationRow(
-            rule_code="UFA-SHARE-001",
-            rule_name="基金份额变动平衡校验",
-            status=status,
-            severity="danger" if status == "failed" else "info",
-            formula=formula,
-            left_value=str(left),
-            right_value=str(end),
-            diff_value=str(diff),
-            message=(
-                f"{row.share_class or f'第{idx}组'}份额变动不平："
-                f"计算值 {left}，披露期末值 {end}，差异 {diff}"
-            ) if status == "failed" else "份额变动平衡",
-        ))
-    return rows
+        recon_run.rules_total = (recon_run.rules_total or 0) + 1
+        recon_run.rules_skipped = (recon_run.rules_skipped or 0) + 1
+        recon_run.status = "partial"
+    db.flush()
 
 
-def _validate_holder_ratios(extraction: DocumentExtractionResult) -> list[_ValidationRow]:
-    rows: list[_ValidationRow] = []
-    for idx, row in enumerate(extraction.holder_info, start=1):
-        institution = _to_decimal(row.institution_ratio)
-        individual = _to_decimal(row.individual_ratio)
-        if institution is None or individual is None:
-            continue
-        total = institution + individual
-        diff = total - Decimal("100")
-        status = "pass" if abs(diff) <= _TOLERANCE else "failed"
-        rows.append(_ValidationRow(
-            rule_code="UFA-HOLDER-001",
-            rule_name="持有人结构占比合计校验",
-            status=status,
-            severity="warning" if status == "failed" else "info",
-            formula="institution_ratio + individual_ratio = 100%",
-            left_value=str(total),
-            right_value="100",
-            diff_value=str(diff),
-            message=(
-                f"{row.share_class or f'第{idx}组'}持有人占比合计为 {total}%，"
-                f"与 100% 差异 {diff}%"
-            ) if status == "failed" else "持有人占比合计为 100%",
-        ))
-    return rows
-
-
-def _validate_nav_performance(extraction: DocumentExtractionResult) -> list[_ValidationRow]:
-    rows: list[_ValidationRow] = []
-    for idx, row in enumerate(extraction.nav_performance, start=1):
-        growth = _to_decimal(row.nav_growth_rate)
-        benchmark = _to_decimal(row.benchmark_return)
-        disclosed_diff = _to_decimal(row.difference_1)
-        if growth is None or benchmark is None or disclosed_diff is None:
-            continue
-        calculated = growth - benchmark
-        diff = calculated - disclosed_diff
-        status = "pass" if abs(diff) <= _TOLERANCE else "failed"
-        rows.append(_ValidationRow(
-            rule_code="UFA-NAV-001",
-            rule_name="净值增长率与业绩基准差异校验",
-            status=status,
-            severity="warning" if status == "failed" else "info",
-            formula="nav_growth_rate - benchmark_return = difference_1",
-            left_value=str(calculated),
-            right_value=str(disclosed_diff),
-            diff_value=str(diff),
-            message=(
-                f"{row.period or f'第{idx}期'}净值增长率差异计算值 {calculated}%，"
-                f"披露值 {disclosed_diff}%，差异 {diff}%"
-            ) if status == "failed" else "净值增长率差异匹配",
-        ))
-    return rows
-
-
-def _validation_rows_to_issues(rows: list[_ValidationRow]) -> list[IssueCandidate]:
+def _reconciliation_results_to_issues(rows: list[UFAReconciliationResult]) -> list[IssueCandidate]:
     issues: list[IssueCandidate] = []
     for row in rows:
-        if row.status not in {"failed", "evaluation_failed", "skipped"}:
+        if row.status not in {"failed", "evaluation_failed", "skipped", "field_missing", "formula_parse_failed"}:
             continue
         node_id = f"table_{row.source_table_index}" if row.source_table_index is not None else ""
         issues.append(IssueCandidate(
             rule_code=row.rule_code,
-            severity=row.severity,
+            severity=row.severity or "warning",
             section_id="Channel U",
-            title=f"数据稽核：{row.rule_name}",
-            description=row.message or row.formula or row.rule_name,
+            title=f"数据稽核：{row.rule_name or row.rule_code}",
+            description=row.message or row.formula or row.rule_name or row.rule_code,
             node_id=node_id,
         ))
     return issues
 
 
-def _field_rows(extraction: DocumentExtractionResult) -> Iterable[dict[str, Any]]:
+def _legacy_field_rows(extraction: DocumentExtractionResult) -> Iterable[dict[str, Any]]:
     if extraction.basic_info:
         for field, value in extraction.basic_info.to_dict().items():
-            yield _field_row("basic_info", f"basic_info.{field}", field, value)
-
-    for idx, row in enumerate(extraction.financial_indicators, start=1):
-        data = row.to_dict()
-        for field in ("indicator_name", "amounts", "percentages"):
-            yield _field_row("financial_indicators", f"financial_indicators[{idx}].{field}", field, data.get(field, ""))
-
-    for idx, row in enumerate(extraction.nav_performance, start=1):
-        for field, value in row.to_dict().items():
-            if field in {"fund_code", "fund_name", "report_date", "share_class"}:
-                continue
-            yield _field_row("nav_performance", f"nav_performance[{idx}].{field}", field, value)
-
-    for idx, row in enumerate(extraction.portfolio, start=1):
-        for field, value in row.to_dict().items():
-            if field in {"fund_code", "fund_name", "report_date", "share_class", "table_index"}:
-                continue
-            yield _field_row(
-                "portfolio",
-                f"portfolio[{idx}].{field}",
-                field,
-                value,
-                source_table_index=row.table_index or None,
-            )
-
-    for idx, row in enumerate(extraction.share_changes, start=1):
-        for field, value in row.to_dict().items():
-            if field in {"fund_code", "fund_name", "report_date", "share_class"}:
-                continue
-            yield _field_row("share_changes", f"share_changes[{idx}].{field}", field, value)
-
-    for idx, row in enumerate(extraction.fund_expenses, start=1):
-        for field, value in row.to_dict().items():
-            if field in {"fund_code", "fund_name", "report_date", "share_class", "report_type"}:
-                continue
-            yield _field_row("fund_expenses", f"fund_expenses[{idx}].{field}", field, value)
-
-    for idx, row in enumerate(extraction.holder_info, start=1):
-        for field, value in row.to_dict().items():
-            if field in {"fund_code", "fund_name", "report_date", "share_class"}:
-                continue
-            yield _field_row("holder_info", f"holder_info[{idx}].{field}", field, value)
-
-
-def _field_row(
-    category: str,
-    ufa_address: str,
-    label: str,
-    raw_value: Any,
-    *,
-    source_table_index: int | None = None,
-) -> dict[str, Any]:
-    return {
-        "category": category,
-        "ufa_address": ufa_address,
-        "label": label,
-        "raw_value": "" if raw_value is None else str(raw_value),
-        "source_table_index": source_table_index,
-    }
+            yield {
+                "category": "basic_info",
+                "ufa_address": f"basic_info.{field}",
+                "label": field,
+                "raw_value": "" if value is None else str(value),
+            }
 
 
 def _to_decimal(value: Any) -> Decimal | None:

@@ -21,10 +21,10 @@ The current code already has the first skeleton:
 | Plan Area | Current Status | Notes |
 | --- | --- | --- |
 | PostgreSQL UFA tables | Partially complete | Models and migration exist. Need DB migration validation against PostgreSQL. |
-| Source module integration | Partially complete | Reuses existing `backend/fund_extraction`; full `fund-extractor` AST reconciliation is not migrated. |
-| Startup rule loading | Not started | No `UFARulesManager`, AST precompile, or reload API yet. |
+| Source module integration | Partially complete | AST reconciliation migrated; extraction still uses `backend/fund_extraction` spike extractors with canonical field mapping. |
+| Startup rule loading | Not started | No `UFARulesManager`, AST precompile at startup, or reload API yet. Excel rules load per-request when `UFA_RULES_DIR` is set. |
 | HTML table anchors | Complete for backend HTML | DOCX converter emits `table_0`, `table_1`, etc. Frontend click/highlight still needs manual verification. |
-| Audit pipeline Channel U | Partially complete | Channel U produces `IssueCandidate`; full formula results and source coordinates are not complete. |
+| Audit pipeline Channel U | Partially complete | Channel U uses AST engine with builtin + optional Excel rules; full ExtractPipeline extraction pending. |
 | Rule reload UI | Not started | No `/api/rules/ufa-reload` and no frontend button yet. |
 | Verification | Partially complete | Unit tests pass for service and converter. Need real DOCX and PostgreSQL E2E validation. |
 

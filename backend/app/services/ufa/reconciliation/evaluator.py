@@ -1,0 +1,237 @@
+"""Decimal evaluator for reconciliation formula ASTs."""
+
+from decimal import Decimal, ROUND_HALF_UP, InvalidOperation
+import re
+
+from app.services.ufa.errors import ErrorCode, ReconStatus
+from app.services.ufa.store import UFAStore
+from app.services.ufa.reconciliation.formula_ast import BinaryOp, Equation, Expression, FieldRef, FormulaParseError, FunctionCall, Number
+from app.services.ufa.reconciliation.formula_cache import FormulaAstCache
+from app.services.ufa.reconciliation.formula_parser import FormulaParser
+from app.services.ufa.reconciliation.models import ReconciliationResult
+
+
+class FormulaEvaluationError(ValueError):
+    """Raised for non-field runtime failures such as division by zero."""
+
+
+class FormulaEvaluator:
+    def __init__(
+        self,
+        tolerance: Decimal | str = Decimal("0.01"),
+        ast_cache: FormulaAstCache | None = None,
+    ):
+        self.tolerance = Decimal(str(tolerance))
+        self.ast_cache = ast_cache
+        self.parser = ast_cache.parser if ast_cache is not None else FormulaParser()
+
+    def evaluate_formula(self, formula: str, store: UFAStore) -> ReconciliationResult:
+        if self.ast_cache is not None:
+            cached = self.ast_cache.lookup(formula)
+            if cached.error is not None:
+                return ReconciliationResult(
+                    formula=formula,
+                    status="formula_parse_failed",
+                    message=str(cached.error),
+                )
+            if cached.equation is not None:
+                return self.evaluate_equation(cached.equation, store)
+
+        try:
+            equation = self.parser.parse(formula)
+        except FormulaParseError as exc:
+            return ReconciliationResult(
+                formula=formula,
+                status="formula_parse_failed",
+                message=str(exc),
+            )
+        return self.evaluate_equation(equation, store)
+
+    def evaluate_equation(self, equation: Equation, store: UFAStore) -> ReconciliationResult:
+        missing: list[str] = []
+        try:
+            left = self._eval(equation.left, store, missing)
+            right = self._eval(equation.right, store, missing)
+        except FormulaEvaluationError as exc:
+            if str(exc) == ErrorCode.E_SUBTABLE_AMBIGUOUS.value:
+                return ReconciliationResult(
+                    formula=equation.source,
+                    status=ReconStatus.SUB_TABLE_AMBIGUOUS.value,
+                    missing_fields=self._dedupe(missing),
+                    message=ErrorCode.E_SUBTABLE_AMBIGUOUS.value,
+                )
+            return ReconciliationResult(
+                formula=equation.source,
+                status="evaluation_failed",
+                missing_fields=missing,
+                message=str(exc),
+            )
+
+        if missing:
+            return ReconciliationResult(
+                formula=equation.source,
+                status="field_missing",
+                left_value=left,
+                right_value=right,
+                missing_fields=self._dedupe(missing),
+            )
+
+        diff = left - right
+        status = "pass" if abs(diff) <= self.tolerance else "failed"
+        if status == "failed":
+            alt_left = self._try_31_fund_level_sum(equation.left, store, missing)
+            if alt_left is not None:
+                alt_diff = alt_left - right
+                if abs(alt_diff) <= self.tolerance:
+                    left = alt_left
+                    diff = alt_diff
+                    status = "pass"
+        return ReconciliationResult(
+            formula=equation.source,
+            status=status,
+            left_value=left,
+            right_value=right,
+            diff_value=diff,
+        )
+
+    def _eval(self, expr: Expression, store: UFAStore, missing: list[str]) -> Decimal:
+        if isinstance(expr, Number):
+            return expr.value
+        if isinstance(expr, FieldRef):
+            if store.has_sub_table_ambiguity(expr.token):
+                missing.append(expr.token)
+                raise FormulaEvaluationError(ErrorCode.E_SUBTABLE_AMBIGUOUS.value)
+            value = store.get_by_formula_token(expr.token)
+            if value is None:
+                if store.has_field(expr.token) and store.is_blank_numeric_field(expr.token):
+                    return Decimal("0")
+                missing.append(expr.token)
+                return Decimal("0")
+            return value
+        if isinstance(expr, BinaryOp):
+            missing_before = len(missing)
+            left = self._eval(expr.left, store, missing)
+            right = self._eval(expr.right, store, missing)
+            if expr.op == "+":
+                return left + right
+            if expr.op == "-":
+                return left - right
+            if expr.op == "/":
+                if len(missing) > missing_before:
+                    return Decimal("0")
+                if right == 0:
+                    raise FormulaEvaluationError("division by zero")
+                return left / right
+            raise FormulaEvaluationError(f"unsupported operator: {expr.op}")
+        if isinstance(expr, FunctionCall):
+            return self._eval_function(expr, store, missing)
+        raise FormulaEvaluationError(f"unsupported expression: {expr!r}")
+
+    def _eval_function(self, expr: FunctionCall, store: UFAStore, missing: list[str]) -> Decimal:
+        name = expr.name.upper()
+        if name == "ROUND":
+            value = self._eval(expr.args[0], store, missing)
+            places = self._eval(expr.args[1], store, missing)
+            try:
+                quant = Decimal("1").scaleb(-int(places))
+                return value.quantize(quant, rounding=ROUND_HALF_UP)
+            except (InvalidOperation, ValueError) as exc:
+                raise FormulaEvaluationError("invalid ROUND precision") from exc
+
+        if name == "SUM":
+            return self._eval_sum(expr.args[0], store, missing)
+
+        if name == "MIN":
+            values = [self._eval(arg, store, missing) for arg in expr.args]
+            return min(values)
+
+        raise FormulaEvaluationError(f"unsupported function: {expr.name}")
+
+    _FORMULA_SHARE_SUFFIX = re.compile(
+        r"(?:本年度|上年度|前年度)（份额[一二三四五六]）$"
+    )
+
+    def _eval_sum(self, expr: Expression, store: UFAStore, missing: list[str]) -> Decimal:
+        if isinstance(expr, FieldRef):
+            if store.has_sub_table_ambiguity(expr.token):
+                missing.append(expr.token)
+                raise FormulaEvaluationError(ErrorCode.E_SUBTABLE_AMBIGUOUS.value)
+
+            exact = store.get_by_formula_token(expr.token)
+            if exact is not None:
+                share_values = self._share_sibling_values(expr.token, store)
+                if share_values:
+                    return sum(share_values, Decimal("0"))
+                return exact
+            if store.has_field(expr.token) and store.is_blank_numeric_field(expr.token):
+                return Decimal("0")
+
+            prefix_values = [
+                field.numeric_value
+                for field in store.fields
+                if field.numeric_value is not None
+                and field.ufa.startswith(f"{expr.token}_")
+                and not field.ufa.startswith(f"{expr.token}_sub")
+                and field.sub_table is None
+            ]
+            if prefix_values:
+                return sum(prefix_values, Decimal("0"))
+
+            missing.append(expr.token)
+            return Decimal("0")
+
+        return self._eval(expr, store, missing)
+
+    def _try_31_fund_level_sum(
+        self,
+        expr: Expression,
+        store: UFAStore,
+        missing: list[str],
+    ) -> Decimal | None:
+        """When sum(3.1…_本年度（份额X）) fails on single share, retry all-share total."""
+        if not isinstance(expr, FunctionCall) or expr.name.upper() != "SUM":
+            return None
+        inner = expr.args[0]
+        if not isinstance(inner, FieldRef):
+            return None
+        if not self._FORMULA_SHARE_SUFFIX.search(inner.token):
+            return None
+        share_values = self._share_sibling_values(inner.token, store, allow_31_suffix=True)
+        if len(share_values) <= 1:
+            return None
+        return sum(share_values, Decimal("0"))
+
+    def _share_sibling_values(
+        self,
+        token: str,
+        store: UFAStore,
+        *,
+        allow_31_suffix: bool = False,
+    ) -> list[Decimal]:
+        if not allow_31_suffix and self._FORMULA_SHARE_SUFFIX.search(token):
+            return []
+
+        values_by_ufa: dict[str, Decimal] = {}
+        for candidate in {token, store.formula_alias(token)}:
+            share_match = re.search(r"（份额[一二三四五六]）", candidate)
+            if not share_match:
+                continue
+
+            prefix = candidate[:share_match.start()]
+            suffix = candidate[share_match.end():]
+            for field in store.fields:
+                if field.numeric_value is None:
+                    continue
+                if field.ufa.startswith(f"{prefix}（份额") and field.ufa.endswith(suffix):
+                    values_by_ufa[field.ufa] = field.numeric_value
+
+        values = list(values_by_ufa.values())
+        return values if len(values) > 1 else []
+
+    def _dedupe(self, values: list[str]) -> list[str]:
+        result: list[str] = []
+        for value in values:
+            if value not in result:
+                result.append(value)
+        return result
+

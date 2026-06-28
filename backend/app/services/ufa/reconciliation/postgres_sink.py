@@ -1,0 +1,101 @@
+"""PostgreSQL persistence for UFA reconciliation runs."""
+
+from __future__ import annotations
+
+import uuid
+from decimal import Decimal
+
+from sqlalchemy.orm import Session
+
+from app.models.models import UFAReconciliationResult, UFAReconciliationRun
+from app.services.ufa.reconciliation.models import ReconciliationResult
+
+
+class PostgresReconciliationSink:
+    """Persist reconciliation results into ufa_reconciliation_* tables."""
+
+    def __init__(self, db: Session, report_id: uuid.UUID):
+        self.db = db
+        self.report_id = report_id
+        self._run: UFAReconciliationRun | None = None
+
+    def ensure_schema(self) -> None:
+        return
+
+    def begin_reconciliation_run(self, extract_run_id: str, scope: str = "current") -> str:
+        self._run = UFAReconciliationRun(
+            id=uuid.uuid4(),
+            extract_run_id=uuid.UUID(str(extract_run_id)),
+            report_id=self.report_id,
+            scope=scope,
+            status="running",
+        )
+        self.db.add(self._run)
+        self.db.flush()
+        return str(self._run.id)
+
+    def write_reconciliation_results(
+        self,
+        recon_run_id: str,
+        results: list[ReconciliationResult],
+        rule_meta: list[dict] | None = None,
+    ) -> None:
+        rule_meta = rule_meta or [{} for _ in results]
+        for result, meta in zip(results, rule_meta):
+            rule_no = str(meta.get("rule_no") or "").strip()
+            rule_sheet = str(meta.get("rule_sheet") or "").strip()
+            rule_code = f"UFA-{rule_no}" if rule_no else "UFA-UNKNOWN"
+            self.db.add(UFAReconciliationResult(
+                run_id=uuid.UUID(str(recon_run_id)),
+                rule_code=rule_code,
+                rule_name=rule_sheet or rule_code,
+                formula=result.formula,
+                status=result.status,
+                severity=_severity_for_status(result.status),
+                left_value=_decimal_text(result.left_value),
+                right_value=_decimal_text(result.right_value),
+                diff_value=_decimal_text(result.diff_value),
+                message=result.message or _missing_fields_message(result),
+                source_table_index=None,
+            ))
+
+    def finish_reconciliation_run(
+        self,
+        recon_run_id: str,
+        status: str,
+        summary: dict,
+    ) -> None:
+        run = self.db.query(UFAReconciliationRun).filter(
+            UFAReconciliationRun.id == recon_run_id
+        ).first()
+        if run is None:
+            return
+        run.status = status
+        run.rules_total = summary.get("rules_total", 0)
+        run.rules_passed = summary.get("rules_passed", 0)
+        run.rules_failed = summary.get("rules_failed", 0)
+        run.rules_skipped = summary.get("rules_skipped", 0)
+        self.db.flush()
+
+    def close(self) -> None:
+        return
+
+
+def _decimal_text(value: Decimal | None) -> str | None:
+    if value is None:
+        return None
+    return str(value)
+
+
+def _severity_for_status(status: str) -> str:
+    if status in {"failed", "evaluation_failed", "precision_exceeded"}:
+        return "danger"
+    if status in {"field_missing", "formula_parse_failed", "skipped"}:
+        return "warning"
+    return "info"
+
+
+def _missing_fields_message(result: ReconciliationResult) -> str:
+    if result.missing_fields:
+        return "缺失字段: " + ", ".join(result.missing_fields)
+    return result.message or ""
