@@ -59,6 +59,8 @@ export interface Issue {
   diffValue?: string | null
   aiSuggestion?: string | null
   fundType?: string | null
+  issueSource?: string | null
+  elementType?: string | null
 }
 
 export interface IssueListResponse {
@@ -118,6 +120,8 @@ function mapIssue(data: any): Issue {
     diffValue: data.diff_value,
     aiSuggestion: data.ai_suggestion,
     fundType: data.fund_type ?? null,
+    issueSource: data.issue_source ?? null,
+    elementType: data.element_type ?? null,
   }
 }
 

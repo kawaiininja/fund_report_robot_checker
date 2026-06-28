@@ -26,6 +26,12 @@ from app.services.ufa.extraction_fields import (
     build_extracted_fields,
     field_rows_for_persistence,
 )
+from app.services.ufa.issue_presentation import (
+    format_ufa_issue_description,
+    format_ufa_issue_diff,
+    format_ufa_issue_title,
+    map_ufa_issue_severity,
+)
 from app.services.ufa.reconciliation.engine import ReconciliationEngine
 from app.services.ufa.reconciliation.models import ReconciliationRule
 from app.services.ufa.reconciliation.postgres_data_loader import PostgresDataLoader
@@ -68,6 +74,10 @@ def run_channel_u(
         if reconciliation_rules is not None
         else rules_manager.get_reconciliation_rules("current")
     )
+    cross_rules = rules_manager.get_reconciliation_rules("cross")
+    fund = report.fund
+    fund_type = (fund.type or "") if fund else ""
+    is_new_fund = _is_new_fund(fund, report)
     data_loader = PostgresDataLoader(db)
     sink = PostgresReconciliationSink(db, report.id)
     engine = ReconciliationEngine(data_loader=data_loader, sink=sink)
@@ -75,10 +85,23 @@ def run_channel_u(
         extract_run_id=str(extract_run.id),
         rules=rules,
         scope="current",
+        fund_type=fund_type,
+        is_new_fund=is_new_fund,
         disabled_rule_codes=disabled_rule_codes,
         fund_registry=rules_manager.get_fund_registry(),
         ast_cache=rules_manager.get_ast_cache(),
     )
+    if cross_rules:
+        engine.reconcile_run(
+            extract_run_id=str(extract_run.id),
+            rules=cross_rules,
+            scope="cross",
+            fund_type=fund_type,
+            is_new_fund=is_new_fund,
+            disabled_rule_codes=disabled_rule_codes,
+            fund_registry=rules_manager.get_fund_registry(),
+            ast_cache=rules_manager.get_ast_cache(),
+        )
     engine.close()
 
     recon_run = db.query(UFAReconciliationRun).filter(
@@ -88,9 +111,14 @@ def run_channel_u(
         raise RuntimeError(f"reconciliation run missing: {summary.recon_run_id}")
 
     _append_extraction_issue_rows(db, recon_run, extraction)
+    recon_run_ids = [
+        row.id for row in db.query(UFAReconciliationRun).filter(
+            UFAReconciliationRun.extract_run_id == extract_run.id
+        ).all()
+    ]
     issues = _reconciliation_results_to_issues(
         db.query(UFAReconciliationResult)
-        .filter(UFAReconciliationResult.run_id == recon_run.id)
+        .filter(UFAReconciliationResult.run_id.in_(recon_run_ids))
         .all()
     )
 
@@ -229,13 +257,21 @@ def _reconciliation_results_to_issues(rows: list[UFAReconciliationResult]) -> li
         node_id = f"table_{row.source_table_index}" if row.source_table_index is not None else ""
         issues.append(IssueCandidate(
             rule_code=row.rule_code,
-            severity=row.severity or "warning",
+            severity=map_ufa_issue_severity(row),
             section_id="Channel U",
-            title=f"数据稽核：{row.rule_name or row.rule_code}",
-            description=row.message or row.formula or row.rule_name or row.rule_code,
+            title=format_ufa_issue_title(row),
+            description=format_ufa_issue_description(row),
+            diff_value=format_ufa_issue_diff(row),
             node_id=node_id,
         ))
     return issues
+
+
+def _is_new_fund(fund, report: Report) -> bool:
+    if fund is None or fund.established_date is None or report.period_end is None:
+        return False
+    period_end = report.period_end
+    return (period_end - fund.established_date).days < 365
 
 
 def _legacy_field_rows(extraction: DocumentExtractionResult) -> Iterable[dict[str, Any]]:

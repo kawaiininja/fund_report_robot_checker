@@ -153,12 +153,13 @@ StandardizedReportData = StandardizedExtractedData
 class IssueCandidate(BaseModel):
     """规则引擎检出的问题候选"""
     rule_code: str
-    severity: str  # danger / warning / info
+    severity: str  # danger / warning / info / skip
     section_id: str
     title: str
     description: str
     node_id: str = ""
     page_number: int = 0
+    diff_value: str = ""
 
 class RuleContext(BaseModel):
     """规则执行上下文"""

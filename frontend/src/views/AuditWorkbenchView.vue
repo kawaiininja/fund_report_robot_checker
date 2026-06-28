@@ -8,6 +8,7 @@
 import { inject, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { useAuditWorkbench } from './audit-workbench/useAuditWorkbench'
+import { getIssueSourceLabel, getIssueTypeLabel } from './audit-workbench/issuePresentation'
 import { clearAllData } from '@/api/report'
 import { sanitizeReportHtml } from '@/utils/sanitize'
 import SubmitReviewModal from './audit-workbench/SubmitReviewModal.vue'
@@ -282,6 +283,8 @@ async function handleClearAllConfirm() {
           >
             <div class="issue-header">
               <span class="tag" :class="'tag-' + issue.severity">{{ severityLabel(issue.severity) }}</span>
+              <span v-if="getIssueSourceLabel(issue.issueSource)" class="issue-source-tag">{{ getIssueSourceLabel(issue.issueSource) }}</span>
+              <span v-if="getIssueTypeLabel(issue)" class="issue-type-tag">{{ getIssueTypeLabel(issue) }}</span>
               <span class="issue-title">{{ issue.title }}</span>
             </div>
             <div class="issue-desc">{{ issue.description }}</div>
@@ -596,6 +599,25 @@ async function handleClearAllConfirm() {
 .issue-card.danger { border-left: 3px solid #EF4444; }
 .issue-card.warning { border-left: 3px solid #F59E0B; }
 .issue-card.info { border-left: 3px solid #3B82F6; }
+.issue-card.skip { border-left: 3px solid #94A3B8; opacity: 0.95; }
+
+.issue-source-tag {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: #EEF2FF;
+  color: #4338CA;
+  white-space: nowrap;
+}
+
+.issue-type-tag {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: #F3F4F6;
+  color: #4B5563;
+  white-space: nowrap;
+}
 .issue-header { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
 .issue-title { font-size: 13px; font-weight: 600; }
 .issue-desc { font-size: 12px; color: var(--text-sub); margin-bottom: 4px; line-height: 1.5; }

@@ -29,6 +29,8 @@ function mapIssue(data: any): Issue {
     diffValue: data.diff_value,
     aiSuggestion: data.ai_suggestion,
     fundType: data.fund_type ?? null,
+    issueSource: data.issue_source ?? null,
+    elementType: data.element_type ?? null,
   }
 }
 

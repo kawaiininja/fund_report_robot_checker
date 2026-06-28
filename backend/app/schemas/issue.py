@@ -19,6 +19,8 @@ class IssueOut(BaseModel):
     handler: str | None = None
     handled_at: str | None = None
     created_at: str | None = None
+    issue_source: str | None = None
+    element_type: str | None = None
 
     model_config = {"from_attributes": True}
 
@@ -41,6 +43,8 @@ class IssueOut(BaseModel):
             handler=str(item.handler) if item.handler else None,
             handled_at=item.handled_at.isoformat() if item.handled_at else None,
             created_at=item.created_at.isoformat() if item.created_at else None,
+            issue_source=item.issue_source,
+            element_type=item.element_type,
         )
 
 
