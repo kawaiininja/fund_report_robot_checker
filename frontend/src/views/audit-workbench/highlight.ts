@@ -10,6 +10,11 @@ export function getIssueHighlightPos(issue: any): IssueHighlightPos | null {
   return issue?.highlightPos || issue?.highlight_pos || null
 }
 
+export function findHighlightTarget(container: ParentNode | null | undefined, nodeId: string): Element | null {
+  if (!container || !nodeId) return null
+  return container.querySelector(`[data-node-id="${nodeId}"]`)
+}
+
 export function flashIssueTarget(el: Element) {
   const highlights = el.querySelectorAll('.highlight-danger, .highlight-warning, .highlight-info')
   if (highlights.length === 0) {

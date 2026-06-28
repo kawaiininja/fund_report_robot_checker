@@ -13,7 +13,7 @@ import {
   getReconciliationMatrix,
   getCrossPeriod,
 } from '@/api/report'
-import { flashIssueTarget, getIssueHighlightPos } from './highlight'
+import { flashIssueTarget, findHighlightTarget, getIssueHighlightPos } from './highlight'
 import { loadMockData } from './mockData'
 
 export type RightTabKey = 'issues' | 'compare' | 'cross' | 'text'
@@ -287,7 +287,7 @@ export function useAuditWorkbench() {
       const issue = auditStore.issues.find((i) => i.id === id)
       const highlightPos = getIssueHighlightPos(issue)
       if (highlightPos?.nodeId) {
-        const el = contentRef.value?.querySelector(`[data-node-id="${highlightPos.nodeId}"]`)
+        const el = findHighlightTarget(contentRef.value, highlightPos.nodeId)
         if (el) {
           el.scrollIntoView({ behavior: 'smooth', block: 'center' })
           flashIssueTarget(el)

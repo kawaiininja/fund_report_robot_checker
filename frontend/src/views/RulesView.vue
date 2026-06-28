@@ -5,7 +5,7 @@
  * 已对接真实 API
  */
 import { ref, onMounted, watch } from 'vue'
-import { listRules, createRule, toggleRule, exportRules, importRules } from '@/api/rule'
+import { listRules, createRule, toggleRule, exportRules, importRules, reloadUfaRules, UfaRulesReloadError, type UfaRuleParseError } from '@/api/rule'
 import { inject } from 'vue'
 
 const toast: any = inject('toast')
@@ -353,6 +353,31 @@ async function handleImportFile(e: Event) {
     input.value = ''
   }
 }
+
+// ---- UFA Excel 规则同步 ----
+const syncingUfaRules = ref(false)
+const showUfaReloadErrorModal = ref(false)
+const ufaReloadErrors = ref<UfaRuleParseError[]>([])
+
+async function handleSyncUfaRules() {
+  syncingUfaRules.value = true
+  try {
+    const result = await reloadUfaRules()
+    toast?.success?.(
+      `Excel 规则同步成功：当期勾稽 ${result.reconciliationCurrent} 条，跨期 ${result.reconciliationCross} 条，提取表 ${result.extractionTables} 张`
+    )
+  } catch (e) {
+    if (e instanceof UfaRulesReloadError) {
+      ufaReloadErrors.value = e.parseErrors
+      showUfaReloadErrorModal.value = true
+      toast?.error?.('Excel 规则同步完成，但存在公式解析错误')
+    } else {
+      toast?.error?.('Excel 规则同步失败，请稍后重试')
+    }
+  } finally {
+    syncingUfaRules.value = false
+  }
+}
 </script>
 
 <template>
@@ -398,6 +423,9 @@ async function handleImportFile(e: Event) {
           <button class="btn" :disabled="importing" @click="triggerImport">{{ importing ? '导入中...' : '📥 导入' }}</button>
           <input ref="importFileRef" type="file" accept=".xlsx,.json,.csv" style="display: none;" @change="handleImportFile" />
           <button class="btn" :disabled="exporting" @click="handleExportRules">{{ exporting ? '导出中...' : '📤 导出' }}</button>
+          <button class="btn btn-ufa-sync" :disabled="syncingUfaRules" @click="handleSyncUfaRules">
+            {{ syncingUfaRules ? '同步中...' : '🔄 同步 Excel 规则' }}
+          </button>
         </div>
       </div>
 
@@ -589,6 +617,25 @@ async function handleImportFile(e: Event) {
           <button class="btn btn-primary" :disabled="!testInput || testing" @click="handleTestRule">
             {{ testing ? '测试中...' : '运行测试' }}
           </button>
+        </div>
+      </div>
+    </div>
+    <!-- UFA 规则同步错误弹窗 -->
+    <div v-if="showUfaReloadErrorModal" class="modal-overlay active" @click.self="showUfaReloadErrorModal = false">
+      <div class="modal" style="width: 640px;">
+        <div class="modal-header">⚠️ Excel 规则公式解析错误</div>
+        <div class="modal-body">
+          <p class="ufa-error-intro">规则已重载，但以下公式存在语法错误，请修正 Excel 后重新同步：</p>
+          <div class="ufa-error-list">
+            <div v-for="(err, i) in ufaReloadErrors" :key="i" class="ufa-error-item">
+              <div class="ufa-error-title">{{ err.ruleNo }}<span v-if="err.ruleSheet"> · {{ err.ruleSheet }}</span></div>
+              <code v-if="err.formula" class="ufa-error-formula">{{ err.formula }}</code>
+              <div class="ufa-error-message">{{ err.message }}</div>
+            </div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button class="btn btn-primary" @click="showUfaReloadErrorModal = false">知道了</button>
         </div>
       </div>
     </div>
@@ -852,5 +899,54 @@ async function handleImportFile(e: Event) {
   font-size: 11px;
   font-weight: 600;
   color: var(--text-main);
+}
+
+.btn-ufa-sync {
+  border-color: #6366F1;
+  color: #6366F1;
+}
+
+.btn-ufa-sync:hover:not(:disabled) {
+  background: #EEF2FF;
+}
+
+.ufa-error-intro {
+  font-size: 13px;
+  color: var(--text-sub);
+  margin-bottom: 12px;
+}
+
+.ufa-error-list {
+  max-height: 320px;
+  overflow-y: auto;
+}
+
+.ufa-error-item {
+  padding: 10px 12px;
+  border: 1px solid #FECACA;
+  border-radius: 6px;
+  background: #FEF2F2;
+  margin-bottom: 8px;
+}
+
+.ufa-error-title {
+  font-weight: 600;
+  font-size: 13px;
+  color: #991B1B;
+  margin-bottom: 4px;
+}
+
+.ufa-error-formula {
+  display: block;
+  font-size: 11px;
+  font-family: 'SF Mono', 'Menlo', monospace;
+  color: var(--text-sub);
+  margin-bottom: 4px;
+  word-break: break-all;
+}
+
+.ufa-error-message {
+  font-size: 12px;
+  color: #B91C1C;
 }
 </style>

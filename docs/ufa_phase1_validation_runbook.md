@@ -31,6 +31,17 @@ The first validation attempt found two environment prerequisites:
 
 The remaining manual validation is UI-level click/highlight behavior in the audit workbench.
 
+Automated coverage added in `frontend/src/views/audit-workbench/__tests__/highlight.spec.ts`:
+
+- `findHighlightTarget()` locates `[data-node-id="table_N"]` anchors in document HTML.
+- End-to-end helper test verifies issue `highlight_pos` → DOM target → flash animation.
+
+Run:
+
+```bash
+cd frontend && npm test -- --run src/views/audit-workbench/__tests__/highlight.spec.ts
+```
+
 ## Prerequisites
 
 From the repository root `数字员工`:

@@ -1,6 +1,6 @@
 # UFA Channel U Remaining Implementation Roadmap
 
-> Status date: 2026-06-28
+> Status date: 2026-06-28 (updated after Phase 4 frontend reload)
 >
 > Source references: `docs/ufa_integration_plan.md`, `docs/ufa_integration_decision_log.md`
 
@@ -20,13 +20,13 @@ The current code already has the first skeleton:
 
 | Plan Area | Current Status | Notes |
 | --- | --- | --- |
-| PostgreSQL UFA tables | Partially complete | Models and migration exist. Need DB migration validation against PostgreSQL. |
+| PostgreSQL UFA tables | Partially complete | Models and migration exist. DB migration validated locally (revision `010`). |
 | Source module integration | Partially complete | AST reconciliation migrated; extraction still uses `backend/fund_extraction` spike extractors with canonical field mapping. |
 | Startup rule loading | Complete | `UFARulesManager` loads at startup; hot reload via `POST /api/rules/ufa-reload`. |
-| HTML table anchors | Complete for backend HTML | DOCX converter emits `table_0`, `table_1`, etc. Frontend click/highlight still needs manual verification. |
+| HTML table anchors | Complete for backend HTML | DOCX converter emits `table_0`, `table_1`, etc. Frontend click/highlight covered by unit tests; manual workbench verification recommended. |
 | Audit pipeline Channel U | Partially complete | Channel U uses AST engine with builtin + optional Excel rules; full ExtractPipeline extraction pending. |
-| Rule reload UI | Not started | No `/api/rules/ufa-reload` and no frontend button yet. |
-| Verification | Partially complete | Unit tests pass for service and converter. Need real DOCX and PostgreSQL E2E validation. |
+| Rule reload UI | Complete | `RulesView.vue` exposes「同步 Excel 规则」button calling `/api/rules/ufa-reload`; parse errors shown in modal. |
+| Verification | Partially complete | Unit tests pass for service, converter, rules API, and highlight helpers. Need real DOCX and PostgreSQL E2E validation. |
 
 ## Phase 1: Make The Current Skeleton Deployable
 
@@ -36,17 +36,18 @@ Prove the current Channel U skeleton works in the real backend environment befor
 
 ### Tasks
 
-- [ ] Run Alembic migration against the configured PostgreSQL database.
-- [ ] Verify these tables exist:
+- [x] Run Alembic migration against the configured PostgreSQL database.
+- [x] Verify these tables exist:
   - `ufa_extraction_run`
   - `ufa_field_value`
   - `ufa_reconciliation_run`
   - `ufa_reconciliation_result`
-- [ ] Run a real or semi-real DOCX report through the audit flow.
-- [ ] Verify UFA rows are written and UFA issues appear in `audit_issue`.
-- [ ] Manually check that issue highlighting can target `table_*` anchors.
-- [ ] Keep existing focused tests green:
+- [x] Run a real or semi-real DOCX report through the audit flow (service-level validation).
+- [x] Verify UFA rows are written and UFA issues appear in `audit_issue`.
+- [ ] Manually check that issue highlighting can target `table_*` anchors in the audit workbench UI.
+- [x] Keep existing focused tests green:
   - `pytest tests/test_channel_u_service.py tests/test_docx_html_converter.py tests/test_audit_pipeline_units.py -q`
+  - `npm test -- --run src/views/audit-workbench/__tests__/highlight.spec.ts`
 
 ### Exit Criteria
 
@@ -63,17 +64,17 @@ Replace the temporary deterministic checks with the Excel-driven formula engine 
 
 ### Tasks
 
-- [ ] Migrate or reuse formula components:
+- [x] Migrate or reuse formula components:
   - `reconciliation/formula_parser.py`
   - `reconciliation/formula_ast.py`
   - `reconciliation/evaluator.py`
   - `reconciliation/formula_cache.py`
   - `config/reconciliation_rules.py`
-- [ ] Add `PostgresDataLoader` to assemble `UFAStore` from `ufa_field_value`.
-- [ ] Add `PostgresSink` or service-layer persistence functions for formula results.
-- [ ] Keep the public `run_channel_u()` service boundary stable.
-- [ ] Convert formula failures into user-readable `IssueCandidate` records.
-- [ ] Add tests for:
+- [x] Add `PostgresDataLoader` to assemble `UFAStore` from `ufa_field_value`.
+- [x] Add `PostgresSink` or service-layer persistence functions for formula results.
+- [x] Keep the public `run_channel_u()` service boundary stable.
+- [x] Convert formula failures into user-readable `IssueCandidate` records.
+- [x] Add tests for:
   - current-period formulas
   - missing fields
   - skipped rules
@@ -94,15 +95,15 @@ Load UFA Excel rules once, precompile formulas, and expose a controlled reload p
 
 ### Tasks
 
-- [ ] Add `UFARulesManager`.
-- [ ] Load and cache:
+- [x] Add `UFARulesManager`.
+- [x] Load and cache:
   - reconciliation rules
   - table extraction rules
   - fund registry
-- [ ] Precompile formula ASTs.
-- [ ] Prefer deploy-time validation and runtime degradation over hard production startup failure unless explicitly configured.
-- [ ] Add `POST /api/rules/ufa-reload` with `require_role("admin", "rule_admin")`.
-- [ ] Return actionable parse errors to callers.
+- [x] Precompile formula ASTs.
+- [x] Prefer deploy-time validation and runtime degradation over hard production startup failure unless explicitly configured.
+- [x] Add `POST /api/rules/ufa-reload` with `require_role("admin", "rule_admin")`.
+- [x] Return actionable parse errors to callers.
 
 ### Exit Criteria
 
@@ -118,9 +119,9 @@ Make Channel U results understandable and actionable for auditors.
 
 ### Tasks
 
-- [ ] Add a Rules page action to trigger UFA rule reload.
+- [x] Add a Rules page action to trigger UFA rule reload.
 - [ ] Show Channel U issue source/type in the workbench.
-- [ ] Verify click-to-table behavior for `highlight_pos = {"type": "table", "nodeId": "table_N"}`.
+- [x] Verify click-to-table behavior for `highlight_pos = {"type": "table", "nodeId": "table_N"}` (unit tests; manual UI check pending).
 - [ ] Translate UFA addresses and formulas into business-friendly descriptions.
 - [ ] Clearly show skipped/missing-data warnings.
 
@@ -153,4 +154,4 @@ Make the implementation robust for real production usage and historical reconcil
 
 ## Immediate Next Step
 
-Run Phase 1 validation. If the configured PostgreSQL database is unavailable in the local environment, add a repeatable validation command or script that can be run once PostgreSQL is available, and keep unit-level tests green.
+Complete remaining Phase 4 workbench UX (Channel U issue labeling, business-friendly descriptions, skipped-data warnings) and run manual audit workbench highlight verification with a real DOCX report. Then proceed to Phase 5 cross-period hardening.
