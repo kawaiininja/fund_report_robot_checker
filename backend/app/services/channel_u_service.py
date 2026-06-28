@@ -14,7 +14,6 @@ from sqlalchemy.orm import Session
 from fund_extraction.models import DocumentExtractionResult
 from fund_extraction.rule_extractor import FundDataRuleExtractor
 
-from ..core.config import settings
 from ..models.models import (
     Report,
     UFAExtractionRun,
@@ -25,13 +24,13 @@ from ..models.models import (
 from .rule_models import IssueCandidate
 from app.services.ufa.extraction_fields import (
     build_extracted_fields,
-    builtin_reconciliation_rules,
     field_rows_for_persistence,
 )
 from app.services.ufa.reconciliation.engine import ReconciliationEngine
 from app.services.ufa.reconciliation.models import ReconciliationRule
 from app.services.ufa.reconciliation.postgres_data_loader import PostgresDataLoader
 from app.services.ufa.reconciliation.postgres_sink import PostgresReconciliationSink
+from app.services.ufa.rules_manager import get_ufa_rules_manager
 
 logger = logging.getLogger(__name__)
 
@@ -63,7 +62,12 @@ def run_channel_u(
     extracted_fields = build_extracted_fields(extraction)
     field_count = _persist_field_values(db, report, extract_run, extracted_fields, extraction)
 
-    rules = _resolve_reconciliation_rules(reconciliation_rules)
+    rules_manager = get_ufa_rules_manager()
+    rules = (
+        list(reconciliation_rules)
+        if reconciliation_rules is not None
+        else rules_manager.get_reconciliation_rules("current")
+    )
     data_loader = PostgresDataLoader(db)
     sink = PostgresReconciliationSink(db, report.id)
     engine = ReconciliationEngine(data_loader=data_loader, sink=sink)
@@ -72,6 +76,8 @@ def run_channel_u(
         rules=rules,
         scope="current",
         disabled_rule_codes=disabled_rule_codes,
+        fund_registry=rules_manager.get_fund_registry(),
+        ast_cache=rules_manager.get_ast_cache(),
     )
     engine.close()
 
@@ -114,28 +120,6 @@ def run_channel_u(
             "status": recon_run.status,
         },
     )
-
-
-def _resolve_reconciliation_rules(
-    override_rules: Iterable[ReconciliationRule] | None,
-) -> list[ReconciliationRule]:
-    if override_rules is not None:
-        return list(override_rules)
-
-    rules = list(builtin_reconciliation_rules())
-    rules_dir = (settings.UFA_RULES_DIR or "").strip()
-    if rules_dir:
-        from app.services.ufa.config.reconciliation_rules import ReconciliationRules
-
-        loader = ReconciliationRules(Path(rules_dir))
-        try:
-            loader.load()
-            excel_rules = loader.get_rules("current")
-            if excel_rules:
-                rules.extend(excel_rules)
-        except Exception as exc:
-            logger.warning("[Channel U] 加载 Excel 勾稽规则失败，继续使用内置规则: %s", exc)
-    return rules
 
 
 def _persist_extraction_run(

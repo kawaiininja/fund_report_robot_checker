@@ -57,10 +57,18 @@ class Settings(BaseSettings):
 
     # Channel U / UFA
     UFA_RULES_DIR: str = ""
+    UFA_RULES_FAIL_FAST: bool = False
 
     @field_validator("APP_DEBUG", mode="before")
     @classmethod
     def parse_debug(cls, v):
+        if isinstance(v, str):
+            return v.lower() in ("true", "1", "yes")
+        return bool(v)
+
+    @field_validator("UFA_RULES_FAIL_FAST", mode="before")
+    @classmethod
+    def parse_ufa_rules_fail_fast(cls, v):
         if isinstance(v, str):
             return v.lower() in ("true", "1", "yes")
         return bool(v)

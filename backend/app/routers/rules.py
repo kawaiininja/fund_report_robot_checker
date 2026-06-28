@@ -122,3 +122,49 @@ async def toggle_rule(
 
     db.commit()
     return {"id": str(r.id), "enabled": r.enabled}
+
+
+@router.get("/rules/ufa/status")
+async def ufa_rules_status(
+    current_user: User = Depends(require_role("admin", "rule_admin", "auditor")),
+):
+    """查看 UFA Excel 规则加载状态。"""
+    from ..services.ufa.rules_manager import get_ufa_rules_manager
+
+    return get_ufa_rules_manager().status()
+
+
+@router.post("/rules/ufa-reload")
+async def ufa_rules_reload(
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_role("admin", "rule_admin")),
+):
+    """热重载 UFA Excel 勾稽/提取/基金规则并重新预编译 AST。"""
+    from ..services.ufa.rules_manager import get_ufa_rules_manager
+
+    manager = get_ufa_rules_manager()
+    result = manager.reload()
+
+    log_action(
+        db,
+        user_id=current_user.id,
+        action="ufa_rules_reload",
+        target_type="system",
+        target_id="ufa_rules",
+        new_value={
+            "rules_dir": result.get("rules_dir"),
+            "parse_errors": len(result.get("parse_errors", [])),
+            "reconciliation_current": result.get("reconciliation_current"),
+        },
+        ip_address=request.client.host if request.client else None,
+    )
+    db.commit()
+
+    if not result.get("success"):
+        raise HTTPException(status_code=422, detail={
+            "code": "UFA_RULES_RELOAD_PARTIAL",
+            "message": "UFA 规则已重载，但存在加载警告或公式预编译错误",
+            "result": result,
+        })
+    return result

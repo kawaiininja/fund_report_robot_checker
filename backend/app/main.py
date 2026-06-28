@@ -23,6 +23,25 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         print(f"[startup] Database connection FAILED: {e}")
 
+    try:
+        from .services.ufa.rules_manager import get_ufa_rules_manager
+        manager = get_ufa_rules_manager()
+        snapshot = manager.load_at_startup(
+            settings.UFA_RULES_DIR or None,
+            fail_fast=settings.UFA_RULES_FAIL_FAST,
+        )
+        status = manager.status()
+        print(
+            "[startup] UFA rules loaded:"
+            f" dir={status.get('rules_dir') or '(builtin only)'},"
+            f" current_rules={status.get('reconciliation_current', 0)},"
+            f" parse_errors={len(status.get('parse_errors', []))}"
+        )
+    except Exception as e:
+        print(f"[startup] UFA rules load FAILED: {e}")
+        if settings.UFA_RULES_FAIL_FAST:
+            raise
+
     # 自动启动文件夹扫描（如果配置了 SCAN_WATCH_DIR）
     if settings.SCAN_WATCH_DIR:
         try:
