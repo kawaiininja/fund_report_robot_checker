@@ -14,5 +14,6 @@ redis>=5.0.0
 python-docx>=1.1.0
 watchdog>=4.0.0
 openpyxl>=3.1.0
+simpleeval>=1.0.0
 pytest>=8.0.0
 pytest-asyncio>=0.24.0
