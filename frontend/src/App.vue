@@ -137,6 +137,7 @@ async function handleChangePassword() {
 </script>
 
 <template>
+  <ToastNotify>
   <!-- 登录页：全屏独立布局，不受全局 .app flex 布局影响 -->
   <div v-if="isLoginPage" class="login-layout">
     <router-view />
@@ -242,7 +243,6 @@ async function handleChangePassword() {
     <!-- 审文悬浮组件 -->
     <RobotFab />
     <RobotChatPanel />
-    <ToastNotify />
 
     <!-- 修改密码弹窗 -->
     <div v-if="showChangePasswordModal" class="modal-overlay active" @click.self="showChangePasswordModal = false">
@@ -269,6 +269,7 @@ async function handleChangePassword() {
       </div>
     </div>
   </div>
+  </ToastNotify>
 </template>
 
 <style scoped>

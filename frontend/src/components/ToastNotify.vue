@@ -37,6 +37,7 @@ provide('toast', { success, error, warning, info })
 </script>
 
 <template>
+  <slot />
   <div class="toast-container">
     <TransitionGroup name="toast">
       <div

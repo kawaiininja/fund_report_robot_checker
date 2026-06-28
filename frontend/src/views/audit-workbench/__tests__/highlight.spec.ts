@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { flashIssueTarget, getIssueHighlightPos } from '../highlight'
+import { flashIssueTarget, findHighlightTarget, getIssueHighlightPos } from '../highlight'
 
 describe('flashIssueTarget', () => {
   it('adds flash to the table itself when no child highlight exists', () => {
@@ -36,5 +36,38 @@ describe('getIssueHighlightPos', () => {
     const issue = { highlight_pos: { type: 'table', nodeId: 'table_1' } }
 
     expect(getIssueHighlightPos(issue)?.nodeId).toBe('table_1')
+  })
+})
+
+describe('findHighlightTarget', () => {
+  it('finds table anchor by data-node-id for Channel U issues', () => {
+    const container = document.createElement('div')
+    const table = document.createElement('table')
+    table.setAttribute('data-node-id', 'table_0')
+    container.appendChild(table)
+
+    const target = findHighlightTarget(container, 'table_0')
+
+    expect(target).toBe(table)
+  })
+
+  it('returns null when container or nodeId is missing', () => {
+    expect(findHighlightTarget(null, 'table_0')).toBeNull()
+    expect(findHighlightTarget(document.createElement('div'), '')).toBeNull()
+  })
+
+  it('supports end-to-end issue click highlight for table_1', () => {
+    const container = document.createElement('div')
+    const table = document.createElement('table')
+    table.setAttribute('data-node-id', 'table_1')
+    container.appendChild(table)
+
+    const issue = { highlight_pos: { type: 'table', nodeId: 'table_1' } }
+    const pos = getIssueHighlightPos(issue)
+    const target = findHighlightTarget(container, pos!.nodeId)
+
+    expect(target).toBe(table)
+    flashIssueTarget(target!)
+    expect(table.classList.contains('highlight-flash')).toBe(true)
   })
 })

@@ -120,3 +120,92 @@ export async function importRules(file: File): Promise<{ imported: number; skipp
   })
   return res.data
 }
+
+// ---- UFA Excel 规则热重载 ----
+
+export interface UfaRuleParseError {
+  ruleSheet?: string
+  ruleNo: string
+  formula?: string
+  message: string
+}
+
+export interface UfaRulesStatus {
+  loaded: boolean
+  loadedAt?: string
+  rulesDir?: string | null
+  reconciliationCurrent: number
+  reconciliationCross: number
+  extractionTables: number
+  fundCount: number
+  formulasCached: number
+  parseErrors: UfaRuleParseError[]
+  warnings: string[]
+  success: boolean
+}
+
+export class UfaRulesReloadError extends Error {
+  parseErrors: UfaRuleParseError[]
+  warnings: string[]
+  partialResult?: UfaRulesStatus
+
+  constructor(message: string, options: {
+    parseErrors: UfaRuleParseError[]
+    warnings?: string[]
+    partialResult?: UfaRulesStatus
+  }) {
+    super(message)
+    this.name = 'UfaRulesReloadError'
+    this.parseErrors = options.parseErrors
+    this.warnings = options.warnings ?? []
+    this.partialResult = options.partialResult
+  }
+}
+
+function mapUfaParseError(data: any): UfaRuleParseError {
+  return {
+    ruleSheet: data.rule_sheet,
+    ruleNo: data.rule_no,
+    formula: data.formula,
+    message: data.message,
+  }
+}
+
+function mapUfaRulesStatus(data: any): UfaRulesStatus {
+  return {
+    loaded: data.loaded,
+    loadedAt: data.loaded_at,
+    rulesDir: data.rules_dir,
+    reconciliationCurrent: data.reconciliation_current ?? 0,
+    reconciliationCross: data.reconciliation_cross ?? 0,
+    extractionTables: data.extraction_tables ?? 0,
+    fundCount: data.fund_count ?? 0,
+    formulasCached: data.formulas_cached ?? 0,
+    parseErrors: (data.parse_errors ?? []).map(mapUfaParseError),
+    warnings: data.warnings ?? [],
+    success: data.success ?? false,
+  }
+}
+
+export async function getUfaRulesStatus(): Promise<UfaRulesStatus> {
+  const res = await client.get('/rules/ufa/status')
+  return mapUfaRulesStatus(res.data)
+}
+
+export async function reloadUfaRules(): Promise<UfaRulesStatus> {
+  try {
+    const res = await client.post('/rules/ufa-reload')
+    return mapUfaRulesStatus(res.data)
+  } catch (error: any) {
+    const detail = error?.response?.data?.detail
+    if (detail?.code === 'UFA_RULES_RELOAD_PARTIAL' && detail?.result) {
+      const partialResult = mapUfaRulesStatus(detail.result)
+      throw new UfaRulesReloadError(detail.message || 'UFA 规则重载存在错误', {
+        parseErrors: partialResult.parseErrors,
+        warnings: partialResult.warnings,
+        partialResult,
+      })
+    }
+    throw error
+  }
+}
