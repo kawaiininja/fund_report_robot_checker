@@ -61,6 +61,19 @@ def _build_merged_cell_docx(path: str) -> None:
     doc.save(path)
 
 
+def _build_multi_table_docx(path: str) -> None:
+    """Create a DOCX with two physical tables."""
+    from docx import Document
+
+    doc = Document()
+    first = doc.add_table(rows=1, cols=1)
+    first.rows[0].cells[0].text = "第一张表"
+    doc.add_paragraph("中间段落")
+    second = doc.add_table(rows=1, cols=1)
+    second.rows[0].cells[0].text = "第二张表"
+    doc.save(path)
+
+
 @pytest.fixture
 def simple_docx_path() -> str:
     with tempfile.NamedTemporaryFile(suffix=".docx", delete=False) as tmp:
@@ -77,6 +90,14 @@ def merged_docx_path() -> str:
     return path
 
 
+@pytest.fixture
+def multi_table_docx_path() -> str:
+    with tempfile.NamedTemporaryFile(suffix=".docx", delete=False) as tmp:
+        path = tmp.name
+    _build_multi_table_docx(path)
+    return path
+
+
 class TestDocxHtmlConverter:
     def test_basic_conversion(self, simple_docx_path: str) -> None:
         html = convert_docx_to_html(simple_docx_path)
@@ -86,6 +107,7 @@ class TestDocxHtmlConverter:
         assert "<em>斜体</em>" in html
         assert "<u>下划线</u>" in html
         assert "<table" in html
+        assert 'data-node-id="table_0"' in html
         assert "表头1" in html
         assert "数据2" in html
 
@@ -110,6 +132,14 @@ class TestDocxHtmlConverter:
         html = convert_docx_to_html(merged_docx_path)
         assert 'colspan="2"' in html
         assert 'rowspan="2"' in html
+
+    def test_table_anchor_uses_physical_order(self, multi_table_docx_path: str) -> None:
+        html = convert_docx_to_html(multi_table_docx_path)
+        first_idx = html.index('data-node-id="table_0"')
+        second_idx = html.index('data-node-id="table_1"')
+        assert first_idx < second_idx
+        assert "第一张表" in html
+        assert "第二张表" in html
 
     def test_no_crash_on_empty_input(self) -> None:
         with tempfile.NamedTemporaryFile(suffix=".docx", delete=False) as tmp:

@@ -640,6 +640,26 @@ async def run_audit_pipeline(
                 except Exception as e:
                     logger.error(f"[Pipeline] 通道B异常（不阻塞）: {e}", exc_info=True)
 
+            # 通道 U: UFA 底稿提取与确定性数据稽核（DOCX only）
+            try:
+                from ..services.channel_u_service import run_channel_u
+
+                channel_u = run_channel_u(
+                    db=db,
+                    report=report,
+                    file_path=file_path_str,
+                    disabled_rule_codes=disabled_codes,
+                )
+                if channel_u:
+                    numeric_issues.extend(channel_u.issues)
+                    logger.info(
+                        "[Pipeline] 通道U（UFA稽核）: %s issues, summary=%s",
+                        len(channel_u.issues),
+                        channel_u.summary,
+                    )
+            except Exception as e:
+                logger.error(f"[Pipeline] 通道U异常（不阻塞）: {e}", exc_info=True)
+
             update_task_progress(task_id, "parallel_audit", 0.7,
                                  extra={"subtask_numeric": {"status": "completed", "issues": len(numeric_issues)}})
             return numeric_issues
@@ -725,6 +745,8 @@ async def run_audit_pipeline(
 
             ai_suggestion = review_result.get("ai_suggestion")
 
+            highlight_type = "table" if candidate.node_id.startswith("table_") else "text"
+            is_channel_u = candidate.rule_code.startswith("UFA-")
             issue = AuditIssue(
                 report_id=uuid.UUID(report_id),
                 severity=candidate.severity,
@@ -733,10 +755,12 @@ async def run_audit_pipeline(
                 title=candidate.title,
                 description=candidate.description,
                 rule_id=rule_id,
-                highlight_pos={"type": "text", "nodeId": candidate.node_id} if candidate.node_id else None,
+                highlight_pos={"type": highlight_type, "nodeId": candidate.node_id} if candidate.node_id else None,
                 diff_value="",
                 ai_suggestion=ai_suggestion,
                 status="待处理",
+                issue_source="data_validator" if is_channel_u else None,
+                element_type="data" if is_channel_u else None,
             )
             db.add(issue)
             saved_count += 1

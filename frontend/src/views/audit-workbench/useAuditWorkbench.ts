@@ -13,6 +13,7 @@ import {
   getReconciliationMatrix,
   getCrossPeriod,
 } from '@/api/report'
+import { flashIssueTarget, getIssueHighlightPos } from './highlight'
 import { loadMockData } from './mockData'
 
 export type RightTabKey = 'issues' | 'compare' | 'cross' | 'text'
@@ -284,16 +285,12 @@ export function useAuditWorkbench() {
     auditStore.selectIssue(id)
     nextTick(() => {
       const issue = auditStore.issues.find((i) => i.id === id)
-      if (issue?.highlightPos?.nodeId) {
-        const el = contentRef.value?.querySelector(`[data-node-id="${issue.highlightPos!.nodeId}"]`)
+      const highlightPos = getIssueHighlightPos(issue)
+      if (highlightPos?.nodeId) {
+        const el = contentRef.value?.querySelector(`[data-node-id="${highlightPos.nodeId}"]`)
         if (el) {
           el.scrollIntoView({ behavior: 'smooth', block: 'center' })
-          const highlights = el.querySelectorAll('.highlight-danger, .highlight-warning, .highlight-info')
-          highlights.forEach((h) => {
-            h.classList.remove('highlight-flash')
-            void (h as HTMLElement).offsetWidth
-            h.classList.add('highlight-flash')
-          })
+          flashIssueTarget(el)
         }
       }
     })

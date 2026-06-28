@@ -36,12 +36,14 @@ class DocxHtmlConverter:
         self._matched_section_ids: set[str] = set()
         self._html_parts: list[str] = []
         self._numbering_counters: dict[str, list[int]] = {}
+        self._table_index = 0
         self._style_numbering = load_style_numbering(docx_path)
 
     def convert(self) -> str:
         """执行转换，返回完整 HTML 字符串（按章节包裹 <div data-node-id>）。"""
         self._html_parts = []
         self._matched_section_ids = set()
+        self._table_index = 0
         current_section_id: str | None = None
 
         for element in self.doc.element.body:
@@ -213,7 +215,9 @@ class DocxHtmlConverter:
         from docx.table import Table as DocxTable
 
         tbl = DocxTable(tbl_element, self.doc)
-        html_parts = ["<table class='doc-table'>"]
+        table_node_id = f"table_{self._table_index}"
+        self._table_index += 1
+        html_parts = [f"<table class='doc-table' data-node-id=\"{table_node_id}\">"]
 
         # 追踪纵向合并：col_idx -> 剩余行数
         rowspans: dict[int, int] = {}
