@@ -20,8 +20,10 @@ from ..models.models import (
     UFAFieldValue,
     UFAReconciliationResult,
     UFAReconciliationRun,
+    SystemConfig,
 )
 from .rule_models import IssueCandidate
+from app.services.ufa.extract_pipeline_service import run_extract_pipeline
 from app.services.ufa.extraction_fields import (
     build_extracted_fields,
     field_rows_for_persistence,
@@ -63,9 +65,8 @@ def run_channel_u(
         logger.info("[Channel U] 非 DOCX 文件，跳过 UFA 提取: %s", path)
         return None
 
-    extraction = FundDataRuleExtractor().extract_file(path)
-    extract_run = _persist_extraction_run(db, report, extraction)
-    extracted_fields = build_extracted_fields(extraction)
+    extracted_fields, extraction, pipeline_summary = _extract_ufa_fields(db, report, path)
+    extract_run = _persist_extraction_run(db, report, extraction, pipeline_summary)
     field_count = _persist_field_values(db, report, extract_run, extracted_fields, extraction)
 
     rules_manager = get_ufa_rules_manager()
@@ -80,7 +81,16 @@ def run_channel_u(
     is_new_fund = _is_new_fund(fund, report)
     data_loader = PostgresDataLoader(db)
     sink = PostgresReconciliationSink(db, report.id)
-    engine = ReconciliationEngine(data_loader=data_loader, sink=sink)
+
+    tolerance_val = Decimal("0.01")
+    tolerance_config = db.query(SystemConfig).filter_by(key="ufa_reconciliation_tolerance").first()
+    if tolerance_config:
+        try:
+            tolerance_val = Decimal(tolerance_config.value)
+        except InvalidOperation:
+            logging.warning(f"Invalid tolerance value {tolerance_config.value}, fallback to 0.01")
+
+    engine = ReconciliationEngine(data_loader=data_loader, sink=sink, tolerance=tolerance_val)
     summary = engine.reconcile_run(
         extract_run_id=str(extract_run.id),
         rules=rules,
@@ -110,7 +120,7 @@ def run_channel_u(
     if recon_run is None:
         raise RuntimeError(f"reconciliation run missing: {summary.recon_run_id}")
 
-    _append_extraction_issue_rows(db, recon_run, extraction)
+    _append_extraction_issue_rows(db, recon_run, extraction, field_count)
     recon_run_ids = [
         row.id for row in db.query(UFAReconciliationRun).filter(
             UFAReconciliationRun.extract_run_id == extract_run.id
@@ -127,6 +137,7 @@ def run_channel_u(
         "fields_persisted": field_count,
         "issues": len(issues),
         "reconciliation_engine": "ast",
+        "extraction_engine": pipeline_summary.get("engine", "legacy"),
     }
     db.flush()
 
@@ -150,12 +161,57 @@ def run_channel_u(
     )
 
 
+def _extract_ufa_fields(
+    db: Session,
+    report: Report,
+    path: Path,
+) -> tuple[list, DocumentExtractionResult, dict[str, Any]]:
+    rules_manager = get_ufa_rules_manager()
+    snapshot = rules_manager.snapshot
+    fund_code = (report.fund.code if report.fund else "").strip()
+    report_type = _to_ufa_report_type(report.report_type or "")
+    period = _period_for_report(report)
+
+    if snapshot and snapshot.rules_dir and fund_code:
+        pipeline_result = run_extract_pipeline(
+            file_path=path,
+            fund_code=fund_code,
+            report_type=report_type,
+            period=period,
+            rules_dir=snapshot.rules_dir,
+        )
+        if pipeline_result.fields:
+            extraction = _build_pipeline_extraction_result(path, pipeline_result)
+            summary = {
+                **pipeline_result.summary,
+                "engine": "extract_pipeline",
+                "errors": pipeline_result.errors,
+            }
+            return pipeline_result.fields, extraction, summary
+
+    extraction = FundDataRuleExtractor().extract_file(path)
+    return build_extracted_fields(extraction), extraction, {"engine": "legacy_rule_extractor"}
+
+
+def _build_pipeline_extraction_result(
+    path: Path,
+    pipeline_result,
+) -> DocumentExtractionResult:
+    return DocumentExtractionResult(
+        file_path=str(path),
+        source="extract_pipeline",
+        errors=list(pipeline_result.errors),
+    )
+
+
 def _persist_extraction_run(
     db: Session,
     report: Report,
     extraction: DocumentExtractionResult,
+    pipeline_summary: dict[str, Any] | None = None,
 ) -> UFAExtractionRun:
     basic = extraction.basic_info
+    pipeline_summary = pipeline_summary or {}
     run = UFAExtractionRun(
         report_id=report.id,
         fund_code=(basic.fund_code if basic else "") or (report.fund.code if report.fund else ""),
@@ -172,6 +228,17 @@ def _persist_extraction_run(
             "share_changes": len(extraction.share_changes),
             "fund_expenses": len(extraction.fund_expenses),
             "holder_info": len(extraction.holder_info),
+            **{
+                key: pipeline_summary[key]
+                for key in (
+                    "engine",
+                    "tables_found",
+                    "tables_named",
+                    "fields_extracted",
+                    "store_count",
+                )
+                if key in pipeline_summary
+            },
         },
     )
     db.add(run)
@@ -211,6 +278,7 @@ def _append_extraction_issue_rows(
     db: Session,
     recon_run: UFAReconciliationRun,
     extraction: DocumentExtractionResult,
+    field_count: int = 0,
 ) -> None:
     if extraction.errors:
         db.add(UFAReconciliationResult(
@@ -226,14 +294,15 @@ def _append_extraction_issue_rows(
         recon_run.rules_skipped = (recon_run.rules_skipped or 0) + 1
         recon_run.status = "partial"
 
-    if not any((
+    has_legacy_data = any((
         extraction.financial_indicators,
         extraction.nav_performance,
         extraction.portfolio,
         extraction.share_changes,
         extraction.fund_expenses,
         extraction.holder_info,
-    )):
+    ))
+    if field_count <= 0 and not has_legacy_data:
         db.add(UFAReconciliationResult(
             run_id=recon_run.id,
             rule_code="UFA-EXTRACT-002",

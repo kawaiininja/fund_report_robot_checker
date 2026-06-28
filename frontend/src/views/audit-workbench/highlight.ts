@@ -6,8 +6,19 @@ export interface IssueHighlightPos {
   endOffset?: number
 }
 
+export function normalizeHighlightPos(pos: IssueHighlightPos | null | undefined): IssueHighlightPos | null {
+  if (!pos) return null
+  const nodeId = pos.nodeId || (pos as { node_id?: string }).node_id || ''
+  if (!nodeId) return null
+  return {
+    ...pos,
+    nodeId,
+    type: pos.type || 'text',
+  }
+}
+
 export function getIssueHighlightPos(issue: any): IssueHighlightPos | null {
-  return issue?.highlightPos || issue?.highlight_pos || null
+  return normalizeHighlightPos(issue?.highlightPos || issue?.highlight_pos || null)
 }
 
 export function findHighlightTarget(container: ParentNode | null | undefined, nodeId: string): Element | null {
@@ -15,8 +26,28 @@ export function findHighlightTarget(container: ParentNode | null | undefined, no
   return container.querySelector(`[data-node-id="${nodeId}"]`)
 }
 
+export function scrollToHighlightTarget(container: HTMLElement | null | undefined, target: Element, offset = 80) {
+  if (!container) return
+  const containerRect = container.getBoundingClientRect()
+  const targetRect = target.getBoundingClientRect()
+  const top = targetRect.top - containerRect.top + container.scrollTop - offset
+  container.scrollTo({ top: Math.max(0, top), behavior: 'smooth' })
+}
+
 export function flashIssueTarget(el: Element) {
+  const isTable = el.tagName === 'TABLE'
   const highlights = el.querySelectorAll('.highlight-danger, .highlight-warning, .highlight-info')
+
+  if (isTable) {
+    el.classList.remove('table-highlight-active', 'highlight-flash')
+    void (el as HTMLElement).offsetWidth
+    el.classList.add('table-highlight-active', 'highlight-flash')
+    window.setTimeout(() => {
+      el.classList.remove('table-highlight-active')
+    }, 3200)
+    return
+  }
+
   if (highlights.length === 0) {
     el.classList.remove('highlight-flash')
     void (el as HTMLElement).offsetWidth
@@ -29,4 +60,17 @@ export function flashIssueTarget(el: Element) {
     void (h as HTMLElement).offsetWidth
     h.classList.add('highlight-flash')
   })
+}
+
+export function focusIssueHighlight(
+  container: HTMLElement | null | undefined,
+  issue: any,
+): boolean {
+  const highlightPos = getIssueHighlightPos(issue)
+  if (!highlightPos?.nodeId) return false
+  const target = findHighlightTarget(container, highlightPos.nodeId)
+  if (!target) return false
+  scrollToHighlightTarget(container, target)
+  flashIssueTarget(target)
+  return true
 }

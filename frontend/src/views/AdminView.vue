@@ -5,7 +5,7 @@
  * 已对接真实 API（用户列表 + 审计日志）
  */
 import { ref, onMounted, watch } from 'vue'
-import { listUsers, listAuditLogs } from '@/api/admin'
+import { listUsers, listAuditLogs, getSystemConfig, updateSystemConfig } from '@/api/admin'
 import { getScannerStatus, configureScanner, startScanner, stopScanner, scanNow } from '@/api/scanner'
 import type { ScannerStatus as ScannerStatusType } from '@/api/scanner'
 import { inject } from 'vue'
@@ -58,6 +58,10 @@ const scannerConfig = ref({ watchDir: '', targetDir: '', intervalSeconds: 60 })
 const scannerLoading = ref(false)
 const scanNowResult = ref<any>(null)
 const showScannerConfigModal = ref(false)
+
+// 系统配置
+const ufaTolerance = ref('0.01')
+const configLoading = ref(false)
 
 // 数据源配置
 const dataSources = ref([
@@ -116,6 +120,34 @@ async function loadAuditLogs() {
     console.error('加载审计日志失败', e)
   } finally {
     loading.value = false
+  }
+}
+
+async function loadSystemConfig() {
+  configLoading.value = true
+  try {
+    const data = await getSystemConfig('ufa_reconciliation_tolerance')
+    if (data.items && data.items.length > 0) {
+      ufaTolerance.value = data.items[0].value
+    }
+  } catch (e) {
+    console.error('加载系统配置失败', e)
+  } finally {
+    configLoading.value = false
+  }
+}
+
+async function handleSaveConfig() {
+  configLoading.value = true
+  try {
+    await updateSystemConfig([
+      { key: 'ufa_reconciliation_tolerance', value: String(ufaTolerance.value), description: 'UFA 勾稽容差' }
+    ])
+    toast?.success?.('系统配置已保存')
+  } catch (e) {
+    toast?.error?.('保存配置失败')
+  } finally {
+    configLoading.value = false
   }
 }
 
@@ -242,6 +274,7 @@ watch(activeTab, (tab) => {
   if (tab === 'users' && users.value.length === 0) loadUsers()
   if (tab === 'logs' && auditLogs.value.length === 0) loadAuditLogs()
   if (tab === 'scanner') loadScannerStatus()
+  if (tab === 'sysconfig') loadSystemConfig()
 })
 
 // ---- 文件夹扫描 ----
@@ -332,6 +365,7 @@ async function handleScanNow() {
       <span class="tab-item" :class="{ active: activeTab === 'logs' }" @click="activeTab = 'logs'">📜 审计日志</span>
       <span class="tab-item" :class="{ active: activeTab === 'templates' }" @click="activeTab = 'templates'">📐 模板管理</span>
       <span class="tab-item" :class="{ active: activeTab === 'scanner' }" @click="activeTab = 'scanner'">📂 文件夹扫描</span>
+      <span class="tab-item" :class="{ active: activeTab === 'sysconfig' }" @click="activeTab = 'sysconfig'">⚙️ 全局配置</span>
     </div>
 
     <!-- 用户管理 -->
@@ -557,6 +591,23 @@ async function handleScanNow() {
           <li>基金代码需在系统中已登记，否则文件会被跳过</li>
           <li>已处理文件不会重复触发审核</li>
         </ul>
+      </div>
+    </div>
+
+    <!-- 全局配置 -->
+    <div v-if="activeTab === 'sysconfig'" class="card">
+      <div class="card-header">
+        <span class="card-title">全局配置</span>
+      </div>
+      <div class="form-container" style="padding: 20px;">
+        <div class="form-group" style="max-width: 400px;">
+          <label>UFA 勾稽容差</label>
+          <div style="display: flex; gap: 10px;">
+            <input type="number" step="0.01" class="form-control" v-model="ufaTolerance" placeholder="默认 0.01">
+            <button class="btn btn-primary" :disabled="configLoading" @click="handleSaveConfig">{{ configLoading ? '保存中...' : '保存' }}</button>
+          </div>
+          <div style="font-size: 12px; color: var(--text-sub); margin-top: 8px;">控制数值稽核比对时的最大允许误差范围。</div>
+        </div>
       </div>
     </div>
 

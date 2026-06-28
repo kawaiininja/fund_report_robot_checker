@@ -63,6 +63,17 @@ cd backend && python -m app.seed            # 导入开发种子数据
 cd backend && python -m fund_extraction.cli --input-dir <dir> --output-dir <dir>  # 独立批量抽取 CLI（详见 backend/fund_extraction/README.md）
 ```
 
+### 开发辅助脚本（`backend/scripts/`）
+
+```bash
+cd backend
+python scripts/rule_coverage.py             # 检查规则覆盖率
+python scripts/run_local_audit_flow.py      # 本地跑通审核流水线（不依赖 API）
+python scripts/validate_channel_u_phase1.py # 验证 Channel U 阶段一
+python scripts/verify_channel_u_highlight.py # 验证高亮回填
+python scripts/backfill_channel_u_highlights.py # 批量回填高亮数据
+```
+
 ### 常用地址
 
 | 服务 | 地址 |
@@ -86,6 +97,7 @@ cd backend && python -m fund_extraction.cli --input-dir <dir> --output-dir <dir>
 - 新增规则**勿加** `services/rules/legacy_engine.py`，用 `@register_rule` 装饰器注册到 `registry.py`。
 - 同步 Session 与 `asyncio.to_thread()` 混用，DB 操作可能运行在事件循环中，长查询会阻塞循环——注意放入线程池或控制时长。
 - `docs/字段映射与勾稽校验对应方案.md` 已引入 UFA 统一字段地址中间层，桥接勾稽规则四层定位式与提取结果扁平列名；修改抽取/勾稽字段时先查该文档。
+- 应用启动时（`main.py` lifespan）会调用 `services/ufa/rules_manager.py` 加载 UFA 钩稽规则；规则目录由 `UFA_RULES_DIR` 指定，解析失败默认仅打印警告，置 `UFA_RULES_FAIL_FAST=true` 则启动中止。
 
 ---
 
@@ -367,11 +379,14 @@ npm scripts（来自 `frontend/package.json`）：
 
 - **测试框架**：Vitest + jsdom + `@vue/test-utils`。
 - **配置**：`frontend/vitest.config.ts`，`environment: 'jsdom'`，`globals: true`。
-- **现有测试文件 3 个**：
+- **现有测试文件**（`search_file *.spec.ts` 可即时发现新增）：
   - `frontend/src/api/__tests__/client.spec.ts`
+  - `frontend/src/api/__tests__/rule.spec.ts`
   - `frontend/src/stores/__tests__/app.spec.ts`
   - `frontend/src/utils/__tests__/sanitize.spec.ts`
-- **当前没有组件级测试**。
+  - `frontend/src/views/audit-workbench/__tests__/highlight.spec.ts`
+  - `frontend/src/views/audit-workbench/__tests__/issuePresentation.spec.ts`
+- **已有组件级测试**：集中在 `views/audit-workbench/__tests__/`，覆盖高亮与问题呈现逻辑。
 
 ---
 
@@ -434,6 +449,8 @@ npm scripts（来自 `frontend/package.json`）：
 | `SCAN_PROCESSED_DIR` | 已废弃，等同 `SCAN_TARGET_DIR` | 空 |
 | `SCAN_INTERVAL_SECONDS` | 扫描间隔 | 60 |
 | `APP_DEBUG` | 调试模式 | `false` |
+| `UFA_RULES_DIR` | UFA 钩稽规则目录（空则仅加载内置规则） | 空 |
+| `UFA_RULES_FAIL_FAST` | 启动时 UFA 规则解析失败是否中止启动 | `false` |
 | `CORS_ORIGINS` | 允许的跨域来源 | `["http://localhost:5173", "http://localhost:5174"]` |
 
 > **重要注意**：`backend/.env.example` 与 `README.md` 中仍使用 `DEBUG=true`，但 `backend/app/core/config.py` 实际读取的字段是 `APP_DEBUG`。开发时应使用 `APP_DEBUG=true`，否则配置项不会生效。
@@ -527,7 +544,7 @@ npm scripts（来自 `frontend/package.json`）：
 
 ---
 
-## 15. 修改前检查清单
+## 14. 修改前检查清单
 
 - [ ] 是否已阅读本文件（AGENTS.md）？
 - [ ] 后端修改是否涉及数据库 schema 变更？如变更，需新建 Alembic 迁移。

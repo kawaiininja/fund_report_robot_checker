@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.models.models import UFAReconciliationResult, UFAReconciliationRun
 from app.services.ufa.reconciliation.models import ReconciliationResult
+from app.services.ufa.table_index import build_ufa_table_index_lookup, resolve_table_index
 
 
 class PostgresReconciliationSink:
@@ -41,6 +42,14 @@ class PostgresReconciliationSink:
         rule_meta: list[dict] | None = None,
     ) -> None:
         rule_meta = rule_meta or [{} for _ in results]
+        recon_run = self.db.query(UFAReconciliationRun).filter(
+            UFAReconciliationRun.id == recon_run_id
+        ).first()
+        lookup = (
+            build_ufa_table_index_lookup(self.db, recon_run.extract_run_id)
+            if recon_run is not None
+            else {}
+        )
         for result, meta in zip(results, rule_meta):
             rule_no = str(meta.get("rule_no") or "").strip()
             rule_sheet = str(meta.get("rule_sheet") or "").strip()
@@ -56,7 +65,11 @@ class PostgresReconciliationSink:
                 right_value=_decimal_text(result.right_value),
                 diff_value=_decimal_text(result.diff_value),
                 message=result.message or _missing_fields_message(result),
-                source_table_index=None,
+                source_table_index=resolve_table_index(
+                    result.formula,
+                    result.missing_fields,
+                    lookup,
+                ),
             ))
 
     def finish_reconciliation_run(

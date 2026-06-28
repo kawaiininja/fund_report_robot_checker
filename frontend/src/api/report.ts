@@ -112,7 +112,15 @@ function mapIssue(data: any): Issue {
     title: data.title,
     description: data.description,
     ruleId: data.rule_id,
-    highlightPos: data.highlight_pos,
+    highlightPos: data.highlight_pos
+      ? {
+          type: data.highlight_pos.type || 'text',
+          nodeId: data.highlight_pos.nodeId || data.highlight_pos.node_id || '',
+          pageNumber: data.highlight_pos.pageNumber ?? data.highlight_pos.page_number,
+          startOffset: data.highlight_pos.startOffset ?? data.highlight_pos.start_offset,
+          endOffset: data.highlight_pos.endOffset ?? data.highlight_pos.end_offset,
+        }
+      : null,
     status: data.status,
     handler: data.handler,
     handledAt: data.handled_at,

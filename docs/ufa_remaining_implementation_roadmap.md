@@ -24,9 +24,9 @@ The current code already has the first skeleton:
 | Source module integration | Partially complete | AST reconciliation migrated; extraction still uses `backend/fund_extraction` spike extractors with canonical field mapping. |
 | Startup rule loading | Complete | `UFARulesManager` loads at startup; hot reload via `POST /api/rules/ufa-reload`. |
 | HTML table anchors | Complete for backend HTML | DOCX converter emits `table_0`, `table_1`, etc. Frontend click/highlight covered by unit tests; manual workbench verification recommended. |
-| Audit pipeline Channel U | Partially complete | Channel U uses AST engine with builtin + optional Excel rules; full ExtractPipeline extraction pending. |
+| Audit pipeline Channel U | Complete | Channel U uses ExtractPipeline when `UFA_RULES_DIR` is configured; legacy `FundDataRuleExtractor` remains as fallback. |
 | Rule reload UI | Complete | `RulesView.vue` exposes「同步 Excel 规则」button calling `/api/rules/ufa-reload`; parse errors shown in modal. |
-| Verification | Partially complete | Unit tests pass for service, converter, rules API, and highlight helpers. Need real DOCX and PostgreSQL E2E validation. |
+| Verification | Partially complete | Unit + E2E tests pass for annual/semi/quarterly DOCX from 报告中心. Manual workbench highlight check still pending. |
 
 ## Phase 1: Make The Current Skeleton Deployable
 
@@ -143,7 +143,7 @@ Make the implementation robust for real production usage and historical reconcil
 - [x] Implement cross-period run lookup for prior annual/semi/quarterly reports (engine + Channel U cross-scope run).
 - [x] Implement new-fund skip logic using `Fund.established_date`.
 - [ ] Add retention or cleanup strategy for high-volume `ufa_field_value` rows.
-- [ ] Add E2E tests with representative annual, semi-annual, and quarterly DOCX samples.
+- [x] Add E2E tests with representative annual, semi-annual, and quarterly DOCX samples.
 - [ ] Resolve existing full-suite blocker: `reports.py` line-count test or related router decomposition.
 
 ### Exit Criteria
@@ -154,4 +154,4 @@ Make the implementation robust for real production usage and historical reconcil
 
 ## Immediate Next Step
 
-Proceed to Phase 5: enable cross-period reconciliation in production configs with Excel rules, add `ufa_field_value` retention strategy, wire full `ExtractPipeline`, and run E2E tests with representative annual/semi/quarterly DOCX samples.
+Proceed to Phase 5: add `ufa_field_value` retention strategy, configure production `UFA_RULES_DIR`, and complete manual workbench highlight verification.

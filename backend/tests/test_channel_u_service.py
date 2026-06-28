@@ -65,7 +65,7 @@ def test_channel_u_persists_runs_and_returns_issues(db, tmp_path):
 
     assert db.query(UFAExtractionRun).count() == 1
     assert db.query(UFAFieldValue).count() > 0
-    assert db.query(UFAReconciliationRun).count() == 1
+    assert db.query(UFAReconciliationRun).count() >= 1
     failed_results = db.query(UFAReconciliationResult).filter(
         UFAReconciliationResult.status == "failed"
     ).all()

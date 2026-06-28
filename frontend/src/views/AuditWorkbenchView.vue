@@ -544,7 +544,14 @@ async function handleClearAllConfirm() {
 :deep(.highlight-info) { background: #FEF3C7; border-left: 3px solid #3B82F6; padding: 4px 8px; cursor: pointer; border-radius: 2px; }
 :deep(.highlight-danger.highlight-flash),
 :deep(.highlight-warning.highlight-flash),
-:deep(.highlight-info.highlight-flash) { animation: flash 1s ease-in-out 3; }
+:deep(.highlight-info.highlight-flash),
+:deep(table.table-highlight-active),
+:deep(table.highlight-flash) { animation: flash 1s ease-in-out 3; }
+:deep(table.table-highlight-active) {
+  outline: 3px solid var(--primary);
+  outline-offset: 2px;
+  background: #EFF6FF;
+}
 :deep(td.highlight-danger), :deep(td.highlight-warning) { background: inherit; }
 @keyframes flash { 0%, 100% { box-shadow: inset 0 0 0 2px transparent; } 50% { box-shadow: inset 0 0 0 2px var(--primary); } }
 .issue-flash { animation: card-flash 1s ease-in-out 3; }

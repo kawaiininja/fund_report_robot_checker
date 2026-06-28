@@ -13,7 +13,7 @@ import {
   getReconciliationMatrix,
   getCrossPeriod,
 } from '@/api/report'
-import { flashIssueTarget, findHighlightTarget, getIssueHighlightPos } from './highlight'
+import { flashIssueTarget, focusIssueHighlight, getIssueHighlightPos, scrollToHighlightTarget } from './highlight'
 import { loadMockData } from './mockData'
 
 export type RightTabKey = 'issues' | 'compare' | 'cross' | 'text'
@@ -281,19 +281,30 @@ export function useAuditWorkbench() {
     }
   }
 
-  function selectIssue(id: string) {
+  async function selectIssue(id: string) {
     auditStore.selectIssue(id)
-    nextTick(() => {
-      const issue = auditStore.issues.find((i) => i.id === id)
-      const highlightPos = getIssueHighlightPos(issue)
-      if (highlightPos?.nodeId) {
-        const el = findHighlightTarget(contentRef.value, highlightPos.nodeId)
-        if (el) {
-          el.scrollIntoView({ behavior: 'smooth', block: 'center' })
-          flashIssueTarget(el)
-        }
-      }
-    })
+    const issue = auditStore.issues.find((i) => i.id === id)
+    const highlightPos = getIssueHighlightPos(issue)
+    if (!highlightPos?.nodeId) return
+
+    if (highlightPos.type === 'table') {
+      viewMode.value = 'original'
+    }
+
+    if (!auditStore.contentHtml && reportId.value) {
+      await auditStore.loadContent(reportId.value)
+    }
+
+    await nextTick()
+
+    if (focusIssueHighlight(contentRef.value, issue)) {
+      return
+    }
+
+    // 内容 DOM 可能尚未渲染完成，再试一次
+    window.setTimeout(() => {
+      focusIssueHighlight(contentRef.value, issue)
+    }, 120)
   }
 
   function handleContentClick(e: MouseEvent) {

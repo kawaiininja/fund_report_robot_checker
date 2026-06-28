@@ -20,3 +20,15 @@ export async function listAuditLogs(params?: { userId?: string; action?: string;
   const res = await client.get('/admin/audit-logs', { params: queryParams })
   return res.data
 }
+
+export async function getSystemConfig(key?: string) {
+  const queryParams: any = {}
+  if (key) queryParams.key = key
+  const res = await client.get('/admin/system-config', { params: queryParams })
+  return res.data
+}
+
+export async function updateSystemConfig(configs: { key: string; value: string; description?: string }[]) {
+  const res = await client.post('/admin/system-config', configs)
+  return res.data
+}

@@ -78,3 +78,59 @@ async def list_audit_logs(
             for log in items
         ],
     }
+
+
+from pydantic import BaseModel
+
+class SystemConfigItem(BaseModel):
+    key: str
+    value: str
+    description: str | None = None
+
+@router.get("/admin/system-config")
+async def get_system_config(
+    key: str | None = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_role("admin")),
+):
+    """获取系统配置（仅管理员）"""
+    from ..models.models import SystemConfig
+    query = db.query(SystemConfig)
+    if key:
+        query = query.filter(SystemConfig.key == key)
+    
+    items = query.all()
+    # 如果请求特定 key 且不存在，如果是特定 key，返回默认值
+    if key == "ufa_reconciliation_tolerance" and not items:
+        return {"items": [{"key": key, "value": "0.01", "description": "UFA 勾稽容差"}]}
+        
+    return {
+        "items": [
+            {
+                "key": item.key,
+                "value": item.value,
+                "description": item.description,
+            }
+            for item in items
+        ]
+    }
+
+@router.post("/admin/system-config")
+async def update_system_config(
+    configs: list[SystemConfigItem],
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_role("admin")),
+):
+    """更新系统配置（仅管理员）"""
+    from ..models.models import SystemConfig
+    for conf in configs:
+        item = db.query(SystemConfig).filter(SystemConfig.key == conf.key).first()
+        if item:
+            item.value = conf.value
+            if conf.description is not None:
+                item.description = conf.description
+        else:
+            new_item = SystemConfig(key=conf.key, value=conf.value, description=conf.description or "")
+            db.add(new_item)
+    db.commit()
+    return {"status": "success"}

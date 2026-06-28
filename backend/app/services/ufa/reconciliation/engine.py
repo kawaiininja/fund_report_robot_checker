@@ -87,18 +87,30 @@ class ReconciliationEngine:
             store = current_store
 
         establish_date = self._resolve_establish_date(meta, fund_registry)
-        rule_list = self._filter_rules_for_context(
+        rule_list, skipped_new_fund_rules = self._filter_rules_for_context(
             rules=rule_list,
             scope=scope,
             current_store=current_store,
             available_prefixes=set(history_runs),
             meta=meta,
             establish_date=establish_date,
+            is_new_fund=is_new_fund,
         )
 
         recon_run_id = self.sink.begin_reconciliation_run(extract_run_id, scope=scope)
         results: list[ReconciliationResult] = []
         rule_meta: list[dict] = []
+
+        for rule in skipped_new_fund_rules:
+            results.append(ReconciliationResult(
+                formula=rule.formula,
+                status=ReconStatus.SKIPPED.value,
+                message="新基金豁免跨期对比",
+            ))
+            rule_meta.append({
+                "rule_sheet": rule.rule_sheet,
+                "rule_no": rule.rule_no,
+            })
 
         for rule in rule_list:
             if rule.is_critical_101_skip():
@@ -227,11 +239,13 @@ class ReconciliationEngine:
         available_prefixes: set[str],
         meta: ExtractionRunMeta | None = None,
         establish_date: date | None = None,
-    ) -> list[ReconciliationRule]:
+        is_new_fund: bool = False,
+    ) -> tuple[list[ReconciliationRule], list[ReconciliationRule]]:
         actual_shares = self._actual_shares(current_store)
         current_tables = self._current_tables(current_store)
 
         result = []
+        skipped_for_new_fund = []
         for rule in rules:
             refs = self._formula_field_refs(rule.formula)
             if refs is None:
@@ -244,18 +258,24 @@ class ReconciliationEngine:
                     prefix for prefix in self._field_ref_prefixes(refs)
                     if prefix in self.CROSS_PERIOD_PREFIXES
                 }
-                if not needed_prefixes.issubset(available_prefixes):
-                    continue
-                if self._references_missing_current_table(refs, current_tables):
-                    continue
-                if (
+                
+                is_missing_history = not needed_prefixes.issubset(available_prefixes)
+                is_before_establish = (
                     meta is not None
                     and establish_date is not None
                     and self._rule_references_before_establish(rule, establish_date, meta)
-                ):
+                )
+
+                if is_missing_history or is_before_establish:
+                    if is_new_fund:
+                        skipped_for_new_fund.append(rule)
                     continue
+
+                if self._references_missing_current_table(refs, current_tables):
+                    continue
+
             result.append(rule)
-        return result
+        return result, skipped_for_new_fund
 
     def _resolve_establish_date(
         self,

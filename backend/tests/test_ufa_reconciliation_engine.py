@@ -116,3 +116,62 @@ def test_postgres_loader_round_trip(db):
 
     store = PostgresDataLoader(db).load_store(str(extract_run.id))
     assert store.get("TOKEN") == Decimal("1")
+
+
+def test_engine_skips_cross_period_rules_for_new_funds(db):
+    fund = seed_fund(db, code="040002", name="新基金")
+    report = seed_report(db, fund=fund, report_type="年报")
+
+    from app.models.models import UFAExtractionRun, UFAFieldValue
+
+    extract_run = UFAExtractionRun(
+        report_id=report.id,
+        fund_code="040002",
+        report_type="年报",
+        period="2025",
+        source_file="new_fund.docx",
+        status="success",
+    )
+    db.add(extract_run)
+    db.flush()
+
+    db.add(UFAFieldValue(
+        run_id=extract_run.id,
+        report_id=report.id,
+        category="T",
+        ufa_address="A",
+        label="item A",
+        raw_value="100",
+        numeric_value=Decimal("100"),
+        extra={"table_name": "T", "project": "A", "period_label": "本年度", "ufa": "A"},
+    ))
+    db.flush()
+
+    engine = ReconciliationEngine(
+        data_loader=PostgresDataLoader(db),
+        sink=PostgresReconciliationSink(db, report.id),
+    )
+    cross_rule = ReconciliationRule(
+        formula="A = 去年年报_A",
+        rule_no="NEWFUND-01",
+        rule_sheet="T",
+    )
+
+    summary = engine.reconcile_run(
+        extract_run_id=str(extract_run.id),
+        rules=[cross_rule],
+        scope="all",
+        is_new_fund=True,
+    )
+    engine.close()
+
+    assert summary.rules_total == 1
+    assert summary.rules_skipped == 1
+    assert summary.rules_passed == 0
+    assert summary.rules_failed == 0
+
+    from app.models.models import UFAReconciliationResult
+    result = db.query(UFAReconciliationResult).filter_by(run_id=summary.recon_run_id).first()
+    assert result is not None
+    assert result.status == "skipped"
+    assert result.message == "新基金豁免跨期对比"
