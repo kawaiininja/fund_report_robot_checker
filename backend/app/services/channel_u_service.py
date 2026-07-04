@@ -1,18 +1,19 @@
-"""Channel U — UFA 数据提取与 AST 勾稽校验闭环。"""
+"""Channel U — UFA 数据提取与 AST 勾稽校验闭环。
+
+单通道模式：仅使用 fund_extractor（纯规则提取），不再降级到 fund_extraction。
+配置缺失或管道异常时采用软失败策略（返回空字段 + warning issue）。
+"""
 
 from __future__ import annotations
 
 import logging
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Iterable
 
 from sqlalchemy.orm import Session
-
-from fund_extraction.models import DocumentExtractionResult
-from fund_extraction.rule_extractor import FundDataRuleExtractor
 
 from ..models.models import (
     Report,
@@ -24,10 +25,7 @@ from ..models.models import (
 )
 from .rule_models import IssueCandidate
 from app.services.ufa.extract_pipeline_service import run_extract_pipeline
-from app.services.ufa.extraction_fields import (
-    build_extracted_fields,
-    field_rows_for_persistence,
-)
+from app.services.ufa.extraction_fields import field_rows_for_persistence
 from app.services.ufa.issue_presentation import (
     format_ufa_issue_description,
     format_ufa_issue_diff,
@@ -51,6 +49,15 @@ class ChannelUResult:
     summary: dict[str, int | str]
 
 
+@dataclass
+class ExtractionMeta:
+    """轻量提取元信息，替代原 DocumentExtractionResult 在持久化中的角色。"""
+
+    file_path: str
+    source: str = "extract_pipeline"
+    errors: list[str] = field(default_factory=list)
+
+
 def run_channel_u(
     *,
     db: Session,
@@ -65,9 +72,9 @@ def run_channel_u(
         logger.info("[Channel U] 非 DOCX 文件，跳过 UFA 提取: %s", path)
         return None
 
-    extracted_fields, extraction, pipeline_summary = _extract_ufa_fields(db, report, path)
-    extract_run = _persist_extraction_run(db, report, extraction, pipeline_summary)
-    field_count = _persist_field_values(db, report, extract_run, extracted_fields, extraction)
+    extracted_fields, meta, pipeline_summary = _extract_ufa_fields(db, report, path)
+    extract_run = _persist_extraction_run(db, report, meta, pipeline_summary)
+    field_count = _persist_field_values(db, report, extract_run, extracted_fields)
 
     rules_manager = get_ufa_rules_manager()
     rules = (
@@ -120,16 +127,25 @@ def run_channel_u(
     if recon_run is None:
         raise RuntimeError(f"reconciliation run missing: {summary.recon_run_id}")
 
-    _append_extraction_issue_rows(db, recon_run, extraction, field_count)
+    _append_extraction_issue_rows(db, recon_run, meta, field_count)
     recon_run_ids = [
         row.id for row in db.query(UFAReconciliationRun).filter(
             UFAReconciliationRun.extract_run_id == extract_run.id
         ).all()
     ]
+    from app.services.ufa.table_index import build_ufa_table_index_lookup
+    table_lookup = build_ufa_table_index_lookup(db, extract_run.id)
     issues = _reconciliation_results_to_issues(
         db.query(UFAReconciliationResult)
         .filter(UFAReconciliationResult.run_id.in_(recon_run_ids))
-        .all()
+        .all(),
+        table_lookup=table_lookup,
+    )
+    fund_code = (report.fund.code if report.fund else "").strip()
+    report_type = _to_ufa_report_type(report.report_type or "")
+    registry = rules_manager.get_fund_registry()
+    issues.extend(
+        _missing_collection_table_issues(fund_code, report_type, extracted_fields, registry)
     )
 
     extract_run.summary = {
@@ -137,7 +153,7 @@ def run_channel_u(
         "fields_persisted": field_count,
         "issues": len(issues),
         "reconciliation_engine": "ast",
-        "extraction_engine": pipeline_summary.get("engine", "legacy"),
+        "extraction_engine": pipeline_summary.get("engine", "extract_pipeline"),
     }
     db.flush()
 
@@ -165,69 +181,138 @@ def _extract_ufa_fields(
     db: Session,
     report: Report,
     path: Path,
-) -> tuple[list, DocumentExtractionResult, dict[str, Any]]:
+) -> tuple[list, ExtractionMeta, dict[str, Any]]:
+    """单通道提取：仅使用 fund_extractor ExtractPipeline。
+
+    软失败策略：
+    - rules_dir 未配置 → 返回空字段 + error
+    - fund_code 缺失 → 返回空字段 + error
+    - 管道异常 → 返回空字段 + error
+    - 管道返回空字段 → 正常返回（不降级）
+    """
     rules_manager = get_ufa_rules_manager()
     snapshot = rules_manager.snapshot
     fund_code = (report.fund.code if report.fund else "").strip()
     report_type = _to_ufa_report_type(report.report_type or "")
     period = _period_for_report(report)
 
-    if snapshot and snapshot.rules_dir and fund_code:
+    from app.core.config import settings
+    rules_dir = (
+        snapshot.rules_dir
+        if snapshot and snapshot.rules_dir
+        else settings.resolved_ufa_rules_dir()
+    )
+
+    if not rules_dir:
+        logger.warning("[Channel U] UFA_RULES_DIR 未配置，无法执行提取")
+        return [], ExtractionMeta(
+            file_path=str(path),
+            errors=["UFA_RULES_DIR 未配置，无法执行 fund_extractor 提取"],
+        ), {"engine": "extract_pipeline", "errors": ["UFA_RULES_DIR 未配置"]}
+
+    if not fund_code:
+        logger.warning("[Channel U] 基金代码缺失，无法执行提取")
+        return [], ExtractionMeta(
+            file_path=str(path),
+            errors=["基金代码缺失，无法执行 fund_extractor 提取"],
+        ), {"engine": "extract_pipeline", "errors": ["基金代码缺失"]}
+
+    try:
         pipeline_result = run_extract_pipeline(
             file_path=path,
             fund_code=fund_code,
             report_type=report_type,
             period=period,
-            rules_dir=snapshot.rules_dir,
+            rules_dir=rules_dir,
         )
-        if pipeline_result.fields:
-            extraction = _build_pipeline_extraction_result(path, pipeline_result)
-            summary = {
-                **pipeline_result.summary,
-                "engine": "extract_pipeline",
-                "errors": pipeline_result.errors,
-            }
-            return pipeline_result.fields, extraction, summary
+    except ValueError as e:
+        logger.warning("[Channel U] 基金代码不在白名单中或管道拒绝: %s", e)
+        return [], ExtractionMeta(
+            file_path=str(path),
+            errors=[f"提取管道拒绝: {e}"],
+        ), {"engine": "extract_pipeline", "errors": [str(e)]}
+    except Exception as e:
+        logger.warning("[Channel U] extract_pipeline 执行失败: %s", e)
+        return [], ExtractionMeta(
+            file_path=str(path),
+            errors=[f"提取管道异常: {e}"],
+        ), {"engine": "extract_pipeline", "errors": [str(e)]}
 
-    extraction = FundDataRuleExtractor().extract_file(path)
-    return build_extracted_fields(extraction), extraction, {"engine": "legacy_rule_extractor"}
-
-
-def _build_pipeline_extraction_result(
-    path: Path,
-    pipeline_result,
-) -> DocumentExtractionResult:
-    return DocumentExtractionResult(
+    _validate_table_names_with_naming_rules(
+        pipeline_result.fields, snapshot, report_type
+    )
+    meta = ExtractionMeta(
         file_path=str(path),
-        source="extract_pipeline",
         errors=list(pipeline_result.errors),
     )
+    summary = {
+        **pipeline_result.summary,
+        "engine": "extract_pipeline",
+        "errors": pipeline_result.errors,
+    }
+    return pipeline_result.fields, meta, summary
+
+
+def _validate_table_names_with_naming_rules(
+    fields: list,
+    snapshot,
+    report_type: str,
+) -> None:
+    """用 naming_rules 校验提取的表名是否在配置的标准表名范围内。
+
+    非阻塞式校验：仅在表名不在 naming_rules 已知列表中时记录 warning。
+    """
+    if not snapshot or not snapshot.extraction_rules:
+        return
+    naming = snapshot.extraction_rules.naming_rules
+    if naming is None or naming.total_rules == 0:
+        return
+
+    from app.services.ufa.config.models import ReportType
+    rt_map = {"年报": ReportType.ANNUAL, "中报": ReportType.SEMI_ANNUAL, "季报": ReportType.QUARTERLY}
+    rt = rt_map.get(report_type)
+    if rt is None:
+        return
+
+    known_names: set[str] = set()
+    for rule in naming.get_rules(rt):
+        known_names.update(rule.table_names)
+
+    if not known_names:
+        return
+
+    unknown_tables: set[str] = set()
+    for field in fields:
+        table_name = getattr(field, "table_name", "")
+        if table_name and table_name not in known_names:
+            unknown_tables.add(table_name)
+
+    if unknown_tables:
+        logger.warning(
+            "[Channel U] 以下提取表名不在 naming_rules 配置中（可能需更新配置）: %s",
+            ", ".join(sorted(unknown_tables)[:10]),
+        )
 
 
 def _persist_extraction_run(
     db: Session,
     report: Report,
-    extraction: DocumentExtractionResult,
+    meta: ExtractionMeta,
     pipeline_summary: dict[str, Any] | None = None,
 ) -> UFAExtractionRun:
-    basic = extraction.basic_info
     pipeline_summary = pipeline_summary or {}
+    fund_code = (report.fund.code if report.fund else "") or ""
+    report_type = _to_ufa_report_type(report.report_type or "")
     run = UFAExtractionRun(
         report_id=report.id,
-        fund_code=(basic.fund_code if basic else "") or (report.fund.code if report.fund else ""),
-        report_type=_to_ufa_report_type((basic.report_type if basic else "") or report.report_type),
+        fund_code=fund_code,
+        report_type=report_type,
         period=_period_for_report(report),
-        source_file=extraction.file_path,
-        status="partial" if extraction.errors else "success",
+        source_file=meta.file_path,
+        status="partial" if meta.errors else "success",
         summary={
-            "source": extraction.source,
-            "errors": extraction.errors,
-            "financial_indicators": len(extraction.financial_indicators),
-            "nav_performance": len(extraction.nav_performance),
-            "portfolio": len(extraction.portfolio),
-            "share_changes": len(extraction.share_changes),
-            "fund_expenses": len(extraction.fund_expenses),
-            "holder_info": len(extraction.holder_info),
+            "source": meta.source,
+            "errors": meta.errors,
             **{
                 key: pipeline_summary[key]
                 for key in (
@@ -251,11 +336,8 @@ def _persist_field_values(
     report: Report,
     run: UFAExtractionRun,
     extracted_fields,
-    extraction: DocumentExtractionResult,
 ) -> int:
     rows = field_rows_for_persistence(extracted_fields)
-    if not rows:
-        rows = list(_legacy_field_rows(extraction))
     for row in rows:
         db.add(UFAFieldValue(
             run_id=run.id,
@@ -277,10 +359,10 @@ def _persist_field_values(
 def _append_extraction_issue_rows(
     db: Session,
     recon_run: UFAReconciliationRun,
-    extraction: DocumentExtractionResult,
+    meta: ExtractionMeta,
     field_count: int = 0,
 ) -> None:
-    if extraction.errors:
+    if meta.errors:
         db.add(UFAReconciliationResult(
             run_id=recon_run.id,
             rule_code="UFA-EXTRACT-001",
@@ -288,21 +370,13 @@ def _append_extraction_issue_rows(
             formula="",
             status="evaluation_failed",
             severity="warning",
-            message="；".join(extraction.errors),
+            message="；".join(meta.errors),
         ))
         recon_run.rules_total = (recon_run.rules_total or 0) + 1
         recon_run.rules_skipped = (recon_run.rules_skipped or 0) + 1
         recon_run.status = "partial"
 
-    has_legacy_data = any((
-        extraction.financial_indicators,
-        extraction.nav_performance,
-        extraction.portfolio,
-        extraction.share_changes,
-        extraction.fund_expenses,
-        extraction.holder_info,
-    ))
-    if field_count <= 0 and not has_legacy_data:
+    if field_count <= 0:
         db.add(UFAReconciliationResult(
             run_id=recon_run.id,
             rule_code="UFA-EXTRACT-002",
@@ -318,21 +392,99 @@ def _append_extraction_issue_rows(
     db.flush()
 
 
-def _reconciliation_results_to_issues(rows: list[UFAReconciliationResult]) -> list[IssueCandidate]:
+def _reconciliation_results_to_issues(
+    rows: list[UFAReconciliationResult],
+    *,
+    table_lookup: dict[str, int] | None = None,
+) -> list[IssueCandidate]:
+    from app.services.ufa.table_index import resolve_table_index
+
     issues: list[IssueCandidate] = []
     for row in rows:
-        if row.status not in {"failed", "evaluation_failed", "skipped", "field_missing", "formula_parse_failed"}:
+        is_pass = row.status == "pass"
+        if not is_pass and row.status not in {"failed", "evaluation_failed", "skipped", "field_missing", "formula_parse_failed"}:
             continue
         node_id = f"table_{row.source_table_index}" if row.source_table_index is not None else ""
+        if not node_id and table_lookup:
+            missing = None
+            if row.message and "缺失" in row.message:
+                missing = [part.strip() for part in row.message.split(",") if part.strip()]
+            idx = resolve_table_index(row.formula or "", missing, table_lookup)
+            if idx is not None:
+                node_id = f"table_{idx}"
+        recon_detail = {
+            "formula": row.formula or "",
+            "leftValue": row.left_value,
+            "rightValue": row.right_value,
+            "status": row.status,
+            "ruleCode": row.rule_code,
+            "ruleName": row.rule_name or "",
+        }
+        title = format_ufa_issue_title(row)
+        if is_pass:
+            title = f"✓ {title}"
         issues.append(IssueCandidate(
             rule_code=row.rule_code,
-            severity=map_ufa_issue_severity(row),
-            section_id="Channel U",
-            title=format_ufa_issue_title(row),
+            severity="info" if is_pass else map_ufa_issue_severity(row),
+            section_id=node_id or "数据稽核",
+            title=title,
             description=format_ufa_issue_description(row),
             diff_value=format_ufa_issue_diff(row),
             node_id=node_id,
+            recon_detail=recon_detail,
         ))
+    return issues
+
+
+def _missing_collection_table_issues(
+    fund_code: str,
+    report_type: str,
+    extracted_fields: list,
+    registry,
+) -> list[IssueCandidate]:
+    """Compare fund registry collection list vs extracted standard table names."""
+    if not registry or not fund_code or not registry.has_fund(fund_code):
+        return []
+
+    from app.services.ufa.config.chapter_mapping import normalize_collected_table
+    from app.services.ufa.config.models import ReportType
+
+    rt_map = {"年报": ReportType.ANNUAL, "中报": ReportType.SEMI_ANNUAL, "季报": ReportType.QUARTERLY}
+    rt = rt_map.get(report_type)
+    if rt is None:
+        return []
+
+    expected = registry.get_tables(fund_code, rt)
+    if not expected:
+        return []
+
+    extracted_norm = {
+        normalize_collected_table(getattr(field, "table_name", ""), report_type)
+        for field in extracted_fields
+        if getattr(field, "table_name", "")
+    }
+    issues: list[IssueCandidate] = []
+    for table_name in expected:
+        norm = normalize_collected_table(table_name, report_type)
+        if norm and norm not in extracted_norm:
+            issues.append(IssueCandidate(
+                rule_code="UFA-SCOPE-MISSING",
+                severity="warning",
+                section_id="数据稽核",
+                title=f"[提取缺失] 应采集表未找到：{table_name}",
+                description=(
+                    f"基金 {fund_code} 采集清单要求表「{table_name}」，"
+                    f"本次 {report_type} 提取未命中该标准表名"
+                ),
+                recon_detail={
+                    "status": "field_missing",
+                    "ruleCode": "UFA-SCOPE-MISSING",
+                    "ruleName": "采集清单缺失",
+                    "formula": "",
+                    "leftValue": None,
+                    "rightValue": None,
+                },
+            ))
     return issues
 
 
@@ -341,17 +493,6 @@ def _is_new_fund(fund, report: Report) -> bool:
         return False
     period_end = report.period_end
     return (period_end - fund.established_date).days < 365
-
-
-def _legacy_field_rows(extraction: DocumentExtractionResult) -> Iterable[dict[str, Any]]:
-    if extraction.basic_info:
-        for field, value in extraction.basic_info.to_dict().items():
-            yield {
-                "category": "basic_info",
-                "ufa_address": f"basic_info.{field}",
-                "label": field,
-                "raw_value": "" if value is None else str(value),
-            }
 
 
 def _to_decimal(value: Any) -> Decimal | None:

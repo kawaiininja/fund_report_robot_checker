@@ -1928,7 +1928,7 @@ data: {}
 | 审核工作台 | reports + issues + robot | report, audit_issue, audit_session | 规则引擎 + LLM 复核 + 思维链 |
 | 问题中心 | issues 模块 | audit_issue | - |
 | 文档库 | reports 模块 | report（版本链） | - |
-| 规则与知识库 | rules 模块 | rule | pgvector 检索（V2） |
+| 规则引擎 | rules 模块 | rule | pgvector 检索（V2） |
 | 统计报表 | analytics 模块 | 各表聚合查询、审文绩效评级、成本测算 | 审文能力评估（V2） |
 | 系统管理 | admin 模块 | users, audit_logs | - |
 | 审文对话 | robot 模块 | robot_chat_message | LLM 多轮对话 + 上下文 |

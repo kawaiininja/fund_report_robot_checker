@@ -18,7 +18,7 @@ from types import SimpleNamespace
 from datetime import datetime, timezone
 
 from ..core.config import settings
-from ..models.models import AuditIssue, AuditSession, Report, Rule
+from ..models.models import AuditIssue, AuditSession, Report, Rule, Fund
 from .scanner import update_scan_log_stage
 
 logger = logging.getLogger(__name__)
@@ -115,6 +115,11 @@ async def _batch_llm_review(
     results: list[dict | None] = [None] * len(issue_candidates)
 
     async def _review_with_semaphore(idx: int, candidate) -> None:
+        # Channel U 确定性勾稽结果不做 LLM 否决
+        if candidate.rule_code.startswith("UFA-"):
+            results[idx] = {"ai_suggestion": None, "skip": False}
+            return
+
         rule_obj = rule_map.get(candidate.rule_code)
         if not rule_obj:
             # 无对应规则，不做复核，保留 issue
@@ -423,19 +428,20 @@ async def run_audit_pipeline(
             elif report.parsed_structure:
                 raw_text = report.parsed_structure.get("raw_text", "")
 
-            if not raw_text and file_path_str:
-                if file_type == "docx":
-                    update_task_progress(task_id, "doc_extract", 0.25)
-                    structured = await asyncio.to_thread(preprocess_docx, file_path_str, report_id)
-                    raw_text = ""
-                    for sec in structured.sections:
-                        raw_text += sec.full_text + "\n"
-                    _skip_preprocess = True
-                else:
-                    update_task_progress(task_id, "doc_extract", 0.25)
-                    parse_result = await asyncio.to_thread(parse_pdf, file_path_str)
-                    raw_text = parse_result["raw_text"]
-                    _skip_preprocess = False
+            # DOCX 必须走 preprocess_docx：raw_text 由 section 正文拼接而成，
+            # 若误用 PDF preprocess(raw_text) 会因丢失样式导致章节坍塌（仅剩 2 项）。
+            if file_type == "docx" and file_path_str:
+                update_task_progress(task_id, "doc_extract", 0.25)
+                structured = await asyncio.to_thread(preprocess_docx, file_path_str, report_id)
+                raw_text = ""
+                for sec in structured.sections:
+                    raw_text += sec.full_text + "\n"
+                _skip_preprocess = True
+            elif not raw_text and file_path_str:
+                update_task_progress(task_id, "doc_extract", 0.25)
+                parse_result = await asyncio.to_thread(parse_pdf, file_path_str)
+                raw_text = parse_result["raw_text"]
+                _skip_preprocess = False
 
             if not raw_text and not _skip_preprocess:
                 fail_task(task_id, "无法获取文本内容")
@@ -535,6 +541,8 @@ async def run_audit_pipeline(
                             report.parsed_structure["extraction_warnings"] = warnings
                             logger.warning(f"提取数据校验警告: {warnings}")
 
+                        from sqlalchemy.orm.attributes import flag_modified
+                        flag_modified(report, "parsed_structure")
                         db.commit()
                         logger.info(f"LLM 结构化提取完成: {extraction_result.success_count}/5 成功, "
                                     f"tokens={extraction_result.total_tokens}")
@@ -571,6 +579,8 @@ async def run_audit_pipeline(
 
                 if extraction_output:
                     report.parsed_structure["extraction_output"] = extraction_output.to_dict()
+                    from sqlalchemy.orm.attributes import flag_modified
+                    flag_modified(report, "parsed_structure")
                     db.commit()
                     logger.info(
                         f"[Pipeline] Stage 3 完成: "
@@ -599,16 +609,47 @@ async def run_audit_pipeline(
 
         # --- 子任务 N: 数值钩稽核对（通道A + 通道B）---
         async def _run_numeric_subtask() -> list[IssueCandidate]:
-            """数值类审核：规则引擎 + DB验证，不依赖LLM"""
+            """数值类审核：规则引擎 + DB验证 + UFA，不依赖LLM"""
             numeric_issues: list[IssueCandidate] = []
+
+            # 提前抓取 disabled_codes
+            disabled_codes = [
+                r.code for r in db.query(Rule).filter(Rule.enabled == False).all()  # noqa: E712
+            ]
+
+            # 通道 U: UFA 底稿提取与确定性数据稽核（DOCX only）
+            ufa_store = None
+            try:
+                from ..services.channel_u_service import run_channel_u
+                from ..services.ufa.reconciliation.postgres_data_loader import PostgresDataLoader
+
+                channel_u = run_channel_u(
+                    db=db,
+                    report=report,
+                    file_path=file_path_str,
+                    disabled_rule_codes=disabled_codes,
+                )
+                if channel_u:
+                    numeric_issues.extend(channel_u.issues)
+                    logger.info(
+                        "[Pipeline] 通道U（UFA稽核）: %s issues, summary=%s",
+                        len(channel_u.issues),
+                        channel_u.summary,
+                    )
+                    ufa_store = PostgresDataLoader(db).load_store(str(channel_u.extract_run_id))
+            except Exception as e:
+                logger.error(f"[Pipeline] 通道U异常（不阻塞）: {e}", exc_info=True)
 
             # 通道 A: 规则引擎
             try:
                 from ..services.data_resolver import load_standardized_data
 
-                disabled_codes = [
-                    r.code for r in db.query(Rule).filter(Rule.enabled == False).all()  # noqa: E712
-                ]
+                # 预查 DB 权威基金类型，避免 get_fund_type() 文本匹配误判
+                fund_type_from_db = ""
+                if report.fund_id:
+                    fund_rec = db.query(Fund).filter(Fund.id == report.fund_id).first()
+                    if fund_rec and fund_rec.type:
+                        fund_type_from_db = fund_rec.type
                 std_data = await asyncio.to_thread(
                     load_standardized_data,
                     db,
@@ -622,7 +663,9 @@ async def run_audit_pipeline(
                     sections=sections_dict_for_audit,
                     extracted_data=extracted_data,
                     standardized_data=std_data,
+                    ufa_store=ufa_store,
                     disabled_rule_codes=disabled_codes,
+                    db_fund_type=fund_type_from_db,
                 )
                 rule_issues = await asyncio.to_thread(run_rules, ctx)
                 numeric_issues.extend(rule_issues)
@@ -639,26 +682,6 @@ async def run_audit_pipeline(
                     logger.info(f"[Pipeline] 通道B（DB验证）: {len(db_issues)} issues, checked={db_result.checked_fields}")
                 except Exception as e:
                     logger.error(f"[Pipeline] 通道B异常（不阻塞）: {e}", exc_info=True)
-
-            # 通道 U: UFA 底稿提取与确定性数据稽核（DOCX only）
-            try:
-                from ..services.channel_u_service import run_channel_u
-
-                channel_u = run_channel_u(
-                    db=db,
-                    report=report,
-                    file_path=file_path_str,
-                    disabled_rule_codes=disabled_codes,
-                )
-                if channel_u:
-                    numeric_issues.extend(channel_u.issues)
-                    logger.info(
-                        "[Pipeline] 通道U（UFA稽核）: %s issues, summary=%s",
-                        len(channel_u.issues),
-                        channel_u.summary,
-                    )
-            except Exception as e:
-                logger.error(f"[Pipeline] 通道U异常（不阻塞）: {e}", exc_info=True)
 
             update_task_progress(task_id, "parallel_audit", 0.7,
                                  extra={"subtask_numeric": {"status": "completed", "issues": len(numeric_issues)}})
@@ -747,6 +770,14 @@ async def run_audit_pipeline(
 
             highlight_type = "table" if candidate.node_id.startswith("table_") else "text"
             is_channel_u = candidate.rule_code.startswith("UFA-")
+            highlight_pos = None
+            if candidate.node_id:
+                highlight_pos = {
+                    "type": highlight_type,
+                    "nodeId": candidate.node_id,
+                }
+                if candidate.recon_detail:
+                    highlight_pos["recon"] = candidate.recon_detail
             issue = AuditIssue(
                 report_id=uuid.UUID(report_id),
                 severity=candidate.severity,
@@ -755,7 +786,7 @@ async def run_audit_pipeline(
                 title=candidate.title,
                 description=candidate.description,
                 rule_id=rule_id,
-                highlight_pos={"type": highlight_type, "nodeId": candidate.node_id} if candidate.node_id else None,
+                highlight_pos=highlight_pos,
                 diff_value=candidate.diff_value or "",
                 ai_suggestion=ai_suggestion,
                 status="待处理",

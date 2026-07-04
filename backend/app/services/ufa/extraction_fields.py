@@ -1,25 +1,20 @@
-"""Build canonical UFA ExtractedField rows from Phase 1 extraction output."""
+"""UFA 提取字段工具函数。
+
+保留项（无 fund_extraction 依赖）：
+- builtin_reconciliation_rules() — UFA bootstrap 规则（3 条内置钩稽公式）
+- field_rows_for_persistence() — ExtractedField → DB 持久化行转换
+
+已移除项（依赖 fund_extraction）：
+- build_extracted_fields() — 降级路径专用，已随 fund_extraction 移除
+- _share_change_fields() / _holder_fields() / _nav_fields() / _financial_statement_fields()
+"""
 
 from __future__ import annotations
 
 from decimal import Decimal, InvalidOperation
 from typing import Any, Iterable
 
-from fund_extraction.models import DocumentExtractionResult
-
 from app.services.ufa.address import ExtractedField
-
-TABLE_SHARE = "7.2 基金份额变动情况"
-TABLE_HOLDER = "9.2 期末基金份额持有人户数及持有人结构"
-TABLE_NAV = "3.2 基金净值表现"
-
-
-def build_extracted_fields(extraction: DocumentExtractionResult) -> list[ExtractedField]:
-    fields: list[ExtractedField] = []
-    fields.extend(_share_change_fields(extraction))
-    fields.extend(_holder_fields(extraction))
-    fields.extend(_nav_fields(extraction))
-    return fields
 
 
 def builtin_reconciliation_rules():
@@ -46,75 +41,6 @@ def builtin_reconciliation_rules():
             severity="warning",
         ),
     ]
-
-
-def _share_change_fields(extraction: DocumentExtractionResult) -> list[ExtractedField]:
-    fields: list[ExtractedField] = []
-    for idx, row in enumerate(extraction.share_changes, start=1):
-        mapping = {
-            "SHARE_BEGIN": ("报告期期初基金份额总额", row.begin_share),
-            "SHARE_SUB": ("期间基金总申购份额", row.subscription_share),
-            "SHARE_RED": ("期间基金总赎回份额", row.redemption_share),
-            "SHARE_END": ("报告期期末基金份额总额", row.end_share),
-        }
-        for ufa_key, (item, raw_value) in mapping.items():
-            numeric = _to_decimal(raw_value)
-            if numeric is None and not raw_value:
-                continue
-            fields.append(ExtractedField(
-                table_name=TABLE_SHARE,
-                item=item,
-                period="本年度",
-                raw_value=str(raw_value or ""),
-                numeric_value=numeric,
-                ufa=ufa_key,
-            ))
-    return fields
-
-
-def _holder_fields(extraction: DocumentExtractionResult) -> list[ExtractedField]:
-    fields: list[ExtractedField] = []
-    for row in extraction.holder_info:
-        mapping = {
-            "HOLDER_INST_RATIO": ("机构投资者持有比例", row.institution_ratio),
-            "HOLDER_IND_RATIO": ("个人投资者持有比例", row.individual_ratio),
-        }
-        for ufa_key, (item, raw_value) in mapping.items():
-            numeric = _to_decimal(raw_value)
-            if numeric is None:
-                continue
-            fields.append(ExtractedField(
-                table_name=TABLE_HOLDER,
-                item=item,
-                period="本年度",
-                raw_value=str(raw_value or ""),
-                numeric_value=numeric,
-                ufa=ufa_key,
-            ))
-    return fields
-
-
-def _nav_fields(extraction: DocumentExtractionResult) -> list[ExtractedField]:
-    fields: list[ExtractedField] = []
-    for row in extraction.nav_performance:
-        mapping = {
-            "NAV_GROWTH": ("净值增长率", row.nav_growth_rate),
-            "NAV_BENCHMARK": ("业绩比较基准收益率", row.benchmark_return),
-            "NAV_DIFF": ("净值增长率减业绩比较基准收益率", row.difference_1),
-        }
-        for ufa_key, (item, raw_value) in mapping.items():
-            numeric = _to_decimal(raw_value)
-            if numeric is None:
-                continue
-            fields.append(ExtractedField(
-                table_name=TABLE_NAV,
-                item=item,
-                period=row.period or "本年度",
-                raw_value=str(raw_value or ""),
-                numeric_value=numeric,
-                ufa=ufa_key,
-            ))
-    return fields
 
 
 def field_rows_for_persistence(fields: Iterable[ExtractedField]) -> list[dict[str, Any]]:

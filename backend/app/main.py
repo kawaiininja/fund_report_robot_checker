@@ -8,6 +8,12 @@ from .core.config import settings
 from .routers import auth, reports, issues, tasks, robot, analytics, admin, rules, scanner
 from .routers import search, scan_tasks, audit_tasks, extraction_profiles, docs
 from .routers import reconciliation, rule_config, funds
+from .routers import templates
+from .routers import issue_library
+from .routers import fund_info
+from .routers import extraction_rules
+from .routers import reconciliation_rules_excel
+from .routers import page_config
 
 
 @asynccontextmanager
@@ -27,15 +33,18 @@ async def lifespan(app: FastAPI):
         from .services.ufa.rules_manager import get_ufa_rules_manager
         manager = get_ufa_rules_manager()
         snapshot = manager.load_at_startup(
-            settings.UFA_RULES_DIR or None,
+            settings.resolved_ufa_rules_dir(),
             fail_fast=settings.UFA_RULES_FAIL_FAST,
         )
         status = manager.status()
+        from .services.ufa.fund_extractor_bridge import fund_extractor_status
+        fx = fund_extractor_status()
         print(
             "[startup] UFA rules loaded:"
             f" dir={status.get('rules_dir') or '(builtin only)'},"
             f" current_rules={status.get('reconciliation_current', 0)},"
-            f" parse_errors={len(status.get('parse_errors', []))}"
+            f" parse_errors={len(status.get('parse_errors', []))},"
+            f" extract_pipeline={fx.get('source', 'none')}"
         )
     except Exception as e:
         print(f"[startup] UFA rules load FAILED: {e}")
@@ -108,8 +117,51 @@ app.include_router(docs.router, prefix="/api/docs", tags=["文档管理"])
 app.include_router(reconciliation.router, prefix="/api", tags=["钩稽比对"])
 app.include_router(rule_config.router, prefix="/api", tags=["动态规则配置"])
 app.include_router(funds.router, prefix="/api", tags=["基金产品管理"])
+app.include_router(templates.router, prefix="/api/report-templates", tags=["标准报告模板"])
+app.include_router(issue_library.router, prefix="/api/issue-library", tags=["历史问题库"])
+app.include_router(fund_info.router, prefix="/api/fund-info", tags=["基金信息表"])
+app.include_router(extraction_rules.router, prefix="/api/extraction-rules", tags=["表格提取规则表"])
+app.include_router(reconciliation_rules_excel.router, prefix="/api/recon-rules", tags=["勾稽规则表"])
+app.include_router(page_config.router, prefix="/api/page-config", tags=["页面配置持久化"])
 
 
 @app.get("/api/health")
 async def health():
-    return {"status": "ok", "version": "1.1.0"}
+    from .services.worker_sync_service import get_worker_id
+    from .services.ufa.rules_manager import get_ufa_rules_manager
+
+    worker_id = get_worker_id()
+    ufa_status = get_ufa_rules_manager().status()
+    from .services.ufa.fund_extractor_bridge import fund_extractor_status
+    fx_status = fund_extractor_status()
+    resolved_rules = settings.resolved_ufa_rules_dir()
+
+    # 规则修订号（DB 查询，失败时不影响 health）
+    revision = 0
+    try:
+        from .core.database import SessionLocal
+        from .services.rule_version_service import get_current_ruleset_revision
+        db = SessionLocal()
+        try:
+            revision = get_current_ruleset_revision(db)
+        finally:
+            db.close()
+    except Exception:
+        pass
+
+    return {
+        "status": "ok",
+        "version": "1.1.0",
+        "worker_id": worker_id,
+        "ruleset_revision": revision,
+        "rules_loaded": ufa_status.get("loaded", False),
+        "rules_source": ufa_status.get("rules_source", "unknown"),
+        "ufa_rules_dir": ufa_status.get("rules_dir"),
+        "ufa_rules_dir_resolved": str(resolved_rules) if resolved_rules else None,
+        "extract_pipeline": fx_status,
+        "reconciliation_current": ufa_status.get("reconciliation_current", 0),
+        "reconciliation_cross": ufa_status.get("reconciliation_cross", 0),
+        "extraction_tables": ufa_status.get("extraction_tables", 0),
+        "fund_registry_count": ufa_status.get("fund_registry_count", 0),
+        "parse_errors": len(ufa_status.get("parse_errors", [])),
+    }

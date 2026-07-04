@@ -19,6 +19,7 @@ from ..core.database import get_db
 from ..core.security import get_current_user, require_role
 from ..models.models import (
     Report, AuditIssue, Fund, AuditSession, Rule, User,
+    UFAExtractionRun, UFAReconciliationRun, UFAReconciliationResult, UFAFieldValue,
 )
 from ..schemas.report import AuditRequest, ReportOut, ReportListOut, ReportContentOut
 from ..schemas.issue import IssueOut, IssueListOut
@@ -259,6 +260,61 @@ async def get_report_issues(
         page_size=page_size,
         items=[_issue_to_out(item) for item in items],
     )
+
+
+@router.get("/reports/{report_id}/ufa-summary")
+async def get_report_ufa_summary(
+    report_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Channel U 数据稽核摘要（提取字段数 + 勾稽通过/失败/跳过）。"""
+    report = db.query(Report).filter(Report.id == report_id).first()
+    if not report:
+        raise HTTPException(status_code=404, detail="报告不存在")
+
+    extract_run = (
+        db.query(UFAExtractionRun)
+        .filter(UFAExtractionRun.report_id == report_id)
+        .order_by(UFAExtractionRun.created_at.desc())
+        .first()
+    )
+    if extract_run is None:
+        suffix = (report.file_url or "").lower()
+        channel_u_supported = suffix.endswith(".docx") or suffix.endswith(".doc")
+        return {
+            "available": False,
+            "channel_u_supported": channel_u_supported,
+            "message": "暂无 Channel U 提取记录" if channel_u_supported else "PDF 报告不支持 Excel 驱动数据稽核（Channel U）",
+        }
+
+    field_count = db.query(UFAFieldValue).filter(UFAFieldValue.run_id == extract_run.id).count()
+    recon_runs = db.query(UFAReconciliationRun).filter(
+        UFAReconciliationRun.extract_run_id == extract_run.id
+    ).all()
+    recon_run_ids = [row.id for row in recon_runs]
+
+    status_counts: dict[str, int] = {}
+    if recon_run_ids:
+        rows = db.query(UFAReconciliationResult.status, sa_func.count()).filter(
+            UFAReconciliationResult.run_id.in_(recon_run_ids)
+        ).group_by(UFAReconciliationResult.status).all()
+        status_counts = {status: count for status, count in rows}
+
+    summary = extract_run.summary or {}
+    return {
+        "available": True,
+        "channel_u_supported": True,
+        "extract_run_id": str(extract_run.id),
+        "extraction_engine": summary.get("extraction_engine", summary.get("engine", "unknown")),
+        "fields_persisted": field_count,
+        "rules_total": sum(row.rules_total or 0 for row in recon_runs),
+        "rules_failed": sum(row.rules_failed or 0 for row in recon_runs),
+        "rules_skipped": sum(row.rules_skipped or 0 for row in recon_runs),
+        "rules_passed": sum(row.rules_passed or 0 for row in recon_runs),
+        "status_counts": status_counts,
+        "recon_status": recon_runs[-1].status if recon_runs else None,
+    }
 
 
 @router.post("/reports/upload")

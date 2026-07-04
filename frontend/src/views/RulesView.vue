@@ -1,90 +1,81 @@
 <script setup lang="ts">
 /**
- * 规则与知识库
- * 完整版：层级分类树(含计数) + 规则编辑 + 条件配置器 + 规则测试
- * 已对接真实 API
+ * 规则引擎（钩稽引擎）
+ * 布局参照知识库管理页：顶部 tab-bar 横向标签 + 下方 card 内容区。
+ * 仅保留三个核心模块：报告分类 | 数据提取 | 钩稽公式
  */
 import { ref, onMounted, watch } from 'vue'
-import { listRules, createRule, toggleRule, exportRules, importRules, reloadUfaRules, UfaRulesReloadError, type UfaRuleParseError } from '@/api/rule'
+import {
+  createRule, toggleRule, exportRules, importRules,
+  reloadUfaRules, UfaRulesReloadError, type UfaRuleParseError,
+  listUnifiedRules, getRuleCategories, getUnifiedRuleDetail,
+  listRuleVersions, rollbackRule, listRuleApprovals,
+  testRule,
+  type UnifiedRule, type RuleCategoryNode, type UnifiedRuleDetail,
+  type RuleVersion, type RuleApproval,
+} from '@/api/rule'
+import { listFundInfoSheets, listFundInfo, addFundInfoRow, updateFundInfoRow, deleteFundInfoRow, exportFundInfoSheet, importFundInfoRows } from '@/api/fundInfo'
+import type { FundInfoSheet } from '@/api/fundInfo'
+import { listExtractionRuleSheets, listExtractionRules, addExtractionRuleRow, updateExtractionRuleRow, deleteExtractionRuleRow, exportExtractionRuleSheet, importExtractionRuleRows } from '@/api/extractionRules'
+import type { ExtractionRuleSheet } from '@/api/extractionRules'
+import { listReconRuleSheets, listReconRules, addReconRuleRow, updateReconRuleRow, deleteReconRuleRow, exportReconRuleSheet, importReconRuleRows } from '@/api/reconRules'
+import type { ReconRuleSheet } from '@/api/reconRules'
 import { inject } from 'vue'
 
 const toast: any = inject('toast')
 
+// ============ Tab 配置：报告分类 | 基金信息 | 数据提取 | 钩稽公式 ============
+type TabKey = 'classification' | 'fundInfo' | 'extraction' | 'reconciliation'
+type RuleTabKey = 'classification'
+const TAB_META: Record<TabKey, { label: string; icon: string; ruleKind?: string }> = {
+  classification: { label: '报告分类', icon: '🏷️', ruleKind: 'classification' },
+  fundInfo: { label: '基金信息', icon: '📊' },
+  extraction: { label: '数据提取', icon: '📝' },
+  reconciliation: { label: '钩稽公式', icon: '🔗', ruleKind: 'reconciliation' },
+}
+const activeTab = ref<TabKey>('classification')
+
 const showNewRuleModal = ref(false)
 const showEditRuleModal = ref(false)
 const showTestRuleModal = ref(false)
-const activeCategory = ref('all')
 const loading = ref(false)
 
-const ruleCategories = [
-  { id: 'all', name: '全部规则', icon: '📋', count: 0, children: [] },
-  {
-    id: '报告分类规则', name: '报告分类规则', icon: '🏷️', count: 0,
-    children: [
-      { id: '报告分类规则.基金类型识别', name: '基金类型识别', count: 0 },
-      { id: '报告分类规则.报告类型识别', name: '报告类型识别', count: 0 },
-    ]
-  },
-  {
-    id: '字段抽取规则', name: '字段抽取规则', icon: '📝', count: 0,
-    children: [
-      { id: '字段抽取规则.表格数据', name: '表格数据', count: 0 },
-      { id: '字段抽取规则.文本段落', name: '文本段落', count: 0 },
-    ]
-  },
-  {
-    id: '数据比对规则', name: '数据比对规则', icon: '🔢', count: 0,
-    children: [
-      { id: '数据比对规则.数值容差', name: '数值容差', count: 0 },
-      { id: '数据比对规则.字段映射', name: '字段映射', count: 0 },
-    ]
-  },
-  {
-    id: '一致性校验规则', name: '一致性校验规则', icon: '🔗', count: 0,
-    children: [
-      { id: '一致性校验规则.文档内', name: '文档内', count: 0 },
-      { id: '一致性校验规则.跨文档', name: '跨文档', count: 0 },
-      { id: '一致性校验规则.跨期', name: '跨期', count: 0 },
-    ]
-  },
-  {
-    id: '文字表述规则', name: '文字表述规则', icon: '📐', count: 0,
-    children: [
-      { id: '文字表述规则.禁用词', name: '禁用词', count: 0 },
-      { id: '文字表述规则.限用词', name: '限用词', count: 0 },
-      { id: '文字表述规则.模板完整性', name: '模板完整性', count: 0 },
-    ]
-  },
-  {
-    id: '特殊基金规则', name: '特殊基金规则', icon: '⭐', count: 0,
-    children: [
-      { id: '特殊基金规则.货币型', name: '货币型', count: 0 },
-      { id: '特殊基金规则.ETF指数', name: 'ETF/指数', count: 0 },
-      { id: '特殊基金规则.QDII', name: 'QDII', count: 0 },
-    ]
-  },
+// 分类树：动态加载（接口失败时用本地 fallback 保底），仅保留三个核心分类
+const FALLBACK_CATEGORIES: RuleCategoryNode[] = [
+  { id: 'all', code: 'all', name: '全部规则', icon: '📋', ruleKind: null, sortOrder: 0, count: 0, children: [] },
+  { id: '报告分类规则', code: '报告分类规则', name: '报告分类规则', icon: '🏷️', ruleKind: 'classification', sortOrder: 1, count: 0, children: [
+    { id: '报告分类规则.基金类型识别', code: '报告分类规则.基金类型识别', name: '基金类型识别', icon: null, ruleKind: 'classification', sortOrder: 1, count: 0, children: [] },
+    { id: '报告分类规则.报告类型识别', code: '报告分类规则.报告类型识别', name: '报告类型识别', icon: null, ruleKind: 'classification', sortOrder: 2, count: 0, children: [] },
+  ]},
+  { id: '字段抽取规则', code: '字段抽取规则', name: '字段抽取规则', icon: '📝', ruleKind: 'extraction', sortOrder: 2, count: 0, children: [
+    { id: '字段抽取规则.表格数据', code: '字段抽取规则.表格数据', name: '表格数据', icon: null, ruleKind: 'extraction', sortOrder: 1, count: 0, children: [] },
+    { id: '字段抽取规则.文本段落', code: '字段抽取规则.文本段落', name: '文本段落', icon: null, ruleKind: 'extraction', sortOrder: 2, count: 0, children: [] },
+  ]},
+  { id: '一致性校验规则', code: '一致性校验规则', name: '一致性校验规则', icon: '🔗', ruleKind: 'reconciliation', sortOrder: 3, count: 0, children: [
+    { id: '一致性校验规则.文档内', code: '一致性校验规则.文档内', name: '文档内', icon: null, ruleKind: 'reconciliation', sortOrder: 1, count: 0, children: [] },
+    { id: '一致性校验规则.跨文档', code: '一致性校验规则.跨文档', name: '跨文档', icon: null, ruleKind: 'reconciliation', sortOrder: 2, count: 0, children: [] },
+    { id: '一致性校验规则.跨期', code: '一致性校验规则.跨期', name: '跨期', icon: null, ruleKind: 'reconciliation', sortOrder: 3, count: 0, children: [] },
+  ]},
 ]
 
-const expandedCategories = ref<Set<string>>(new Set(['数据比对规则', '一致性校验规则']))
+const ruleCategories = ref<RuleCategoryNode[]>(FALLBACK_CATEGORIES)
 
-function toggleCategoryExpand(id: string) {
-  if (expandedCategories.value.has(id)) {
-    expandedCategories.value.delete(id)
-  } else {
-    expandedCategories.value.add(id)
-  }
-}
+// 二级分类筛选（当前 tab 内）
+const activeSubCategory = ref<string>('')
 
-function selectCategory(id: string) {
-  activeCategory.value = id
+function selectSubCategory(code: string) {
+  activeSubCategory.value = activeSubCategory.value === code ? '' : code
   currentPage.value = 1
   loadRules()
 }
 
-function selectSubCategory(_parentId: string, childId: string) {
-  activeCategory.value = childId
-  currentPage.value = 1
-  loadRules()
+// 当前 tab 对应的二级分类列表
+function currentSubCategories(): RuleCategoryNode[] {
+  const meta = TAB_META[activeTab.value as RuleTabKey]
+  const tabRuleKind = meta?.ruleKind
+  if (!tabRuleKind) return []
+  const parent = ruleCategories.value.find(c => c.ruleKind === tabRuleKind)
+  return parent?.children || []
 }
 
 const rules = ref<any[]>([])
@@ -128,30 +119,123 @@ const creating = ref(false)
 
 // 编辑规则
 const editingRule = ref<any>(null)
+const editingDetail = ref<UnifiedRuleDetail | null>(null)
+const loadingDetail = ref(false)
 const editRule = ref({
   name: '',
   category: '',
   description: '',
   pattern: '',
   conditions: [] as { field: string; operator: string; value: string }[],
+  reportType: '',
+  tableName: '',
+  totalCols: '',
+  itemCol: 'A',
+  dataStartCol: 'B',
+  itemStartRow: 1,
+  columnNames: '',
+  splitCol: '',
+  splitKeyword: '',
+  classifyTarget: '',
+  keywords: '',
+  outputValue: '',
+  productionEnabled: false,
 })
 
-function openEditModal(rule: any) {
+async function openEditModal(rule: any) {
   editingRule.value = rule
+  loadingDetail.value = true
+  showEditRuleModal.value = true
   editRule.value = {
     name: rule.name,
-    category: rule.category,
+    category: rule.categoryCode || rule.category || '',
     description: rule.description || '',
-    pattern: rule.expression || '',
+    pattern: rule.engineRef || rule.expression || '',
     conditions: [],
+    reportType: '', tableName: '', totalCols: '', itemCol: 'A', dataStartCol: 'B',
+    itemStartRow: 1, columnNames: '', splitCol: '', splitKeyword: '',
+    classifyTarget: '', keywords: '', outputValue: '', productionEnabled: false,
   }
-  showEditRuleModal.value = true
+  try {
+    const detail = await getUnifiedRuleDetail(rule.id)
+    editingDetail.value = detail
+    if (detail.extractionDetail) {
+      const ext = detail.extractionDetail
+      editRule.value.reportType = ext.reportType || ''
+      editRule.value.tableName = ext.tableName || ''
+      editRule.value.totalCols = ext.totalCols || ''
+      editRule.value.itemCol = ext.itemCol || 'A'
+      editRule.value.dataStartCol = ext.dataStartCol || 'B'
+      editRule.value.itemStartRow = ext.itemStartRow || 1
+      editRule.value.columnNames = ext.columnNames.join(', ')
+      editRule.value.splitCol = ext.splitCol || ''
+      editRule.value.splitKeyword = ext.splitKeyword || ''
+    }
+    if (detail.classificationDetail) {
+      const cls = detail.classificationDetail
+      editRule.value.classifyTarget = cls.classifyTarget || ''
+      editRule.value.keywords = cls.keywords.join(', ')
+      editRule.value.outputValue = cls.outputValue || ''
+      editRule.value.productionEnabled = cls.productionEnabled
+    }
+  } catch (e) {
+    console.warn('加载规则详情失败', e)
+    editingDetail.value = null
+  } finally {
+    loadingDetail.value = false
+  }
 }
 
 async function handleEditRule() {
   if (!editingRule.value) return
   toast?.success?.(`规则 ${editRule.value.name} 已更新`)
   showEditRuleModal.value = false
+}
+
+// ---- 版本历史 ----
+const showVersionModal = ref(false)
+const versionHistory = ref<RuleVersion[]>([])
+const approvalHistory = ref<RuleApproval[]>([])
+const loadingVersions = ref(false)
+const rollbackReason = ref('')
+const rollbackTargetVersion = ref<RuleVersion | null>(null)
+const rollingBack = ref(false)
+
+async function openVersionModal(rule: any) {
+  editingRule.value = rule
+  showVersionModal.value = true
+  loadingVersions.value = true
+  versionHistory.value = []
+  approvalHistory.value = []
+  rollbackReason.value = ''
+  rollbackTargetVersion.value = null
+  try {
+    const [versions, approvals] = await Promise.all([
+      listRuleVersions(rule.id),
+      listRuleApprovals(rule.id).catch(() => []),
+    ])
+    versionHistory.value = versions.versions
+    approvalHistory.value = approvals
+  } catch (e) {
+    console.warn('加载版本历史失败', e)
+  } finally {
+    loadingVersions.value = false
+  }
+}
+
+async function handleRollback() {
+  if (!editingRule.value || !rollbackTargetVersion.value || !rollbackReason.value.trim()) return
+  rollingBack.value = true
+  try {
+    await rollbackRule(editingRule.value.id, rollbackTargetVersion.value.id, rollbackReason.value)
+    toast?.success?.(`已回滚到 v${rollbackTargetVersion.value.versionNo}`)
+    showVersionModal.value = false
+    loadRules()
+  } catch (e: any) {
+    toast?.error?.(e?.response?.data?.detail?.message || '回滚失败')
+  } finally {
+    rollingBack.value = false
+  }
 }
 
 // 规则测试
@@ -170,81 +254,71 @@ async function handleTestRule() {
   if (!editingRule.value || !testInput.value) return
   testing.value = true
   try {
-    // 简单正则测试
-    const pattern = editingRule.value.expression || ''
-    if (pattern) {
-      try {
-        const regex = new RegExp(pattern, 'i')
-        const matched = regex.test(testInput.value)
-        testResult.value = {
-          matched,
-          details: matched ? `正则 /${pattern}/ 匹配成功` : `正则 /${pattern}/ 未匹配`,
-        }
-      } catch {
-        testResult.value = { matched: false, details: '正则表达式语法错误' }
-      }
-    } else {
-      testResult.value = { matched: false, details: '该规则无正则表达式' }
+    const result = await testRule(editingRule.value.id, {
+      sections: [{ id: 'test', content: testInput.value }],
+    })
+    const matched = result.issueCandidates.length > 0
+    testResult.value = {
+      matched,
+      details: matched
+        ? `命中 ${result.issueCandidates.length} 处：${result.issueCandidates.map(i => i.title).join('; ')}`
+        : `未命中（status=${result.status}, hash=${result.resultHash}）`,
     }
-  } catch (e) {
-    testResult.value = { matched: false, details: '测试失败' }
+  } catch (e: any) {
+    testResult.value = {
+      matched: false,
+      details: e?.response?.data?.detail?.message || '测试失败',
+    }
   } finally {
     testing.value = false
   }
 }
 
 async function loadRules() {
+  // 基金信息 tab 不走规则列表逻辑
+  if (activeTab.value === 'fundInfo') {
+    loadFundInfo()
+    return
+  }
+  // 数据提取 tab 不走规则列表逻辑（改为展示表格提取规则表 Excel）
+  if (activeTab.value === 'extraction') {
+    loadExtractionRules()
+    return
+  }
+  // 钩稽公式 tab 不走规则列表逻辑（改为展示勾稽规则表 Excel）
+  if (activeTab.value === 'reconciliation') {
+    loadReconRules()
+    return
+  }
   loading.value = true
   try {
     const params: any = {
       page: currentPage.value,
       pageSize: pageSize.value,
+      ruleKind: TAB_META[activeTab.value as RuleTabKey].ruleKind,
     }
-    if (activeCategory.value !== 'all') {
-      // 如果是子分类ID（包含.），直接用；否则用父分类
-      if (activeCategory.value.includes('.')) {
-        params.category = activeCategory.value.split('.')[0]
-      } else {
-        params.category = activeCategory.value
-      }
+    if (activeSubCategory.value) {
+      params.categoryCode = activeSubCategory.value
+    }
+    if (filters.value.search.trim()) {
+      params.search = filters.value.search.trim()
     }
     if (filters.value.status === '启用') params.enabled = true
     else if (filters.value.status === '禁用') params.enabled = false
-    if (filters.value.search) params.search = filters.value.search
 
-    const data = await listRules(params)
-    rules.value = data.items.map(r => ({
+    const data = await listUnifiedRules(params)
+    rules.value = data.items.map((r: UnifiedRule) => ({
       ...r,
-      scope: r.scope || '全部',
-      hits: r.hits || 0,
-      version: r.version || 'v1.0',
-      hitRate: r.hitRate || '0%',
-      status: r.status || (r.enabled ? '启用' : '禁用'),
+      category: r.categoryCode || r.ruleKind || '-',
+      scope: '全部',
+      hits: 0,
+      version: r.currentVersionId ? `v${r.currentVersionId.slice(0, 4)}` : 'v1.0',
+      hitRate: '0%',
+      status: r.enabled ? '启用' : '禁用',
+      expression: r.engineRef,
       selected: false,
     }))
     total.value = data.total
-
-    // 更新分类计数
-    const allCat = ruleCategories.find(c => c.id === 'all')
-    if (allCat) allCat.count = data.total
-
-    // 按category分组计数
-    const catCount: Record<string, number> = {}
-    for (const r of data.items) {
-      catCount[r.category] = (catCount[r.category] || 0) + 1
-    }
-    for (const cat of ruleCategories) {
-      if (cat.id !== 'all') {
-        cat.count = catCount[cat.id] || 0
-        // 分配子分类计数（按比例估算）
-        if (cat.children.length > 0) {
-          const perChild = Math.floor(cat.count / cat.children.length)
-          cat.children.forEach((child, i) => {
-            child.count = i === 0 ? cat.count - perChild * (cat.children.length - 1) : perChild
-          })
-        }
-      }
-    }
   } catch (e) {
     console.error('加载规则列表失败', e)
   } finally {
@@ -252,11 +326,27 @@ async function loadRules() {
   }
 }
 
+async function loadCategoryTree() {
+  try {
+    const tree = await getRuleCategories()
+    const allNode: RuleCategoryNode = {
+      id: 'all', code: 'all', name: '全部规则', icon: '📋',
+      ruleKind: null, sortOrder: 0, count: tree.total, children: [],
+    }
+    // 仅保留三个核心分类
+    const coreKinds = ['classification', 'extraction', 'reconciliation']
+    const filteredNodes = tree.nodes.filter(n => n.ruleKind && coreKinds.includes(n.ruleKind))
+    ruleCategories.value = [allNode, ...filteredNodes]
+  } catch (e) {
+    console.warn('分类树加载失败，使用本地 fallback', e)
+    ruleCategories.value = FALLBACK_CATEGORIES
+  }
+}
+
 async function handleCreateRule() {
   if (!newRule.value.name || !newRule.value.category) return
   creating.value = true
   try {
-    // 构建表达式：如果有条件配置器，合并条件为表达式
     let expression = newRule.value.pattern
     if (newRule.value.conditions.length > 0) {
       const condExpr = newRule.value.conditions
@@ -295,7 +385,566 @@ async function handleToggleRule(ruleId: string, currentEnabled: boolean) {
   }
 }
 
-onMounted(() => {
+// ============ 基金信息模块（读取 docs/rule_engine/基金信息表.xlsx） ============
+const fundInfoSheets = ref<FundInfoSheet[]>([])
+const fundInfoActiveSheet = ref('基金类别信息')
+const fundInfoHeaders = ref<string[]>([])
+const fundInfoRows = ref<Record<string, string>[]>([])
+const fundInfoTotal = ref(0)
+const fundInfoPage = ref(1)
+const fundInfoPageSize = ref(20)
+const fundInfoTotalPages = ref(0)
+const fundInfoLoading = ref(false)
+const fundInfoError = ref('')
+const fundInfoSearch = ref('')
+const fundInfoReportType = ref('')
+
+async function loadFundInfoSheets() {
+  try {
+    const data = await listFundInfoSheets()
+    fundInfoSheets.value = data.sheets || []
+  } catch (e) {
+    console.warn('加载基金信息 sheet 列表失败', e)
+    fundInfoSheets.value = []
+  }
+}
+
+async function loadFundInfo() {
+  fundInfoLoading.value = true
+  fundInfoError.value = ''
+  try {
+    const data = await listFundInfo({
+      sheet: fundInfoActiveSheet.value,
+      page: fundInfoPage.value,
+      pageSize: fundInfoPageSize.value,
+      search: fundInfoSearch.value || undefined,
+      reportType: fundInfoReportType.value || undefined,
+    })
+    fundInfoHeaders.value = data.headers || []
+    fundInfoRows.value = data.items || []
+    fundInfoTotal.value = data.total || 0
+    fundInfoTotalPages.value = data.total_pages || 0
+  } catch (e: any) {
+    fundInfoError.value = e?.response?.data?.detail || '加载基金信息失败，请稍后重试'
+  } finally {
+    fundInfoLoading.value = false
+  }
+}
+
+function handleFundInfoSheetChange() {
+  fundInfoPage.value = 1
+  fundInfoSearch.value = ''
+  fundInfoReportType.value = ''
+  loadFundInfo()
+}
+
+function handleFundInfoSheetChip(name: string) {
+  fundInfoActiveSheet.value = name
+  handleFundInfoSheetChange()
+}
+
+function handleFundInfoSearch() {
+  fundInfoPage.value = 1
+  loadFundInfo()
+}
+
+function handleFundInfoReportTypeChange() {
+  fundInfoPage.value = 1
+  loadFundInfo()
+}
+
+function handleFundInfoPageChange(page: number) {
+  if (page < 1 || page > fundInfoTotalPages.value || fundInfoLoading.value) return
+  fundInfoPage.value = page
+  loadFundInfo()
+}
+
+// 基金信息 CRUD
+const showFundInfoEditModal = ref(false)
+const fundInfoEditMode = ref<'add' | 'edit'>('add')
+const fundInfoEditingRow = ref<Record<string, string>>({})
+const fundInfoEditingIndex = ref(-1)
+const fundInfoSubmitting = ref(false)
+
+const showFundInfoDeleteModal = ref(false)
+const fundInfoDeletingIndex = ref(-1)
+const fundInfoDeletingRow = ref<Record<string, string> | null>(null)
+const fundInfoDeleting = ref(false)
+
+const fundInfoImporting = ref(false)
+const fundInfoFileInput = ref<HTMLInputElement | null>(null)
+
+function openFundInfoAddModal() {
+  fundInfoEditMode.value = 'add'
+  fundInfoEditingRow.value = {}
+  fundInfoHeaders.value.forEach(h => {
+    if (h === '报告类型' && fundInfoReportType.value) {
+      fundInfoEditingRow.value[h] = fundInfoReportType.value
+    } else {
+      fundInfoEditingRow.value[h] = ''
+    }
+  })
+  fundInfoEditingIndex.value = -1
+  showFundInfoEditModal.value = true
+}
+
+function openFundInfoEditModal(row: Record<string, string>, index: number) {
+  fundInfoEditMode.value = 'edit'
+  fundInfoEditingRow.value = { ...row }
+  fundInfoEditingIndex.value = index
+  showFundInfoEditModal.value = true
+}
+
+async function handleFundInfoSubmit() {
+  fundInfoSubmitting.value = true
+  try {
+    if (fundInfoEditMode.value === 'add') {
+      await addFundInfoRow(fundInfoActiveSheet.value, fundInfoEditingRow.value)
+      toast?.success?.('新增成功')
+    } else {
+      await updateFundInfoRow(fundInfoActiveSheet.value, fundInfoEditingIndex.value, fundInfoEditingRow.value)
+      toast?.success?.('更新成功')
+    }
+    showFundInfoEditModal.value = false
+    loadFundInfo()
+    loadFundInfoSheets()
+  } catch (e: any) {
+    toast?.error?.(e?.response?.data?.detail || '操作失败')
+  } finally {
+    fundInfoSubmitting.value = false
+  }
+}
+
+function openFundInfoDeleteModal(row: Record<string, string>, index: number) {
+  fundInfoDeletingRow.value = row
+  fundInfoDeletingIndex.value = index
+  showFundInfoDeleteModal.value = true
+}
+
+async function handleFundInfoDelete() {
+  fundInfoDeleting.value = true
+  try {
+    await deleteFundInfoRow(fundInfoActiveSheet.value, fundInfoDeletingIndex.value)
+    toast?.success?.('删除成功')
+    showFundInfoDeleteModal.value = false
+    loadFundInfo()
+    loadFundInfoSheets()
+  } catch (e: any) {
+    toast?.error?.(e?.response?.data?.detail || '删除失败')
+  } finally {
+    fundInfoDeleting.value = false
+  }
+}
+
+async function handleFundInfoExport() {
+  try {
+    await exportFundInfoSheet(fundInfoActiveSheet.value)
+    toast?.success?.('导出已开始')
+  } catch (e: any) {
+    toast?.error?.(e?.message || '导出失败')
+  }
+}
+
+function handleFundInfoImportClick() {
+  fundInfoFileInput.value?.click()
+}
+
+async function handleFundInfoImport(event: Event) {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  if (!file) return
+  fundInfoImporting.value = true
+  try {
+    const result = await importFundInfoRows(fundInfoActiveSheet.value, file)
+    toast?.success?.(result.message || `导入 ${result.imported} 条`)
+    loadFundInfo()
+    loadFundInfoSheets()
+  } catch (e: any) {
+    toast?.error?.(e?.response?.data?.detail || '导入失败')
+  } finally {
+    fundInfoImporting.value = false
+    input.value = ''
+  }
+}
+
+// ============ 数据提取模块（读取 docs/rule_engine/表格提取规则表.xlsx） ============
+const extSheets = ref<ExtractionRuleSheet[]>([])
+const extActiveSheet = ref('')
+const extHeaders = ref<string[]>([])
+const extRows = ref<Record<string, string>[]>([])
+const extTotal = ref(0)
+const extPage = ref(1)
+const extPageSize = ref(50)
+const extTotalPages = ref(0)
+const extLoading = ref(false)
+const extError = ref('')
+const extSearch = ref('')
+const extReportType = ref('')
+
+async function loadExtSheets() {
+  try {
+    const data = await listExtractionRuleSheets()
+    extSheets.value = data.sheets || []
+    if (extSheets.value.length > 0 && !extActiveSheet.value) {
+      extActiveSheet.value = extSheets.value[0].name
+    }
+  } catch (e) {
+    console.warn('加载表格提取规则 sheet 列表失败', e)
+    extSheets.value = []
+  }
+}
+
+async function loadExtractionRules() {
+  extLoading.value = true
+  extError.value = ''
+  try {
+    if (!extActiveSheet.value && extSheets.value.length === 0) {
+      await loadExtSheets()
+    }
+    const data = await listExtractionRules({
+      sheet: extActiveSheet.value || undefined,
+      page: extPage.value,
+      pageSize: extPageSize.value,
+      search: extSearch.value || undefined,
+      reportType: extReportType.value || undefined,
+    })
+    extActiveSheet.value = data.sheet
+    extHeaders.value = data.headers || []
+    extRows.value = data.items || []
+    extTotal.value = data.total || 0
+    extTotalPages.value = data.total_pages || 0
+  } catch (e: any) {
+    extError.value = e?.response?.data?.detail || '加载表格提取规则失败，请稍后重试'
+  } finally {
+    extLoading.value = false
+  }
+}
+
+function handleExtSheetChange() {
+  extPage.value = 1
+  extSearch.value = ''
+  extReportType.value = ''
+  loadExtractionRules()
+}
+
+function handleExtSheetChip(name: string) {
+  extActiveSheet.value = name
+  handleExtSheetChange()
+}
+
+function handleExtSearch() {
+  extPage.value = 1
+  loadExtractionRules()
+}
+
+function handleExtReportTypeChange() {
+  extPage.value = 1
+  loadExtractionRules()
+}
+
+function handleExtPageChange(page: number) {
+  if (page < 1 || page > extTotalPages.value || extLoading.value) return
+  extPage.value = page
+  loadExtractionRules()
+}
+
+// 数据提取 CRUD
+const showExtEditModal = ref(false)
+const extEditMode = ref<'add' | 'edit'>('add')
+const extEditingRow = ref<Record<string, string>>({})
+const extEditingIndex = ref(-1)
+const extSubmitting = ref(false)
+
+const showExtDeleteModal = ref(false)
+const extDeletingIndex = ref(-1)
+const extDeletingRow = ref<Record<string, string> | null>(null)
+const extDeleting = ref(false)
+
+const extImporting = ref(false)
+const extFileInput = ref<HTMLInputElement | null>(null)
+
+function openExtAddModal() {
+  extEditMode.value = 'add'
+  extEditingRow.value = {}
+  extHeaders.value.forEach(h => {
+    if (h === '报告类型' && extReportType.value) {
+      extEditingRow.value[h] = extReportType.value
+    } else {
+      extEditingRow.value[h] = ''
+    }
+  })
+  extEditingIndex.value = -1
+  showExtEditModal.value = true
+}
+
+function openExtEditModal(row: Record<string, string>, index: number) {
+  extEditMode.value = 'edit'
+  extEditingRow.value = { ...row }
+  extEditingIndex.value = index
+  showExtEditModal.value = true
+}
+
+async function handleExtSubmit() {
+  extSubmitting.value = true
+  try {
+    if (extEditMode.value === 'add') {
+      await addExtractionRuleRow(extActiveSheet.value, extEditingRow.value)
+      toast?.success?.('新增成功')
+    } else {
+      await updateExtractionRuleRow(extActiveSheet.value, extEditingIndex.value, extEditingRow.value)
+      toast?.success?.('更新成功')
+    }
+    showExtEditModal.value = false
+    loadExtractionRules()
+    loadExtSheets()
+  } catch (e: any) {
+    toast?.error?.(e?.response?.data?.detail || '操作失败')
+  } finally {
+    extSubmitting.value = false
+  }
+}
+
+function openExtDeleteModal(row: Record<string, string>, index: number) {
+  extDeletingRow.value = row
+  extDeletingIndex.value = index
+  showExtDeleteModal.value = true
+}
+
+async function handleExtDelete() {
+  extDeleting.value = true
+  try {
+    await deleteExtractionRuleRow(extActiveSheet.value, extDeletingIndex.value)
+    toast?.success?.('删除成功')
+    showExtDeleteModal.value = false
+    loadExtractionRules()
+    loadExtSheets()
+  } catch (e: any) {
+    toast?.error?.(e?.response?.data?.detail || '删除失败')
+  } finally {
+    extDeleting.value = false
+  }
+}
+
+async function handleExtExport() {
+  try {
+    await exportExtractionRuleSheet(extActiveSheet.value)
+    toast?.success?.('导出已开始')
+  } catch (e: any) {
+    toast?.error?.(e?.message || '导出失败')
+  }
+}
+
+function handleExtImportClick() {
+  extFileInput.value?.click()
+}
+
+async function handleExtImport(event: Event) {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  if (!file) return
+  extImporting.value = true
+  try {
+    const result = await importExtractionRuleRows(extActiveSheet.value, file)
+    toast?.success?.(result.message || `导入 ${result.imported} 条`)
+    loadExtractionRules()
+    loadExtSheets()
+  } catch (e: any) {
+    toast?.error?.(e?.response?.data?.detail || '导入失败')
+  } finally {
+    extImporting.value = false
+    input.value = ''
+  }
+}
+
+// ============ 钩稽公式模块（读取 docs/rule_engine/勾稽规则表.xlsx） ============
+const reconSheets = ref<ReconRuleSheet[]>([])
+const reconActiveSheet = ref('')
+const reconHeaders = ref<string[]>([])
+const reconRows = ref<Record<string, string>[]>([])
+const reconTotal = ref(0)
+const reconPage = ref(1)
+const reconPageSize = ref(50)
+const reconTotalPages = ref(0)
+const reconLoading = ref(false)
+const reconError = ref('')
+const reconSearch = ref('')
+
+async function loadReconSheets() {
+  try {
+    const data = await listReconRuleSheets()
+    reconSheets.value = data.sheets || []
+    if (reconSheets.value.length > 0 && !reconActiveSheet.value) {
+      reconActiveSheet.value = reconSheets.value[0].name
+    }
+  } catch (e) {
+    console.warn('加载勾稽规则 sheet 列表失败', e)
+    reconSheets.value = []
+  }
+}
+
+async function loadReconRules() {
+  reconLoading.value = true
+  reconError.value = ''
+  try {
+    if (!reconActiveSheet.value && reconSheets.value.length === 0) {
+      await loadReconSheets()
+    }
+    const data = await listReconRules({
+      sheet: reconActiveSheet.value || undefined,
+      page: reconPage.value,
+      pageSize: reconPageSize.value,
+      search: reconSearch.value || undefined,
+    })
+    reconActiveSheet.value = data.sheet
+    reconHeaders.value = data.headers || []
+    reconRows.value = data.items || []
+    reconTotal.value = data.total || 0
+    reconTotalPages.value = data.total_pages || 0
+  } catch (e: any) {
+    reconError.value = e?.response?.data?.detail || '加载勾稽规则失败，请稍后重试'
+  } finally {
+    reconLoading.value = false
+  }
+}
+
+function handleReconSheetChange() {
+  reconPage.value = 1
+  reconSearch.value = ''
+  loadReconRules()
+}
+
+function handleReconSheetChip(name: string) {
+  reconActiveSheet.value = name
+  handleReconSheetChange()
+}
+
+function handleReconSearch() {
+  reconPage.value = 1
+  loadReconRules()
+}
+
+function handleReconPageChange(page: number) {
+  if (page < 1 || page > reconTotalPages.value || reconLoading.value) return
+  reconPage.value = page
+  loadReconRules()
+}
+
+// 钩稽公式 CRUD
+const showReconEditModal = ref(false)
+const reconEditMode = ref<'add' | 'edit'>('add')
+const reconEditingRow = ref<Record<string, string>>({})
+const reconEditingIndex = ref(-1)
+const reconSubmitting = ref(false)
+
+const showReconDeleteModal = ref(false)
+const reconDeletingIndex = ref(-1)
+const reconDeletingRow = ref<Record<string, string> | null>(null)
+const reconDeleting = ref(false)
+
+const reconImporting = ref(false)
+const reconFileInput = ref<HTMLInputElement | null>(null)
+
+function openReconAddModal() {
+  reconEditMode.value = 'add'
+  reconEditingRow.value = {}
+  reconHeaders.value.forEach(h => { reconEditingRow.value[h] = '' })
+  reconEditingIndex.value = -1
+  showReconEditModal.value = true
+}
+
+function openReconEditModal(row: Record<string, string>, index: number) {
+  reconEditMode.value = 'edit'
+  reconEditingRow.value = { ...row }
+  reconEditingIndex.value = index
+  showReconEditModal.value = true
+}
+
+async function handleReconSubmit() {
+  reconSubmitting.value = true
+  try {
+    if (reconEditMode.value === 'add') {
+      await addReconRuleRow(reconActiveSheet.value, reconEditingRow.value)
+      toast?.success?.('新增成功')
+    } else {
+      await updateReconRuleRow(reconActiveSheet.value, reconEditingIndex.value, reconEditingRow.value)
+      toast?.success?.('更新成功')
+    }
+    showReconEditModal.value = false
+    loadReconRules()
+    loadReconSheets()
+  } catch (e: any) {
+    toast?.error?.(e?.response?.data?.detail || '操作失败')
+  } finally {
+    reconSubmitting.value = false
+  }
+}
+
+function openReconDeleteModal(row: Record<string, string>, index: number) {
+  reconDeletingRow.value = row
+  reconDeletingIndex.value = index
+  showReconDeleteModal.value = true
+}
+
+async function handleReconDelete() {
+  reconDeleting.value = true
+  try {
+    await deleteReconRuleRow(reconActiveSheet.value, reconDeletingIndex.value)
+    toast?.success?.('删除成功')
+    showReconDeleteModal.value = false
+    loadReconRules()
+    loadReconSheets()
+  } catch (e: any) {
+    toast?.error?.(e?.response?.data?.detail || '删除失败')
+  } finally {
+    reconDeleting.value = false
+  }
+}
+
+async function handleReconExport() {
+  try {
+    await exportReconRuleSheet(reconActiveSheet.value)
+    toast?.success?.('导出已开始')
+  } catch (e: any) {
+    toast?.error?.(e?.message || '导出失败')
+  }
+}
+
+function handleReconImportClick() {
+  reconFileInput.value?.click()
+}
+
+async function handleReconImport(event: Event) {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  if (!file) return
+  reconImporting.value = true
+  try {
+    const result = await importReconRuleRows(reconActiveSheet.value, file)
+    toast?.success?.(result.message || `导入 ${result.imported} 条`)
+    loadReconRules()
+    loadReconSheets()
+  } catch (e: any) {
+    toast?.error?.(e?.response?.data?.detail || '导入失败')
+  } finally {
+    reconImporting.value = false
+    input.value = ''
+  }
+}
+
+onMounted(async () => {
+  await loadCategoryTree()
+  loadRules()
+  loadFundInfoSheets()
+  loadExtSheets()
+  loadReconSheets()
+})
+
+// Tab 切换时重置筛选并重新加载
+watch(activeTab, () => {
+  activeSubCategory.value = ''
+  filters.value.search = ''
+  filters.value.status = ''
+  currentPage.value = 1
   loadRules()
 })
 
@@ -315,12 +964,12 @@ async function handleExportRules() {
   exporting.value = true
   try {
     const blob = await exportRules({
-      category: activeCategory.value !== 'all' ? activeCategory.value.split('.')[0] : undefined,
+      category: TAB_META[activeTab.value].ruleKind,
     })
     const url = URL.createObjectURL(blob)
     const a = document.createElement('a')
     a.href = url
-    a.download = `规则导出_${new Date().toISOString().slice(0, 10)}.xlsx`
+    a.download = `${TAB_META[activeTab.value].label}_规则导出_${new Date().toISOString().slice(0, 10)}.xlsx`
     a.click()
     URL.revokeObjectURL(url)
     toast?.success?.('规则导出成功')
@@ -381,108 +1030,104 @@ async function handleSyncUfaRules() {
 </script>
 
 <template>
-  <div class="rules-layout">
-    <div class="rules-sidebar">
-      <div class="panel-header">规则分类</div>
-      <div class="panel-body">
-        <template v-for="cat in ruleCategories" :key="cat.id">
-          <div
-            class="rule-tree-node"
-            :class="{ active: activeCategory === cat.id }"
-            @click="selectCategory(cat.id)"
-          >
-            <span v-if="cat.children.length > 0" class="tree-toggle" @click.stop="toggleCategoryExpand(cat.id)">{{ expandedCategories.has(cat.id) ? '▾' : '▸' }}</span>
-            <span v-else class="tree-toggle-spacer"></span>
-            <span>{{ cat.icon || '📁' }}</span>
-            <span class="node-name">{{ cat.name }}</span>
-            <span class="node-count">{{ cat.count }}</span>
-          </div>
-          <!-- 二级子分类 -->
-          <div v-if="cat.children.length > 0 && expandedCategories.has(cat.id)" class="tree-children">
-            <div
-              v-for="child in cat.children"
-              :key="child.id"
-              class="rule-tree-node tree-child"
-              :class="{ active: activeCategory === child.id }"
-              @click="selectSubCategory(cat.id, child.id)"
-            >
-              <span class="tree-toggle-spacer"></span>
-              <span class="tree-dot">•</span>
-              <span class="node-name">{{ child.name }}</span>
-              <span class="node-count">{{ child.count }}</span>
-            </div>
-          </div>
-        </template>
-      </div>
+  <div class="rules-page">
+    <!-- 顶部 Tab 栏（参照知识库管理页布局）：报告分类 | 数据提取 | 钩稽公式 并列 -->
+    <div class="tab-bar" style="margin-bottom: 20px;">
+      <span
+        v-for="(meta, key) in TAB_META"
+        :key="key"
+        class="tab-item"
+        :class="{ active: activeTab === key }"
+        @click="activeTab = key as TabKey"
+      >{{ meta.icon }} {{ meta.label }}</span>
     </div>
-    <div class="rules-content">
-      <div class="content-header">
-        <span class="card-title">规则列表 ({{ total }})</span>
-        <div class="action-btns">
-          <button class="btn btn-primary" @click="showNewRuleModal = true">+ 新增规则</button>
-          <button class="btn" :disabled="importing" @click="triggerImport">{{ importing ? '导入中...' : '📥 导入' }}</button>
-          <input ref="importFileRef" type="file" accept=".xlsx,.json,.csv" style="display: none;" @change="handleImportFile" />
-          <button class="btn" :disabled="exporting" @click="handleExportRules">{{ exporting ? '导出中...' : '📤 导出' }}</button>
-          <button class="btn btn-ufa-sync" :disabled="syncingUfaRules" @click="handleSyncUfaRules">
-            {{ syncingUfaRules ? '同步中...' : '🔄 同步 Excel 规则' }}
-          </button>
+
+    <!-- ============ 规则列表（仅报告分类） ============ -->
+    <div v-if="activeTab === 'classification'" class="card">
+      <!-- 二级分类筛选条 + 操作按钮 -->
+      <div class="card-header rules-header">
+        <span class="card-title">{{ TAB_META[activeTab].label }}规则列表 ({{ total }})</span>
+        <div class="rules-toolbar">
+          <div class="rules-toolbar-left">
+            <span
+              class="sub-cat-chip"
+              :class="{ active: activeSubCategory === '' }"
+              @click="activeSubCategory = ''; currentPage = 1; loadRules()"
+            >全部</span>
+            <span
+              v-for="sub in currentSubCategories()"
+              :key="sub.code"
+              class="sub-cat-chip"
+              :class="{ active: activeSubCategory === sub.code }"
+              @click="selectSubCategory(sub.code)"
+            >{{ sub.name }}</span>
+          </div>
+          <div class="rules-toolbar-right">
+            <button class="btn btn-sm" :disabled="importing" @click="triggerImport">{{ importing ? '导入中...' : '📥 导入' }}</button>
+            <input ref="importFileRef" type="file" accept=".xlsx,.json,.csv" style="display: none;" @change="handleImportFile" />
+            <button class="btn btn-sm" :disabled="exporting" @click="handleExportRules">{{ exporting ? '导出中...' : '📤 导出' }}</button>
+            <button class="btn btn-sm btn-ufa-sync" :disabled="syncingUfaRules" @click="handleSyncUfaRules">
+              {{ syncingUfaRules ? '同步中...' : '🔄 同步 Excel' }}
+            </button>
+            <button class="btn btn-sm btn-primary" @click="showNewRuleModal = true">＋ 新增规则</button>
+          </div>
         </div>
       </div>
 
+      <!-- 搜索筛选栏 -->
       <div class="filter-bar">
         <input v-model="filters.search" type="text" placeholder="搜索规则名称/编号..." />
         <select v-model="filters.status">
           <option value="">全部状态</option>
-          <option>启用</option><option>禁用</option><option>灰度中</option>
+          <option>启用</option><option>禁用</option>
         </select>
       </div>
 
-      <div v-if="loading" style="text-align: center; padding: 40px; color: var(--text-sub);">加载中...</div>
+      <!-- 加载态 -->
+      <div v-if="loading" style="text-align: center; padding: 40px; color: var(--text-sub);">
+        <div class="rules-spinner"></div>
+        <div style="margin-top: 12px;">加载中...</div>
+      </div>
+
+      <!-- 空数据态 -->
+      <div v-else-if="rules.length === 0" style="text-align: center; padding: 40px; color: var(--text-sub);">
+        <div style="font-size: 32px; margin-bottom: 8px;">📭</div>
+        <div>暂无{{ TAB_META[activeTab].label }}规则，点击「新增规则」创建</div>
+      </div>
+
+      <!-- 规则列表表格 -->
       <div v-else class="table-container">
         <table>
           <thead>
             <tr>
-              <th><input type="checkbox" v-model="selectAll" @change="toggleSelectAll" /></th>
-              <th>规则编号</th>
+              <th style="width: 30px;"><input type="checkbox" v-model="selectAll" @change="toggleSelectAll" /></th>
+              <th style="width: 110px;">规则编号</th>
               <th>规则名称</th>
-              <th>分类</th>
-              <th>严重度</th>
-              <th>适用范围</th>
-              <th>版本</th>
-              <th>命中率</th>
-              <th>状态</th>
-              <th>操作</th>
+              <th style="width: 80px;">严重度</th>
+              <th style="width: 70px;">版本</th>
+              <th style="width: 70px;">状态</th>
+              <th style="width: 220px;">操作</th>
             </tr>
           </thead>
           <tbody>
-            <tr v-if="rules.length === 0">
-              <td colspan="10" style="text-align: center; color: var(--text-sub); padding: 40px;">暂无规则数据</td>
-            </tr>
             <tr v-for="rule in rules" :key="rule.id" :class="{ 'row-selected': rule.selected }">
               <td><input type="checkbox" v-model="rule.selected" /></td>
               <td><span class="tag tag-primary">{{ rule.code }}</span></td>
-              <td>{{ rule.name }}</td>
-              <td>{{ rule.category }}</td>
+              <td><span class="rule-name-cell" :title="rule.name">{{ rule.name }}</span></td>
               <td>
                 <span class="tag" :class="'tag-' + rule.severity">{{ rule.severity === 'danger' ? '严重' : rule.severity === 'warning' ? '警告' : '提示' }}</span>
               </td>
-              <td><span class="scope-tag">{{ rule.scope }}</span></td>
               <td><span class="version-tag">{{ rule.version }}</span></td>
               <td>
-                <div class="hitrate-cell">
-                  <div class="hitrate-bar"><div class="hitrate-fill" :style="{ width: rule.hitRate }"></div></div>
-                  <span class="hitrate-val">{{ rule.hitRate }}</span>
-                </div>
-              </td>
-              <td>
-                <span :class="rule.enabled ? 'tag tag-success' : (rule.status === '灰度中' ? 'tag tag-warning' : 'tag tag-skip')">
-                  {{ rule.enabled ? '启用' : (rule.status === '灰度中' ? '灰度中' : '禁用') }}
+                <span :class="rule.enabled ? 'tag tag-success' : 'tag tag-skip'">
+                  {{ rule.enabled ? '启用' : '禁用' }}
                 </span>
               </td>
               <td>
                 <div class="action-btns">
                   <button class="btn btn-sm" @click="openEditModal(rule)">编辑</button>
                   <button class="btn btn-sm" @click="openTestModal(rule)">测试</button>
+                  <button class="btn btn-sm" @click="openVersionModal(rule)">版本</button>
                   <button class="btn btn-sm" @click="handleToggleRule(rule.id, rule.enabled)">{{ rule.enabled ? '禁用' : '启用' }}</button>
                 </div>
               </td>
@@ -492,10 +1137,437 @@ async function handleSyncUfaRules() {
       </div>
     </div>
 
+    <!-- ============ 基金信息模块（读取 docs/rule_engine/基金信息表.xlsx） ============ -->
+    <div v-if="activeTab === 'fundInfo'" class="card">
+      <div class="card-header rules-header">
+        <span class="card-title">基金信息表 ({{ fundInfoTotal }} 条)</span>
+        <div class="rules-toolbar">
+          <div class="rules-toolbar-left">
+            <span
+              v-for="s in fundInfoSheets"
+              :key="s.name"
+              class="sub-cat-chip"
+              :class="{ active: fundInfoActiveSheet === s.name }"
+              @click="handleFundInfoSheetChip(s.name)"
+            >{{ s.name }} ({{ s.rows }})</span>
+          </div>
+          <div class="rules-toolbar-right">
+            <button class="btn btn-sm" :disabled="fundInfoImporting" @click="handleFundInfoImportClick">{{ fundInfoImporting ? '导入中...' : '📥 导入' }}</button>
+            <input ref="fundInfoFileInput" type="file" accept=".xlsx,.xls" style="display: none;" @change="handleFundInfoImport" />
+            <button class="btn btn-sm" :disabled="fundInfoLoading" @click="handleFundInfoExport">📤 导出</button>
+            <button class="btn btn-sm btn-primary" @click="openFundInfoAddModal">＋ 新增</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 搜索筛选栏 -->
+      <div class="filter-bar">
+        <select
+          v-if="fundInfoActiveSheet === '基金表格信息'"
+          v-model="fundInfoReportType"
+          class="form-select"
+          style="width: auto; min-width: 120px;"
+          @change="handleFundInfoReportTypeChange"
+        >
+          <option value="">全部报告类型</option>
+          <option value="年报">年报</option>
+          <option value="中报">中报</option>
+          <option value="季报">季报</option>
+        </select>
+        <input v-model="fundInfoSearch" type="text" placeholder="搜索基金代码或名称..." @keydown.enter="handleFundInfoSearch" />
+        <button class="btn btn-sm" @click="handleFundInfoSearch">🔍 搜索</button>
+      </div>
+
+      <!-- 加载态 -->
+      <div v-if="fundInfoLoading" style="text-align: center; padding: 40px; color: var(--text-sub);">
+        <div class="rules-spinner"></div>
+        <div style="margin-top: 12px;">加载中...</div>
+      </div>
+
+      <!-- 错误态 -->
+      <div v-else-if="fundInfoError" style="text-align: center; padding: 40px; color: var(--text-sub);">
+        <div style="font-size: 32px; margin-bottom: 8px;">⚠️</div>
+        <div style="margin-bottom: 12px;">{{ fundInfoError }}</div>
+        <button class="btn btn-sm btn-primary" @click="loadFundInfo">重新加载</button>
+      </div>
+
+      <!-- 空数据态 -->
+      <div v-else-if="fundInfoRows.length === 0" style="text-align: center; padding: 40px; color: var(--text-sub);">
+        <div style="font-size: 32px; margin-bottom: 8px;">📭</div>
+        <div>{{ fundInfoSearch ? '未找到匹配的记录' : '该 sheet 暂无数据，点击「新增」添加' }}</div>
+      </div>
+
+      <!-- 数据表格 -->
+      <div v-else class="table-container">
+        <table>
+          <thead>
+            <tr>
+              <th style="width: 50px;">序号</th>
+              <th v-for="h in fundInfoHeaders" :key="h">{{ h }}</th>
+              <th style="width: 120px;">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="(row, idx) in fundInfoRows" :key="idx">
+              <td><span class="mono">{{ (fundInfoPage - 1) * fundInfoPageSize + idx + 1 }}</span></td>
+              <td v-for="h in fundInfoHeaders" :key="h">
+                <span :class="{ 'mono': h.includes('代码') }" :title="row[h]">{{ row[h] || '—' }}</span>
+              </td>
+              <td>
+                <div class="action-btns">
+                  <button class="btn btn-sm" @click="openFundInfoEditModal(row, (fundInfoPage - 1) * fundInfoPageSize + idx)">编辑</button>
+                  <button class="btn btn-sm btn-danger-text" @click="openFundInfoDeleteModal(row, (fundInfoPage - 1) * fundInfoPageSize + idx)">删除</button>
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <!-- 分页 -->
+      <div v-if="!fundInfoLoading && !fundInfoError && fundInfoTotal > 0" class="pagination fund-info-pagination">
+        <div class="pagination-info">共 {{ fundInfoTotal }} 条 / {{ fundInfoTotalPages }} 页，每页 {{ fundInfoPageSize }} 条</div>
+        <div class="pagination-controls">
+          <button class="btn btn-sm" :disabled="fundInfoPage <= 1 || fundInfoLoading" @click="handleFundInfoPageChange(fundInfoPage - 1)">上一页</button>
+          <span class="pagination-current">{{ fundInfoPage }} / {{ fundInfoTotalPages }}</span>
+          <button class="btn btn-sm" :disabled="fundInfoPage >= fundInfoTotalPages || fundInfoLoading" @click="handleFundInfoPageChange(fundInfoPage + 1)">下一页</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 基金信息 编辑/新增弹窗 -->
+    <div v-if="showFundInfoEditModal" class="modal-overlay active" @click.self="showFundInfoEditModal = false">
+      <div class="modal" style="width: 600px;">
+        <div class="modal-header">{{ fundInfoEditMode === 'add' ? '＋ 新增记录' : '✏️ 编辑记录' }} — {{ fundInfoActiveSheet }}</div>
+        <div class="modal-body">
+          <div v-for="h in fundInfoHeaders" :key="h" class="form-row">
+            <label class="form-label">{{ h }}</label>
+            <select
+              v-if="h === '报告类型'"
+              v-model="fundInfoEditingRow[h]"
+              class="form-select"
+            >
+              <option value="">请选择报告类型</option>
+              <option value="年报">年报</option>
+              <option value="中报">中报</option>
+              <option value="季报">季报</option>
+            </select>
+            <textarea v-else v-model="fundInfoEditingRow[h]" class="form-textarea" rows="1" style="min-height: 32px; resize: none;"></textarea>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button class="btn" @click="showFundInfoEditModal = false">取消</button>
+          <button class="btn btn-primary" :disabled="fundInfoSubmitting" @click="handleFundInfoSubmit">{{ fundInfoSubmitting ? '提交中...' : '确认' }}</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 基金信息 删除确认弹窗 -->
+    <div v-if="showFundInfoDeleteModal" class="modal-overlay active" @click.self="showFundInfoDeleteModal = false">
+      <div class="modal" style="width: 400px;">
+        <div class="modal-header">⚠️ 确认删除</div>
+        <div class="modal-body">
+          <div style="text-align: center; padding: 12px 0;">
+            <div style="font-size: 14px; margin-bottom: 8px;">确定要删除该行记录吗？</div>
+            <div v-if="fundInfoDeletingRow" style="font-size: 12px; color: var(--text-sub); max-height: 100px; overflow-y: auto; text-align: left; background: #F8FAFC; padding: 8px; border-radius: 6px;">
+              <div v-for="h in fundInfoHeaders" :key="h" style="margin-bottom: 2px;">
+                <strong>{{ h }}:</strong> {{ fundInfoDeletingRow[h] || '—' }}
+              </div>
+            </div>
+            <div style="font-size: 12px; color: var(--text-sub); margin-top: 8px;">此操作不可恢复</div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button class="btn" @click="showFundInfoDeleteModal = false">取消</button>
+          <button class="btn btn-danger" :disabled="fundInfoDeleting" @click="handleFundInfoDelete">{{ fundInfoDeleting ? '删除中...' : '确认删除' }}</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ============ 数据提取模块（读取 docs/rule_engine/表格提取规则表.xlsx） ============ -->
+    <div v-if="activeTab === 'extraction'" class="card">
+      <div class="card-header rules-header">
+        <span class="card-title">表格提取规则表 ({{ extTotal }} 条)</span>
+        <div class="rules-toolbar">
+          <div class="rules-toolbar-left">
+            <span
+              v-for="s in extSheets"
+              :key="s.name"
+              class="sub-cat-chip"
+              :class="{ active: extActiveSheet === s.name }"
+              @click="handleExtSheetChip(s.name)"
+            >{{ s.name }} ({{ s.rows }})</span>
+          </div>
+          <div class="rules-toolbar-right">
+            <button class="btn btn-sm" :disabled="extImporting" @click="handleExtImportClick">{{ extImporting ? '导入中...' : '📥 导入' }}</button>
+            <input ref="extFileInput" type="file" accept=".xlsx,.xls" style="display: none;" @change="handleExtImport" />
+            <button class="btn btn-sm" :disabled="extLoading" @click="handleExtExport">📤 导出</button>
+            <button class="btn btn-sm btn-primary" @click="openExtAddModal">＋ 新增</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 搜索筛选栏 -->
+      <div class="filter-bar">
+        <select
+          v-if="extActiveSheet === '表格命名规则（关键词）' || extActiveSheet === '表格要素提取规则'"
+          v-model="extReportType"
+          class="form-select"
+          style="width: auto; min-width: 120px;"
+          @change="handleExtReportTypeChange"
+        >
+          <option value="">全部报告类型</option>
+          <option value="年报">年报</option>
+          <option value="中报">中报</option>
+          <option value="季报">季报</option>
+          <option value="审计报告">审计报告</option>
+        </select>
+        <input v-model="extSearch" type="text" placeholder="搜索表格名称或关键词..." @keydown.enter="handleExtSearch" />
+        <button class="btn btn-sm" @click="handleExtSearch">🔍 搜索</button>
+      </div>
+
+      <!-- 加载态 -->
+      <div v-if="extLoading" style="text-align: center; padding: 40px; color: var(--text-sub);">
+        <div class="rules-spinner"></div>
+        <div style="margin-top: 12px;">加载中...</div>
+      </div>
+
+      <!-- 错误态 -->
+      <div v-else-if="extError" style="text-align: center; padding: 40px; color: var(--text-sub);">
+        <div style="font-size: 32px; margin-bottom: 8px;">⚠️</div>
+        <div style="margin-bottom: 12px;">{{ extError }}</div>
+        <button class="btn btn-sm btn-primary" @click="loadExtractionRules">重新加载</button>
+      </div>
+
+      <!-- 空数据态 -->
+      <div v-else-if="extRows.length === 0" style="text-align: center; padding: 40px; color: var(--text-sub);">
+        <div style="font-size: 32px; margin-bottom: 8px;">📭</div>
+        <div>{{ extSearch ? '未找到匹配的记录' : '该 sheet 暂无数据，点击「新增」添加' }}</div>
+      </div>
+
+      <!-- 数据表格 -->
+      <div v-else class="table-container ext-table-container">
+        <table class="ext-table">
+          <thead>
+            <tr>
+              <th style="width: 50px;">序号</th>
+              <th v-for="h in extHeaders" :key="h" :class="{ 'ext-col-name': h === '表格名称' }">{{ h }}</th>
+              <th style="width: 120px;">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="(row, idx) in extRows" :key="idx">
+              <td><span class="mono">{{ (extPage - 1) * extPageSize + idx + 1 }}</span></td>
+              <td v-for="h in extHeaders" :key="h" :class="{ 'ext-cell-name': h === '表格名称' }">
+                <span v-if="h === '表格名称'" class="ext-name-cell" :title="row[h]">{{ row[h] || '—' }}</span>
+                <span v-else-if="h.includes('关键词')" class="ext-keyword-cell" :title="row[h]">{{ row[h] || '—' }}</span>
+                <span v-else-if="row[h]" class="mono">{{ row[h] }}</span>
+                <span v-else style="color: var(--text-sub);">—</span>
+              </td>
+              <td>
+                <div class="action-btns">
+                  <button class="btn btn-sm" @click="openExtEditModal(row, (extPage - 1) * extPageSize + idx)">编辑</button>
+                  <button class="btn btn-sm btn-danger-text" @click="openExtDeleteModal(row, (extPage - 1) * extPageSize + idx)">删除</button>
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <!-- 分页 -->
+      <div v-if="!extLoading && !extError && extTotal > 0" class="pagination fund-info-pagination">
+        <div class="pagination-info">共 {{ extTotal }} 条 / {{ extTotalPages }} 页，每页 {{ extPageSize }} 条</div>
+        <div class="pagination-controls">
+          <button class="btn btn-sm" :disabled="extPage <= 1 || extLoading" @click="handleExtPageChange(extPage - 1)">上一页</button>
+          <span class="pagination-current">{{ extPage }} / {{ extTotalPages }}</span>
+          <button class="btn btn-sm" :disabled="extPage >= extTotalPages || extLoading" @click="handleExtPageChange(extPage + 1)">下一页</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 数据提取 编辑/新增弹窗 -->
+    <div v-if="showExtEditModal" class="modal-overlay active" @click.self="showExtEditModal = false">
+      <div class="modal" style="width: 700px;">
+        <div class="modal-header">{{ extEditMode === 'add' ? '＋ 新增记录' : '✏️ 编辑记录' }} — {{ extActiveSheet }}</div>
+        <div class="modal-body" style="max-height: 60vh; overflow-y: auto;">
+          <div v-for="h in extHeaders" :key="h" class="form-row">
+            <label class="form-label">{{ h }}</label>
+            <select
+              v-if="h === '报告类型'"
+              v-model="extEditingRow[h]"
+              class="form-select"
+            >
+              <option value="">请选择报告类型</option>
+              <option value="年报">年报</option>
+              <option value="中报">中报</option>
+              <option value="季报">季报</option>
+              <option value="审计报告">审计报告</option>
+            </select>
+            <textarea v-else v-model="extEditingRow[h]" class="form-textarea" rows="1" style="min-height: 32px; resize: vertical;"></textarea>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button class="btn" @click="showExtEditModal = false">取消</button>
+          <button class="btn btn-primary" :disabled="extSubmitting" @click="handleExtSubmit">{{ extSubmitting ? '提交中...' : '确认' }}</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 数据提取 删除确认弹窗 -->
+    <div v-if="showExtDeleteModal" class="modal-overlay active" @click.self="showExtDeleteModal = false">
+      <div class="modal" style="width: 400px;">
+        <div class="modal-header">⚠️ 确认删除</div>
+        <div class="modal-body">
+          <div style="text-align: center; padding: 12px 0;">
+            <div style="font-size: 14px; margin-bottom: 8px;">确定要删除该行记录吗？</div>
+            <div v-if="extDeletingRow" style="font-size: 12px; color: var(--text-sub); max-height: 120px; overflow-y: auto; text-align: left; background: #F8FAFC; padding: 8px; border-radius: 6px;">
+              <div v-for="h in extHeaders" :key="h" style="margin-bottom: 2px;">
+                <strong>{{ h }}:</strong> {{ extDeletingRow[h] || '—' }}
+              </div>
+            </div>
+            <div style="font-size: 12px; color: var(--text-sub); margin-top: 8px;">此操作不可恢复</div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button class="btn" @click="showExtDeleteModal = false">取消</button>
+          <button class="btn btn-danger" :disabled="extDeleting" @click="handleExtDelete">{{ extDeleting ? '删除中...' : '确认删除' }}</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ============ 钩稽公式模块（读取 docs/rule_engine/勾稽规则表.xlsx） ============ -->
+    <div v-if="activeTab === 'reconciliation'" class="card">
+      <div class="card-header rules-header">
+        <span class="card-title">勾稽规则表 ({{ reconTotal }} 条)</span>
+        <div class="rules-toolbar">
+          <div class="rules-toolbar-left">
+            <span
+              v-for="s in reconSheets"
+              :key="s.name"
+              class="sub-cat-chip"
+              :class="{ active: reconActiveSheet === s.name }"
+              @click="handleReconSheetChip(s.name)"
+            >{{ s.name }} ({{ s.rows }})</span>
+          </div>
+          <div class="rules-toolbar-right">
+            <button class="btn btn-sm" :disabled="reconImporting" @click="handleReconImportClick">{{ reconImporting ? '导入中...' : '📥 导入' }}</button>
+            <input ref="reconFileInput" type="file" accept=".xlsx,.xls" style="display: none;" @change="handleReconImport" />
+            <button class="btn btn-sm" :disabled="reconLoading" @click="handleReconExport">📤 导出</button>
+            <button class="btn btn-sm btn-primary" @click="openReconAddModal">＋ 新增</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 搜索筛选栏 -->
+      <div class="filter-bar">
+        <input v-model="reconSearch" type="text" placeholder="搜索勾稽公式或基金类型..." @keydown.enter="handleReconSearch" />
+        <button class="btn btn-sm" @click="handleReconSearch">🔍 搜索</button>
+      </div>
+
+      <!-- 加载态 -->
+      <div v-if="reconLoading" style="text-align: center; padding: 40px; color: var(--text-sub);">
+        <div class="rules-spinner"></div>
+        <div style="margin-top: 12px;">加载中...</div>
+      </div>
+
+      <!-- 错误态 -->
+      <div v-else-if="reconError" style="text-align: center; padding: 40px; color: var(--text-sub);">
+        <div style="font-size: 32px; margin-bottom: 8px;">⚠️</div>
+        <div style="margin-bottom: 12px;">{{ reconError }}</div>
+        <button class="btn btn-sm btn-primary" @click="loadReconRules">重新加载</button>
+      </div>
+
+      <!-- 空数据态 -->
+      <div v-else-if="reconRows.length === 0" style="text-align: center; padding: 40px; color: var(--text-sub);">
+        <div style="font-size: 32px; margin-bottom: 8px;">📭</div>
+        <div>{{ reconSearch ? '未找到匹配的记录' : '该 sheet 暂无数据，点击「新增」添加' }}</div>
+      </div>
+
+      <!-- 数据表格 -->
+      <div v-else class="table-container ext-table-container">
+        <table class="ext-table">
+          <thead>
+            <tr>
+              <th style="width: 50px;">序号</th>
+              <th v-for="h in reconHeaders" :key="h" :class="{ 'ext-col-name': h === '勾稽公式' }">{{ h }}</th>
+              <th style="width: 120px;">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="(row, idx) in reconRows" :key="idx">
+              <td><span class="mono">{{ (reconPage - 1) * reconPageSize + idx + 1 }}</span></td>
+              <td v-for="h in reconHeaders" :key="h" :class="{ 'ext-cell-name': h === '勾稽公式' }">
+                <span v-if="h === '勾稽公式'" class="ext-name-cell" :title="row[h]">{{ row[h] || '—' }}</span>
+                <span v-else-if="h.includes('类型') || h.includes('代码')" class="ext-keyword-cell" :title="row[h]">{{ row[h] || '—' }}</span>
+                <span v-else-if="row[h]" class="mono">{{ row[h] }}</span>
+                <span v-else style="color: var(--text-sub);">—</span>
+              </td>
+              <td>
+                <div class="action-btns">
+                  <button class="btn btn-sm" @click="openReconEditModal(row, (reconPage - 1) * reconPageSize + idx)">编辑</button>
+                  <button class="btn btn-sm btn-danger-text" @click="openReconDeleteModal(row, (reconPage - 1) * reconPageSize + idx)">删除</button>
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <!-- 分页 -->
+      <div v-if="!reconLoading && !reconError && reconTotal > 0" class="pagination fund-info-pagination">
+        <div class="pagination-info">共 {{ reconTotal }} 条 / {{ reconTotalPages }} 页，每页 {{ reconPageSize }} 条</div>
+        <div class="pagination-controls">
+          <button class="btn btn-sm" :disabled="reconPage <= 1 || reconLoading" @click="handleReconPageChange(reconPage - 1)">上一页</button>
+          <span class="pagination-current">{{ reconPage }} / {{ reconTotalPages }}</span>
+          <button class="btn btn-sm" :disabled="reconPage >= reconTotalPages || reconLoading" @click="handleReconPageChange(reconPage + 1)">下一页</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 钩稽公式 编辑/新增弹窗 -->
+    <div v-if="showReconEditModal" class="modal-overlay active" @click.self="showReconEditModal = false">
+      <div class="modal" style="width: 700px;">
+        <div class="modal-header">{{ reconEditMode === 'add' ? '＋ 新增记录' : '✏️ 编辑记录' }} — {{ reconActiveSheet }}</div>
+        <div class="modal-body" style="max-height: 60vh; overflow-y: auto;">
+          <div v-for="h in reconHeaders" :key="h" class="form-row">
+            <label class="form-label">{{ h }}</label>
+            <textarea v-model="reconEditingRow[h]" class="form-textarea" :rows="h === '勾稽公式' ? 3 : 1" style="min-height: 32px; resize: vertical;"></textarea>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button class="btn" @click="showReconEditModal = false">取消</button>
+          <button class="btn btn-primary" :disabled="reconSubmitting" @click="handleReconSubmit">{{ reconSubmitting ? '提交中...' : '确认' }}</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 钩稽公式 删除确认弹窗 -->
+    <div v-if="showReconDeleteModal" class="modal-overlay active" @click.self="showReconDeleteModal = false">
+      <div class="modal" style="width: 400px;">
+        <div class="modal-header">⚠️ 确认删除</div>
+        <div class="modal-body">
+          <div style="text-align: center; padding: 12px 0;">
+            <div style="font-size: 14px; margin-bottom: 8px;">确定要删除该行记录吗？</div>
+            <div v-if="reconDeletingRow" style="font-size: 12px; color: var(--text-sub); max-height: 120px; overflow-y: auto; text-align: left; background: #F8FAFC; padding: 8px; border-radius: 6px;">
+              <div v-for="h in reconHeaders" :key="h" style="margin-bottom: 2px;">
+                <strong>{{ h }}:</strong> {{ reconDeletingRow[h] || '—' }}
+              </div>
+            </div>
+            <div style="font-size: 12px; color: var(--text-sub); margin-top: 8px;">此操作不可恢复</div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button class="btn" @click="showReconDeleteModal = false">取消</button>
+          <button class="btn btn-danger" :disabled="reconDeleting" @click="handleReconDelete">{{ reconDeleting ? '删除中...' : '确认删除' }}</button>
+        </div>
+      </div>
+    </div>
+
     <!-- 新建规则弹窗（含条件配置器） -->
     <div v-if="showNewRuleModal" class="modal-overlay active" @click.self="showNewRuleModal = false">
       <div class="modal" style="width: 640px;">
-        <div class="modal-header">📐 新建规则</div>
+        <div class="modal-header">📐 新建规则 — {{ TAB_META[activeTab].label }}</div>
         <div class="modal-body">
           <div class="form-row">
             <label class="form-label">规则名称 <span class="required">*</span></label>
@@ -505,10 +1577,8 @@ async function handleSyncUfaRules() {
             <label class="form-label">规则分类 <span class="required">*</span></label>
             <select v-model="newRule.category" class="form-select">
               <option value="">请选择分类</option>
-              <optgroup v-for="cat in ruleCategories.filter(c => c.id !== 'all' && c.children.length > 0)" :key="cat.id" :label="cat.name">
-                <option v-for="child in cat.children" :key="child.id" :value="child.id">{{ child.name }}</option>
-              </optgroup>
-              <option v-for="cat in ruleCategories.filter(c => c.id !== 'all' && c.children.length === 0)" :key="cat.id" :value="cat.id">{{ cat.name }}</option>
+              <option v-for="child in currentSubCategories()" :key="child.code" :value="child.code">{{ child.name }}</option>
+              <option v-if="currentSubCategories().length === 0" :value="TAB_META[activeTab].ruleKind">{{ TAB_META[activeTab].label }}</option>
             </select>
           </div>
           <div class="form-row">
@@ -572,15 +1642,90 @@ async function handleSyncUfaRules() {
           <div class="form-row">
             <label class="form-label">规则分类</label>
             <select v-model="editRule.category" class="form-select">
-              <optgroup v-for="cat in ruleCategories.filter(c => c.id !== 'all' && c.children.length > 0)" :key="cat.id" :label="cat.name">
-                <option v-for="child in cat.children" :key="child.id" :value="child.id">{{ child.name }}</option>
-              </optgroup>
-              <option v-for="cat in ruleCategories.filter(c => c.id !== 'all' && c.children.length === 0)" :key="cat.id" :value="cat.id">{{ cat.name }}</option>
+              <option v-for="child in currentSubCategories()" :key="child.code" :value="child.code">{{ child.name }}</option>
+              <option v-if="currentSubCategories().length === 0" :value="TAB_META[activeTab].ruleKind">{{ TAB_META[activeTab].label }}</option>
             </select>
           </div>
           <div class="form-row">
-            <label class="form-label">匹配模式</label>
+            <label class="form-label">匹配模式 / 引擎引用</label>
             <input v-model="editRule.pattern" class="form-input" style="font-family: 'SF Mono', monospace;" />
+          </div>
+
+          <!-- 抽取规则子表字段 -->
+          <template v-if="editingRule?.ruleKind === 'extraction' && !loadingDetail">
+            <div class="form-row">
+              <label class="form-label">报告类型</label>
+              <select v-model="editRule.reportType" class="form-select">
+                <option value="">请选择</option>
+                <option>年报</option><option>中报</option><option>季报</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <label class="form-label">标准表名</label>
+              <input v-model="editRule.tableName" class="form-input" />
+            </div>
+            <div class="form-row" style="display: flex; gap: 12px;">
+              <div style="flex: 1;">
+                <label class="form-label">总列数</label>
+                <input v-model="editRule.totalCols" class="form-input" placeholder="X=动态" />
+              </div>
+              <div style="flex: 1;">
+                <label class="form-label">项目列</label>
+                <input v-model="editRule.itemCol" class="form-input" placeholder="A/B/C" />
+              </div>
+              <div style="flex: 1;">
+                <label class="form-label">数据起始列</label>
+                <input v-model="editRule.dataStartCol" class="form-input" />
+              </div>
+              <div style="flex: 1;">
+                <label class="form-label">项目起始行</label>
+                <input v-model.number="editRule.itemStartRow" type="number" class="form-input" />
+              </div>
+            </div>
+            <div class="form-row">
+              <label class="form-label">标准列名（逗号分隔）</label>
+              <input v-model="editRule.columnNames" class="form-input" placeholder="期末数, 上年度" />
+            </div>
+            <div class="form-row" style="display: flex; gap: 12px;">
+              <div style="flex: 1;">
+                <label class="form-label">分割列</label>
+                <input v-model="editRule.splitCol" class="form-input" placeholder="无则留空" />
+              </div>
+              <div style="flex: 1;">
+                <label class="form-label">分割关键词</label>
+                <input v-model="editRule.splitKeyword" class="form-input" placeholder="如：上年度" />
+              </div>
+            </div>
+          </template>
+
+          <!-- 分类规则子表字段 -->
+          <template v-if="editingRule?.ruleKind === 'classification' && !loadingDetail">
+            <div class="form-row">
+              <label class="form-label">分类目标</label>
+              <select v-model="editRule.classifyTarget" class="form-select">
+                <option value="">请选择</option>
+                <option value="fund_type">基金类型 (fund_type)</option>
+                <option value="report_type">报告类型 (report_type)</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <label class="form-label">关键词（逗号分隔，全部命中判定）</label>
+              <input v-model="editRule.keywords" class="form-input" placeholder="如：年度报告, 年报" />
+            </div>
+            <div class="form-row">
+              <label class="form-label">输出值（命中后标准值）</label>
+              <input v-model="editRule.outputValue" class="form-input" placeholder="如：annual / 货币型" />
+            </div>
+            <div class="form-row">
+              <label class="form-label">
+                <input type="checkbox" v-model="editRule.productionEnabled" :disabled="true" />
+                生产启用（阶段二默认关闭，需黄金回归通过）
+              </label>
+            </div>
+          </template>
+
+          <div v-if="loadingDetail" style="text-align: center; padding: 20px; color: var(--text-sub);">
+            加载详情中...
           </div>
           <div class="form-row">
             <label class="form-label">规则描述</label>
@@ -620,6 +1765,75 @@ async function handleSyncUfaRules() {
         </div>
       </div>
     </div>
+
+    <!-- 版本历史弹窗 -->
+    <div v-if="showVersionModal" class="modal-overlay active" @click.self="showVersionModal = false">
+      <div class="modal" style="width: 680px;">
+        <div class="modal-header">📜 版本历史 — {{ editingRule?.name }}</div>
+        <div class="modal-body">
+          <div v-if="loadingVersions" style="text-align: center; padding: 20px; color: var(--text-sub);">
+            加载中...
+          </div>
+          <template v-else>
+            <div class="form-row">
+              <label class="form-label">版本列表（{{ versionHistory.length }}）</label>
+              <div class="version-list">
+                <div
+                  v-for="v in versionHistory"
+                  :key="v.id"
+                  class="version-item"
+                  :class="{ 'version-selected': rollbackTargetVersion?.id === v.id }"
+                  @click="rollbackTargetVersion = v"
+                >
+                  <div class="version-header">
+                    <span class="version-no">v{{ v.versionNo }}</span>
+                    <span class="version-summary">{{ v.changeSummary || '-' }}</span>
+                    <span class="version-date">{{ v.createdAt?.slice(0, 19).replace('T', ' ') || '' }}</span>
+                  </div>
+                  <div v-if="v.changedFields?.length" class="version-fields">
+                    变更字段: {{ v.changedFields.join(', ') }}
+                  </div>
+                </div>
+                <div v-if="versionHistory.length === 0" style="color: var(--text-sub); text-align: center; padding: 20px;">
+                  暂无版本记录
+                </div>
+              </div>
+            </div>
+
+            <div v-if="approvalHistory.length > 0" class="form-row">
+              <label class="form-label">审批记录（{{ approvalHistory.length }}）</label>
+              <div class="approval-list">
+                <div v-for="a in approvalHistory" :key="a.id" class="approval-item">
+                  <span class="approval-action">{{ a.action }}</span>
+                  <span :class="'approval-status-' + a.status">{{ a.status }}</span>
+                  <span class="approval-reason">{{ a.reason || '-' }}</span>
+                  <span class="approval-date">{{ a.createdAt?.slice(0, 19).replace('T', ' ') || '' }}</span>
+                </div>
+              </div>
+            </div>
+
+            <div v-if="rollbackTargetVersion" class="form-row">
+              <label class="form-label">
+                回滚到 v{{ rollbackTargetVersion.versionNo }}
+                <span style="color: var(--danger);">（admin 操作，需填写原因）</span>
+              </label>
+              <input v-model="rollbackReason" class="form-input" placeholder="请填写回滚原因..." />
+            </div>
+          </template>
+        </div>
+        <div class="modal-footer">
+          <button class="btn" @click="showVersionModal = false">关闭</button>
+          <button
+            class="btn btn-danger"
+            :disabled="!rollbackTargetVersion || !rollbackReason.trim() || rollingBack"
+            @click="handleRollback"
+          >
+            {{ rollingBack ? '回滚中...' : '确认回滚' }}
+          </button>
+        </div>
+      </div>
+    </div>
+
     <!-- UFA 规则同步错误弹窗 -->
     <div v-if="showUfaReloadErrorModal" class="modal-overlay active" @click.self="showUfaReloadErrorModal = false">
       <div class="modal" style="width: 640px;">
@@ -643,119 +1857,9 @@ async function handleSyncUfaRules() {
 </template>
 
 <style scoped>
-.rules-layout {
-  display: flex;
-  gap: 16px;
-  height: calc(100vh - var(--header-height) - 40px);
-}
-
-.rules-sidebar {
-  width: 240px;
-  background: var(--surface);
-  border-radius: 8px;
-  border: 1px solid var(--border);
-  overflow-y: auto;
-}
-
-.rules-content {
-  flex: 1;
-  background: var(--surface);
-  border-radius: 8px;
-  border: 1px solid var(--border);
-  overflow-y: auto;
-  padding: 16px;
-}
-
-.panel-header {
-  padding: 12px 16px;
-  border-bottom: 1px solid var(--border);
-  font-weight: 600;
-}
-
-.panel-body {
-  padding: 12px;
-}
-
-.content-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  margin-bottom: 16px;
-}
-
 .action-btns {
   display: flex;
   gap: 6px;
-}
-
-.rule-tree-node {
-  padding: 8px 12px;
-  cursor: pointer;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 13px;
-  border-radius: 4px;
-}
-
-.rule-tree-node:hover {
-  background: var(--bg-base);
-}
-
-.rule-tree-node.active {
-  background: #DBEAFE;
-  color: var(--primary);
-}
-
-.node-name {
-  flex: 1;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.node-count {
-  font-size: 11px;
-  color: var(--text-sub);
-  background: var(--bg-base);
-  padding: 1px 6px;
-  border-radius: 8px;
-}
-
-/* 2级分类树样式 */
-.tree-toggle {
-  cursor: pointer;
-  font-size: 11px;
-  width: 14px;
-  text-align: center;
-  color: var(--text-sub);
-  flex-shrink: 0;
-  user-select: none;
-}
-
-.tree-toggle:hover {
-  color: var(--primary);
-}
-
-.tree-toggle-spacer {
-  width: 14px;
-  flex-shrink: 0;
-}
-
-.tree-children {
-  padding-left: 12px;
-}
-
-.tree-child {
-  font-size: 12px;
-  padding: 5px 12px;
-}
-
-.tree-dot {
-  color: var(--text-sub);
-  font-size: 14px;
-  line-height: 1;
-  flex-shrink: 0;
 }
 
 .row-selected {
@@ -777,6 +1881,87 @@ async function handleSyncUfaRules() {
   display: flex;
   align-items: center;
   gap: 4px;
+}
+
+/* 头部工具栏 */
+.rules-header {
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.rules-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  width: 100%;
+}
+
+.rules-toolbar-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.rules-toolbar-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-left: auto;
+}
+
+/* 二级分类筛选 chip */
+.sub-cat-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 12px;
+  border-radius: 14px;
+  background: var(--bg-base);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--text-sub);
+  cursor: pointer;
+  transition: all 0.15s;
+  user-select: none;
+}
+
+.sub-cat-chip:hover {
+  border-color: var(--primary);
+  color: var(--primary);
+}
+
+.sub-cat-chip.active {
+  background: var(--primary);
+  color: white;
+  border-color: var(--primary);
+}
+
+/* 加载旋转动画 */
+.rules-spinner {
+  width: 32px;
+  height: 32px;
+  border: 3px solid var(--border);
+  border-top-color: var(--primary);
+  border-radius: 50%;
+  animation: rules-spin 0.8s linear infinite;
+  margin: 0 auto;
+}
+
+@keyframes rules-spin {
+  to { transform: rotate(360deg); }
+}
+
+/* 规则名称截断 */
+.rule-name-cell {
+  display: inline-block;
+  max-width: 320px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: middle;
 }
 
 /* 条件配置器 */
@@ -860,45 +2045,10 @@ async function handleSyncUfaRules() {
   opacity: 0.8;
 }
 
-.scope-tag {
-  font-size: 11px;
-  padding: 1px 6px;
-  border-radius: 4px;
-  background: #F3E8FF;
-  color: #7C3AED;
-}
-
 .version-tag {
   font-size: 11px;
   font-family: 'SF Mono', 'Menlo', monospace;
   color: var(--text-sub);
-}
-
-.hitrate-cell {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.hitrate-bar {
-  width: 60px;
-  height: 6px;
-  background: var(--bg-base);
-  border-radius: 3px;
-  overflow: hidden;
-}
-
-.hitrate-fill {
-  height: 100%;
-  background: linear-gradient(90deg, #6366F1, #A78BFA);
-  border-radius: 3px;
-  transition: width 0.3s;
-}
-
-.hitrate-val {
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--text-main);
 }
 
 .btn-ufa-sync {
@@ -948,5 +2098,262 @@ async function handleSyncUfaRules() {
 .ufa-error-message {
   font-size: 12px;
   color: #B91C1C;
+}
+
+/* 版本历史 */
+.version-list {
+  max-height: 280px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.version-item {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+  cursor: pointer;
+  transition: background 0.15s;
+}
+
+.version-item:hover {
+  background: var(--bg-base);
+}
+
+.version-item:last-child {
+  border-bottom: none;
+}
+
+.version-selected {
+  background: #DBEAFE;
+  border-left: 3px solid var(--primary);
+}
+
+.version-header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+}
+
+.version-no {
+  font-weight: 600;
+  color: var(--primary);
+  min-width: 40px;
+}
+
+.version-summary {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.version-date {
+  font-size: 11px;
+  color: var(--text-sub);
+  font-family: 'SF Mono', monospace;
+}
+
+.version-fields {
+  font-size: 11px;
+  color: var(--text-sub);
+  margin-top: 4px;
+  margin-left: 50px;
+}
+
+.approval-list {
+  max-height: 150px;
+  overflow-y: auto;
+}
+
+.approval-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 0;
+  font-size: 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.approval-action {
+  font-weight: 600;
+  min-width: 60px;
+}
+
+.approval-status-approved {
+  color: #16A34A;
+  font-weight: 600;
+}
+
+.approval-status-pending {
+  color: #D97706;
+}
+
+.approval-status-rejected {
+  color: #DC2626;
+}
+
+.approval-reason {
+  flex: 1;
+  color: var(--text-sub);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.approval-date {
+  font-size: 11px;
+  color: var(--text-sub);
+}
+
+.btn-danger {
+  background: #DC2626;
+  color: white;
+  border-color: #DC2626;
+}
+
+.btn-danger:hover:not(:disabled) {
+  background: #B91C1C;
+}
+
+/* 基金信息模块样式 */
+.fund-info-sheet-select {
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  font-size: 12px;
+  font-family: inherit;
+  outline: none;
+  background: white;
+  height: 28px;
+  max-width: 180px;
+  cursor: pointer;
+}
+
+.fund-info-sheet-select:focus {
+  border-color: var(--primary);
+}
+
+.fund-info-search-input {
+  width: 220px;
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  font-size: 12px;
+  font-family: inherit;
+  outline: none;
+  background: white;
+  height: 28px;
+  box-sizing: border-box;
+}
+
+.fund-info-search-input:focus {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.1);
+}
+
+.fund-info-pagination {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+  margin-top: 8px;
+}
+
+.fund-info-pagination .pagination-info {
+  font-size: 12px;
+  color: var(--text-sub);
+}
+
+.fund-info-pagination .pagination-controls {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.fund-info-pagination .pagination-current {
+  font-size: 12px;
+  color: var(--text-sub);
+  min-width: 60px;
+  text-align: center;
+}
+
+/* 表格提取规则模块样式 */
+.ext-table-container {
+  overflow-x: auto;
+}
+
+.ext-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.ext-table th {
+  background: var(--bg-base);
+  padding: 8px 10px;
+  text-align: left;
+  font-weight: 600;
+  color: var(--text-sub);
+  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+  position: sticky;
+  top: 0;
+  z-index: 1;
+}
+
+.ext-table td {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+}
+
+.ext-table tr:hover td {
+  background: #FAFBFC;
+}
+
+.ext-table .ext-col-name {
+  min-width: 400px;
+}
+
+.ext-cell-name {
+  background: #F8FAFC;
+}
+
+.ext-name-cell {
+  display: block;
+  word-break: break-all;
+  white-space: normal;
+  font-weight: 500;
+  color: var(--primary);
+}
+
+.ext-keyword-cell {
+  display: inline-block;
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: top;
+  color: var(--text-sub);
+  font-size: 11px;
+}
+
+/* 响应式 */
+@media (max-width: 768px) {
+  .rules-toolbar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  .rules-toolbar-right {
+    margin-left: 0;
+  }
+
+  .rule-name-cell {
+    max-width: 160px;
+  }
 }
 </style>

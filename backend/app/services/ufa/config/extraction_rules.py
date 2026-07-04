@@ -1,37 +1,135 @@
-"""要素提取规则 + 3.1 专项规则"""
+"""要素提取规则 + 3.1 专项规则 + 表格命名规则（关键词）"""
 
 from pathlib import Path
 
 import pandas as pd
 
-from .models import ExtractRule, ExtractRule31
+from .models import ExtractRule, ExtractRule31, NamingRule, ReportType
+
+
+class TableNamingRules:
+    """表格命名规则：根据表格内容关键词匹配标准表名。
+
+    消费 ``表格提取规则表.xlsx`` 中的 ``表格命名规则（关键词）`` sheet。
+    合并后的单 sheet 含 ``报告类型`` 列（年报/中报/季报/审计报告），
+    每行格式：``报告类型`` + ``表格内容关键词``（& 连接的多个关键词）→ ``表格名称1``~``表格名称6``。
+    """
+
+    # 合并后的单 sheet 名称
+    _SHEET_NAME = "表格命名规则（关键词）"
+
+    # 报告类型文本 → 查找键（ReportType 枚举或字符串）
+    # "审计报告" 不属于 ReportType 枚举（仅用于基金定期报告流水线），
+    # 但命名规则需支持，故用字符串键存储。
+    _REPORT_TYPE_MAP = {
+        "年报": ReportType.ANNUAL,
+        "中报": ReportType.SEMI_ANNUAL,
+        "季报": ReportType.QUARTERLY,
+        "审计报告": "审计报告",
+    }
+
+    # Supported workbook filenames (primary → fallback).
+    _WORKBOOK_NAMES = ("表格提取规则表.xlsx", "data_extract_rules.xlsx")
+
+    def __init__(self, config_dir: Path):
+        self.config_dir = Path(config_dir)
+        # 键为 ReportType 枚举或字符串（"审计报告"）
+        self._rules: dict[ReportType | str, list[NamingRule]] = {}
+
+    def _find_workbook(self) -> Path | None:
+        for name in self._WORKBOOK_NAMES:
+            path = self.config_dir / name
+            if path.exists():
+                return path
+        return None
+
+    def load(self) -> None:
+        xlsx_path = self._find_workbook()
+        if xlsx_path is None:
+            return
+
+        try:
+            df = pd.read_excel(xlsx_path, sheet_name=self._SHEET_NAME, dtype=str)
+        except Exception:
+            return
+
+        for rt_str, report_type_key in self._REPORT_TYPE_MAP.items():
+            rt_df = df[df["报告类型"].astype(str).str.strip() == rt_str]
+            rules: list[NamingRule] = []
+            for _, row in rt_df.iterrows():
+                keywords_raw = str(row.get("表格内容关键词", "")).strip()
+                if not keywords_raw or keywords_raw == "nan":
+                    continue
+                keywords = [k.strip() for k in keywords_raw.split("&") if k.strip()]
+                if not keywords:
+                    continue
+                table_names: list[str] = []
+                for i in range(1, 7):
+                    col = f"表格名称{i}"
+                    val = str(row.get(col, "")).strip()
+                    if val and val != "nan":
+                        table_names.append(val)
+                if table_names:
+                    rules.append(NamingRule(keywords=keywords, table_names=table_names))
+            self._rules[report_type_key] = rules
+
+    def get_rules(self, report_type: ReportType | str) -> list[NamingRule]:
+        return self._rules.get(report_type, [])
+
+    def match(self, report_type: ReportType | str, table_text: str) -> list[str]:
+        """根据表格全文匹配标准表名，返回所有命中的表名列表（含份额变体）。"""
+        if not table_text:
+            return []
+        results: list[str] = []
+        for rule in self.get_rules(report_type):
+            if all(kw in table_text for kw in rule.keywords):
+                results.extend(rule.table_names)
+        return results
+
+    @property
+    def total_rules(self) -> int:
+        return sum(len(rules) for rules in self._rules.values())
 
 
 class ExtractionRules:
+
+    _WORKBOOK_NAMES = ("表格提取规则表.xlsx", "data_extract_rules.xlsx")
+
     def __init__(self, config_dir: Path):
         self.config_dir = Path(config_dir)
         self.rule_map: dict[str, dict[str, ExtractRule]] = {}
         self.rule_31: dict[int, ExtractRule31] = {}
+        self.naming_rules: TableNamingRules | None = None
+
+    def _find_workbook(self) -> Path:
+        for name in self._WORKBOOK_NAMES:
+            path = self.config_dir / name
+            if path.exists():
+                return path
+        raise FileNotFoundError(
+            f"表格提取规则表.xlsx 或 data_extract_rules.xlsx 未找到: {self.config_dir}"
+        )
 
     def load(self) -> None:
-        xlsx_path = self.config_dir / "表格提取规则表.xlsx"
-        if not xlsx_path.exists():
-            raise FileNotFoundError(f"表格提取规则表.xlsx 未找到: {xlsx_path}")
+        xlsx_path = self._find_workbook()
 
-        sheet_map = {
-            "表格要素提取规则-年报": "年报",
-            "表格要素提取规则-中报": "中报",
-            "表格要素提取规则-季报": "季报",
-        }
+        # 合并后的单 sheet："表格要素提取规则"，含"报告类型"列（年报/中报/季报/审计报告）
+        sheet_name = "表格要素提取规则"
+        report_types = ["年报", "中报", "季报", "审计报告"]
 
-        for sheet_name, report_type in sheet_map.items():
-            try:
-                df = pd.read_excel(xlsx_path, sheet_name=sheet_name, dtype=str)
-                self._parse_extraction_sheet(df, report_type)
-            except Exception as e:
-                raise RuntimeError(f"加载要素规则失败 [{sheet_name}]: {e}") from e
+        try:
+            df = pd.read_excel(xlsx_path, sheet_name=sheet_name, dtype=str)
+        except Exception as e:
+            raise RuntimeError(f"加载要素规则失败 [{sheet_name}]: {e}") from e
+
+        for report_type in report_types:
+            rt_df = df[df["报告类型"].astype(str).str.strip() == report_type]
+            if not rt_df.empty:
+                self._parse_extraction_sheet(rt_df, report_type)
 
         self._load_rule_31(xlsx_path)
+        self.naming_rules = TableNamingRules(self.config_dir)
+        self.naming_rules.load()
 
     def get_rule(self, report_type: str, table_name: str) -> ExtractRule | None:
         return self.rule_map.get(report_type, {}).get(table_name)

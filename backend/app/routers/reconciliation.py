@@ -14,7 +14,7 @@ from ..core.security import get_current_user
 from ..models.models import AuditIssue, Report, Rule
 from ..services.data_resolver import load_standardized_data
 from ..services.db_validator import DBValidator
-from ..services.rules.utils import approx_eq, parse_num
+from ..services.rule_utils import approx_eq, parse_num
 
 router = APIRouter()
 
@@ -59,7 +59,7 @@ class ValidationSummaryOut(BaseModel):
 def _priority_for_code(code: str) -> str:
     if code.startswith("G-00") and code in ("G-001", "G-003", "G-004", "G-023", "G-044"):
         return "P0"
-    if code.startswith("CY-") or code in ("G-015", "G-041", "G-042", "G-043", "G-055", "MM-001", "QR-006"):
+    if code.startswith("CY-") or code in ("G-015", "G-041", "G-042", "G-043", "G-055", "QR-006"):
         return "P1"
     return "P2"
 

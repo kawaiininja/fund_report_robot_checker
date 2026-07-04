@@ -2,7 +2,8 @@
  * 审核工作台核心逻辑 composable
  * 从 AuditWorkbenchView.vue 中抽取的可复用逻辑
  */
-import { ref, computed, onMounted, nextTick } from 'vue'
+import { ref, computed, onMounted, nextTick, watch } from 'vue'
+import type { DocNode } from '@/api/report'
 import { useRoute, useRouter } from 'vue-router'
 import { useAuditStore } from '@/stores/audit'
 import { useAppStore } from '@/stores/app'
@@ -12,6 +13,8 @@ import {
   getCurrentAuditingReport,
   getReconciliationMatrix,
   getCrossPeriod,
+  getUfaSummary,
+  type UfaSummary,
 } from '@/api/report'
 import { flashIssueTarget, focusIssueHighlight, getIssueHighlightPos, scrollToHighlightTarget } from './highlight'
 import { loadMockData } from './mockData'
@@ -26,7 +29,22 @@ export function useAuditWorkbench() {
 
   // ---- 本地 UI 状态 ----
   const contentRef = ref<HTMLElement | null>(null)
-  const expandedNodes = ref<Set<string>>(new Set(['sec2', 'sec3', 'sec4', 'sec5']))
+  const expandedNodes = ref<Set<string>>(new Set())
+
+  function collectExpandableNodeIds(nodes: DocNode[]): string[] {
+    const ids: string[] = []
+    for (const node of nodes) {
+      if (node.children?.length) {
+        ids.push(node.id)
+        ids.push(...collectExpandableNodeIds(node.children))
+      }
+    }
+    return ids
+  }
+
+  function syncExpandedNodes(tree: DocNode[]) {
+    expandedNodes.value = new Set(collectExpandableNodeIds(tree))
+  }
   const activeRightTab = ref<RightTabKey>('issues')
   const zoomLevel = ref(100)
   const viewMode = ref<'original' | 'structured' | 'compare'>('original')
@@ -59,8 +77,9 @@ export function useAuditWorkbench() {
   >([])
   const crossPeriods = ref({ current: '本期', previous: '上期' })
   const crossResults = ref<
-    { field: string; currentVal: string; previousVal: string; type: string; level: 'danger' | 'warning' | 'info' }[]
+    { field: string; currentVal: string; previousVal: string; type: string; level: 'danger' | 'warning' | 'info'; status: string }[]
   >([])
+  const ufaSummary = ref<UfaSummary | null>(null)
   const textChecks = ref<
     { id: string; type: string; content: string; section: string; suggestion: string; level: string }[]
   >([])
@@ -111,6 +130,11 @@ export function useAuditWorkbench() {
   // ---- 数据加载 ----
   async function loadReconciliationData(rid: string) {
     try {
+      ufaSummary.value = await getUfaSummary(rid)
+    } catch {
+      ufaSummary.value = null
+    }
+    try {
       const matrix = await getReconciliationMatrix(rid)
       compareResults.value = matrix.map((row) => ({
         field: `${row.field} (${row.ruleCode})`,
@@ -129,6 +153,7 @@ export function useAuditWorkbench() {
         previousVal: row.previousValue != null ? String(row.previousValue) : '—',
         type: row.ruleCode,
         level: row.level as 'danger' | 'warning' | 'info',
+        status: row.status,
       }))
     } catch { /* 无上期报告 */ }
     textChecks.value = auditStore.issues
@@ -145,10 +170,30 @@ export function useAuditWorkbench() {
 
   async function loadFromBackend(rid: string) {
     await auditStore.loadReport(rid)
+    syncExpandedNodes(auditStore.documentTree)
     await auditStore.loadContent(rid)
     await auditStore.loadIssues(rid)
     await loadReconciliationData(rid)
   }
+
+  // 文档树更新后（含审核完成 reload）自动展开全部父节点，避免目录项被折叠隐藏
+  watch(
+    () => auditStore.documentTree,
+    (tree) => {
+      if (tree.length > 0) {
+        syncExpandedNodes(tree)
+      }
+    },
+  )
+
+  watch(
+    () => auditStore.auditRunning,
+    async (running, wasRunning) => {
+      if (wasRunning && !running && reportId.value && !auditStore.error) {
+        await loadReconciliationData(reportId.value)
+      }
+    },
+  )
 
   // ---- 生命周期 ----
   onMounted(async () => {
@@ -210,9 +255,11 @@ export function useAuditWorkbench() {
     }
     const ancestors = expandAncestors(auditStore.documentTree, id)
     if (ancestors) {
+      const next = new Set(expandedNodes.value)
       for (const ancestorId of ancestors) {
-        expandedNodes.value.add(ancestorId)
+        next.add(ancestorId)
       }
+      expandedNodes.value = next
     }
 
     // 如果节点有子节点，切换展开/折叠
@@ -285,9 +332,12 @@ export function useAuditWorkbench() {
     auditStore.selectIssue(id)
     const issue = auditStore.issues.find((i) => i.id === id)
     const highlightPos = getIssueHighlightPos(issue)
-    if (!highlightPos?.nodeId) return
 
-    if (highlightPos.type === 'table') {
+    // highlightPos.nodeId 为空时 fallback 到 issue.section 作为定位锚点
+    const targetNodeId = highlightPos?.nodeId || issue?.section || ''
+    if (!targetNodeId) return
+
+    if (highlightPos?.type === 'table') {
       viewMode.value = 'original'
     }
 
@@ -297,14 +347,71 @@ export function useAuditWorkbench() {
 
     await nextTick()
 
-    if (focusIssueHighlight(contentRef.value, issue)) {
+    if (focusIssueHighlight(contentRef.value, issue, targetNodeId)) {
       return
     }
 
     // 内容 DOM 可能尚未渲染完成，再试一次
     window.setTimeout(() => {
-      focusIssueHighlight(contentRef.value, issue)
+      focusIssueHighlight(contentRef.value, issue, targetNodeId)
     }, 120)
+  }
+
+  function selectCrossResult(row: any) {
+    if (!contentRef.value) return
+    if (viewMode.value !== 'original') {
+      viewMode.value = 'original'
+    }
+    nextTick(() => {
+      if (!contentRef.value) return
+      let searchText = ''
+      if (row.currentVal && row.currentVal !== '—') {
+        searchText = String(row.currentVal).trim()
+      } else if (row.field) {
+        searchText = String(row.field).trim()
+      }
+      
+      if (!searchText) return
+
+      const allNodes = contentRef.value.querySelectorAll('[data-node-id]')
+      let targetNode: Element | null = null
+
+      for (const node of allNodes) {
+        const text = node.textContent || ''
+        if (text.includes(searchText)) {
+          targetNode = node
+          break
+        }
+      }
+
+      if (targetNode) {
+        const targetId = targetNode.getAttribute('data-node-id')
+        if (targetId) {
+          auditStore.selectSection(targetId)
+          // Expand ancestors manually without calling selectNode which might scroll again
+          const expandAncestors = (nodes: any[], tId: string, path: string[] = []): string[] | null => {
+            for (const node of nodes) {
+              if (node.id === tId) return path
+              if (node.children?.length) {
+                const found = expandAncestors(node.children, tId, [...path, node.id])
+                if (found) return found
+              }
+            }
+            return null
+          }
+          const ancestors = expandAncestors(auditStore.documentTree, targetId)
+          if (ancestors) {
+            const next = new Set(expandedNodes.value)
+            for (const ancestorId of ancestors) {
+              next.add(ancestorId)
+            }
+            expandedNodes.value = next
+          }
+        }
+        scrollToHighlightTarget(contentRef.value, targetNode)
+        flashIssueTarget(targetNode)
+      }
+    })
   }
 
   function handleContentClick(e: MouseEvent) {
@@ -336,11 +443,13 @@ export function useAuditWorkbench() {
   }
 
   function toggleNode(id: string) {
-    if (expandedNodes.value.has(id)) {
-      expandedNodes.value.delete(id)
+    const next = new Set(expandedNodes.value)
+    if (next.has(id)) {
+      next.delete(id)
     } else {
-      expandedNodes.value.add(id)
+      next.add(id)
     }
+    expandedNodes.value = next
   }
 
   function renderTree(nodes: any[], level: number = 0): any[] {
@@ -482,17 +591,25 @@ export function useAuditWorkbench() {
     }
   }
 
+  const crossFilter = ref<'all' | 'mismatch'>('all')
+
+  const filteredCrossResults = computed(() => {
+    if (crossFilter.value === 'all') return crossResults.value
+    return crossResults.value.filter((r) => r.status === 'fail' || r.level === 'danger' || r.level === 'warning')
+  })
+
   return {
     // 状态
     contentRef, expandedNodes, activeRightTab, zoomLevel, viewMode,
     searchVisible, searchText, searchMatches, currentMatchIndex,
     mockMode, loadError, reportId, downloading,
     showSubmitModal, submitting, showVersionHistory, versionHistory,
-    compareSources, compareResults, crossPeriods, crossResults, textChecks,
+    compareSources, compareResults, crossPeriods, crossResults, 
+    crossFilter, filteredCrossResults, textChecks, ufaSummary,
     // 计算属性
     issueStats, reportTitle, structuredData, flatTree,
     // 方法
-    retryLoad, selectNode, selectIssue, handleContentClick,
+    retryLoad, selectNode, selectIssue, selectCrossResult, handleContentClick,
     handleIssueAction, startAudit, toggleNode, severityLabel,
     zoomIn, zoomOut, zoomReset,
     performSearch, searchNext, searchPrev,

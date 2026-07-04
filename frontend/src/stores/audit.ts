@@ -134,6 +134,7 @@ export const useAuditStore = defineStore('audit', () => {
 
         if (data.status === 'completed') {
           auditRunning.value = false
+          await loadReport(reportId)
           await loadIssues(reportId)
           await loadContent(reportId)
           return

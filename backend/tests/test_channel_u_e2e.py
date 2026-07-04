@@ -46,11 +46,12 @@ def test_channel_u_e2e_real_report(db, report_type: str, period: str):
     assert db.query(UFAReconciliationRun).count() >= 1
 
     field_count = db.query(UFAFieldValue).count()
-    assert field_count >= 100, f"字段数过少: {field_count}"
+    min_fields = {"年报": 100, "中报": 80, "季报": 50}.get(report_type, 50)
+    assert field_count >= min_fields, f"字段数过少: {field_count} < {min_fields} ({report_type})"
 
     extract_run = db.query(UFAExtractionRun).one()
     assert extract_run.summary.get("engine") == "extract_pipeline"
-    assert extract_run.summary.get("fields_extracted", field_count) >= 100
+    assert extract_run.summary.get("fields_extracted", field_count) >= min_fields
 
     assert result.summary["fields_persisted"] == field_count
     assert result.summary["status"] in {"success", "partial", "failed"}

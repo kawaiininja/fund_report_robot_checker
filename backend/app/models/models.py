@@ -134,6 +134,13 @@ class AuditIssue(Base):
     rule_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("rule.id")
     )
+    # ---- 统一规则治理：新执行链路写入统一规则 ID 与版本（兼容期与 rule_id 并存）----
+    unified_rule_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("unified_rule.id")
+    )
+    rule_version_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("rule_version.id")
+    )
     highlight_pos: Mapped[dict | None] = mapped_column(JSONB)
     diff_value: Mapped[str | None] = mapped_column(Text)
     ai_suggestion: Mapped[str | None] = mapped_column(Text)
@@ -652,3 +659,431 @@ class UFAReconciliationResult(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     run = relationship("UFAReconciliationRun", back_populates="results")
+
+
+# ============================================================
+# 统一规则治理（策略 A）：统一表族
+# 依据 docs/规则统一治理实施方案-策略A.md §2.2 - §2.5、§2.8.2、§6.3.1
+# ============================================================
+
+
+class RuleCategory(Base):
+    """分类树节点 —— 前端 6 大一级分类及其子节点的持久化，支持动态扩展。"""
+    __tablename__ = "rule_category"
+    __table_args__ = (
+        Index("ix_rule_category_parent", "parent_id"),
+        Index("ix_rule_category_sort", "sort_order"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    parent_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("rule_category.id")
+    )
+    code: Mapped[str] = mapped_column(String(50), unique=True, nullable=False)
+    name: Mapped[str] = mapped_column(String(100), nullable=False)
+    icon: Mapped[str | None] = mapped_column(String(10))
+    rule_kind: Mapped[str | None] = mapped_column(String(20), comment="该节点下规则的 rule_kind 约束")
+    sort_order: Mapped[int] = mapped_column(Integer, default=0)
+
+    children = relationship("RuleCategory", backref="parent", remote_side=[id])
+
+    def __repr__(self):
+        return f"<RuleCategory {self.code} {self.name}>"
+
+
+class UnifiedRule(Base):
+    """统一规则主表 —— 所有规则的公共元数据，按 rule_kind 区分四类。"""
+    __tablename__ = "unified_rule"
+    __table_args__ = (
+        Index("ix_unified_rule_kind_enabled", "rule_kind", "enabled"),
+        Index("ix_unified_rule_category", "category_id"),
+        Index("ix_unified_rule_code", "code", unique=True),
+        Index("ix_unified_rule_status", "status"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    category_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("rule_category.id")
+    )
+    rule_kind: Mapped[str] = mapped_column(
+        String(20), nullable=False, comment="classification/extraction/comparison/reconciliation"
+    )
+    code: Mapped[str] = mapped_column(String(50), nullable=False)
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    description: Mapped[str | None] = mapped_column(Text)
+    severity: Mapped[str] = mapped_column(String(10), default="warning")
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    status: Mapped[str] = mapped_column(String(20), default="draft", comment="draft/active/deprecated/archived")
+    source: Mapped[str] = mapped_column(String(20), default="db", comment="db/python/excel_import/manual")
+    engine_type: Mapped[str] = mapped_column(String(20), default="dsl", comment="python_decorator/dsl/ufa_ast/regex")
+    engine_ref: Mapped[str | None] = mapped_column(Text)
+    import_batch_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    priority: Mapped[int] = mapped_column(Integer, default=0)
+    effective_from: Mapped[date | None] = mapped_column(Date)
+    effective_to: Mapped[date | None] = mapped_column(Date)
+    applicable_fund_types: Mapped[dict | None] = mapped_column(JSONB)
+    excluded_fund_types: Mapped[dict | None] = mapped_column(JSONB)
+    applicable_fund_codes: Mapped[dict | None] = mapped_column(JSONB)
+    excluded_fund_codes: Mapped[dict | None] = mapped_column(JSONB)
+    applicable_report_types: Mapped[dict | None] = mapped_column(JSONB)
+    skip_new_fund: Mapped[bool] = mapped_column(Boolean, default=False)
+    source_fingerprint: Mapped[str | None] = mapped_column(String(128), comment="Excel行hash/函数签名/DSL内容hash，用于漂移检测")
+    # 循环外键：rule_version.rule_id → unified_rule.id，unified_rule.current_version_id → rule_version.id
+    # use_alter=True 让 create_all/drop_all 用 ALTER 处理循环；teardown 清表需先 SET NULL（见 conftest）
+    current_version_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("rule_version.id", use_alter=True, name="fk_unified_rule_current_version")
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), onupdate=func.now())
+    created_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"))
+    updated_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"))
+
+    category = relationship("RuleCategory")
+    current_version = relationship("RuleVersion", foreign_keys=[current_version_id])
+
+    def __repr__(self):
+        return f"<UnifiedRule {self.code} {self.name} kind={self.rule_kind}>"
+
+
+class ClassificationRule(Base):
+    """分类规则子表（1:1）—— 关键词组合 → 标准值（基金类型/报告类型）。"""
+    __tablename__ = "classification_rule"
+
+    rule_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("unified_rule.id"), primary_key=True
+    )
+    classify_target: Mapped[str] = mapped_column(String(20), comment="fund_type/report_type")
+    keywords: Mapped[dict | None] = mapped_column(JSONB, comment="关键词组合（全部命中判定）")
+    output_value: Mapped[str] = mapped_column(String(100))
+    priority: Mapped[int] = mapped_column(Integer, default=0)
+    production_enabled: Mapped[bool] = mapped_column(Boolean, default=False, comment="阶段二默认false，需黄金回归通过才启用")
+
+    rule = relationship("UnifiedRule")
+
+    def __repr__(self):
+        return f"<ClassificationRule {self.rule_id} target={self.classify_target}>"
+
+
+class ExtractionRule(Base):
+    """抽取规则子表（1:1）—— 表格结构定义。"""
+    __tablename__ = "extraction_rule"
+
+    rule_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("unified_rule.id"), primary_key=True
+    )
+    report_type: Mapped[str] = mapped_column(String(20))
+    table_name: Mapped[str] = mapped_column(String(100))
+    total_cols: Mapped[str] = mapped_column(String(10), comment="总列数，X表示动态")
+    item_col: Mapped[str | None] = mapped_column(String(5), comment="项目名称列 A/B/C")
+    data_start_col: Mapped[str | None] = mapped_column(String(5))
+    item_start_row: Mapped[int | None] = mapped_column(Integer)
+    column_names: Mapped[dict | None] = mapped_column(JSONB, comment="各数据列标准列名")
+    split_col: Mapped[str | None] = mapped_column(String(5), comment="期间分割列")
+    split_keyword: Mapped[str | None] = mapped_column(String(50), comment="分割关键词如上年度")
+    share_count: Mapped[int | None] = mapped_column(Integer, comment="3.1专用：份额列数")
+
+    rule = relationship("UnifiedRule")
+
+    def __repr__(self):
+        return f"<ExtractionRule {self.rule_id} table={self.table_name}>"
+
+
+class ComparisonRule(Base):
+    """数据比对规则子表（1:1）—— UFA 地址间数值/字段映射比对。"""
+    __tablename__ = "comparison_rule"
+
+    rule_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("unified_rule.id"), primary_key=True
+    )
+    left_ufa: Mapped[str] = mapped_column(Text, comment="左操作数 UFA 地址")
+    right_ufa: Mapped[str] = mapped_column(Text, comment="右操作数 UFA 地址")
+    operator: Mapped[str] = mapped_column(String(10), comment="eq/ne/gt/lt/ge/le/approx")
+    tolerance_abs: Mapped[float | None] = mapped_column(Numeric(18, 4))
+    tolerance_pct: Mapped[float | None] = mapped_column(Numeric(5, 4))
+    mapping_direction: Mapped[str | None] = mapped_column(String(20), comment="字段映射方向如 report→standard")
+
+    rule = relationship("UnifiedRule")
+
+    def __repr__(self):
+        return f"<ComparisonRule {self.rule_id} op={self.operator}>"
+
+
+class ReconciliationRule(Base):
+    """一致性校验规则子表（1:1）—— 含当期/跨期钩稽。"""
+    __tablename__ = "reconciliation_rule"
+
+    rule_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("unified_rule.id"), primary_key=True
+    )
+    recon_scope: Mapped[str] = mapped_column(String(10), comment="current当期/cross跨期")
+    formula: Mapped[str] = mapped_column(Text, comment="标准化勾稽公式")
+    raw_formula: Mapped[str | None] = mapped_column(Text, comment="原始公式Excel原文")
+    problem_type: Mapped[str | None] = mapped_column(String(50))
+    rule_sheet: Mapped[str | None] = mapped_column(String(50), comment="来源Sheet当期勾稽/跨期勾稽")
+    rule_no: Mapped[str | None] = mapped_column(String(20), comment="Excel原始序号")
+    remark: Mapped[str | None] = mapped_column(Text)
+
+    rule = relationship("UnifiedRule")
+
+    def __repr__(self):
+        return f"<ReconciliationRule {self.rule_id} scope={self.recon_scope}>"
+
+
+class RuleVersion(Base):
+    """版本快照 —— 每次规则变更产生不可变快照，回滚以快照生成新递增版本。"""
+    __tablename__ = "rule_version"
+    __table_args__ = (
+        Index("ix_rule_version_rule_id", "rule_id"),
+        Index("ix_rule_version_created", "created_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    rule_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("unified_rule.id"), nullable=False
+    )
+    version_no: Mapped[int] = mapped_column(Integer, nullable=False)
+    snapshot: Mapped[dict | None] = mapped_column(JSONB, comment="规则完整快照含子表")
+    change_summary: Mapped[str | None] = mapped_column(Text)
+    changed_fields: Mapped[dict | None] = mapped_column(JSONB, comment="变更字段列表")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    created_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"))
+
+    rule = relationship("UnifiedRule", foreign_keys=[rule_id])
+
+    def __repr__(self):
+        return f"<RuleVersion {self.rule_id} v{self.version_no}>"
+
+
+class RuleExecutionLog(Base):
+    """执行日志 —— 记录每次规则执行（test/dry_run/production）的结果与耗时。"""
+    __tablename__ = "rule_execution_log"
+    __table_args__ = (
+        Index("ix_rule_exec_log_rule_time", "rule_id", "executed_at"),
+        Index("ix_rule_exec_log_report", "report_id"),
+        Index("ix_rule_exec_log_mode_status", "execution_mode", "status"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    rule_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    rule_version_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    report_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("report.id"))
+    task_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("audit_task.id"))
+    issue_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("audit_issue.id"))
+    request_id: Mapped[str | None] = mapped_column(String(100), comment="单次请求/批量执行链路追踪ID")
+    execution_mode: Mapped[str] = mapped_column(String(20), comment="test/dry_run/production")
+    status: Mapped[str] = mapped_column(String(20), comment="pass/fail/error/skipped")
+    duration_ms: Mapped[int] = mapped_column(Integer, default=0)
+    worker_id: Mapped[str | None] = mapped_column(String(100))
+    result_detail: Mapped[dict | None] = mapped_column(JSONB)
+    executed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    def __repr__(self):
+        return f"<RuleExecutionLog {self.rule_id} mode={self.execution_mode} status={self.status}>"
+
+
+class RuleTestCase(Base):
+    """测试用例 —— 单规则测试的输入样例与预期结果。"""
+    __tablename__ = "rule_test_case"
+    __table_args__ = (
+        Index("ix_rule_test_case_rule_id", "rule_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    rule_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("unified_rule.id"), nullable=False)
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    input_data: Mapped[dict | None] = mapped_column(JSONB, comment="输入样例（脱敏）")
+    expected_status: Mapped[str] = mapped_column(String(20), comment="pass/fail")
+    expected_detail: Mapped[dict | None] = mapped_column(JSONB)
+    last_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_run_passed: Mapped[bool | None] = mapped_column(Boolean)
+
+    def __repr__(self):
+        return f"<RuleTestCase {self.rule_id} {self.name}>"
+
+
+class RuleApproval(Base):
+    """审批记录 —— 生产生效类操作（发布/启停/回滚/归档）的审批链。"""
+    __tablename__ = "rule_approval"
+    __table_args__ = (
+        Index("ix_rule_approval_rule_id", "rule_id"),
+        Index("ix_rule_approval_status", "status"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    rule_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("unified_rule.id"), nullable=False)
+    target_version_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("rule_version.id"))
+    action: Mapped[str] = mapped_column(String(20), comment="publish/disable/enable/rollback/archive")
+    status: Mapped[str] = mapped_column(String(20), default="pending", comment="pending/approved/rejected/cancelled")
+    requested_by: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=False)
+    approved_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"))
+    reason: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    def __repr__(self):
+        return f"<RuleApproval {self.rule_id} action={self.action} status={self.status}>"
+
+
+class RulesetRevision(Base):
+    """全局修订号 —— 单行表，每次发布/回滚/批量导入后递增，用于多 worker 缓存刷新协议。"""
+    __tablename__ = "ruleset_revision"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    changed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    changed_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"))
+    change_reason: Mapped[str | None] = mapped_column(Text)
+
+    def __repr__(self):
+        return f"<RulesetRevision id={self.id} rev={self.revision}>"
+
+
+class RuleWorkerHeartbeat(Base):
+    """worker 心跳 —— 多 worker 环境下各进程规则快照加载状态与一致性校验依据。"""
+    __tablename__ = "rule_worker_heartbeat"
+    __table_args__ = (
+        Index("ix_rule_worker_heartbeat_at", "heartbeat_at"),
+    )
+
+    worker_id: Mapped[str] = mapped_column(String(100), primary_key=True)
+    loaded_revision: Mapped[int] = mapped_column(Integer, default=0)
+    rules_loaded: Mapped[bool] = mapped_column(Boolean, default=False)
+    rules_source: Mapped[str | None] = mapped_column(String(20), comment="db/excel/legacy")
+    parse_error_count: Mapped[int] = mapped_column(Integer, default=0)
+    last_reload_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    heartbeat_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    error_summary: Mapped[str | None] = mapped_column(Text)
+
+    def __repr__(self):
+        return f"<RuleWorkerHeartbeat {self.worker_id} rev={self.loaded_revision} loaded={self.rules_loaded}>"
+
+
+# ============================================================
+# 规则引擎页面配置持久化
+# 依据 docs/规则引擎页面配置持久化方案.md
+# ============================================================
+
+
+class PageModuleRegistry(Base):
+    """页面模块注册表 —— 动态 Tab 注册，支持层级结构与 config_schema 驱动校验。"""
+    __tablename__ = "page_module_registry"
+    __table_args__ = (
+        Index("ix_pmr_page_key", "page_key"),
+        Index("ix_pmr_parent_key", "parent_key"),
+        Index("ix_pmr_sort", "sort_order"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    page_key: Mapped[str] = mapped_column(String(64), nullable=False, comment="页面标识如 rules_engine")
+    module_key: Mapped[str] = mapped_column(String(64), nullable=False, comment="模块标识如 classification")
+    parent_key: Mapped[str | None] = mapped_column(String(64), comment="父模块 key，NULL=顶层 Tab")
+    display_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    icon: Mapped[str | None] = mapped_column(String(32))
+    rule_kind: Mapped[str | None] = mapped_column(String(32), comment="关联业务规则类型")
+    sort_order: Mapped[int] = mapped_column(Integer, default=0)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    config_schema: Mapped[dict | None] = mapped_column(JSONB, comment="JSON Schema 描述该模块需持久化的状态字段")
+    schema_version: Mapped[int] = mapped_column(Integer, default=1, comment="跟踪 schema 演进版本")
+    meta: Mapped[dict | None] = mapped_column(JSONB, comment="扩展元数据如默认每页条数")
+    version: Mapped[int] = mapped_column(Integer, default=1, comment="乐观锁版本号")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+    def __repr__(self):
+        return f"<PageModuleRegistry {self.page_key}/{self.module_key}>"
+
+
+class ModuleViewState(Base):
+    """模块视图状态表 —— 按用户+模块维度持久化视图状态（激活 sheet、分页、筛选等）。"""
+    __tablename__ = "module_view_state"
+    __table_args__ = (
+        Index("ix_mvs_user_page", "user_id", "page_key"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id"), nullable=False
+    )
+    page_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    module_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    state_data: Mapped[dict] = mapped_column(JSONB, nullable=False, comment="序列化的视图状态 JSON")
+    version: Mapped[int] = mapped_column(Integer, default=1, comment="乐观锁版本号")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+    def __repr__(self):
+        return f"<ModuleViewState user={self.user_id} {self.page_key}/{self.module_key} v{self.version}>"
+
+
+class ModuleFormDraft(Base):
+    """表单草稿表 —— 持久化未提交的表单草稿，支持跨会话恢复。"""
+    __tablename__ = "module_form_draft"
+    __table_args__ = (
+        Index("ix_mfd_user_page_module", "user_id", "page_key", "module_key"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id"), nullable=False
+    )
+    page_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    module_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    draft_type: Mapped[str] = mapped_column(String(32), nullable=False, comment="new_rule/edit_rule/import_config 等")
+    target_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), nullable=True, comment="编辑场景关联目标对象 ID，新增场景为 NULL"
+    )
+    draft_data: Mapped[dict] = mapped_column(JSONB, nullable=False, comment="序列化的表单数据 JSON")
+    version: Mapped[int] = mapped_column(Integer, default=1, comment="乐观锁版本号")
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, comment="过期时间，NULL=永不过期")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+    def __repr__(self):
+        return f"<ModuleFormDraft user={self.user_id} {self.module_key}/{self.draft_type}>"
+
+
+class ConfigChangeLog(Base):
+    """变更审计日志 —— 记录所有配置变更，用于审计与回溯。"""
+    __tablename__ = "config_change_log"
+    __table_args__ = (
+        Index("ix_ccl_table_record", "table_name", "record_id"),
+        Index("ix_ccl_created_at", "created_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    table_name: Mapped[str] = mapped_column(String(64), nullable=False)
+    record_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    action: Mapped[str] = mapped_column(String(16), nullable=False, comment="create/update/delete")
+    change_type: Mapped[str] = mapped_column(String(16), default="explicit", comment="explicit(显式保存)/autosave(自动保存)")
+    changed_fields: Mapped[dict | None] = mapped_column(JSONB, comment="仅记录变化字段 diff")
+    old_value: Mapped[dict | None] = mapped_column(JSONB)
+    new_value: Mapped[dict | None] = mapped_column(JSONB)
+    operator_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id"), nullable=False
+    )
+    reason: Mapped[str | None] = mapped_column(String(256))
+    version_before: Mapped[int | None] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    def __repr__(self):
+        return f"<ConfigChangeLog {self.table_name}/{self.record_id} action={self.action}>"

@@ -15,8 +15,11 @@ RULES_DIR_ENV = "UFA_RULES_DIR"
 
 
 def workspace_data_root() -> Path:
-    # backend/tests -> 数字员工 -> 数据治理/数据提取
-    return Path(__file__).resolve().parents[2].parent / "数据提取"
+    # backend/tests -> 数字员工 -> docs (UFA Excel 规则)
+    repo_docs = Path(__file__).resolve().parents[2].parent / "docs"
+    if (repo_docs / "基金信息表.xlsx").exists():
+        return repo_docs
+    return Path(__file__).resolve().parents[2].parent.parent / "数据提取"
 
 
 def _env_path(name: str) -> Path | None:
@@ -31,13 +34,25 @@ def report_center_dir() -> Path:
     override = _env_path(REPORT_CENTER_ENV)
     if override is not None:
         return override
-    return workspace_data_root() / "报告中心"
+    # 本地开发：Desktop/报告中心/target 或 repo 同级 数据提取/报告中心
+    desktop_target = Path.home() / "Desktop" / "报告中心" / "target"
+    if desktop_target.is_dir() and any(desktop_target.rglob("*.docx")):
+        return desktop_target
+    legacy = workspace_data_root() / "报告中心"
+    if legacy.is_dir() and any(legacy.rglob("*.docx")):
+        return legacy
+    return desktop_target if desktop_target.is_dir() else legacy
 
 
 def rules_dir() -> Path:
     override = _env_path(RULES_DIR_ENV)
     if override is not None:
         return override
+    from app.core.config import settings
+
+    resolved = settings.resolved_ufa_rules_dir()
+    if resolved is not None:
+        return resolved
     return workspace_data_root()
 
 

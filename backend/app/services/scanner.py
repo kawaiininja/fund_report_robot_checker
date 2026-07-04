@@ -467,6 +467,9 @@ def _resolve_fund(db, classification: dict, filename: str):
 
     扫描程序不再因为文件名中缺少基金代码而拒绝文件；只要报告类型/期末日期
     可被识别，就会尝试继续处理。
+
+    名称匹配使用最长匹配优先策略：当多个基金名称是文件名的子串时，
+    选择名称最长的基金，避免"联接基金"文件匹配到主基金（子串关系）。
     """
     from ..models.models import Fund
 
@@ -477,10 +480,17 @@ def _resolve_fund(db, classification: dict, filename: str):
             return fund
 
     # 基金代码缺失或无效时，尝试用基金名称做子串匹配
+    # 最长匹配优先：避免"华安易富黄金...联接基金"匹配到"华安易富黄金..."（主基金）
     funds = db.query(Fund).all()
+    best_match = None
+    best_match_len = 0
     for f in funds:
         if f.name and f.name in filename:
-            return f
+            if len(f.name) > best_match_len:
+                best_match = f
+                best_match_len = len(f.name)
+    if best_match:
+        return best_match
 
     # 兜底：使用未知基金占位，确保 Report 仍能创建
     unknown = db.query(Fund).filter(Fund.code == "UNKNOWN").first()
@@ -530,7 +540,7 @@ def _process_one_file_sync(file_info: dict) -> dict | None:
             reason = f"分类信息不完整: report_type={report_type}, period_end={period_end}"
             logger.warning(f"文件{reason}，跳过: {filename}")
             _write_scan_log(db, file_info, status="skipped", doc_type=file_type, error_message=reason)
-            scanner.remember_processed(file_info)
+            # 不缓存指纹：允许后续扫描重试（分类信息可能因代码更新而改善）
             return None
 
         fund = _resolve_fund(db, classification, filename)
@@ -558,7 +568,7 @@ def _process_one_file_sync(file_info: dict) -> dict | None:
                 )
                 logger.info(f"{reason}，跳过文件: {filename}")
                 _write_scan_log(db, file_info, status="skipped", doc_type=file_type, error_message=reason)
-                scanner.remember_processed(file_info)
+                # 不缓存指纹：允许后续扫描重试（报告状态可能变化或基金匹配可能修正）
                 return None
             version = "修订稿"
             parent_version_id = existing.id

@@ -61,6 +61,14 @@ export interface Issue {
   fundType?: string | null
   issueSource?: string | null
   elementType?: string | null
+  reconDetail?: {
+    formula?: string
+    leftValue?: string | null
+    rightValue?: string | null
+    status?: string
+    ruleCode?: string
+    ruleName?: string
+  } | null
 }
 
 export interface IssueListResponse {
@@ -76,6 +84,34 @@ export interface ReportContent {
   contentHtml: string
   totalSections: number
   totalChars: number
+}
+
+export interface UfaSummary {
+  available: boolean
+  channelUSupported: boolean
+  message?: string
+  extractionEngine?: string
+  fieldsPersisted?: number
+  rulesTotal?: number
+  rulesFailed?: number
+  rulesSkipped?: number
+  rulesPassed?: number
+  reconStatus?: string | null
+}
+
+function mapUfaSummary(data: any): UfaSummary {
+  return {
+    available: Boolean(data.available),
+    channelUSupported: Boolean(data.channel_u_supported),
+    message: data.message,
+    extractionEngine: data.extraction_engine,
+    fieldsPersisted: data.fields_persisted,
+    rulesTotal: data.rules_total,
+    rulesFailed: data.rules_failed,
+    rulesSkipped: data.rules_skipped,
+    rulesPassed: data.rules_passed,
+    reconStatus: data.recon_status,
+  }
 }
 
 export interface ReportListResponse {
@@ -119,6 +155,16 @@ function mapIssue(data: any): Issue {
           pageNumber: data.highlight_pos.pageNumber ?? data.highlight_pos.page_number,
           startOffset: data.highlight_pos.startOffset ?? data.highlight_pos.start_offset,
           endOffset: data.highlight_pos.endOffset ?? data.highlight_pos.end_offset,
+          recon: data.highlight_pos.recon
+            ? {
+                formula: data.highlight_pos.recon.formula,
+                leftValue: data.highlight_pos.recon.leftValue ?? data.highlight_pos.recon.left_value,
+                rightValue: data.highlight_pos.recon.rightValue ?? data.highlight_pos.recon.right_value,
+                status: data.highlight_pos.recon.status,
+                ruleCode: data.highlight_pos.recon.ruleCode ?? data.highlight_pos.recon.rule_code,
+                ruleName: data.highlight_pos.recon.ruleName ?? data.highlight_pos.recon.rule_name,
+              }
+            : undefined,
         }
       : null,
     status: data.status,
@@ -130,6 +176,16 @@ function mapIssue(data: any): Issue {
     fundType: data.fund_type ?? null,
     issueSource: data.issue_source ?? null,
     elementType: data.element_type ?? null,
+    reconDetail: data.highlight_pos?.recon
+      ? {
+          formula: data.highlight_pos.recon.formula,
+          leftValue: data.highlight_pos.recon.leftValue ?? data.highlight_pos.recon.left_value,
+          rightValue: data.highlight_pos.recon.rightValue ?? data.highlight_pos.recon.right_value,
+          status: data.highlight_pos.recon.status,
+          ruleCode: data.highlight_pos.recon.ruleCode ?? data.highlight_pos.recon.rule_code,
+          ruleName: data.highlight_pos.recon.ruleName ?? data.highlight_pos.recon.rule_name,
+        }
+      : null,
   }
 }
 
@@ -178,6 +234,11 @@ export async function getReportContent(id: string, sectionId?: string): Promise<
     totalSections: res.data.total_sections,
     totalChars: res.data.total_chars,
   }
+}
+
+export async function getUfaSummary(reportId: string): Promise<UfaSummary> {
+  const res = await client.get(`/reports/${reportId}/ufa-summary`)
+  return mapUfaSummary(res.data)
 }
 
 export async function getIssues(reportId: string, params?: {

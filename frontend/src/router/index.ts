@@ -67,13 +67,17 @@ const router = createRouter({
       path: '/rules',
       name: 'Rules',
       component: () => import('@/views/RulesView.vue'),
-      meta: { title: '规则与知识库', icon: '📐' },
+      meta: { title: '规则引擎', icon: '📐' },
+    },
+    {
+      path: '/knowledge-base',
+      name: 'KnowledgeBase',
+      component: () => import('@/views/KnowledgeBaseView.vue'),
+      meta: { title: '知识库管理', icon: '🧠' },
     },
     {
       path: '/funds',
-      name: 'Funds',
-      component: () => import('@/views/FundsView.vue'),
-      meta: { title: '产品管理', icon: '📊', requiredRole: 'admin' },
+      redirect: '/knowledge-base',
     },
     {
       path: '/analytics',

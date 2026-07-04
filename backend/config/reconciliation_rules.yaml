@@ -184,21 +184,11 @@ rules:
     priority: P2
     category: bond
     applies_to: [bond]
-  - code: IDX-001
-    name: ETF份额净值精度
-    priority: P1
-    category: index
-    applies_to: [index]
   - code: IDX-005
     name: 跟踪误差
     priority: P2
     category: index
     applies_to: [index]
-  - code: MM-001
-    name: 货基净值恒为1
-    priority: P1
-    category: money_market
-    applies_to: [money_market]
   - code: MM-011
     name: 影子定价偏离度
     priority: P2
@@ -209,11 +199,6 @@ rules:
     priority: P2
     category: money_market
     applies_to: [money_market]
-  - code: QD-005
-    name: 境外资产比例
-    priority: P2
-    category: qdii
-    applies_to: [qdii]
   - code: QR-001
     name: 季报无完整财报
     priority: P2
@@ -292,16 +277,6 @@ rules:
   - code: MM-002
     name: 货基实收等于份额
     priority: P1
-    category: money_market
-    applies_to: [money_market]
-  - code: MM-003
-    name: 货基无股票投资
-    priority: P2
-    category: money_market
-    applies_to: [money_market]
-  - code: MM-004
-    name: 货基无公允价值变动
-    priority: P2
     category: money_market
     applies_to: [money_market]
   - code: MM-005

@@ -8,7 +8,7 @@
 import { inject, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { useAuditWorkbench } from './audit-workbench/useAuditWorkbench'
-import { getIssueSourceLabel, getIssueTypeLabel } from './audit-workbench/issuePresentation'
+import { getIssueSourceLabel, getIssueTypeLabel, isChannelUIssue } from './audit-workbench/issuePresentation'
 import { clearAllData } from '@/api/report'
 import { sanitizeReportHtml } from '@/utils/sanitize'
 import SubmitReviewModal from './audit-workbench/SubmitReviewModal.vue'
@@ -23,11 +23,11 @@ const {
   searchVisible, searchText, searchMatches, currentMatchIndex,
   mockMode, loadError, downloading,
   showSubmitModal, submitting, showVersionHistory, versionHistory,
-  compareSources, compareResults, crossPeriods, crossResults, textChecks,
+  compareSources, compareResults, crossPeriods, crossResults, crossFilter, filteredCrossResults, textChecks, ufaSummary,
   // 计算属性
   issueStats, reportTitle, structuredData, flatTree,
   // 方法
-  retryLoad, selectNode, selectIssue, handleContentClick,
+  retryLoad, selectNode, selectIssue, selectCrossResult, handleContentClick,
   handleIssueAction, startAudit, toggleNode, severityLabel,
   zoomIn, zoomOut, zoomReset,
   performSearch, searchNext, searchPrev,
@@ -36,6 +36,50 @@ const {
   auditStore, appStore,
 } = useAuditWorkbench()
 void contentRef // 仅作为模板 ref 使用
+
+interface ReconField {
+  label: string
+  value: string
+  class: string
+}
+
+function parseReconDetail(issue: any): ReconField[] {
+  const fields: ReconField[] = []
+  const recon = issue.reconDetail || issue.highlightPos?.recon
+  if (recon) {
+    if (recon.leftValue != null && recon.leftValue !== '') {
+      fields.push({ label: '左值', value: String(recon.leftValue), class: '' })
+    }
+    if (recon.rightValue != null && recon.rightValue !== '') {
+      fields.push({ label: '右值', value: String(recon.rightValue), class: '' })
+    }
+    if (recon.formula) {
+      fields.push({ label: '公式', value: recon.formula, class: 'recon-formula' })
+    }
+    if (issue.diffValue) {
+      fields.push({ label: '差值', value: issue.diffValue, class: 'recon-diff' })
+    }
+    return fields
+  }
+
+  const desc = issue.description || ''
+  const parts = desc.split('；')
+  for (const part of parts) {
+    if (part.startsWith('左值') || part.startsWith('右值')) {
+      const [label, ...rest] = part.split(' ')
+      fields.push({ label, value: rest.join(' '), class: '' })
+    } else if (part.startsWith('差值')) {
+      fields.push({ label: '差值', value: part.replace('差值 ', ''), class: 'recon-diff' })
+    } else if (part.startsWith('公式')) {
+      fields.push({ label: '公式', value: part.replace('公式 ', ''), class: 'recon-formula' })
+    }
+  }
+  if (issue.diffValue) {
+    fields.push({ label: '差值', value: issue.diffValue, class: 'recon-diff' })
+  }
+  return fields
+}
+
 
 // ---- 清空数据 ----
 const showClearConfirm = ref(false)
@@ -152,6 +196,20 @@ async function handleClearAllConfirm() {
         <button class="btn btn-sm" @click="searchPrev" :disabled="searchMatches.length === 0">上一个</button>
         <button class="btn btn-sm" @click="searchNext" :disabled="searchMatches.length === 0">下一个</button>
         <button class="btn btn-sm" @click="searchVisible = false; searchText = ''; searchMatches = []; currentMatchIndex = -1">✕</button>
+      </div>
+      <div class="ufa-summary-bar" v-if="ufaSummary">
+        <template v-if="ufaSummary.available">
+          <span class="ufa-summary-title">Channel U 数据稽核</span>
+          <span>提取 {{ ufaSummary.fieldsPersisted ?? 0 }} 字段</span>
+          <span>· 通过 {{ ufaSummary.rulesPassed ?? 0 }}</span>
+          <span>· 失败 {{ ufaSummary.rulesFailed ?? 0 }}</span>
+          <span>· 跳过 {{ ufaSummary.rulesSkipped ?? 0 }}</span>
+          <span v-if="ufaSummary.extractionEngine">· 引擎 {{ ufaSummary.extractionEngine }}</span>
+        </template>
+        <template v-else>
+          <span class="ufa-summary-title">Channel U</span>
+          <span>{{ ufaSummary.message || '暂无数据稽核记录' }}</span>
+        </template>
       </div>
       <div class="robot-insight-bar" v-if="auditStore.issues.length > 0">
         <div class="ib-avatar">🤖</div>
@@ -288,6 +346,12 @@ async function handleClearAllConfirm() {
               <span class="issue-title">{{ issue.title }}</span>
             </div>
             <div class="issue-desc">{{ issue.description }}</div>
+            <div class="issue-recon-detail" v-if="isChannelUIssue(issue)">
+              <div class="recon-field" v-for="field in parseReconDetail(issue)" :key="field.label">
+                <span class="recon-field-label">{{ field.label }}</span>
+                <span class="recon-field-value" :class="field.class">{{ field.value }}</span>
+              </div>
+            </div>
             <div class="issue-meta">
               <span v-if="issue.ruleId" class="issue-rule">规则 {{ issue.ruleId }}</span>
               <span v-if="issue.diffValue" class="issue-diff">差异: {{ issue.diffValue }}</span>
@@ -363,12 +427,19 @@ async function handleClearAllConfirm() {
               <option value="2025Q4">2025Q4</option>
               <option value="2025Q3">2025Q3</option>
             </select>
+            <div style="flex: 1"></div>
+            <select v-model="crossFilter">
+              <option value="all">全部显示</option>
+              <option value="mismatch">只显示不一致</option>
+            </select>
           </div>
           <div
-            v-for="row in crossResults"
+            v-for="row in filteredCrossResults"
             :key="row.field"
             class="cross-result-item"
             :class="'level-' + row.level"
+            @click="selectCrossResult(row)"
+            style="cursor: pointer;"
           >
             <div class="cross-header">
               <span class="tag" :class="'tag-' + row.level">{{ row.type }}</span>
@@ -379,7 +450,7 @@ async function handleClearAllConfirm() {
               <span class="cross-val">上期: {{ row.previousVal }}</span>
             </div>
           </div>
-          <div v-if="crossResults.length === 0" class="no-issues">两期数据一致，无差异</div>
+          <div v-if="filteredCrossResults.length === 0" class="no-issues">无差异或无符合条件的数据</div>
         </div>
 
         <!-- Tab: 文字校验 -->
@@ -625,9 +696,38 @@ async function handleClearAllConfirm() {
   color: #4B5563;
   white-space: nowrap;
 }
+.ufa-summary-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  padding: 8px 12px;
+  margin: 8px 12px 0;
+  border-radius: 6px;
+  background: #f0f9ff;
+  border: 1px solid #bae6fd;
+  font-size: 12px;
+  color: #0c4a6e;
+}
+.ufa-summary-title { font-weight: 600; margin-right: 4px; }
 .issue-header { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
 .issue-title { font-size: 13px; font-weight: 600; }
 .issue-desc { font-size: 12px; color: var(--text-sub); margin-bottom: 4px; line-height: 1.5; }
+.issue-recon-detail {
+  background: var(--bg-sub, #f7f8fa);
+  border-radius: 4px;
+  padding: 6px 8px;
+  margin-bottom: 6px;
+  font-size: 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.recon-field { display: flex; gap: 6px; align-items: baseline; }
+.recon-field-label { color: var(--text-sub); min-width: 36px; font-weight: 500; }
+.recon-field-value { color: var(--text-main, #333); word-break: break-all; }
+.recon-field-value.recon-diff { color: var(--danger, #e74c3c); font-weight: 600; }
+.recon-field-value.recon-formula { font-family: monospace; font-size: 10px; color: var(--text-sub); }
 .issue-meta { font-size: 11px; color: var(--text-sub); margin-bottom: 6px; display: flex; gap: 8px; flex-wrap: wrap; }
 .issue-rule { color: var(--primary); }
 .issue-diff { color: var(--danger); font-weight: 500; }

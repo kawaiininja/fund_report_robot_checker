@@ -1,66 +1,82 @@
 """
 规则引擎入口 — 钩稽校验编排
 
-规则实现分布在 app.services.rules.* 模块。
+已重构为使用 RuleExecutionDispatcher (统一规则调度器)。
 """
 
 from __future__ import annotations
 
 import logging
+import uuid
 
+from app.models.models import UnifiedRule
 from app.services.rule_models import IssueCandidate, RuleContext
-from app.services.rules import legacy_engine  # noqa: F401 — 注册遗留规则
-from app.services.rules import supplemental  # noqa: F401
-from app.services.rules.dsl_rules import run_dsl_rules
-from app.services.rules.registry import registry
-from app.services.rules.legacy_engine import EXTRACTED_DATA_RULES, RULE_CATEGORIES, get_rule_summary
+from app.services.rule_execution_dispatcher import RuleExecutionDispatcher
+from app.core.database import SessionLocal
 
 logger = logging.getLogger(__name__)
 
-# 向后兼容：导出工具函数
-from app.services.rules.legacy_engine import (  # noqa: E402
-    _approx_eq,
-    _class_label,
-    _money,
-    _parse_num,
-    _pct,
+# 向后兼容：导出工具函数（从 rule_utils.py 导入）
+from app.services.rule_utils import (  # noqa: E402
+    approx_eq as _approx_eq,
+    class_label as _class_label,
+    money as _money,
+    parse_num as _parse_num,
+    pct as _pct,
 )
 
+# 保留 RULE_CATEGORIES 空实现或者从某个地方获取，为了兼容性
+RULE_CATEGORIES = []
 
-def _disabled_rule_codes(ctx: RuleContext) -> set[str]:
-    codes = set(ctx.disabled_rule_codes or [])
-    return codes
-
+def get_rule_summary():
+    return {"total": 0, "categories": []}
 
 def run_rules(ctx: RuleContext) -> list[IssueCandidate]:
-    """执行所有启用的规则"""
-    all_issues: list[IssueCandidate] = []
+    """使用统一调度器执行所有启用的规则"""
+    db = SessionLocal()
+    try:
+        # 获取要执行的统一规则
+        query = db.query(UnifiedRule).filter(
+            UnifiedRule.enabled == True,
+            UnifiedRule.status == "production"
+        )
+        if ctx.rule_scope:
+            query = query.filter(UnifiedRule.category_code.in_(ctx.rule_scope))
+            
+        disabled_codes = set(ctx.disabled_rule_codes or [])
+        if disabled_codes:
+            query = query.filter(UnifiedRule.code.notin_(disabled_codes))
 
-    dsl_issues = run_dsl_rules(ctx)
-    all_issues.extend(dsl_issues)
+        rules = query.all()
+        
+        if not rules:
+            return []
 
-    disabled = _disabled_rule_codes(ctx)
-    if ctx.rule_scope:
-        rules_to_run = registry.filter_rules(categories=ctx.rule_scope, disabled_codes=disabled)
-    else:
-        rules_to_run = registry.filter_rules(disabled_codes=disabled)
-
-    for rule_fn in rules_to_run:
-        if rule_fn in EXTRACTED_DATA_RULES and not ctx.extracted_data and not ctx.standardized_data:
-            continue
-        try:
-            issues = rule_fn(ctx)
-            all_issues.extend(issues)
-        except Exception as e:
-            logger.warning(f"规则 {rule_fn.__name__} 执行异常: {e}", exc_info=True)
-            all_issues.append(IssueCandidate(
-                rule_code="SYSTEM",
-                severity="info",
-                section_id="",
-                title=f"规则 {rule_fn.__name__} 执行异常",
-                description="规则执行异常，请联系管理员查看后端日志",
-            ))
-    return all_issues
+        dispatcher = RuleExecutionDispatcher()
+        request_id = f"pipeline-{ctx.report_id}-{uuid.uuid4().hex[:8]}"
+        
+        # 执行批量规则
+        batch_result = dispatcher.execute_batch(
+            db=db,
+            rules=rules,
+            ctx=ctx,
+            mode="production",
+            request_id=request_id
+        )
+        
+        return batch_result.issue_candidates
+        
+    except Exception as e:
+        logger.exception(f"执行规则引擎发生异常: {e}")
+        return [IssueCandidate(
+            rule_code="SYSTEM",
+            severity="info",
+            section_id="",
+            title="规则引擎执行异常",
+            description=f"执行规则期间发生异常: {e}",
+        )]
+    finally:
+        db.close()
 
 
 def run_rules_by_category(ctx: RuleContext, categories: list[str]) -> list[IssueCandidate]:
@@ -76,5 +92,4 @@ __all__ = [
     "RuleContext",
     "IssueCandidate",
     "RULE_CATEGORIES",
-    "EXTRACTED_DATA_RULES",
 ]

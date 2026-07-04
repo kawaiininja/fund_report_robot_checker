@@ -131,6 +131,23 @@ async def reset_scanner(
 
     previous_count = len(scanner._processed_files)
     scanner._processed_files.clear()
+
+    # 同步清除 scan_log 中的指纹，防止重启后 _hydrate_processed_from_db 恢复
+    from ..core.database import SessionLocal
+    from ..models.models import ScanLog
+
+    db = SessionLocal()
+    try:
+        cleared = db.query(ScanLog).filter(ScanLog.file_hash != "").update({"file_hash": ""})
+        db.commit()
+        if cleared:
+            logger.info(f"已清除 scan_log 中 {cleared} 条指纹记录")
+    except Exception:
+        db.rollback()
+        logger.warning("清除 scan_log 指纹失败，仅内存重置生效")
+    finally:
+        db.close()
+
     logger.info(f"扫描器指纹已重置，清除 {previous_count} 条记录")
 
     return {

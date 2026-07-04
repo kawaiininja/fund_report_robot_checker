@@ -1,0 +1,25 @@
+"""错误码与校验态枚举"""
+
+from enum import Enum
+
+
+class ErrorCode(str, Enum):
+    E_RULE_LOAD = "E_RULE_LOAD"
+    E_TABLE_EMPTY = "E_TABLE_EMPTY"
+    E_TABLE_UNNAMED = "E_TABLE_UNNAMED"
+    E_SCOPE_MISMATCH = "E_SCOPE_MISMATCH"
+    E_FUND_NOT_IN_REGISTRY = "E_FUND_NOT_IN_REGISTRY"
+    E_EXTRACT_RULE_MISSING = "E_EXTRACT_RULE_MISSING"
+    E_CELL_OUT_OF_RANGE = "E_CELL_OUT_OF_RANGE"
+    E_CLEAN_PARSE = "E_CLEAN_PARSE"
+    E_31_SHARE_UNKNOWN = "E_31_SHARE_UNKNOWN"
+    E_SUBTABLE_AMBIGUOUS = "E_SUBTABLE_AMBIGUOUS"
+    E_CRITICAL_SKIPPED = "E_CRITICAL_SKIPPED"
+
+
+class ReconStatus(str, Enum):
+    FIELD_MISSING = "field_missing"
+    PRECISION_EXCEEDED = "precision_exceeded"
+    FORMULA_PARSE_FAILED = "formula_parse_failed"
+    SUB_TABLE_AMBIGUOUS = "sub_table_ambiguous"
+    SKIPPED = "skipped"

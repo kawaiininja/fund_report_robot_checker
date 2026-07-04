@@ -1,6 +1,29 @@
 <!-- AGENTS.md — 定期报告数字员工 -->
+# AGENTS.md — This file provides guidance to CodeBuddy when working with code in this repository.
 
-> 本文档面向 AI 编程助手。如果你刚接触本项目，请通读全文后再动手改代码。
+> 本文档面向 AI 编程助手（CodeBuddy / Cursor / Copilot 等均适用）。如果你刚接触本项目，请通读全文后再动手改代码。
+
+**首次上手顺序**：Quick Reference（启动）→ 常见陷阱（避坑）→ §12 核心架构说明（理解数据流）→ 任务→必改文件矩阵（动手前查）。
+
+## 目录
+
+- [Quick Reference](#quick-reference) — 启动 / 构建 / 测试 / 数据库 / 日志 / 辅助脚本 / 常用地址 / RBAC
+- [常见陷阱（Gotchas）](#常见陷阱gotchas) — 动手前必读
+- [规则统一治理（策略 A）](#规则统一治理策略-a) — 统一规则表族与执行调度
+- [1. 项目概览](#1-项目概览)
+- [2. 技术栈](#2-技术栈)
+- [3. 关键配置清单](#3-关键配置清单)
+- [4. 项目结构与代码组织](#4-项目结构与代码组织)
+- [5. 启动流程](#5-启动流程)
+- [6. 构建、测试与 Lint](#6-构建测试与-lint)
+- [7. 代码风格与开发约定](#7-代码风格与开发约定)
+- [8. 测试策略](#8-测试策略)
+- [9. 数据库与迁移](#9-数据库与迁移)
+- [10. 关键环境变量](#10-关键环境变量)
+- [11. 安全注意事项](#11-安全注意事项)
+- [12. 核心架构说明](#12-核心架构说明) — 端到端数据流 / UFA 模块 / 前端工作台 composable / 任务→必改文件矩阵
+- [13. 已知问题与技术债](#13-已知问题与技术债)
+- [14. 修改前检查清单](#14-修改前检查清单)
 
 ---
 
@@ -37,19 +60,21 @@ npm run dev                                   # 端口 5173，自动代理 /api 
 ### 构建与测试
 
 ```bash
-# 后端
-cd backend
-pytest                                       # 全部测试
-cd backend && pytest tests/test_auth.py     # 单文件
-cd backend && pytest tests/test_auth.py::test_func   # 单用例
-cd backend && pytest -x --tb=short          # 首败即停
+# 后端（每行可独立执行）
+cd backend && pytest                                       # 全部测试
+cd backend && pytest tests/test_auth.py                    # 单文件
+cd backend && pytest tests/test_auth.py::test_func         # 单用例
+cd backend && pytest tests/rules/                          # 规则子目录单测
+cd backend && pytest tests/fund_extractor/ -k "extract"   # 按用例名过滤子目录
+cd backend && pytest -x --tb=short                         # 首败即停
 
-# 前端
-cd frontend
-npm run test                                # Vitest 一次性
-cd frontend && npm run test:watch           # 监听模式
-cd frontend && npm run build                # vue-tsc 类型检查 + Vite 构建
-cd frontend && npm run preview              # 预览生产构建
+# 前端（每行可独立执行）
+cd frontend && npm run test                                # Vitest 一次性
+cd frontend && npx vitest run src/path/to/file.spec.ts     # 单文件
+cd frontend && npx vitest run -t "用例名"                  # 按用例名过滤
+cd frontend && npm run test:watch                          # 监听模式
+cd frontend && npm run build                               # vue-tsc 类型检查 + Vite 构建
+cd frontend && npm run preview                             # 预览生产构建
 ```
 
 ### 数据库
@@ -60,7 +85,26 @@ alembic upgrade head                        # 应用迁移
 cd backend && alembic revision --autogenerate -m "描述"   # 新建迁移
 cd backend && alembic history                   # 查看迁移版本链
 cd backend && python -m app.seed            # 导入开发种子数据
-cd backend && python -m fund_extraction.cli --input-dir <dir> --output-dir <dir>  # 独立批量抽取 CLI（详见 backend/fund_extraction/README.md）
+cd backend && python -m fund_extractor.cli extract-only --report-path <docx> --fund-code <code> --report-type <年报|中报|季报>  # 单通道批量抽取 CLI
+```
+
+### 查看日志
+
+```bash
+docker-compose logs -f api           # 后端日志（Compose 模式）
+docker-compose logs -f postgres      # 数据库日志（Compose 模式）
+docker-compose logs -f redis         # Redis 日志（Compose 模式）
+# 本地 uvicorn 模式：日志直接输出到终端
+```
+
+### 后台运行开发服务器
+
+`npm run dev` 与 `uvicorn --reload` 是长期运行进程，需关闭终端时保持运行可用 `tmux` 或 `nohup`：
+
+```bash
+tmux new -s backend -d "cd backend && uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload"
+tmux new -s frontend -d "cd frontend && npm run dev"
+# tmux attach -t backend  # 随时查看日志
 ```
 
 ### 开发辅助脚本（`backend/scripts/`）
@@ -84,6 +128,10 @@ python scripts/backfill_channel_u_highlights.py # 批量回填高亮数据
 | 前端开发服务器 | http://localhost:5173 |
 | 开发数据库 | postgresql://audit:auditpwd123@localhost:5432/auditdb |
 
+### RBAC 角色层级（速查）
+
+`admin(4) > rule_admin(3) > reviewer(2) > auditor(1) = fund_accountant(1)` — 由 `core/rbac.py` 的 `ROLE_HIERARCHY` 定义，前端路由守卫与后端 `require_role()` 共用。
+
 ---
 
 ## 常见陷阱（Gotchas）
@@ -91,13 +139,82 @@ python scripts/backfill_channel_u_highlights.py # 批量回填高亮数据
 新实例动手前务必留意，避免重复踩坑：
 
 - `backend/.env` 已存在则**直接读取使用，禁止覆盖**。当前 LLM 实际指向 Moonshot（`LLM_API_BASE=https://api.moonshot.cn/v1`，`LLM_MODEL=kimi-k2.6`），非下方 §10 表格中的 OpenAI 默认值。
-- `DEBUG=true` 不生效——`config.py` 读取的字段是 `APP_DEBUG`，必须用 `APP_DEBUG=true`。
+- `config.py` 读取的调试开关字段是 `APP_DEBUG`（不是 `DEBUG`）。`.env.example` 与 `README.md` 已统一使用 `APP_DEBUG=true`；若你从旧文档复制配置仍写 `DEBUG=true` 将不生效。
 - 复用已有 Docker 容器用 `docker start audit-postgres audit-redis`（独立容器名），不是 compose 默认名；若用 `docker-compose` 需先 `export POSTGRES_USER POSTGRES_PASSWORD JWT_SECRET`（yml 用了 `${VAR:?}` 必填语法）。
 - `frontend/src/api/fund.ts` 仍未做 snake_case → camelCase 映射（已知技术债，其他 `api/*.ts` 已遵守）。
-- 新增规则**勿加** `services/rules/legacy_engine.py`，用 `@register_rule` 装饰器注册到 `registry.py`。
+- 新增规则用 `@register_rule` 装饰器注册到 `registry.py`，**勿重建**单体文件（历史 `legacy_engine.py` 已拆分删除）。
 - 同步 Session 与 `asyncio.to_thread()` 混用，DB 操作可能运行在事件循环中，长查询会阻塞循环——注意放入线程池或控制时长。
 - `docs/字段映射与勾稽校验对应方案.md` 已引入 UFA 统一字段地址中间层，桥接勾稽规则四层定位式与提取结果扁平列名；修改抽取/勾稽字段时先查该文档。
 - 应用启动时（`main.py` lifespan）会调用 `services/ufa/rules_manager.py` 加载 UFA 钩稽规则；规则目录由 `UFA_RULES_DIR` 指定，解析失败默认仅打印警告，置 `UFA_RULES_FAIL_FAST=true` 则启动中止。
+
+---
+
+## 规则统一治理（策略 A）
+
+> ⚠️ 本章节描述的统一规则治理为进行中工作：相关迁移脚本与服务文件（`011_create_unified_rule_tables`、`rule_execution_dispatcher.py`、`rule_registry_service.py` 等）已在版本控制中跟踪，但仍处于迭代修改状态（见 `git status`）。新环境落地前勿假设 DB 已应用统一规则表迁移——需先执行 `alembic upgrade head` 与 `backend/scripts/rule_migration/` 下的导入脚本。
+
+> 依据 `docs/规则统一治理实施方案-策略A.md`，四类规则（分类/抽取/比对/一致性校验）从"代码+DB+Excel 三处孤立"收敛为"DB 单一真相源 + Excel 作为导入源 + 统一执行调度"。
+
+### 统一表族（迁移 `011_create_unified_rule_tables`）
+
+12 张表：`rule_category`（分类树）/ `unified_rule`（统一主表）/ 4 个子表（`classification_rule`/`extraction_rule`/`comparison_rule`/`reconciliation_rule`）/ `rule_version`（版本快照）/ `rule_execution_log`（执行日志）/ `rule_test_case`（测试用例）/ `rule_approval`（审批记录）/ `ruleset_revision`（全局修订号）/ `rule_worker_heartbeat`（worker 心跳）。`audit_issue` 新增 `unified_rule_id`/`rule_version_id` 兼容字段。
+
+### 规则来源与引擎类型
+
+| 来源 | `source` | `engine_type` | 执行引擎 |
+|------|----------|---------------|---------|
+| 旧 `Rule` 表 | `db` | `regex` | `RuleExecutionDispatcher._exec_regex` |
+| `RuleConfig` 表 | `db` | `dsl` | `RuleExecutionDispatcher._exec_dsl` |
+| `@register_rule` | `python` | `python_decorator` | `RuleExecutionDispatcher._exec_python` |
+| UFA Excel 勾稽 | `excel_import` | `ufa_ast` | `RuleExecutionDispatcher._exec_ufa_ast` |
+
+### 关键服务
+
+| 服务 | 路径 | 说明 |
+|------|------|------|
+| 统一查询 | `services/rule_registry_service.py` | 聚合四来源为统一视图，分类树真实计数 |
+| 兼容 resolver | `services/rule_compat_resolver.py` | issue 规则引用优先 `unified_rule_id` 回退旧 `rule_id` |
+| 版本管理 | `services/rule_version_service.py` | 快照/差异/回滚/发布状态机/审批/`ruleset_revision` |
+| 统一调度 | `services/rule_execution_dispatcher.py` | 按 `engine_type` 路由，batch 排序/异常隔离/去重/`result_hash` |
+| 多 worker 同步 | `services/worker_sync_service.py` | Redis pub/sub + 心跳表 + 一致性检查 |
+| UFA DB 优先 | `services/ufa/rules_manager.py` | `RULE_SOURCE=db/excel/legacy`，DB 失败 fallback 内置规则 |
+
+### 关键环境变量
+
+| 变量 | 说明 | 默认值 |
+|------|------|--------|
+| `RULE_SOURCE` | 规则来源 `db`/`excel`/`legacy` | `db` |
+| `UFA_RULES_DIR` | UFA Excel 规则目录 | 空 |
+| `UFA_RULES_FAIL_FAST` | 启动时 UFA 解析失败是否中止 | `false` |
+
+### 迁移脚本（`backend/scripts/rule_migration/`）
+
+> 另有 `backend/app/services/rule_migration/` 存放规则导入器服务（`classification_rule_importer.py` / `extraction_rule_importer.py` / `reconciliation_rule_importer.py`），供上述脚本调用，勿混淆。
+
+| 脚本 | 作用 |
+|------|------|
+| `002_seed_categories.py` | 初始化分类树 21 节点 |
+| `003_import_extraction_rules.py` | Excel 提取规则 → DB |
+| `004_import_classification_rules.py` | `filename_parser` 分类逻辑 → DB |
+| `005_import_reconciliation_rules.py` | Excel 勾稽规则 → DB + 版本快照 |
+| `006_migrate_python_rules.py` | `@register_rule` 元数据 → DB |
+| `007_backfill_issue_rule_refs.py` | 回填历史 issue `unified_rule_id` |
+| `validate_consistency.py` | 各阶段一致性校验 |
+| `validate_excel_vs_db.py` | Excel vs DB 差异校验（R1 P0 红线） |
+
+### API 端点
+
+| 方法 | 路径 | 角色 | 说明 |
+|------|------|------|------|
+| GET | `/api/rules/unified` | auditor | 统一规则列表（分类树过滤） |
+| GET | `/api/rules/unified/{id}` | auditor | 规则详情（含子表） |
+| GET | `/api/rule-categories` | auditor | 动态分类树（真实计数） |
+| POST | `/api/rules/{id}/test` | auditor | 单规则测试 |
+| POST | `/api/rules/{id}/dry-run` | reviewer | 对报告 dry-run |
+| GET | `/api/rules/{id}/versions` | reviewer | 版本历史 |
+| POST | `/api/rules/{id}/versions/{vid}/rollback` | admin | 回滚（需原因） |
+| GET | `/api/rules/{id}/approvals` | reviewer | 审批记录 |
+| GET | `/api/rules/workers` | admin | worker revision/心跳 |
 
 ---
 
@@ -200,9 +317,9 @@ backend/
 │   ├── schemas/             # Pydantic DTO（按领域拆分）
 │   ├── routers/             # API 路由模块，统一挂在 /api 下（清单见 main.py 的 include_router 调用）
 │   ├── services/            # 业务逻辑层（流水线/抽取/规则引擎/文本审核/导出/DOCX 解析/对话）
-│   │   └── rules/           # 规则子包：registry(装饰器) / dsl_rules / basic / conditions / fund_type_rules / supplemental / legacy_engine(勿加新规则)
+│   │   └── rules/           # 规则子包：registry(装饰器) / dsl_rules / disclosure_rules / financial_statement_rules / fund_type_specific_rules / extracted_data_rules / conditions / supplemental（新规则一律用 @register_rule 注册）
 │   └── utils/filename_parser.py
-├── fund_extraction/         # 可独立运行的批量抽取 CLI
+├── src/fund_extractor/      # 纯规则提取引擎（单通道，Excel 配置驱动，被 UFA 通道U 桥接调用）
 └── tests/                   # 后端测试（SQLite in-memory）
 ```
 
@@ -241,6 +358,11 @@ frontend/src/
 - `/api/reconciliation`
 - `/api/rule-config`
 - `/api/funds`
+- `/api/report-templates`
+- `/api/issue-library`
+- `/api/fund-info`
+- `/api/extraction-rules`
+- `/api/recon-rules`
 - `/api/health`
 
 > **约定**：路由前缀存在两种模式——多数派为 `app.include_router(x.router, prefix="/api")`（路由内部以 `/<resource>` 起头）；少数嵌套写法 `prefix="/api/<x>"`。**新增路由统一采用多数派写法**；仅当与已有嵌套前缀同领域时才跟随嵌套写法。路由清单见 `main.py` 的 `include_router` 调用。
@@ -262,42 +384,25 @@ frontend/src/
 | 重启策略 | 无 | `unless-stopped` |
 | 前端 | 单独 `npm run dev` | 需单独构建 `frontend/dist` 静态文件 |
 
-> **注意**：仓库没有 `frontend/Dockerfile`，前端未纳入任何 Compose 编排，生产需自行部署 `frontend/dist`。用 `docker-compose` 启动前需 `export POSTGRES_USER POSTGRES_PASSWORD JWT_SECRET LLM_API_KEY`（yml 用了 `${VAR:?}` 必填语法）。
+> **注意**：仓库没有 `frontend/Dockerfile`，前端未纳入任何 Compose 编排，生产需自行部署 `frontend/dist`。用 `docker-compose` 启动前需 `export POSTGRES_USER POSTGRES_PASSWORD JWT_SECRET`（yml 对这三项用了 `${VAR:?}` 必填语法；`LLM_API_KEY` 用 `${LLM_API_KEY:-}` 默认空值，非必填）。
 
 ---
 
 ## 6. 构建、测试与 Lint
 
-### 后端
+构建与测试命令见顶部 **Quick Reference**，此处仅列 Quick Reference 未覆盖的约定：
 
-- **安装依赖**：`pip install -r requirements.txt`
-- **运行测试**：`pytest`
-- **迁移**：`alembic upgrade head` / `alembic revision --autogenerate -m "desc"`
-- **种子数据**：`python -m app.seed`
-- **Lint/格式化**：项目未配置 ruff、black、flake8 等工具，也无相关脚本。
-
-### 前端
-
-npm scripts（来自 `frontend/package.json`）：
-
-| 命令 | 作用 |
-|------|------|
-| `npm run dev` | Vite 开发服务器（端口 5173） |
-| `npm run build` | `vue-tsc -b && vite build`（类型检查 + 生产构建） |
-| `npm run preview` | 预览生产构建 |
-| `npm run test` | Vitest 一次性运行 |
-| `npm run test:watch` | Vitest 监听模式 |
-
-- **Lint/格式化**：项目未配置 ESLint、Prettier 等工具。
-- **类型检查**：通过 `vue-tsc -b` 在构建时强制执行。
+- **Lint/格式化**：项目未配置 ruff、black、flake8、ESLint、Prettier 等工具，也无相关脚本；代码风格靠人工约束。
+- **类型检查**：前端通过 `vue-tsc -b` 在 `npm run build` 时强制执行。
+- **后端依赖无锁定文件**：`requirements.txt` 仅最低版本约束，无 `poetry.lock` / `requirements-lock.txt`。
 
 ### CI/CD
 
 `.github/workflows/ci.yml`：
 
-- 触发条件：`master` 分支的 `push` 与 `pull_request`
+- 触发条件：`main` 与 `master` 分支的 `push` 与 `pull_request`（当前默认分支为 `main`）
 - `backend` job：Python 3.12，`pip install -r requirements.txt`，运行 `pytest --tb=short -q`
-- `frontend` job：Node 18，`npm ci` → `npm run build` → `npm test`
+- `frontend` job：Node 20，`npm ci` → `npm run build` → `npm test`
 
 ---
 
@@ -334,15 +439,7 @@ npm scripts（来自 `frontend/package.json`）：
 
 ### 关键跨文件模式
 
-#### 新增后端 API 端点流程
-
-1. `backend/app/models/models.py` — 添加 ORM 模型（UUID 主键、timezone 时间戳）。
-2. `backend/app/schemas/<domain>.py` — 添加 Pydantic DTO（Create/Update/Response）。
-3. `backend/app/services/<domain>.py` — 实现业务逻辑。
-4. `backend/app/routers/<domain>.py` — 注册路由，使用 `Depends(get_db)` / `Depends(get_current_user)` / `Depends(require_role(...))`。
-5. `backend/app/main.py` — `app.include_router(xxx.router, prefix="/api")`。
-6. 涉及 DB schema 变更时，新建 Alembic 迁移：`alembic revision --autogenerate -m "描述"`。
-7. 前端 `frontend/src/api/<domain>.ts` — 添加类型与 `mapXxx()` snake→camel 转换。
+> 新增后端 API 端点的完整步骤与必改文件清单见 §12「任务 → 必改文件矩阵」，此处不再重复。
 
 #### 前端 API 层 snake_case → camelCase 转换
 
@@ -373,7 +470,7 @@ npm scripts（来自 `frontend/package.json`）：
   - `unauthenticated_client`：未认证，仅替换 DB。
 - **依赖覆盖**：`conftest.py` 通过 `app.dependency_overrides` 替换 `get_db` 与 `get_current_user`。
 
-测试文件位于 `backend/tests/`：顶层 `test_*.py` 覆盖 auth/reports/issues/robot/抽取/DOCX/流水线等；`rules/` 下为规则单测；`fund_extraction/` 下为批量抽取单测。具体清单可用 `search_file` 发现。
+测试文件位于 `backend/tests/`：顶层 `test_*.py` 覆盖 auth/reports/issues/robot/抽取/DOCX/流水线等；`rules/` 下为规则单测；`fund_extractor/` 下为提取引擎单测。具体清单可用 `search_file` 发现。
 
 ### 前端测试
 
@@ -453,7 +550,7 @@ npm scripts（来自 `frontend/package.json`）：
 | `UFA_RULES_FAIL_FAST` | 启动时 UFA 规则解析失败是否中止启动 | `false` |
 | `CORS_ORIGINS` | 允许的跨域来源 | `["http://localhost:5173", "http://localhost:5174"]` |
 
-> **重要注意**：`backend/.env.example` 与 `README.md` 中仍使用 `DEBUG=true`，但 `backend/app/core/config.py` 实际读取的字段是 `APP_DEBUG`。开发时应使用 `APP_DEBUG=true`，否则配置项不会生效。
+> **重要注意**：`config.py` 实际读取的调试字段是 `APP_DEBUG`（通过 `@field_validator` 支持字符串 `"true"/"1"/"yes"` 转布尔）。`.env.example` 与 `README.md` 已统一使用 `APP_DEBUG=true`；若从旧文档复制配置仍写 `DEBUG=true` 将不生效。
 
 > **当前 `.env` 实际配置**：LLM provider 为 Moonshot（`LLM_API_BASE=https://api.moonshot.cn/v1`，`LLM_MODEL=kimi-k2.6`）；`LLM_CHAT_*` 留空，故对话模型回退到审核模型。修改 LLM 相关代码或排查 AI 功能时，注意 provider 是 Moonshot 而非上方表格中的 OpenAI 默认值。
 
@@ -485,33 +582,75 @@ npm scripts（来自 `frontend/package.json`）：
   → docx_numbering(算: 编号样式计算，注入有序列表序号)
   → extraction_dispatcher(数值+文本双通道调度)
   → extraction_persistence(5 张 extracted_* 表落库)
-  → 链式触发 audit_pipeline
-  → data_resolver 从 SQL 构建 StandardizedReportData
-  → 三通道并行审核:
-      [rules_engine: DSL + @register_rule 装饰器规则]
-      [db_validator:  数据库级勾稽校验]
-      [text_auditor:  LLM 文本审核]
-  → result_aggregator 差异合并
-  → LLM 批量复核(_LLM_REVIEW_CONCURRENCY=5, _LLM_REVIEW_TIMEOUT_SEC=300s)
+  → 链式触发 audit_pipeline（入口 `audit_pipeline.py:run_audit_pipeline`）
+  → data_resolver.load_standardized_data 从 SQL 构建 StandardizedReportData（通道A内部）
+  → 双子任务并行审核 (asyncio.gather):
+      子任务N（数值，不依赖LLM）:
+        通道A rules_engine.run_rules     — 先 DSL 再 @register_rule 装饰器规则
+        通道B db_validator.run_db_validation — 数据库级勾稽校验
+        通道U channel_u_service.run_channel_u — UFA 底稿提取与确定性稽核（仅 DOCX）
+      子任务T（文字，依赖LLM）:
+        通道C text_auditor.run_text_audit — LLM 逐章节审核
+  → 列表拼接（list + list，无去重、无差异合并）
+  → LLM 批量并发复核 _batch_llm_review（Semaphore=5, timeout=300s；confirmed=False 则跳过不入库）
   → audit_issue 落库
-  → pipeline_metrics 收集各阶段性能指标
+  → update_task_progress / update_scan_log_stage 记录各阶段进度
 ```
 
 要点：
 
 - **DOCX 双路径**：新路径为 `docx_preprocessor → docx_html_converter → docx_numbering`（修/转/算三模块协同，保留段落样式/内联格式/表格/合并单元格/图片）；旧"纯文本→Markdown→HTML"二次转换已弃用但仍存于 `extraction.py`/`parser.py`/`preprocessor.py`。PDF 仍用 `pdfplumber` 提文本后走 Markdown→HTML。
-- **规则引擎**：`rules/registry.py` 的 `@register_rule(category, codes)` 装饰器注册规则，签名为 `(RuleContext) -> list[IssueCandidate]`；`rules_engine.py` 是薄调度层（先 DSL 再装饰器规则）；`legacy_engine.py` 为历史大单体，**新规则勿加**。
+- **规则引擎**：`rules/registry.py` 的 `@register_rule(category, codes)` 装饰器注册规则，签名为 `(RuleContext) -> list[IssueCandidate]`；`rules_engine.py` 是薄调度层（先 DSL 再装饰器规则）。历史 `legacy_engine.py` 已拆分为 `disclosure_rules.py`/`financial_statement_rules.py`/`fund_type_specific_rules.py`/`extracted_data_rules.py` 等并删除，**新规则一律用装饰器注册，勿重建单体**。
 - **双 LLM 策略**：审核模型 `get_audit_client`（高精度低温度，JSON 稳定）；对话模型 `get_chat_client`（低延迟流式，未配置则回退审核模型）。
 - **文件扫描器**：`SCAN_WATCH_DIR` 非空时启动扫描循环；文件名优先严格格式 `{基金代码}_{报告类型}_{其余信息}.pdf/.docx`，否则关键词模糊匹配（命中 `年度报告`/`半年度报告`/`季度报告` 等）；基金代码缺失时按名称子串匹配库，仍失败用 `UNKNOWN` 占位以确保入库触发流水线。
 - **钩稽比对**：`routers/reconciliation.py` 跨报告交叉比对，配置见 `backend/config/reconciliation_rules.yaml`；字段映射经 UFA 中间层（见 `docs/字段映射与勾稽校验对应方案.md`）。
-- **独立抽取 CLI**：`backend/fund_extraction/`，入口 `python -m fund_extraction.cli --input-dir <d> --output-dir <d>`，规则+LLM 双路抽取合并输出 Excel/SQLite。
+- **独立抽取 CLI**：`backend/src/fund_extractor/`，入口 `python -m fund_extractor.cli extract-only ...`，纯规则单通道提取输出 SQLite/JSON。注意：该包位于 `backend/src/` 下，需确保该目录在 `PYTHONPATH` 中（`fund_extractor_bridge.py` 的 `ensure_fund_extractor_path()` 负责运行时注入）。
+
+### UFA（统一字段地址）模块内部架构
+
+`backend/app/services/ufa/` 共 50 文件，是"通道 U"的底稿提取与确定性勾稽核心。跨文件协作链路：
+
+```
+rules_manager.py        ← 启动入口（main.py lifespan 调用），DB 优先 → Excel fallback → 内置规则
+  │   load_at_startup() 加载规则；status() 暴露来源/计数/错误
+  ↓
+config/                 ← UFA Excel 规则解析（6 个 *.py）：把四层定位式（文档类型→表→行→列）解析为 AST
+reconciliation/         ← 勾稽执行器（9 个 *.py）：消费 AST，对提取结果做确定性比对
+  ↓
+address.py              ← 统一字段地址：四层定位式 ↔ 扁平列名的双向桥接（核心中间层）
+table_index.py          ← 表索引：定位报告中的目标表
+extraction_fields.py    ← 提取字段定义：UFA 侧需要抽取哪些字段
+extract_pipeline_service.py ← 提取管道：调度底稿提取，输出结构化结果
+fund_extractor_bridge.py    ← 桥接 fund_extractor/ 与 UFA：复用已有提取器结果
+store.py                ← UFA 结果存储抽象
+issue_presentation.py   ← UFA issue → audit_issue 呈现层转换
+errors.py               ← UFA 专用异常类型
+```
+
+修改勾稽规则/字段映射时，先查 `docs/字段映射与勾稽校验对应方案.md`，再定位到上述对应文件。`RULE_SOURCE=db` 时规则从 `unified_rule`/`reconciliation_rule` 表读取；`excel` 时从 `UFA_RULES_DIR` 读 Excel；`legacy` 时用内置硬编码。
+
+### 前端审核工作台（audit-workbench）composable 架构
+
+`frontend/src/views/audit-workbench/` 是最复杂的前端模块，采用 composable 拆分：
+
+```
+useAuditWorkbench.ts     ← 主 composable：聚合报告内容、问题列表、选中状态、提交复核
+  ├─ 消费 stores/audit.ts（Pinia）+ api/audit.ts
+  ├─ 调用 highlight.ts         ← DOM 高亮：把 issue 定位信息映射到报告 HTML 元素
+  └─ 调用 issuePresentation.ts ← 问题呈现：UFA/规则 issue → 前端展示结构转换
+SubmitReviewModal.vue     ← 提交复核弹窗（状态机：pending→reviewing→resolved/rejected）
+VersionHistoryModal.vue   ← 报告版本历史弹窗
+mockData.ts               ← 测试用 mock（仅 __tests__/ 引用）
+```
+
+新增工作台功能时，业务逻辑放 `useAuditWorkbench.ts`，纯函数（高亮/转换）拆到独立 `.ts` 并配套 `__tests__/*.spec.ts`。
 
 ### 任务 → 必改文件矩阵
 
 | 任务 | 必改文件 |
 |------|----------|
 | 新增后端 API 端点 | `models/models.py` → `schemas/<domain>.py` → `services/<domain>.py` → `routers/<domain>.py` → `main.py`(`include_router`) → 涉及 schema 变更时新建 Alembic 迁移 → 前端 `api/<domain>.ts`(含 `mapXxx`) |
-| 新增校验规则 | `services/rules/<新文件>` + `registry.py` 注册（**勿加** `legacy_engine.py`） |
+| 新增校验规则 | `services/rules/<新文件>` + `registry.py` 注册（用 `@register_rule`，勿重建单体） |
 | 新增抽取字段 | `extraction_dispatcher.py` + `extraction_persistence.py` + 对应 `extracted_*` ORM 模型 + `字段映射与勾稽校验对应方案.md` |
 | 新增前端页面 | `views/XxxView.vue` + `router/index.ts` + `api/<domain>.ts`(含 `mapXxx`) |
 | 新增 LLM Prompt | `services/prompts/` + `text_auditor.py` 或 `robot_service.py` |
@@ -525,14 +664,12 @@ npm scripts（来自 `frontend/package.json`）：
 
 | # | 问题 | 位置 | 说明 |
 |---|------|------|------|
-| 1 | `.env.example` 与 `README.md` 使用 `DEBUG` 字段名 | `backend/.env.example:36`、`README.md:133` | `config.py` 实际读取的是 `APP_DEBUG`，直接使用 `DEBUG=true` 不会生效 |
-| 2 | `frontend/src/api/fund.ts` 未做 snake_case → camelCase 映射 | `frontend/src/api/fund.ts` | 违反项目 API 层约定，组件中直接暴露 `established_date` 等后端字段 |
-| 3 | 自动化测试覆盖不足 | 全局 | 核心服务（audit_pipeline、extraction_pipeline、legacy_engine、db_validator、text_auditor 等）直接测试有限；前端无组件级测试 |
-| 4 | `legacy_engine.py` 仍为大单体 | `services/rules/legacy_engine.py` | 历史规则集中在一个文件，维护成本高，新规则应使用装饰器注册 |
-| 5 | 没有前端 Dockerfile / 生产编排 | `docker-compose*.yml` | 前端未容器化，生产需单独构建并部署 `frontend/dist` |
-| 6 | 没有统一的 Lint / 格式化配置 | 根目录 / `backend` / `frontend` | 无 ruff/black/ESLint/Prettier，代码风格靠人工约束 |
-| 7 | 后端依赖无锁定文件 | `backend/requirements.txt` | 仅最低版本约束，无 `poetry.lock` / `requirements-lock.txt` |
-| 8 | 前端版本号未对齐 | `frontend/package.json:4` | 版本为 `0.0.0`，与后端 API `v1.1.0` 未联动 |
+| 1 | `frontend/src/api/fund.ts` 未做 snake_case → camelCase 映射 | `frontend/src/api/fund.ts` | 违反项目 API 层约定，组件中直接暴露 `established_date` 等后端字段 |
+| 2 | 自动化测试覆盖不足 | 全局 | 核心服务（audit_pipeline、extraction_pipeline、db_validator、text_auditor 等）直接测试有限；前端无组件级测试 |
+| 3 | 没有前端 Dockerfile / 生产编排 | `docker-compose*.yml` | 前端未容器化，生产需单独构建并部署 `frontend/dist` |
+| 4 | 没有统一的 Lint / 格式化配置 | 根目录 / `backend` / `frontend` | 无 ruff/black/ESLint/Prettier，代码风格靠人工约束 |
+| 5 | 后端依赖无锁定文件 | `backend/requirements.txt` | 仅最低版本约束，无 `poetry.lock` / `requirements-lock.txt` |
+| 6 | 前端版本号未对齐 | `frontend/package.json:4` | 版本为 `0.0.0`，与后端 API `v1.1.0` 未联动 |
 
 ### 已解决的历史条目（不再列入）
 
@@ -541,6 +678,8 @@ npm scripts（来自 `frontend/package.json`）：
 - `file_safety.py` 已支持 `uploads/docs/` 子目录并通过 `relative_to(UPLOAD_ROOT)` 校验。
 - 已引入 UFA 统一字段地址中间层，桥接勾稽规则四层定位式与提取结果扁平列名（见 `docs/字段映射与勾稽校验对应方案.md`）。
 - 7.3 净资产变动表提取缺口已修复：7 个提取脚本（stock/hybrid/bond/money/fof/reit/cd）的 `extract_financial_statement_notes` 新增"上期期末净资产"+"净资产合计"双段结构检测，输出到财务报表附注长表；并修复了 7.3 表被误分类为申购赎回汇总的 bug。
+- `legacy_engine.py` 已拆分删除：规则迁移至 `disclosure_rules.py`/`financial_statement_rules.py`/`fund_type_specific_rules.py`/`extracted_data_rules.py`，统一用 `@register_rule` 装饰器注册（见 `docs/legacy_engine_拆分迁移方案.md`）。
+- `.env.example` 与 `README.md` 已统一使用 `APP_DEBUG` 字段名（不再使用 `DEBUG`）。`config.py` 通过 `@field_validator("APP_DEBUG")` 支持字符串 `"true"/"1"/"yes"` 到布尔值的转换。
 
 ---
 

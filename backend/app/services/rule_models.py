@@ -160,6 +160,7 @@ class IssueCandidate(BaseModel):
     node_id: str = ""
     page_number: int = 0
     diff_value: str = ""
+    recon_detail: dict | None = None
 
 class RuleContext(BaseModel):
     """规则执行上下文"""
@@ -168,8 +169,10 @@ class RuleContext(BaseModel):
     sections: List[Dict[str, Any]] = Field(default_factory=list)  # StructuredSection 的 dict 形式
     extracted_data: Optional[Dict[str, Any]] = None  # LLM 提取的结构化数据
     standardized_data: Optional[StandardizedExtractedData] = None
+    ufa_store: Optional[Any] = None  # UFA 提取底稿 (Channel U)
     rule_scope: Optional[List[str]] = None  # 限定执行的规则类别
     disabled_rule_codes: Optional[List[str]] = None  # Rule 表禁用的 code
+    db_fund_type: str = ""  # 从 DB fund.type 预查的基金类型（权威来源）
 
     class Config:
         arbitrary_types_allowed = True
@@ -193,7 +196,9 @@ class RuleContext(BaseModel):
         return {}
 
     def get_fund_type(self) -> str:
-        """推断基金类型"""
+        """推断基金类型，优先使用 DB 权威值，fallback 到名称/文本匹配"""
+        if self.db_fund_type:
+            return self._normalize_fund_type(self.db_fund_type)
         ri = self.get_report_info()
         fund_name = str(ri.get("fund_name", "") or ri.get("fund_short_name", ""))
         if "货币" in fund_name or "现金" in fund_name:
@@ -211,6 +216,30 @@ class RuleContext(BaseModel):
                 return "money_market"
             if "ETF" in title and "基金" in title:
                 return "index"
+        return "equity"
+
+    @staticmethod
+    def _normalize_fund_type(db_type: str) -> str:
+        """将 DB fund.type 中文值映射为规则引擎内部英文枚举。
+
+        DB 值如 '货币型'/'债券型'/'混合型'/'股票型'/'商品基金（黄金）' 等，
+        规则引擎内部用 money_market/bond/equity/index/qdii 等。
+        """
+        t = db_type.strip()
+        if "货币" in t:
+            return "money_market"
+        if "债券" in t or "纯债" in t:
+            return "bond"
+        if "ETF" in t.upper() or "指数" in t:
+            return "index"
+        if "QDII" in t or "港" in t or "全球" in t:
+            return "qdii"
+        if "混合" in t:
+            return "equity"  # 混合型归入 equity 通用类
+        if "股票" in t:
+            return "equity"
+        if "商品" in t or "黄金" in t:
+            return "equity"  # 商品基金无专属规则，归入通用
         return "equity"
 
     def get_effective_report_type(self) -> str:

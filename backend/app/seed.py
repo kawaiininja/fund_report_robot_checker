@@ -2,7 +2,10 @@
 
 import uuid
 from app.core.database import SessionLocal
-from app.models.models import User, Fund, Report, AuditIssue, Rule, RuleConfig
+from app.models.models import (
+    User, Fund, Report, AuditIssue, Rule, RuleConfig,
+    RuleCategory, UnifiedRule,
+)
 from app.core.security import get_password_hash
 
 
@@ -128,11 +131,21 @@ def seed():
         ]
         db.add_all(dsl_rules)
 
+        # 统一规则治理：分类树 6 大一级分类及子节点（与前端 RulesView.vue 一致）
+        _seed_rule_categories(db)
+
         db.commit()
         print("Seed data inserted!")
         print(f"  Users: {db.query(User).count()}, Funds: {db.query(Fund).count()}, Reports: {db.query(Report).count()}, Rules: {db.query(Rule).count()}, Issues: {db.query(AuditIssue).count()}")
+        print(f"  RuleCategories: {db.query(RuleCategory).count()}, UnifiedRules: {db.query(UnifiedRule).count()}")
     finally:
         db.close()
+
+
+def _seed_rule_categories(db) -> None:
+    """幂等写入 6 大一级分类及 15 个子节点。与前端 RulesView.vue ruleCategories 一致。"""
+    from scripts.rule_migration.category_seed import seed_categories
+    seed_categories(db)
 
 
 if __name__ == "__main__":

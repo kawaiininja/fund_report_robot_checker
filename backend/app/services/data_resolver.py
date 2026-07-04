@@ -220,7 +220,7 @@ def load_standardized_data(
 
 
 def _fill_from_sections(data: StandardizedReportData, sections: list[dict]) -> None:
-    from app.services.rules.utils import extract_balance_sheet_totals
+    from app.services.rule_utils import extract_balance_sheet_totals
 
     for sec in sections:
         title = sec.get("title", "")
@@ -242,7 +242,7 @@ def _fill_from_sections(data: StandardizedReportData, sections: list[dict]) -> N
         text = sec.get("full_text", "")
         for line in text.split("\n"):
             if "期末" in line and ("净资产" in line or "所有者权益" in line):
-                from app.services.rules.utils import parse_line_value
+                from app.services.rule_utils import parse_line_value
                 v = parse_line_value(line)
                 if v is not None:
                     data.equity_changes.closing_net_assets = v

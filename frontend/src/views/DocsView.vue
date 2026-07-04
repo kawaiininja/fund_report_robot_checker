@@ -21,7 +21,6 @@ const stats = ref([
   { label: '历史报告', count: 0, icon: '📄', color: 'blue' },
   { label: '合同文件', count: 12, icon: '📋', color: 'green' },
   { label: '招股书', count: 8, icon: '📑', color: 'purple' },
-  { label: '问题库', count: 0, icon: '⚠️', color: 'orange' },
   { label: '标准模板', count: 18, icon: '📐', color: 'cyan' },
 ])
 
@@ -29,7 +28,6 @@ const tabs = ref([
   { key: 'periodic', label: '定期报告', count: 0 },
   { key: 'legal', label: '法律文件', count: 12 },
   { key: 'notice', label: '临时公告', count: 0 },
-  { key: 'issues', label: '历史问题库', count: 0 },
   { key: 'template', label: '标准模板', count: 18 },
 ])
 
@@ -51,7 +49,7 @@ const filters = ref({
   search: '',
 })
 
-const docTypeOptions = ['基金合同', '托管协议', '招募说明书', '产品资料概要', '临时公告', '审核底稿', '历史问题记录', '定期报告']
+const docTypeOptions = ['基金合同', '托管协议', '招募说明书', '产品资料概要', '临时公告', '审核底稿', '定期报告']
 const fundOptions = ['华安策略优选混合', '华安创新证券', '华安安心收益债券', '华安现金富利货币', '华安沪深300ETF联接']
 const timeRangeOptions = ['近1周', '近1月', '近3月', '近6月', '近1年', '全部']
 
@@ -131,9 +129,7 @@ const templateDocs = [
   { id: 'T003', name: '公募基金半年报模板.docx', fund: '—', type: '半年报模板', version: 'v3.0', auditStatus: '—', uploadTime: '2025-11-20', selected: false },
 ]
 
-const issueDocs = [
-  { id: 'IL001', name: '2025Q4_常见问题汇总.xlsx', fund: '—', type: '问题汇总', version: '—', auditStatus: '—', uploadTime: '2026-01-30', selected: false },
-]
+const issueDocs: any[] = []
 
 function auditStatusClass(s: string) {
   const map: Record<string, string> = {
@@ -179,7 +175,6 @@ async function loadDocs() {
       legal: legalDocs,
       notice: noticeDocs,
       template: templateDocs,
-      issues: issueDocs,
     }
     docs.value = (mockMap[activeTab.value] || []).map(d => ({ ...d }))
     total.value = docs.value.length
@@ -562,7 +557,7 @@ async function handleDocDownload(doc: any) {
           <div class="form-row">
             <label class="form-label">文档类型 <span class="required">*</span></label>
             <select v-model="uploadForm.docType" class="form-select">
-              <option>定期报告</option><option>法律文件</option><option>临时公告</option><option>历史问题库</option><option>标准模板</option>
+              <option>定期报告</option><option>法律文件</option><option>临时公告</option><option>标准模板</option>
             </select>
           </div>
           <div class="form-row">
@@ -616,7 +611,7 @@ async function handleDocDownload(doc: any) {
 <style scoped>
 .stats-grid {
   display: grid;
-  grid-template-columns: repeat(5, 1fr);
+  grid-template-columns: repeat(4, 1fr);
   gap: 12px;
   margin-bottom: 16px;
 }

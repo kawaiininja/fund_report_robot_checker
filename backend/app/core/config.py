@@ -1,4 +1,5 @@
 import logging
+from pathlib import Path
 
 from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings
@@ -58,6 +59,23 @@ class Settings(BaseSettings):
     # Channel U / UFA
     UFA_RULES_DIR: str = ""
     UFA_RULES_FAIL_FAST: bool = False
+    # 统一规则治理：规则来源 db(默认) / excel(fallback) / legacy(仅内置)
+    RULE_SOURCE: str = "db"
+
+    @property
+    def repo_root(self) -> Path:
+        return Path(__file__).resolve().parents[3]
+
+    def resolved_ufa_rules_dir(self) -> Path | None:
+        """Resolve UFA Excel directory: env override first, then repo ``docs/``."""
+        candidates: list[Path] = []
+        if self.UFA_RULES_DIR.strip():
+            candidates.append(Path(self.UFA_RULES_DIR).expanduser())
+        candidates.append(self.repo_root / "docs")
+        for path in candidates:
+            if path.is_dir() and (path / "基金信息表.xlsx").exists():
+                return path.resolve()
+        return None
 
     @field_validator("APP_DEBUG", mode="before")
     @classmethod

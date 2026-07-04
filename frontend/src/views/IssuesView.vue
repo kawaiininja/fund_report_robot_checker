@@ -5,11 +5,12 @@
  * 已对接真实 API
  */
 import { ref, computed, onMounted, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { listIssues, updateIssueStatus } from '@/api/issue'
 import { inject } from 'vue'
 
 const route = useRoute()
+const router = useRouter()
 const toast: any = inject('toast')
 const currentPage = ref(1)
 const pageSize = ref(10)
@@ -139,6 +140,19 @@ function changePage(page: number) {
   if (page < 1 || page > Math.ceil(total.value / pageSize.value)) return
   currentPage.value = page
   loadIssues()
+}
+
+// 复核：跳转到该问题所属报告的审核工作台
+function handleReview(issue: any) {
+  if (!issue.reportId) {
+    toast?.error?.('该问题未关联报告，无法跳转')
+    return
+  }
+  router.push({
+    name: 'AuditReport',
+    params: { reportId: issue.reportId },
+    query: { issueId: issue.id },
+  })
 }
 
 // 导出选项（完整版，匹配原型）
@@ -288,11 +302,13 @@ async function handleExport() {
               <td><span class="tag" :class="statusClass(issue.status)">{{ issue.status }}</span></td>
               <td>{{ issue.updatedAt }}</td>
               <td>
-                <div class="action-btns" v-if="issue.status === '待处理'">
-                  <button class="btn btn-sm" @click="handleStatusUpdate(issue.id, '已确认')">确认</button>
-                  <button class="btn btn-sm" @click="handleStatusUpdate(issue.id, '已忽略')">忽略</button>
+                <div class="action-btns">
+                  <button class="btn btn-sm" @click="handleReview(issue)">复核</button>
+                  <template v-if="issue.status === '待处理'">
+                    <button class="btn btn-sm" @click="handleStatusUpdate(issue.id, '已确认')">确认</button>
+                    <button class="btn btn-sm" @click="handleStatusUpdate(issue.id, '已忽略')">忽略</button>
+                  </template>
                 </div>
-                <span v-else style="font-size: 12px; color: var(--text-sub);">{{ issue.status }}</span>
               </td>
             </tr>
           </tbody>

@@ -30,7 +30,11 @@ def resolve_reconciliation_scope(scope: str) -> str:
 def format_ufa_issue_title(row: UfaIssueRow) -> str:
     label = row.rule_name or row.rule_code
     base = f"数据稽核：{label}"
-    if row.status in {"skipped", "field_missing", "evaluation_failed", "formula_parse_failed"}:
+    if row.status == "field_missing":
+        return f"[提取缺失] {base}"
+    if row.status == "formula_parse_failed":
+        return f"[规则配置错误] {base}"
+    if row.status in {"skipped", "evaluation_failed"}:
         return f"[系统警示] {base}"
     return base
 
@@ -63,6 +67,8 @@ def format_ufa_issue_diff(row: UfaIssueRow) -> str:
         return "状态: 已跳过"
     if row.status == "field_missing":
         return "状态: 字段缺失"
+    if row.status == "formula_parse_failed":
+        return "状态: 公式解析失败（需规则管理员修复）"
     return ""
 
 
@@ -72,5 +78,5 @@ def map_ufa_issue_severity(row: UfaIssueRow) -> str:
     if row.status in {"failed", "evaluation_failed", "formula_parse_failed"}:
         return row.severity or "warning"
     if row.status == "field_missing":
-        return "warning"
+        return "info"
     return row.severity or "warning"

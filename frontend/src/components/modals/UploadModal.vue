@@ -17,6 +17,9 @@
           <div style="font-size: 32px; margin-bottom: 8px">📂</div>
           <div style="font-weight: 500; margin-bottom: 4px">拖拽文件到此处，或点击选择文件</div>
           <div style="font-size: 12px; color: var(--text-sub)">支持 PDF、Word 格式，单个文件不超过 50 MB</div>
+          <div style="font-size: 11px; color: var(--warning, #e67e22); margin-top: 6px">
+            Excel 驱动数据稽核（Channel U）仅支持 Word（.doc/.docx）；PDF 可上传审核，但不执行表格提取与钩稽公式比对。
+          </div>
           <input ref="fileInputRef" type="file" multiple accept=".pdf,.doc,.docx" style="display: none" @change="handleFileSelect" />
         </div>
         <div v-if="fileList.length > 0" class="upload-queue">

@@ -244,13 +244,13 @@ class _Tokenizer:
                 self.pos += 1
                 continue
             if char.isdigit():
-                number_or_ident = self._read_identifier()
+                number_or_ident = self._read_identifier(tokens)
                 if _NUMBER_RE.match(number_or_ident):
                     tokens.append(Token("NUMBER", number_or_ident))
                 else:
                     tokens.append(Token("IDENT", number_or_ident))
                 continue
-            tokens.append(Token("IDENT", self._read_identifier()))
+            tokens.append(Token("IDENT", self._read_identifier(tokens)))
         return tokens
 
     def _looks_like_negative_number(self, tokens: list[Token]) -> bool:
@@ -261,9 +261,9 @@ class _Tokenizer:
             return True
         return tokens[-1].kind in {"OP", "LPAREN", "COMMA"}
 
-    def _is_operator(self, tokens: list[Token]) -> bool:
+    def _is_operator(self, tokens: list[Token], inside_token: bool = False) -> bool:
         char = self.text[self.pos]
-        if char == "-" and self._looks_like_negative_number(tokens):
+        if char == "-" and not inside_token and self._looks_like_negative_number(tokens):
             return True
 
         prev_pos = self.pos - 1
@@ -279,13 +279,13 @@ class _Tokenizer:
             self.pos += 1
         return Token("NUMBER", self.text[start:self.pos])
 
-    def _read_identifier(self) -> str:
+    def _read_identifier(self, tokens: list[Token]) -> str:
         start = self.pos
         while self.pos < len(self.text):
             char = self.text[self.pos]
             if char in "(),":
                 break
-            if char in "+-/" and self._is_operator([]):
+            if char in "+-/" and self._is_operator(tokens, inside_token=self.pos > start):
                 break
             self.pos += 1
         return self.text[start:self.pos].strip()

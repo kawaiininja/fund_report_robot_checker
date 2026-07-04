@@ -6,7 +6,7 @@
  */
 import { ref, onMounted, watch } from 'vue'
 import { listUsers, listAuditLogs, getSystemConfig, updateSystemConfig } from '@/api/admin'
-import { getScannerStatus, configureScanner, startScanner, stopScanner, scanNow } from '@/api/scanner'
+import { getScannerStatus, configureScanner, startScanner, stopScanner, scanNow, resetScanner } from '@/api/scanner'
 import type { ScannerStatus as ScannerStatusType } from '@/api/scanner'
 import { inject } from 'vue'
 
@@ -44,14 +44,6 @@ const editingDs = ref<any>(null)
 const testingDs = ref(false)
 const dsTestResult = ref('')
 
-// 模板编辑弹窗
-const showTemplateEditModal = ref(false)
-const editingTemplate = ref<any>(null)
-
-// 模板预览弹窗
-const showTemplatePreviewModal = ref(false)
-const previewingTemplate = ref<any>(null)
-
 // 文件夹扫描
 const scannerStatus = ref<ScannerStatusType>({ running: false, watchDir: null, processedCount: 0 })
 const scannerConfig = ref({ watchDir: '', targetDir: '', intervalSeconds: 60 })
@@ -70,13 +62,6 @@ const dataSources = ref([
   { id: 'idx', name: '指数行情系统', type: 'REST API', status: 'delayed', lastSync: '—', endpoint: 'https://idx.internal/api/v1', apiKey: '••••••••', syncInterval: '1min' },
   { id: 'doc', name: '文档存储', type: 'S3', status: 'connected', lastSync: '—', endpoint: 's3://audit-docs', apiKey: '••••••••', syncInterval: '实时' },
   { id: 'master', name: '产品主数据', type: 'REST API', status: 'connected', lastSync: '—', endpoint: 'https://master.internal/api/v1', apiKey: '••••••••', syncInterval: '30min' },
-])
-
-// 模板管理
-const templates = ref([
-  { id: 'T-001', name: '季报标准模板', type: '季报', version: 'v3.2', sections: 18, updatedAt: '2026-04-01', description: '适用于基金季度报告，包含18个标准章节和对应校验规则。', sectionList: ['重要提示', '基金产品概况', '主要财务指标', '净值表现', '利润分配', '投资组合报告', '前十名股票投资', '前十名债券投资', '投资组合附注', '开放式基金份额变动', '重大事件揭示', '备查文件目录'] },
-  { id: 'T-002', name: '半年报标准模板', type: '半年报', version: 'v2.1', sections: 24, updatedAt: '2026-03-15', description: '适用于基金半年度报告，包含24个标准章节。', sectionList: ['重要提示', '基金简介', '主要财务指标', '基金净值表现', '管理人报告', '托管人报告', '信息披露', '投资组合报告', '前十名股票投资', '前十名债券投资', '投资组合附注', '开放式基金份额变动', '重大事件揭示', '备查文件目录'] },
-  { id: 'T-003', name: '年报标准模板', type: '年报', version: 'v4.0', sections: 32, updatedAt: '2026-02-28', description: '适用于基金年度报告，包含32个标准章节和审计报告。', sectionList: ['重要提示', '基金简介', '主要财务指标', '基金净值表现', '管理人报告', '托管人报告', '信息披露', '审计报告', '资产负债表', '利润表', '所有者权益变动表', '投资组合报告', '前十名股票投资', '前十名债券投资', '投资组合附注', '开放式基金份额变动', '重大事件揭示', '备查文件目录'] },
 ])
 
 async function loadUsers() {
@@ -222,11 +207,6 @@ function openNewDsModal() {
   showDsConfigModal.value = true
 }
 
-function openNewTemplateModal() {
-  editingTemplate.value = { id: `T-${Date.now()}`, name: '', type: '季报', version: 'v1.0', sections: 0, updatedAt: new Date().toISOString().slice(0, 10), description: '', sectionList: [] }
-  showTemplateEditModal.value = true
-}
-
 // 数据源配置
 function openDsConfig(ds: any) {
   editingDs.value = { ...ds }
@@ -244,28 +224,6 @@ function saveDsConfig() {
   showDsConfigModal.value = false
 }
 
-// 模板编辑
-function openTemplateEdit(tpl: any) {
-  editingTemplate.value = { ...tpl }
-  showTemplateEditModal.value = true
-}
-
-function saveTemplateEdit() {
-  if (!editingTemplate.value) return
-  const idx = templates.value.findIndex(t => t.id === editingTemplate.value.id)
-  if (idx !== -1) {
-    templates.value[idx] = { ...editingTemplate.value }
-    toast?.success?.('模板已更新')
-  }
-  showTemplateEditModal.value = false
-}
-
-// 模板预览
-function openTemplatePreview(tpl: any) {
-  previewingTemplate.value = tpl
-  showTemplatePreviewModal.value = true
-}
-
 onMounted(() => {
   loadUsers()
 })
@@ -280,13 +238,17 @@ watch(activeTab, (tab) => {
 // ---- 文件夹扫描 ----
 
 async function loadScannerStatus() {
+  scannerLoading.value = true
   try {
     scannerStatus.value = await getScannerStatus()
     if (scannerStatus.value.watchDir && !scannerConfig.value.watchDir) {
       scannerConfig.value.watchDir = scannerStatus.value.watchDir
     }
-  } catch {
-    scannerStatus.value = { running: false, watchDir: null, processedCount: 0 }
+  } catch (e: any) {
+    console.error('刷新扫描器状态失败', e)
+    toast?.error?.(e?.response?.data?.detail?.message || '刷新状态失败')
+  } finally {
+    scannerLoading.value = false
   }
 }
 
@@ -355,6 +317,20 @@ async function handleScanNow() {
     scannerLoading.value = false
   }
 }
+
+async function handleResetScanner() {
+  scannerLoading.value = true
+  try {
+    const result = await resetScanner()
+    toast?.success?.(result.message || '已重置已处理记录')
+    scanNowResult.value = null
+    await loadScannerStatus()
+  } catch (e: any) {
+    toast?.error?.(e?.response?.data?.detail?.message || '重置失败')
+  } finally {
+    scannerLoading.value = false
+  }
+}
 </script>
 
 <template>
@@ -363,7 +339,6 @@ async function handleScanNow() {
       <span class="tab-item" :class="{ active: activeTab === 'users' }" @click="activeTab = 'users'">👥 用户管理</span>
       <span class="tab-item" :class="{ active: activeTab === 'datasource' }" @click="activeTab = 'datasource'">🔌 数据源配置</span>
       <span class="tab-item" :class="{ active: activeTab === 'logs' }" @click="activeTab = 'logs'">📜 审计日志</span>
-      <span class="tab-item" :class="{ active: activeTab === 'templates' }" @click="activeTab = 'templates'">📐 模板管理</span>
       <span class="tab-item" :class="{ active: activeTab === 'scanner' }" @click="activeTab = 'scanner'">📂 文件夹扫描</span>
       <span class="tab-item" :class="{ active: activeTab === 'sysconfig' }" @click="activeTab = 'sysconfig'">⚙️ 全局配置</span>
     </div>
@@ -493,50 +468,14 @@ async function handleScanNow() {
       </div>
     </div>
 
-    <!-- 模板管理 -->
-    <div v-if="activeTab === 'templates'" class="card">
-      <div class="card-header">
-        <span class="card-title">标准模板</span>
-        <button class="btn btn-primary" @click="openNewTemplateModal">+ 新增模板</button>
-      </div>
-      <div class="table-container">
-        <table>
-          <thead>
-            <tr>
-              <th>模板编号</th>
-              <th>模板名称</th>
-              <th>适用报告类型</th>
-              <th>版本</th>
-              <th>章节数</th>
-              <th>更新时间</th>
-              <th>操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="tpl in templates" :key="tpl.id">
-              <td><span class="tag tag-primary">{{ tpl.id }}</span></td>
-              <td>{{ tpl.name }}</td>
-              <td>{{ tpl.type }}</td>
-              <td><span class="mono">{{ tpl.version }}</span></td>
-              <td>{{ tpl.sections }}</td>
-              <td>{{ tpl.updatedAt }}</td>
-              <td>
-                <div class="action-btns">
-                  <button class="btn btn-sm" @click="openTemplateEdit(tpl)">编辑</button>
-                  <button class="btn btn-sm" @click="openTemplatePreview(tpl)">预览</button>
-                </div>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-    </div>
-
     <!-- 文件夹扫描 -->
     <div v-if="activeTab === 'scanner'" class="card">
       <div class="card-header">
         <span class="card-title">文件夹扫描</span>
-        <button class="btn btn-sm" @click="loadScannerStatus">🔄 刷新状态</button>
+        <div class="action-btns">
+          <button class="btn btn-sm" :disabled="scannerLoading" @click="loadScannerStatus">{{ scannerLoading ? '刷新中...' : '🔄 刷新状态' }}</button>
+          <button class="btn btn-sm btn-danger-text" :disabled="scannerLoading" @click="handleResetScanner">🗑️ 重置已处理记录</button>
+        </div>
       </div>
       <!-- 状态概览 -->
       <div class="scanner-status-bar">
@@ -734,64 +673,6 @@ async function handleScanNow() {
       </div>
     </div>
 
-    <!-- 模板编辑弹窗 -->
-    <div v-if="showTemplateEditModal" class="modal-overlay active" @click.self="showTemplateEditModal = false">
-      <div class="modal" style="width: 560px;">
-        <div class="modal-header">📐 编辑模板</div>
-        <div class="modal-body" v-if="editingTemplate">
-          <div class="form-row">
-            <label class="form-label">模板名称</label>
-            <input v-model="editingTemplate.name" class="form-input" />
-          </div>
-          <div class="form-row">
-            <label class="form-label">适用报告类型</label>
-            <select v-model="editingTemplate.type" class="form-select">
-              <option>季报</option>
-              <option>半年报</option>
-              <option>年报</option>
-            </select>
-          </div>
-          <div class="form-row">
-            <label class="form-label">版本</label>
-            <input v-model="editingTemplate.version" class="form-input" />
-          </div>
-          <div class="form-row">
-            <label class="form-label">描述</label>
-            <textarea v-model="editingTemplate.description" class="form-textarea" rows="3"></textarea>
-          </div>
-        </div>
-        <div class="modal-footer">
-          <button class="btn" @click="showTemplateEditModal = false">取消</button>
-          <button class="btn btn-primary" @click="saveTemplateEdit">保存</button>
-        </div>
-      </div>
-    </div>
-
-    <!-- 模板预览弹窗 -->
-    <div v-if="showTemplatePreviewModal" class="modal-overlay active" @click.self="showTemplatePreviewModal = false">
-      <div class="modal" style="width: 560px;">
-        <div class="modal-header">👁️ 模板预览 — {{ previewingTemplate?.name }}</div>
-        <div class="modal-body" v-if="previewingTemplate">
-          <div style="margin-bottom: 12px;">
-            <span class="tag tag-primary">{{ previewingTemplate.type }}</span>
-            <span class="tag tag-info" style="margin-left: 6px;">{{ previewingTemplate.version }}</span>
-            <span class="tag" style="margin-left: 6px; background: #F3F4F6;">{{ previewingTemplate.sections }} 章节</span>
-          </div>
-          <div style="font-size: 13px; color: var(--text-sub); margin-bottom: 12px;">{{ previewingTemplate.description }}</div>
-          <div style="font-size: 12px; font-weight: 600; margin-bottom: 8px;">章节列表</div>
-          <div class="template-sections">
-            <div v-for="(section, i) in previewingTemplate.sectionList" :key="i" class="tpl-section-item">
-              <span class="tpl-section-num">{{ Number(i) + 1 }}</span>
-              <span>{{ section }}</span>
-            </div>
-          </div>
-        </div>
-        <div class="modal-footer">
-          <button class="btn" @click="showTemplatePreviewModal = false">关闭</button>
-        </div>
-      </div>
-    </div>
-
     <!-- 文件夹扫描配置弹窗 -->
     <div v-if="showScannerConfigModal" class="modal-overlay active" @click.self="showScannerConfigModal = false">
       <div class="modal" style="width: 560px;">
@@ -907,44 +788,6 @@ async function handleScanNow() {
 .test-fail {
   background: #FEF2F2;
   color: #B91C1C;
-}
-
-.template-sections {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  max-height: 240px;
-  overflow-y: auto;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  padding: 6px;
-}
-
-.tpl-section-item {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 4px 8px;
-  font-size: 12px;
-  border-radius: 4px;
-}
-
-.tpl-section-item:hover {
-  background: #F8FAFC;
-}
-
-.tpl-section-num {
-  width: 20px;
-  height: 20px;
-  border-radius: 50%;
-  background: #EEF2FF;
-  color: var(--primary);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 10px;
-  font-weight: 600;
-  flex-shrink: 0;
 }
 
 .scanner-status-bar {

@@ -16,6 +16,24 @@ from app.models.models import (  # noqa: F401 — ensure all models are imported
     AuditSession,
     RobotChatMessage,
     AuditLog,
+    # 统一规则治理新模型
+    RuleCategory,
+    UnifiedRule,
+    ClassificationRule,
+    ExtractionRule,
+    ComparisonRule,
+    ReconciliationRule,
+    RuleVersion,
+    RuleExecutionLog,
+    RuleTestCase,
+    RuleApproval,
+    RulesetRevision,
+    RuleWorkerHeartbeat,
+    # 页面配置持久化
+    PageModuleRegistry,
+    ModuleViewState,
+    ModuleFormDraft,
+    ConfigChangeLog,
 )
 
 config = context.config

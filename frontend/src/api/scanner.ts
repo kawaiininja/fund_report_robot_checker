@@ -55,3 +55,8 @@ export async function scanNow(): Promise<any> {
   const res = await client.post('/scanner/scan-now')
   return res.data
 }
+
+export async function resetScanner(): Promise<any> {
+  const res = await client.post('/scanner/reset')
+  return res.data
+}
