@@ -19,11 +19,11 @@ const router = useRouter()
 
 const {
   // 状态
-  contentRef, activeRightTab, zoomLevel, viewMode,
+  contentRef, activeRightTab, zoomLevel, contentScale, viewMode,
   searchVisible, searchText, searchMatches, currentMatchIndex,
   mockMode, loadError, downloading,
   showSubmitModal, submitting, showVersionHistory, versionHistory,
-  compareSources, compareResults, crossPeriods, crossResults, crossFilter, filteredCrossResults, textChecks, ufaSummary,
+  compareSources, compareResults, crossPeriods, crossFilter, filteredCrossResults, textChecks, ufaSummary,
   // 计算属性
   issueStats, reportTitle, structuredData, flatTree,
   // 方法
@@ -36,6 +36,11 @@ const {
   auditStore, appStore,
 } = useAuditWorkbench()
 void contentRef // 仅作为模板 ref 使用
+
+const viewModes = [
+  { key: 'original' as const, label: '原文' },
+  { key: 'structured' as const, label: '结构化' },
+]
 
 interface ReconField {
   label: string
@@ -176,11 +181,11 @@ async function handleClearAllConfirm() {
           <button class="btn btn-sm" @click="zoomReset">重置</button>
           <span class="toolbar-sep">|</span>
           <button
-            v-for="mode in [{ key: 'original', label: '原文' }, { key: 'structured', label: '结构化' }, { key: 'compare', label: '比对' }]"
+            v-for="mode in viewModes"
             :key="mode.key"
             class="btn btn-sm"
             :class="{ 'btn-primary': viewMode === mode.key }"
-            @click="viewMode = mode.key as any"
+            @click="viewMode = mode.key"
           >
             {{ mode.label }}
           </button>
@@ -231,7 +236,7 @@ async function handleClearAllConfirm() {
         </div>
       </div>
       <div class="doc-viewport" ref="contentRef" @click="handleContentClick">
-        <div class="doc-page" :style="{ transform: `scale(${zoomLevel / 100})`, transformOrigin: 'top center' }">
+        <div class="doc-page" :style="{ transform: `scale(${contentScale})`, transformOrigin: 'top center' }">
           <div class="doc-title">{{ reportTitle }}</div>
           <div v-if="viewMode === 'original'" >
             <div v-if="auditStore.contentHtml" v-html="sanitizeReportHtml(auditStore.contentHtml)"></div>
@@ -246,36 +251,6 @@ async function handleClearAllConfirm() {
               </div>
             </div>
             <div v-else class="doc-empty">暂无结构化数据，请先执行审核</div>
-          </div>
-          <div v-else-if="viewMode === 'compare'" class="compare-view">
-            <div v-if="compareResults.length > 0" class="compare-doc-table">
-              <table>
-                <thead>
-                  <tr>
-                    <th>字段</th>
-                    <th>报告值</th>
-                    <th v-for="src in compareSources.filter(s => s.checked)" :key="src.id">{{ src.name }}</th>
-                    <th>差异</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  <tr v-for="row in compareResults" :key="row.field" :class="{ 'row-mismatch': row.matchState === 'mismatch', 'row-tolerance': row.matchState === 'tolerance' }">
-                    <td class="compare-field">{{ row.field }}</td>
-                    <td>{{ row.reportVal }}</td>
-                    <td v-if="compareSources.find(s => s.id === 'val')?.checked">{{ row.valVal }}</td>
-                    <td v-if="compareSources.find(s => s.id === 'ta')?.checked">{{ row.taVal }}</td>
-                    <td v-if="compareSources.find(s => s.id === 'idx')?.checked">—</td>
-                    <td v-if="compareSources.find(s => s.id === 'pos')?.checked">{{ row.posVal }}</td>
-                    <td>
-                      <span v-if="row.matchState === 'match'" class="tag tag-success">✓ 一致</span>
-                      <span v-else-if="row.matchState === 'tolerance'" class="tag tag-warning">≈ 容差内</span>
-                      <span v-else class="tag tag-danger">✗ 不一致</span>
-                    </td>
-                  </tr>
-                </tbody>
-              </table>
-            </div>
-            <div v-else class="doc-empty">暂无比对数据</div>
           </div>
         </div>
       </div>
@@ -637,16 +612,12 @@ async function handleClearAllConfirm() {
 .structured-value.value-mismatch { color: var(--danger); }
 .structured-source { font-size: 11px; color: var(--text-sub); flex-shrink: 0; }
 
-/* 比对视图（正文区 + 右栏共用行样式） */
-.compare-view, .compare-doc-table { padding: 0; }
-.compare-doc-table { overflow-x: auto; }
-.compare-doc-table table, .compare-table { width: 100%; border-collapse: collapse; font-size: 12px; }
-.compare-doc-table th, .compare-doc-table td,
+/* 多源比对（右栏） */
+.compare-table { width: 100%; border-collapse: collapse; font-size: 12px; }
 .compare-table th, .compare-table td { border: 1px solid #D1D5DB; padding: 8px 10px; text-align: center; }
-.compare-doc-table th, .compare-table th { background: #F3F4F6; font-weight: 600; white-space: nowrap; }
+.compare-table th { background: #F3F4F6; font-weight: 600; white-space: nowrap; }
 .row-mismatch td { background: #FEF2F2; }
 .row-tolerance td { background: #FFFBEB; }
-.compare-field { text-align: left; font-weight: 500; white-space: nowrap; }
 
 /* 正文区文档表格 */
 .doc-section { margin-bottom: 20px; }

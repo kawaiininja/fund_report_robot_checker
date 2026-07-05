@@ -51,6 +51,14 @@ export interface Issue {
     pageNumber?: number
     startOffset?: number
     endOffset?: number
+    recon?: {
+      formula: string
+      leftValue: string | null
+      rightValue: string | null
+      status: string
+      ruleCode: string | null
+      ruleName: string | null
+    }
   } | null
   status: string
   handler: string | null

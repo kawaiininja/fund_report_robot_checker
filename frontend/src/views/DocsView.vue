@@ -21,14 +21,12 @@ const stats = ref([
   { label: '历史报告', count: 0, icon: '📄', color: 'blue' },
   { label: '合同文件', count: 12, icon: '📋', color: 'green' },
   { label: '招股书', count: 8, icon: '📑', color: 'purple' },
-  { label: '标准模板', count: 18, icon: '📐', color: 'cyan' },
 ])
 
 const tabs = ref([
   { key: 'periodic', label: '定期报告', count: 0 },
   { key: 'legal', label: '法律文件', count: 12 },
   { key: 'notice', label: '临时公告', count: 0 },
-  { key: 'template', label: '标准模板', count: 18 },
 ])
 
 const docs = ref<any[]>([])
@@ -123,14 +121,6 @@ const noticeDocs = [
   { id: 'N002', name: '华安现金富利货币_分红公告.pdf', fund: '华安现金富利货币', type: '分红公告', version: '—', auditStatus: '—', uploadTime: '2026-03-20', selected: false },
 ]
 
-const templateDocs = [
-  { id: 'T001', name: '公募基金季报模板.docx', fund: '—', type: '季报模板', version: 'v3.2', auditStatus: '—', uploadTime: '2026-01-10', selected: false },
-  { id: 'T002', name: '公募基金年报模板.docx', fund: '—', type: '年报模板', version: 'v4.1', auditStatus: '—', uploadTime: '2025-12-15', selected: false },
-  { id: 'T003', name: '公募基金半年报模板.docx', fund: '—', type: '半年报模板', version: 'v3.0', auditStatus: '—', uploadTime: '2025-11-20', selected: false },
-]
-
-const issueDocs: any[] = []
-
 function auditStatusClass(s: string) {
   const map: Record<string, string> = {
     '待审核': 'tag-info',
@@ -174,7 +164,6 @@ async function loadDocs() {
     const mockMap: Record<string, any[]> = {
       legal: legalDocs,
       notice: noticeDocs,
-      template: templateDocs,
     }
     docs.value = (mockMap[activeTab.value] || []).map(d => ({ ...d }))
     total.value = docs.value.length
@@ -557,7 +546,7 @@ async function handleDocDownload(doc: any) {
           <div class="form-row">
             <label class="form-label">文档类型 <span class="required">*</span></label>
             <select v-model="uploadForm.docType" class="form-select">
-              <option>定期报告</option><option>法律文件</option><option>临时公告</option><option>标准模板</option>
+              <option>定期报告</option><option>法律文件</option><option>临时公告</option>
             </select>
           </div>
           <div class="form-row">
@@ -611,7 +600,7 @@ async function handleDocDownload(doc: any) {
 <style scoped>
 .stats-grid {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(3, 1fr);
   gap: 12px;
   margin-bottom: 16px;
 }
@@ -640,7 +629,6 @@ async function handleDocDownload(doc: any) {
 .stat-green .stat-icon { background: #DCFCE7; }
 .stat-purple .stat-icon { background: #F3E8FF; }
 .stat-orange .stat-icon { background: #FFEDD5; }
-.stat-cyan .stat-icon { background: #CFFAFE; }
 
 .stat-count {
   font-size: 20px;

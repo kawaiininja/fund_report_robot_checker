@@ -26,36 +26,7 @@ export function findHighlightTarget(container: ParentNode | null | undefined, no
   return container.querySelector(`[data-node-id="${nodeId}"]`)
 }
 
-/**
- * 当 nodeId 精确匹配失败时，用 sectionTitle 文本在容器中搜索，
- * 返回包含该文本的最近的 data-node-id 元素。
- * 用于规则引擎 section 编号与正文 HTML 编号不一致的场景。
- */
-function findHighlightTargetByText(container: HTMLElement | null | undefined, sectionTitle: string | undefined): Element | null {
-  if (!container || !sectionTitle) return null
-  // 去掉 sectionTitle 中的章节编号前缀（如 "§10 重大事件揭示" → "重大事件"）
-  const searchText = sectionTitle.replace(/^[§\d.\s]+/, '').trim()
-  if (!searchText || searchText.length < 2) return null
 
-  const allNodes = container.querySelectorAll('[data-node-id]')
-  for (const node of allNodes) {
-    const text = node.textContent || ''
-    if (text.includes(searchText)) {
-      return node
-    }
-  }
-  // 宽松匹配：取 searchText 前4个字符
-  const shortText = searchText.slice(0, 4)
-  if (shortText.length >= 2) {
-    for (const node of allNodes) {
-      const text = node.textContent || ''
-      if (text.includes(shortText)) {
-        return node
-      }
-    }
-  }
-  return null
-}
 
 export function scrollToHighlightTarget(container: HTMLElement | null | undefined, target: Element, offset = 80) {
   if (!container) return

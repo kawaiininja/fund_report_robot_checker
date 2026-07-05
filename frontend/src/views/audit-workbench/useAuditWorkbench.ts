@@ -21,6 +21,9 @@ import { loadMockData } from './mockData'
 
 export type RightTabKey = 'issues' | 'compare' | 'cross' | 'text'
 
+/** 正文默认视觉倍率：工具栏显示 100% 时，实际渲染等同旧版 110% 缩放 */
+export const CONTENT_BASE_ZOOM_PERCENT = 110
+
 export function useAuditWorkbench() {
   const route = useRoute()
   const router = useRouter()
@@ -47,7 +50,10 @@ export function useAuditWorkbench() {
   }
   const activeRightTab = ref<RightTabKey>('issues')
   const zoomLevel = ref(100)
-  const viewMode = ref<'original' | 'structured' | 'compare'>('original')
+  const contentScale = computed(
+    () => (zoomLevel.value / 100) * (CONTENT_BASE_ZOOM_PERCENT / 100),
+  )
+  const viewMode = ref<'original' | 'structured'>('original')
   const searchVisible = ref(false)
   const searchText = ref('')
   const searchMatches = ref<HTMLElement[]>([])
@@ -600,7 +606,7 @@ export function useAuditWorkbench() {
 
   return {
     // 状态
-    contentRef, expandedNodes, activeRightTab, zoomLevel, viewMode,
+    contentRef, expandedNodes, activeRightTab, zoomLevel, contentScale, viewMode,
     searchVisible, searchText, searchMatches, currentMatchIndex,
     mockMode, loadError, reportId, downloading,
     showSubmitModal, submitting, showVersionHistory, versionHistory,
