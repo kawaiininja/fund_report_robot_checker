@@ -5,7 +5,11 @@
  * 已对接真实 API（用户列表 + 审计日志）
  */
 import { ref, onMounted, watch } from 'vue'
-import { listUsers, listAuditLogs, getSystemConfig, updateSystemConfig } from '@/api/admin'
+import { listUsers, updateUser, listAuditLogs, getSystemConfig, updateSystemConfig } from '@/api/admin'
+import {
+  listDictionary, createDictionary, updateDictionary, deleteDictionary,
+  type DictionaryItem,
+} from '@/api/dictionary'
 import { getScannerStatus, configureScanner, startScanner, stopScanner, scanNow, resetScanner } from '@/api/scanner'
 import type { ScannerStatus as ScannerStatusType } from '@/api/scanner'
 import { listModules, createModule, updateModule, deleteModule, reorderModules } from '@/api/pageConfig'
@@ -38,6 +42,17 @@ const addingUser = ref(false)
 // 编辑用户弹窗
 const showEditUserModal = ref(false)
 const editingUser = ref<any>(null)
+const editingUserSaving = ref(false)
+const editingUserErrors = ref<Record<string, string>>({})
+
+// 角色选项（与后端 RBAC 五角色对齐）
+const ROLE_OPTIONS = [
+  { value: 'admin', label: '管理员' },
+  { value: 'rule_admin', label: '规则管理员' },
+  { value: 'reviewer', label: '复核员' },
+  { value: 'auditor', label: '审核员' },
+  { value: 'fund_accountant', label: '基金会计' },
+]
 
 // 数据源配置弹窗
 const showDsConfigModal = ref(false)
@@ -64,6 +79,18 @@ const newModule = ref({ moduleKey: '', displayName: '', parentKey: '', icon: '',
 const showEditModuleModal = ref(false)
 const editingModule = ref<any>(null)
 const pageConfigError = ref('')
+
+// 字典维护弹窗
+const showDictModal = ref(false)
+const dictActiveTab = ref<'role' | 'data_scope'>('role')
+const dictItems = ref<DictionaryItem[]>([])
+const dictLoading = ref(false)
+const dictEditing = ref<DictionaryItem | null>(null)
+const dictIsEditing = ref(false)
+const dictForm = ref({ code: '', label: '', sort_order: 0, is_active: true })
+const dictErrors = ref<Record<string, string>>({})
+const dictDeleteTarget = ref<DictionaryItem | null>(null)
+const dictSaving = ref(false)
 
 // 数据源配置
 const dataSources = ref([
@@ -179,17 +206,73 @@ async function handleAddUser() {
 // 编辑用户
 function openEditUser(user: any) {
   editingUser.value = { ...user }
+  editingUserErrors.value = {}
   showEditUserModal.value = true
 }
 
-function handleEditUser() {
-  if (!editingUser.value) return
-  const idx = users.value.findIndex(u => u.id === editingUser.value.id)
-  if (idx !== -1) {
-    users.value[idx] = { ...editingUser.value }
-    toast?.success?.('用户信息已更新')
+function validateEditUser(): boolean {
+  const errors: Record<string, string> = {}
+  const u = editingUser.value
+  if (!u) return false
+
+  const username = (u.username || '').trim()
+  if (!username) {
+    errors.username = '用户名不能为空'
+  } else if (username.length < 3 || username.length > 50) {
+    errors.username = '用户名长度须为 3-50 个字符'
   }
-  showEditUserModal.value = false
+
+  const name = (u.name || '').trim()
+  if (!name) {
+    errors.name = '姓名不能为空'
+  } else if (name.length > 50) {
+    errors.name = '姓名长度不能超过 50 个字符'
+  }
+
+  if (!u.role) {
+    errors.role = '请选择角色'
+  }
+
+  editingUserErrors.value = errors
+  return Object.keys(errors).length === 0
+}
+
+async function handleEditUser() {
+  if (!editingUser.value) return
+  if (!validateEditUser()) {
+    toast?.error?.('请检查表单输入')
+    return
+  }
+
+  editingUserSaving.value = true
+  try {
+    const updated = await updateUser(editingUser.value.id, {
+      username: editingUser.value.username.trim(),
+      display_name: editingUser.value.name.trim(),
+      role: editingUser.value.role,
+      is_active: editingUser.value.status === '活跃',
+    })
+
+    // 同步更新本地列表
+    const idx = users.value.findIndex(u => u.id === editingUser.value.id)
+    if (idx !== -1) {
+      users.value[idx] = {
+        ...users.value[idx],
+        username: updated.username,
+        name: updated.display_name,
+        role: updated.role,
+        status: updated.is_active ? '活跃' : '未激活',
+      }
+    }
+    toast?.success?.('用户信息已更新')
+    showEditUserModal.value = false
+  } catch (e: any) {
+    const detail = e?.response?.data?.detail
+    const msg = (detail && typeof detail === 'object' ? detail.message : detail) || '更新用户失败'
+    toast?.error?.(msg)
+  } finally {
+    editingUserSaving.value = false
+  }
 }
 
 // 数据源测试
@@ -434,6 +517,128 @@ async function handleResetScanner() {
     scannerLoading.value = false
   }
 }
+
+// ============ 字典维护 ============
+const DICT_TYPE_LABELS: Record<string, string> = {
+  role: '角色',
+  data_scope: '数据权限范围',
+}
+
+async function loadDictItems() {
+  dictLoading.value = true
+  try {
+    dictItems.value = await listDictionary({ dictType: dictActiveTab.value })
+  } catch (e: any) {
+    toast?.error?.(e?.message || '加载字典失败')
+  } finally {
+    dictLoading.value = false
+  }
+}
+
+function openDictModal() {
+  showDictModal.value = true
+  dictActiveTab.value = 'role'
+  dictEditing.value = null
+  dictIsEditing.value = false
+  loadDictItems()
+}
+
+function switchDictTab(tab: 'role' | 'data_scope') {
+  dictActiveTab.value = tab
+  dictEditing.value = null
+  dictIsEditing.value = false
+  dictErrors.value = {}
+  loadDictItems()
+}
+
+function startAddDict() {
+  dictIsEditing.value = false
+  dictEditing.value = null
+  dictForm.value = { code: '', label: '', sort_order: dictItems.value.length + 1, is_active: true }
+  dictErrors.value = {}
+}
+
+function startEditDict(item: DictionaryItem) {
+  dictIsEditing.value = true
+  dictEditing.value = item
+  dictForm.value = {
+    code: item.code,
+    label: item.label,
+    sort_order: item.sort_order,
+    is_active: item.is_active,
+  }
+  dictErrors.value = {}
+}
+
+function cancelDictForm() {
+  dictEditing.value = null
+  dictIsEditing.value = false
+  dictErrors.value = {}
+}
+
+function validateDictForm(): boolean {
+  const errors: Record<string, string> = {}
+  const code = (dictForm.value.code || '').trim()
+  if (!code) {
+    errors.code = '编码不能为空'
+  } else if (code.length > 64) {
+    errors.code = '编码长度不能超过 64 个字符'
+  }
+  const label = (dictForm.value.label || '').trim()
+  if (!label) {
+    errors.label = '标签不能为空'
+  } else if (label.length > 64) {
+    errors.label = '标签长度不能超过 64 个字符'
+  }
+  dictErrors.value = errors
+  return Object.keys(errors).length === 0
+}
+
+async function handleSaveDict() {
+  if (!validateDictForm()) {
+    toast?.error?.('请检查表单输入')
+    return
+  }
+  dictSaving.value = true
+  try {
+    const payload = {
+      code: dictForm.value.code.trim(),
+      label: dictForm.value.label.trim(),
+      sort_order: dictForm.value.sort_order,
+      is_active: dictForm.value.is_active,
+    }
+    if (dictIsEditing.value && dictEditing.value) {
+      await updateDictionary(dictEditing.value.id, payload)
+      toast?.success?.('字典项已更新')
+    } else {
+      await createDictionary({ ...payload, dict_type: dictActiveTab.value })
+      toast?.success?.('字典项已新增')
+    }
+    dictEditing.value = null
+    dictIsEditing.value = false
+    await loadDictItems()
+  } catch (e: any) {
+    const detail = e?.response?.data?.detail
+    const msg = (detail && typeof detail === 'object' ? detail.message : detail) || '保存失败'
+    toast?.error?.(msg)
+  } finally {
+    dictSaving.value = false
+  }
+}
+
+async function handleDeleteDict() {
+  if (!dictDeleteTarget.value) return
+  try {
+    await deleteDictionary(dictDeleteTarget.value.id)
+    toast?.success?.('字典项已删除')
+    dictDeleteTarget.value = null
+    await loadDictItems()
+  } catch (e: any) {
+    const detail = e?.response?.data?.detail
+    const msg = (detail && typeof detail === 'object' ? detail.message : detail) || '删除失败'
+    toast?.error?.(msg)
+  }
+}
 </script>
 
 <template>
@@ -451,7 +656,10 @@ async function handleResetScanner() {
     <div v-if="activeTab === 'users'" class="card">
       <div class="card-header">
         <span class="card-title">用户列表 ({{ userTotal }})</span>
-        <button class="btn btn-primary" @click="showAddUserModal = true">+ 新增用户</button>
+        <div style="display: flex; gap: 8px;">
+          <button class="btn" @click="openDictModal">📚 字典维护</button>
+          <button class="btn btn-primary" @click="showAddUserModal = true">+ 新增用户</button>
+        </div>
       </div>
       <div v-if="loading" style="text-align: center; padding: 40px; color: var(--text-sub);">加载中...</div>
       <div v-else class="table-container">
@@ -695,21 +903,30 @@ async function handleResetScanner() {
         <div class="modal-header">✏️ 编辑用户</div>
         <div class="modal-body" v-if="editingUser">
           <div class="form-row">
-            <label class="form-label">用户名</label>
-            <input :value="editingUser.username" class="form-input" disabled />
+            <label class="form-label">用户名 <span class="required">*</span></label>
+            <input
+              v-model="editingUser.username"
+              class="form-input"
+              :class="{ 'input-error': editingUserErrors.username }"
+              placeholder="3-50 个字符"
+              maxlength="50"
+            />
+            <span v-if="editingUserErrors.username" class="form-error">{{ editingUserErrors.username }}</span>
           </div>
           <div class="form-row">
-            <label class="form-label">姓名</label>
-            <input v-model="editingUser.name" class="form-input" />
+            <label class="form-label">姓名 <span class="required">*</span></label>
+            <input
+              v-model="editingUser.name"
+              class="form-input"
+              :class="{ 'input-error': editingUserErrors.name }"
+              maxlength="50"
+            />
+            <span v-if="editingUserErrors.name" class="form-error">{{ editingUserErrors.name }}</span>
           </div>
           <div class="form-row">
-            <label class="form-label">角色</label>
+            <label class="form-label">角色 <span class="required">*</span></label>
             <select v-model="editingUser.role" class="form-select">
-              <option value="admin">管理员</option>
-              <option value="reviewer">复核人</option>
-              <option value="submitter">提交人</option>
-              <option value="auditor">审核人</option>
-              <option value="observer">观察者</option>
+              <option v-for="opt in ROLE_OPTIONS" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
             </select>
           </div>
           <div class="form-row">
@@ -721,8 +938,10 @@ async function handleResetScanner() {
           </div>
         </div>
         <div class="modal-footer">
-          <button class="btn" @click="showEditUserModal = false">取消</button>
-          <button class="btn btn-primary" @click="handleEditUser">保存</button>
+          <button class="btn" @click="showEditUserModal = false" :disabled="editingUserSaving">取消</button>
+          <button class="btn btn-primary" @click="handleEditUser" :disabled="editingUserSaving">
+            {{ editingUserSaving ? '保存中...' : '保存' }}
+          </button>
         </div>
       </div>
     </div>
@@ -935,6 +1154,127 @@ async function handleResetScanner() {
       </div>
     </div>
 
+    <!-- 字典维护弹窗 -->
+    <div v-if="showDictModal" class="modal-overlay active" @click.self="showDictModal = false">
+      <div class="modal" style="width: 720px;">
+        <div class="modal-header">📚 字典维护</div>
+        <div class="modal-body">
+          <!-- 字典类型切换 -->
+          <div class="dict-tabs">
+            <button
+              class="dict-tab"
+              :class="{ active: dictActiveTab === 'role' }"
+              @click="switchDictTab('role')"
+            >角色</button>
+            <button
+              class="dict-tab"
+              :class="{ active: dictActiveTab === 'data_scope' }"
+              @click="switchDictTab('data_scope')"
+            >数据权限范围</button>
+          </div>
+
+          <!-- 新增/编辑表单 -->
+          <div v-if="dictEditing || !dictIsEditing" class="dict-form-card">
+            <div class="dict-form-title">{{ dictIsEditing ? '✏️ 编辑字典项' : '➕ 新增字典项' }} — {{ DICT_TYPE_LABELS[dictActiveTab] }}</div>
+            <div class="form-row">
+              <label class="form-label">编码 <span class="required">*</span></label>
+              <input
+                v-model="dictForm.code"
+                class="form-input"
+                :class="{ 'input-error': dictErrors.code }"
+                placeholder="存储值，如 admin / all"
+                maxlength="64"
+              />
+              <span v-if="dictErrors.code" class="form-error">{{ dictErrors.code }}</span>
+            </div>
+            <div class="form-row">
+              <label class="form-label">标签 <span class="required">*</span></label>
+              <input
+                v-model="dictForm.label"
+                class="form-input"
+                :class="{ 'input-error': dictErrors.label }"
+                placeholder="显示文本，如 管理员 / 全部基金"
+                maxlength="64"
+              />
+              <span v-if="dictErrors.label" class="form-error">{{ dictErrors.label }}</span>
+            </div>
+            <div class="form-row">
+              <label class="form-label">排序号</label>
+              <input type="number" v-model="dictForm.sort_order" class="form-input" />
+            </div>
+            <div class="form-row" style="display: flex; align-items: center;">
+              <input type="checkbox" v-model="dictForm.is_active" id="dict-active" />
+              <label for="dict-active" style="margin-left: 8px;">启用</label>
+            </div>
+            <div class="form-row" style="display: flex; gap: 8px; margin-top: 10px;">
+              <button class="btn" @click="cancelDictForm" :disabled="dictSaving">取消</button>
+              <button class="btn btn-primary" @click="handleSaveDict" :disabled="dictSaving">
+                {{ dictSaving ? '保存中...' : '保存' }}
+              </button>
+            </div>
+          </div>
+
+          <!-- 新增按钮（列表模式） -->
+          <div v-if="!dictEditing && dictIsEditing" style="margin-bottom: 12px;">
+            <button class="btn btn-primary" @click="startAddDict">+ 新增字典项</button>
+          </div>
+
+          <!-- 字典列表 -->
+          <div v-if="dictLoading" style="text-align: center; padding: 30px; color: var(--text-sub);">加载中...</div>
+          <div v-else class="table-container">
+            <table>
+              <thead>
+                <tr>
+                  <th style="width: 50px;">排序</th>
+                  <th>编码</th>
+                  <th>标签</th>
+                  <th style="width: 80px;">状态</th>
+                  <th style="width: 140px;">操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-if="dictItems.length === 0">
+                  <td colspan="5" style="text-align: center; color: var(--text-sub); padding: 30px;">暂无字典数据</td>
+                </tr>
+                <tr v-for="item in dictItems" :key="item.id">
+                  <td>{{ item.sort_order }}</td>
+                  <td><span class="mono">{{ item.code }}</span></td>
+                  <td>{{ item.label }}</td>
+                  <td>
+                    <span :class="item.is_active ? 'tag tag-success' : 'tag tag-skip'">
+                      {{ item.is_active ? '启用' : '停用' }}
+                    </span>
+                  </td>
+                  <td>
+                    <button class="btn btn-sm" @click="startEditDict(item)" :disabled="!!dictEditing">编辑</button>
+                    <button class="btn btn-sm" style="margin-left: 4px; color: var(--danger, #EF4444);" @click="dictDeleteTarget = item" :disabled="!!dictEditing">删除</button>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button class="btn" @click="showDictModal = false">关闭</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 字典删除确认弹窗 -->
+    <div v-if="dictDeleteTarget" class="modal-overlay active" @click.self="dictDeleteTarget = null">
+      <div class="modal" style="width: 400px;">
+        <div class="modal-header">⚠️ 确认删除</div>
+        <div class="modal-body">
+          <p>确定要删除字典项 <strong>{{ dictDeleteTarget.label }}</strong>（编码：{{ dictDeleteTarget.code }}）吗？</p>
+          <p style="color: var(--text-sub); font-size: 13px; margin-top: 8px;">删除后不可恢复，已使用该字典值的记录不受影响。</p>
+        </div>
+        <div class="modal-footer">
+          <button class="btn" @click="dictDeleteTarget = null">取消</button>
+          <button class="btn btn-primary" style="background: var(--danger, #EF4444);" @click="handleDeleteDict">确认删除</button>
+        </div>
+      </div>
+    </div>
+
   </div>
 </template>
 
@@ -1124,6 +1464,62 @@ async function handleResetScanner() {
   padding: 1px 4px;
   border-radius: 3px;
   font-size: 12px;
+}
+
+.required {
+  color: var(--danger, #EF4444);
+  margin-left: 2px;
+}
+
+.input-error {
+  border-color: var(--danger, #EF4444) !important;
+  background-color: #FEF2F2;
+}
+
+.form-error {
+  display: block;
+  margin-top: 4px;
+  color: var(--danger, #EF4444);
+  font-size: 12px;
+}
+
+.dict-tabs {
+  display: flex;
+  gap: 4px;
+  margin-bottom: 16px;
+  border-bottom: 1px solid var(--border, #E5E7EB);
+}
+
+.dict-tab {
+  padding: 8px 16px;
+  border: none;
+  background: none;
+  cursor: pointer;
+  font-size: 14px;
+  color: var(--text-sub, #6B7280);
+  border-bottom: 2px solid transparent;
+  transition: all 0.2s;
+}
+
+.dict-tab.active {
+  color: var(--primary, #3B82F6);
+  border-bottom-color: var(--primary, #3B82F6);
+  font-weight: 500;
+}
+
+.dict-form-card {
+  background: var(--bg-secondary, #F9FAFB);
+  border: 1px solid var(--border, #E5E7EB);
+  border-radius: 8px;
+  padding: 16px;
+  margin-bottom: 16px;
+}
+
+.dict-form-title {
+  font-size: 14px;
+  font-weight: 500;
+  margin-bottom: 12px;
+  color: var(--text-main, #1F2937);
 }
 
 </style>

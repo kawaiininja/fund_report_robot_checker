@@ -31,6 +31,41 @@ class ChangePasswordRequest(BaseModel):
         return v
 
 
+class UserUpdateRequest(BaseModel):
+    """管理员编辑用户请求 —— 所有字段可选，仅更新提交的字段"""
+
+    username: str | None = None
+
+    @field_validator("username")
+    @classmethod
+    def validate_username(cls, v: str | None) -> str | None:
+        if v is None:
+            return v
+        v = v.strip()
+        if not v:
+            raise ValueError("用户名不能为空")
+        if len(v) < 3 or len(v) > 50:
+            raise ValueError("用户名长度须为 3-50 个字符")
+        return v
+
+    display_name: str | None = None
+
+    @field_validator("display_name")
+    @classmethod
+    def validate_display_name(cls, v: str | None) -> str | None:
+        if v is None:
+            return v
+        v = v.strip()
+        if not v:
+            raise ValueError("姓名不能为空")
+        if len(v) > 50:
+            raise ValueError("姓名长度不能超过 50 个字符")
+        return v
+
+    role: str | None = None
+    is_active: bool | None = None
+
+
 class UserOut(BaseModel):
     id: str
     username: str

@@ -11,6 +11,26 @@ export async function listUsers(params?: { page?: number; pageSize?: number }) {
   return res.data
 }
 
+export interface UserUpdatePayload {
+  username?: string
+  display_name?: string
+  role?: string
+  is_active?: boolean
+}
+
+export interface UserUpdateResponse {
+  id: string
+  username: string
+  display_name: string
+  role: string
+  is_active: boolean
+}
+
+export async function updateUser(userId: string, payload: UserUpdatePayload): Promise<UserUpdateResponse> {
+  const res = await client.put(`/admin/users/${userId}`, payload)
+  return res.data
+}
+
 export async function listAuditLogs(params?: { userId?: string; action?: string; page?: number; pageSize?: number }) {
   const queryParams: any = {}
   if (params?.userId) queryParams.user_id = params.userId

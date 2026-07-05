@@ -1093,3 +1093,35 @@ class ConfigChangeLog(Base):
 
     def __repr__(self):
         return f"<ConfigChangeLog {self.table_name}/{self.record_id} action={self.action}>"
+
+
+class Dictionary(Base):
+    """字典表 —— 维护角色、数据权限范围等下拉选项的元数据。
+
+    dict_type 取值：
+      - 'role'         角色（code 须与 ROLE_HIERARCHY 中的 key 对齐）
+      - 'data_scope'   数据权限范围
+    """
+    __tablename__ = "dictionary"
+    __table_args__ = (
+        UniqueConstraint("dict_type", "code", name="uq_dictionary_type_code"),
+        Index("ix_dictionary_type_sort", "dict_type", "sort_order"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    dict_type: Mapped[str] = mapped_column(String(32), nullable=False, comment="字典类型：role/data_scope")
+    code: Mapped[str] = mapped_column(String(64), nullable=False, comment="字典编码（存储值）")
+    label: Mapped[str] = mapped_column(String(64), nullable=False, comment="字典标签（显示文本）")
+    sort_order: Mapped[int] = mapped_column(Integer, default=0)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+    def __repr__(self):
+        return f"<Dictionary {self.dict_type}/{self.code}>"

@@ -1,12 +1,14 @@
 """系统管理路由"""
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy.orm import Session
+from sqlalchemy.exc import IntegrityError
 
 from ..core.database import get_db
 from ..core.security import require_role
 from ..models.models import User, AuditLog
-from ..schemas.auth import UserOut
+from ..schemas.auth import UserOut, UserUpdateRequest
+from ..services.audit_logger import log_action
 
 router = APIRouter()
 
@@ -40,7 +42,79 @@ async def list_users(
     }
 
 
-@router.get("/admin/audit-logs")
+@router.put("/admin/users/{user_id}")
+async def update_user(
+    user_id: str,
+    body: UserUpdateRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_role("admin")),
+):
+    """编辑用户信息（仅管理员）—— 支持修改用户名/姓名/角色/状态"""
+    user = db.query(User).filter(User.id == user_id).first()
+    if not user:
+        raise HTTPException(status_code=404, detail={"code": "USER_NOT_FOUND", "message": "用户不存在"})
+
+    # 至少提供一个字段
+    if all(v is None for v in (body.username, body.display_name, body.role, body.is_active)):
+        raise HTTPException(status_code=400, detail={"code": "NO_FIELDS", "message": "未提供任何更新字段"})
+
+    old_value = {
+        "username": user.username,
+        "display_name": user.display_name,
+        "role": user.role,
+        "is_active": user.is_active,
+    }
+
+    if body.username is not None and body.username != user.username:
+        # 唯一性校验（排除自身）
+        existing = db.query(User).filter(User.username == body.username, User.id != user.id).first()
+        if existing:
+            raise HTTPException(status_code=409, detail={"code": "DUPLICATE_USERNAME", "message": "用户名已存在"})
+        user.username = body.username
+
+    if body.display_name is not None:
+        user.display_name = body.display_name
+    if body.role is not None:
+        valid_roles = {"auditor", "fund_accountant", "reviewer", "rule_admin", "admin"}
+        if body.role not in valid_roles:
+            raise HTTPException(status_code=400, detail={"code": "INVALID_ROLE", "message": f"无效角色，可选值：{', '.join(sorted(valid_roles))}"})
+        user.role = body.role
+    if body.is_active is not None:
+        user.is_active = body.is_active
+
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail={"code": "DUPLICATE_USERNAME", "message": "用户名已存在"})
+    db.refresh(user)
+
+    new_value = {
+        "username": user.username,
+        "display_name": user.display_name,
+        "role": user.role,
+        "is_active": user.is_active,
+    }
+
+    log_action(
+        db,
+        user_id=current_user.id,
+        action="update_user",
+        target_type="user",
+        target_id=str(user.id),
+        old_value=old_value,
+        new_value=new_value,
+        ip_address=request.client.host if request.client else None,
+    )
+
+    return {
+        "id": str(user.id),
+        "username": user.username,
+        "display_name": user.display_name,
+        "role": user.role,
+        "is_active": user.is_active,
+    }
 async def list_audit_logs(
     user_id: str | None = None,
     action: str | None = None,

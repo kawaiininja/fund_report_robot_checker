@@ -14,6 +14,7 @@ from .routers import fund_info
 from .routers import extraction_rules
 from .routers import reconciliation_rules_excel
 from .routers import page_config
+from .routers import dictionary
 
 
 @asynccontextmanager
@@ -166,6 +167,7 @@ app.include_router(fund_info.router, prefix="/api/fund-info", tags=["基金信�
 app.include_router(extraction_rules.router, prefix="/api/extraction-rules", tags=["表格提取规则表"])
 app.include_router(reconciliation_rules_excel.router, prefix="/api/recon-rules", tags=["勾稽规则表"])
 app.include_router(page_config.router, prefix="/api/page-config", tags=["页面配置持久化"])
+app.include_router(dictionary.router, prefix="/api", tags=["字典管理"])
 
 
 @app.get("/api/health")
