@@ -58,7 +58,7 @@ def list_sheets(current_user: User = Depends(get_current_user)):
 def list_extraction_rules(
     sheet: str = Query("", description="Sheet 名称（空则返回第一个 sheet）"),
     page: int = Query(1, ge=1),
-    page_size: int = Query(50, ge=1, le=500),
+    page_size: int = Query(20, ge=1, le=500),
     search: str = Query("", description="搜索关键词"),
     report_type: str = Query("", description='报告类型筛选（年报/中报/季报），仅对"表格命名规则（关键词）" sheet 生效'),
     current_user: User = Depends(get_current_user),
