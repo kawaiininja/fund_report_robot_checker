@@ -114,8 +114,15 @@ cd backend
 python scripts/rule_coverage.py             # 检查规则覆盖率
 python scripts/run_local_audit_flow.py      # 本地跑通审核流水线（不依赖 API）
 python scripts/validate_channel_u_phase1.py # 验证 Channel U 阶段一
+python scripts/validate_single_channel_coverage.py # 验证单通道覆盖率
 python scripts/verify_channel_u_highlight.py # 验证高亮回填
 python scripts/backfill_channel_u_highlights.py # 批量回填高亮数据
+python scripts/seed_page_modules.py         # 初始化 page_module_registry 种子（迁移 013）
+python scripts/ensure_ufa_rules_db.py       # 把 UFA Excel 规则导入 DB（RULE_SOURCE=db）
+python scripts/migrate_extraction_rules_sheets.py  # 提取规则 Excel sheet 结构迁移
+python scripts/migrate_recon_remove_seq_column.py  # 勾稽规则表去除 seq 列
+python scripts/recon_diagnostic.py          # 勾稽诊断
+python scripts/run_channel_u_diagnostic.py  # 通道 U 诊断
 ```
 
 ### 常用地址
@@ -127,6 +134,7 @@ python scripts/backfill_channel_u_highlights.py # 批量回填高亮数据
 | API 文档（ReDoc） | http://localhost:8000/redoc |
 | 前端开发服务器 | http://localhost:5173 |
 | 开发数据库 | postgresql://audit:auditpwd123@localhost:5432/auditdb |
+| 健康检查 | `GET /api/health` — 返回 `worker_id` / `ruleset_revision` / UFA 规则来源与计数 / extract pipeline 状态 / `parse_errors` 数量，排查启动问题首选 |
 
 ### RBAC 角色层级（速查）
 
@@ -363,6 +371,7 @@ frontend/src/
 - `/api/fund-info`
 - `/api/extraction-rules`
 - `/api/recon-rules`
+- `/api/page-config` — 页面配置持久化（Tab 注册 / 视图状态 / 草稿 / 变更日志，迁移 `013_add_page_config_tables`）
 - `/api/health`
 
 > **约定**：路由前缀存在两种模式——多数派为 `app.include_router(x.router, prefix="/api")`（路由内部以 `/<resource>` 起头）；少数嵌套写法 `prefix="/api/<x>"`。**新增路由统一采用多数派写法**；仅当与已有嵌套前缀同领域时才跟随嵌套写法。路由清单见 `main.py` 的 `include_router` 调用。
@@ -502,6 +511,7 @@ frontend/src/
   alembic upgrade head
   ```
 - **严禁**：已应用的迁移脚本不可修改；发现问题应新建迁移脚本修复。
+- **迁移命名约定**：现有版本脚本混用两种前缀——早期手动编号（`001_`~`013_`）与 Alembic 默认哈希（`36874a9bc741_` 等）。新建迁移直接用 `alembic revision --autogenerate -m "描述"` 即可，Alembic 会自动生成哈希前缀，无需手动编号。
 - **开发种子数据**：`python -m app.seed` 会创建 2 个用户、5 个基金产品、2 份报告、3 条规则、3 个问题、3 条 DSL 规则。
 
 ### 核心数据表
@@ -516,6 +526,7 @@ frontend/src/
 - `extracted_basic_info`、`extracted_financial_indicators`、`extracted_nav_performance`、`extracted_portfolio`、`extracted_share_changes` — 结构化抽取结果
 - `audit_logs` — 不可变审计轨迹（old_value / new_value JSONB）
 - `audit_session` / `robot_chat_message` — 审文对话会话与消息
+- `page_module_registry` / `module_view_state` / `module_form_draft` / `config_change_log` — 页面配置持久化四表（迁移 `013`，方案见 `docs/规则引擎页面配置持久化方案.md`）
 - `document` / `system_config` / `template` — 文档管理 / 系统配置 / 模板
 
 ---
@@ -570,6 +581,16 @@ frontend/src/
 ---
 
 ## 12. 核心架构说明
+
+### lifespan 启动钩子（`main.py`）
+
+应用启动时 `lifespan` 依次执行（修改启动行为先查此处）：
+
+1. **数据库连接测试** — `SELECT 1` 探活，失败仅打印警告不中止。
+2. **页面模块注册表同步** — 调用 `scripts.seed_page_modules.seed_modules()`，即使 DB 已有数据也会重新同步 `page_module_registry`。修改种子数据后重启即可生效。
+3. **UFA 规则加载** — `services/ufa/rules_manager.py` 按 `RULE_SOURCE`（db/excel/legacy）加载钩稽规则；`UFA_RULES_FAIL_FAST=true` 时解析失败会中止启动，否则仅打印警告。
+4. **文件夹扫描器**（可选）— `SCAN_WATCH_DIR` 非空时启动扫描循环（`scanner.start_scan_loop`）。
+5. **页面配置定期清理任务** — 启动时先执行一次，之后每 24h 清理过期草稿（`clean_expired_drafts`）与 90 天前的变更日志（`clean_old_change_logs`）。关闭时取消该 asyncio task。
 
 ### 端到端数据流
 
@@ -665,7 +686,7 @@ mockData.ts               ← 测试用 mock（仅 __tests__/ 引用）
 | # | 问题 | 位置 | 说明 |
 |---|------|------|------|
 | 1 | `frontend/src/api/fund.ts` 未做 snake_case → camelCase 映射 | `frontend/src/api/fund.ts` | 违反项目 API 层约定，组件中直接暴露 `established_date` 等后端字段 |
-| 2 | 自动化测试覆盖不足 | 全局 | 核心服务（audit_pipeline、extraction_pipeline、db_validator、text_auditor 等）直接测试有限；前端无组件级测试 |
+| 2 | 自动化测试覆盖不足 | 全局 | 核心服务（audit_pipeline、extraction_pipeline、db_validator、text_auditor 等）直接测试有限；前端组件级测试集中在 `views/__tests__/`（AdminView/RulesView）与 `views/audit-workbench/__tests__/`，其他视图缺测 |
 | 3 | 没有前端 Dockerfile / 生产编排 | `docker-compose*.yml` | 前端未容器化，生产需单独构建并部署 `frontend/dist` |
 | 4 | 没有统一的 Lint / 格式化配置 | 根目录 / `backend` / `frontend` | 无 ruff/black/ESLint/Prettier，代码风格靠人工约束 |
 | 5 | 后端依赖无锁定文件 | `backend/requirements.txt` | 仅最低版本约束，无 `poetry.lock` / `requirements-lock.txt` |
