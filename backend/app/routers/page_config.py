@@ -40,6 +40,8 @@ logger = logging.getLogger(__name__)
 # ============================================================
 
 
+from ..services.page_config_cache import get_cached_modules, set_cached_modules
+
 @router.get("/modules", response_model=ModuleListOut)
 def list_modules(
     page_key: str = Query("rules_engine", description="页面标识"),
@@ -48,11 +50,18 @@ def list_modules(
     db: Session = Depends(get_db),
 ):
     """获取页面所有模块（含层级树）"""
+    cached = get_cached_modules(page_key, include_inactive)
+    if cached:
+        return cached
+
     modules = svc.list_modules(db, page_key, include_inactive=include_inactive)
-    return ModuleListOut(
+    result = ModuleListOut(
         page_key=page_key,
         modules=[ModuleOut.model_validate(m) for m in modules],
-    )
+    ).model_dump(mode="json")
+    
+    set_cached_modules(page_key, include_inactive, result)
+    return result
 
 
 @router.post("/modules", response_model=ModuleOut, status_code=status.HTTP_201_CREATED)
@@ -111,6 +120,8 @@ def delete_module(
 # ============================================================
 
 
+from ..services.page_config_cache import get_cached_states, set_cached_states
+
 @router.get("/state", response_model=StateBatchOut)
 def list_states(
     page_key: str = Query("rules_engine"),
@@ -118,11 +129,18 @@ def list_states(
     db: Session = Depends(get_db),
 ):
     """批量获取当前用户在该页面所有模块的状态"""
+    cached = get_cached_states(page_key, str(current_user.id))
+    if cached:
+        return cached
+
     states = svc.list_states(db, current_user, page_key)
-    return StateBatchOut(
+    result = StateBatchOut(
         page_key=page_key,
         states=[StateOut.model_validate(s) for s in states],
-    )
+    ).model_dump(mode="json")
+    
+    set_cached_states(page_key, str(current_user.id), result)
+    return result
 
 
 @router.get("/state/{module_key}", response_model=StateOut)

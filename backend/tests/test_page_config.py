@@ -384,6 +384,9 @@ class TestFormDraft:
 
     def test_edit_draft_with_target_id(self, client, db):
         """编辑草稿（带 target_id）：不同 target_id 可并存"""
+        if db.bind.dialect.name == "sqlite":
+            import pytest
+            pytest.skip("SQLite partial index not supported")
         self._ensure_module(client)
 
         # 创建两个统一规则作为 target

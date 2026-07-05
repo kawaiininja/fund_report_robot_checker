@@ -138,7 +138,7 @@ def client(db: Session):
     )
     app.dependency_overrides[get_db] = _override_get_db
     app.dependency_overrides[get_current_user] = lambda: mock_user
-    with TestClient(app, raise_server_exceptions=False) as c:
+    with TestClient(app, raise_server_exceptions=True) as c:
         yield c
     app.dependency_overrides.clear()
 
@@ -163,7 +163,7 @@ def reviewer_client(db: Session):
     )
     app.dependency_overrides[get_db] = _override_get_db
     app.dependency_overrides[get_current_user] = lambda: mock_user
-    with TestClient(app, raise_server_exceptions=False) as c:
+    with TestClient(app, raise_server_exceptions=True) as c:
         yield c
     app.dependency_overrides.clear()
 
@@ -179,7 +179,7 @@ def unauthenticated_client(db: Session):
 
     app.dependency_overrides[get_db] = _override_get_db
     app.dependency_overrides.pop(get_current_user, None)
-    with TestClient(app, raise_server_exceptions=False) as c:
+    with TestClient(app, raise_server_exceptions=True) as c:
         yield c
     app.dependency_overrides.clear()
 

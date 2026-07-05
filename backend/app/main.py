@@ -29,6 +29,14 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         print(f"[startup] Database connection FAILED: {e}")
 
+    # 启动时自动注册/更新页面模块配置
+    try:
+        from scripts.seed_page_modules import seed_modules
+        seed_modules()
+        print("[startup] Page config modules registry seeded.")
+    except Exception as e:
+        print(f"[startup] Page config modules seeding FAILED: {e}")
+
     try:
         from .services.ufa.rules_manager import get_ufa_rules_manager
         manager = get_ufa_rules_manager()
@@ -64,9 +72,44 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             print(f"[startup] Folder scanner FAILED: {e}")
 
+    # 页面配置定期清理任务
+    try:
+        from .core.database import SessionLocal
+        from .services.page_config_service import clean_expired_drafts, clean_old_change_logs
+        import asyncio
+
+        async def _page_config_cleanup_loop():
+            # 启动时先执行一次
+            try:
+                def _cleanup():
+                    with SessionLocal() as db:
+                        clean_expired_drafts(db)
+                        clean_old_change_logs(db, retention_days=90)
+                await asyncio.to_thread(_cleanup)
+            except Exception as e:
+                print(f"[cleanup] Initial page config cleanup FAILED: {e}")
+
+            while True:
+                try:
+                    await asyncio.sleep(3600 * 24)  # 每天执行一次
+                    await asyncio.to_thread(_cleanup)
+                except asyncio.CancelledError:
+                    break
+                except Exception as e:
+                    print(f"[cleanup] Page config cleanup FAILED: {e}")
+        
+        cleanup_task = asyncio.create_task(_page_config_cleanup_loop())
+        app.state.page_config_cleanup_task = cleanup_task
+        print("[startup] Page config cleanup loop started")
+    except Exception as e:
+        print(f"[startup] Page config cleanup loop initialization FAILED: {e}")
+
     yield
 
     # 关闭时清理
+    if hasattr(app.state, "page_config_cleanup_task"):
+        app.state.page_config_cleanup_task.cancel()
+
     try:
         from .services.scanner import stop_scan_loop
         await stop_scan_loop()

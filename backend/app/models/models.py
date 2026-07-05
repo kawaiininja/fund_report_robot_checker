@@ -13,7 +13,9 @@ from sqlalchemy import (
     Numeric,
     String,
     Text,
+    UniqueConstraint,
     func,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -980,6 +982,7 @@ class PageModuleRegistry(Base):
     """页面模块注册表 —— 动态 Tab 注册，支持层级结构与 config_schema 驱动校验。"""
     __tablename__ = "page_module_registry"
     __table_args__ = (
+        UniqueConstraint("page_key", "module_key", name="uq_page_module_registry_key"),
         Index("ix_pmr_page_key", "page_key"),
         Index("ix_pmr_parent_key", "parent_key"),
         Index("ix_pmr_sort", "sort_order"),
@@ -1011,6 +1014,7 @@ class ModuleViewState(Base):
     """模块视图状态表 —— 按用户+模块维度持久化视图状态（激活 sheet、分页、筛选等）。"""
     __tablename__ = "module_view_state"
     __table_args__ = (
+        UniqueConstraint("user_id", "page_key", "module_key", name="uq_mvs_user_page_module"),
         Index("ix_mvs_user_page", "user_id", "page_key"),
     )
 
@@ -1035,6 +1039,8 @@ class ModuleFormDraft(Base):
     """表单草稿表 —— 持久化未提交的表单草稿，支持跨会话恢复。"""
     __tablename__ = "module_form_draft"
     __table_args__ = (
+        Index("uq_draft_new", "user_id", "page_key", "module_key", "draft_type", unique=True, postgresql_where=text("target_id IS NULL")),
+        Index("uq_draft_edit", "user_id", "page_key", "module_key", "draft_type", "target_id", unique=True, postgresql_where=text("target_id IS NOT NULL")),
         Index("ix_mfd_user_page_module", "user_id", "page_key", "module_key"),
     )
 

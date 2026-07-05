@@ -23,6 +23,9 @@ from ..models.models import (
     PageModuleRegistry,
     User,
 )
+from .page_config_cache import invalidate_modules_cache, invalidate_states_cache
+from .rule_version_service import _increment_ruleset_revision
+from .worker_sync_service import broadcast_reload
 
 logger = logging.getLogger(__name__)
 
@@ -97,6 +100,12 @@ def create_module(db: Session, user: User, data: dict) -> PageModuleRegistry:
     _log_change(db, "page_module_registry", str(module.id), "create", None, _module_to_dict(module), user.id)
     db.commit()
     db.refresh(module)
+    
+    invalidate_modules_cache(data["page_key"])
+    new_rev = _increment_ruleset_revision(db, user.id, f"create module {data['module_key']}")
+    db.commit()
+    broadcast_reload(new_rev)
+    
     return module
 
 
@@ -123,6 +132,12 @@ def update_module(db: Session, user: User, module_id: str, data: dict) -> PageMo
     _log_change(db, "page_module_registry", str(module.id), "update", old_snapshot, new_snapshot, user.id)
     db.commit()
     db.refresh(module)
+    
+    invalidate_modules_cache(module.page_key)
+    new_rev = _increment_ruleset_revision(db, user.id, f"update module {module.module_key}")
+    db.commit()
+    broadcast_reload(new_rev)
+    
     return module
 
 
@@ -135,14 +150,6 @@ def delete_module(db: Session, user: User, module_id: str) -> None:
     old_snapshot = _module_to_dict(module)
 
     # 级联清理
-    db.execute(
-        select(ModuleViewState).where(
-            and_(
-                ModuleViewState.page_key == module.page_key,
-                ModuleViewState.module_key == module.module_key,
-            )
-        )
-    ).scalars().all()
     db.query(ModuleViewState).filter(
         and_(
             ModuleViewState.page_key == module.page_key,
@@ -158,7 +165,11 @@ def delete_module(db: Session, user: User, module_id: str) -> None:
 
     _log_change(db, "page_module_registry", str(module.id), "delete", old_snapshot, None, user.id)
     db.delete(module)
+    
+    invalidate_modules_cache(module.page_key)
+    new_rev = _increment_ruleset_revision(db, user.id, f"delete module {module.module_key}")
     db.commit()
+    broadcast_reload(new_rev)
 
 
 def reorder_modules(db: Session, user: User, page_key: str, items: list[dict]) -> list[PageModuleRegistry]:
@@ -168,11 +179,17 @@ def reorder_modules(db: Session, user: User, page_key: str, items: list[dict]) -
 
     for item in items:
         m = module_map.get(item["module_key"])
-        if m:
+        if m and m.sort_order != item["sort_order"]:
+            old_snapshot = _module_to_dict(m)
             m.sort_order = item["sort_order"]
             m.updated_at = datetime.now(timezone.utc)
+            new_snapshot = _module_to_dict(m)
+            _log_change(db, "page_module_registry", str(m.id), "update", old_snapshot, new_snapshot, user.id)
 
+    invalidate_modules_cache(page_key)
+    new_rev = _increment_ruleset_revision(db, user.id, "reorder modules")
     db.commit()
+    broadcast_reload(new_rev)
     return list_modules(db, page_key, include_inactive=True)
 
 
@@ -226,6 +243,7 @@ def upsert_state(db: Session, user: User, page_key: str, module_key: str,
         _log_change(db, "module_view_state", str(state.id), "create", None, state_data, user.id, change_type)
         db.commit()
         db.refresh(state)
+        invalidate_states_cache(page_key, str(user.id))
         return state
 
     # 更新（乐观锁）
@@ -240,6 +258,7 @@ def upsert_state(db: Session, user: User, page_key: str, module_key: str,
     _log_change(db, "module_view_state", str(state.id), "update", old_data, state_data, user.id, change_type)
     db.commit()
     db.refresh(state)
+    invalidate_states_cache(page_key, str(user.id))
     return state
 
 
@@ -268,6 +287,7 @@ def patch_state(db: Session, user: User, page_key: str, module_key: str,
         _log_change(db, "module_view_state", str(state.id), "create", None, patch_data, user.id, change_type)
         db.commit()
         db.refresh(state)
+        invalidate_states_cache(page_key, str(user.id))
         return state
 
     if state.version != client_version:
@@ -296,6 +316,7 @@ def patch_state(db: Session, user: User, page_key: str, module_key: str,
                 changed_fields=changed_fields)
     db.commit()
     db.refresh(state)
+    invalidate_states_cache(page_key, str(user.id))
     return state
 
 
@@ -306,6 +327,7 @@ def delete_state(db: Session, user: User, page_key: str, module_key: str) -> Non
         _log_change(db, "module_view_state", str(state.id), "delete", dict(state.state_data or {}), None, user.id)
         db.delete(state)
         db.commit()
+        invalidate_states_cache(page_key, str(user.id))
 
 
 # ============================================================
@@ -385,6 +407,7 @@ def upsert_draft(db: Session, user: User, data: dict) -> ModuleFormDraft:
             target_id=target_uuid,
             draft_data=draft_data,
             version=1,
+            expires_at=expires_at,
         )
         db.add(draft)
         _log_change(db, "module_form_draft", str(draft.id), "create", None, draft_data, user.id)
@@ -398,6 +421,8 @@ def upsert_draft(db: Session, user: User, data: dict) -> ModuleFormDraft:
 
     old_data = dict(draft.draft_data) if draft.draft_data else {}
     draft.draft_data = draft_data
+    if "expires_at" in data:
+        draft.expires_at = expires_at
     draft.version += 1
     draft.updated_at = datetime.now(timezone.utc)
 
@@ -506,18 +531,45 @@ def clean_expired_drafts(db: Session) -> int:
     return count
 
 
-def clean_old_change_logs(db: Session, retention_days: int = 90) -> int:
-    """[修订6] 清理超过保留期的变更日志，返回清理数量"""
+def clean_old_change_logs(db: Session, retention_days: int = 90, autosave_retention_days: int = 7) -> int:
+    """[修订6] 清理超过保留期的变更日志，返回清理数量。
+    针对 autosave 类型的日志设置更短的保留期（默认 7 天），防止高频写导致数据库快速膨胀。
+    """
     from datetime import timedelta
-    cutoff = datetime.now(timezone.utc) - timedelta(days=retention_days)
-    stmt = select(ConfigChangeLog).where(ConfigChangeLog.created_at < cutoff)
-    old_logs = db.execute(stmt).scalars().all()
-    count = len(old_logs)
-    for log in old_logs:
+    now = datetime.now(timezone.utc)
+    
+    # 1. 筛选过期的 autosave 日志
+    autosave_cutoff = now - timedelta(days=autosave_retention_days)
+    stmt_autosave = select(ConfigChangeLog).where(
+        and_(
+            ConfigChangeLog.change_type == "autosave",
+            ConfigChangeLog.created_at < autosave_cutoff
+        )
+    )
+    autosave_logs = db.execute(stmt_autosave).scalars().all()
+    
+    # 2. 筛选过期的其它日志 (包括 explicit)
+    explicit_cutoff = now - timedelta(days=retention_days)
+    stmt_explicit = select(ConfigChangeLog).where(
+        and_(
+            ConfigChangeLog.change_type != "autosave",
+            ConfigChangeLog.created_at < explicit_cutoff
+        )
+    )
+    explicit_logs = db.execute(stmt_explicit).scalars().all()
+    
+    all_expired = autosave_logs + explicit_logs
+    count = len(all_expired)
+    
+    for log in all_expired:
         db.delete(log)
+        
     if count > 0:
         db.commit()
-        logger.info("清理过期变更日志: %d 条 (retention=%d days)", count, retention_days)
+        logger.info(
+            "清理过期变更日志: %d 条 (autosave_retention=%d days, explicit_retention=%d days)",
+            count, autosave_retention_days, retention_days
+        )
     return count
 
 
@@ -558,6 +610,20 @@ def _log_change(
     version_before: int | None = None,
 ) -> None:
     """写入变更审计日志（在同一事务内）"""
+    if change_type == "autosave":
+        if changed_fields is None:
+            changed_fields = {}
+            old_dict = old_value if isinstance(old_value, dict) else {}
+            new_dict = new_value if isinstance(new_value, dict) else {}
+            all_keys = set(old_dict.keys()) | set(new_dict.keys())
+            for k in all_keys:
+                old_v = old_dict.get(k)
+                new_v = new_dict.get(k)
+                if old_v != new_v:
+                    changed_fields[k] = {"old": old_v, "new": new_v}
+        old_value = None
+        new_value = None
+
     log = ConfigChangeLog(
         id=uuid.uuid4(),
         table_name=table_name,

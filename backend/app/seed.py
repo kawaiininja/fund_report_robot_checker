@@ -134,6 +134,10 @@ def seed():
         # 统一规则治理：分类树 6 大一级分类及子节点（与前端 RulesView.vue 一致）
         _seed_rule_categories(db)
 
+        # 页面配置模块注册种子
+        from scripts.seed_page_modules import seed_modules
+        seed_modules(db)
+
         db.commit()
         print("Seed data inserted!")
         print(f"  Users: {db.query(User).count()}, Funds: {db.query(Fund).count()}, Reports: {db.query(Report).count()}, Rules: {db.query(Rule).count()}, Issues: {db.query(AuditIssue).count()}")

@@ -306,6 +306,64 @@ class TestCleanup:
         count = clean_old_change_logs(db, retention_days=3)
         assert count == 1
 
+    def test_clean_autosave_logs(self, db):
+        """测试自动保存审计日志生命周期管理 (默认 7 天)"""
+        user = self._seed_user(db)
+        
+        # 1. 8 天前的 autosave 日志
+        old_autosave = ConfigChangeLog(
+            id=uuid.uuid4(),
+            table_name="module_view_state",
+            record_id=str(uuid.uuid4()),
+            action="update",
+            change_type="autosave",
+            new_value={"x": 1},
+            operator_id=user.id,
+            created_at=datetime.now(timezone.utc) - timedelta(days=8),
+        )
+        # 2. 6 天前的 autosave 日志
+        recent_autosave = ConfigChangeLog(
+            id=uuid.uuid4(),
+            table_name="module_view_state",
+            record_id=str(uuid.uuid4()),
+            action="update",
+            change_type="autosave",
+            new_value={"x": 2},
+            operator_id=user.id,
+            created_at=datetime.now(timezone.utc) - timedelta(days=6),
+        )
+        # 3. 10 天前的 explicit 日志
+        old_explicit = ConfigChangeLog(
+            id=uuid.uuid4(),
+            table_name="module_view_state",
+            record_id=str(uuid.uuid4()),
+            action="update",
+            change_type="explicit",
+            new_value={"y": 1},
+            operator_id=user.id,
+            created_at=datetime.now(timezone.utc) - timedelta(days=10),
+        )
+        
+        db.add_all([old_autosave, recent_autosave, old_explicit])
+        db.commit()
+        
+        # 默认清理策略 (autosave 7天，explicit 90天)
+        # 结果应：删除 8天前的 autosave；保留 6天前的 autosave，以及 10天前的 explicit
+        count = clean_old_change_logs(db, retention_days=90, autosave_retention_days=7)
+        assert count == 1
+        
+        db.expire_all()
+        remaining = db.query(ConfigChangeLog).filter_by(operator_id=user.id).all()
+        assert len(remaining) == 2
+        
+        change_types = [r.change_type for r in remaining]
+        assert "autosave" in change_types
+        assert "explicit" in change_types
+        
+        # 8 天前的已没，剩下的 autosave 的值为 {"x": 2}
+        autosave_log = [r for r in remaining if r.change_type == "autosave"][0]
+        assert autosave_log.new_value == {"x": 2}
+
     def test_draft_with_expires_at_via_api(self, client, db):
         """API 设置草稿过期时间"""
         client.post("/api/page-config/modules", json={
@@ -323,7 +381,7 @@ class TestCleanup:
             "expires_at": future,
         })
         assert res.status_code == 200
-        assert res.json()["expiresAt"] is not None
+        assert res.json()["expires_at"] is not None
 
 
 # ============================================================

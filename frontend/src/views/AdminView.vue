@@ -8,6 +8,7 @@ import { ref, onMounted, watch } from 'vue'
 import { listUsers, listAuditLogs, getSystemConfig, updateSystemConfig } from '@/api/admin'
 import { getScannerStatus, configureScanner, startScanner, stopScanner, scanNow, resetScanner } from '@/api/scanner'
 import type { ScannerStatus as ScannerStatusType } from '@/api/scanner'
+import { listModules, createModule, updateModule, deleteModule, reorderModules } from '@/api/pageConfig'
 import { inject } from 'vue'
 
 const toast: any = inject('toast')
@@ -54,6 +55,15 @@ const showScannerConfigModal = ref(false)
 // 系统配置
 const ufaTolerance = ref('0.01')
 const configLoading = ref(false)
+
+// 页面配置管理
+const pageModules = ref<any[]>([])
+const loadingPageModules = ref(false)
+const showAddModuleModal = ref(false)
+const newModule = ref({ moduleKey: '', displayName: '', parentKey: '', icon: '', ruleKind: '', sortOrder: 0 })
+const showEditModuleModal = ref(false)
+const editingModule = ref<any>(null)
+const pageConfigError = ref('')
 
 // 数据源配置
 const dataSources = ref([
@@ -228,11 +238,104 @@ onMounted(() => {
   loadUsers()
 })
 
+async function loadPageModules() {
+  loadingPageModules.value = true
+  pageConfigError.value = ''
+  try {
+    const res = await listModules({ pageKey: 'rules_engine', includeInactive: true })
+    pageModules.value = res.modules
+  } catch (e: any) {
+    pageConfigError.value = e?.message || '加载模块失败'
+  } finally {
+    loadingPageModules.value = false
+  }
+}
+
+async function moveModule(index: number, direction: number) {
+  const targetIndex = index + direction
+  if (targetIndex < 0 || targetIndex >= pageModules.value.length) return
+  
+  const list = [...pageModules.value]
+  const temp = list[index]
+  list[index] = list[targetIndex]
+  list[targetIndex] = temp
+  
+  const items = list.map((m, idx) => ({
+    moduleKey: m.moduleKey,
+    sortOrder: (idx + 1) * 10
+  }))
+  
+  try {
+    const res = await reorderModules('rules_engine', items)
+    pageModules.value = res.modules
+    toast?.success?.('排序已更新')
+  } catch (e: any) {
+    toast?.error?.(e?.response?.data?.detail?.message || e?.message || '更新排序失败')
+  }
+}
+
+async function handleAddModule() {
+  if (!newModule.value.moduleKey || !newModule.value.displayName) return
+  try {
+    await createModule({
+      pageKey: 'rules_engine',
+      moduleKey: newModule.value.moduleKey,
+      displayName: newModule.value.displayName,
+      parentKey: newModule.value.parentKey || undefined,
+      icon: newModule.value.icon || undefined,
+      ruleKind: newModule.value.ruleKind || undefined,
+      sortOrder: Number(newModule.value.sortOrder) || 0,
+    })
+    toast?.success?.('模块新增成功')
+    showAddModuleModal.value = false
+    newModule.value = { moduleKey: '', displayName: '', parentKey: '', icon: '', ruleKind: '', sortOrder: 0 }
+    loadPageModules()
+  } catch (e: any) {
+    toast?.error?.('新增模块失败: ' + (e?.response?.data?.detail?.message || e?.response?.data?.detail || e.message))
+  }
+}
+
+function openEditModule(mod: any) {
+  editingModule.value = { ...mod }
+  showEditModuleModal.value = true
+}
+
+async function handleEditModule() {
+  if (!editingModule.value) return
+  try {
+    await updateModule(editingModule.value.id, {
+      displayName: editingModule.value.displayName,
+      icon: editingModule.value.icon || undefined,
+      ruleKind: editingModule.value.ruleKind || undefined,
+      sortOrder: Number(editingModule.value.sortOrder) || 0,
+      isActive: editingModule.value.isActive,
+      version: editingModule.value.version,
+    })
+    toast?.success?.('模块更新成功')
+    showEditModuleModal.value = false
+    loadPageModules()
+  } catch (e: any) {
+    toast?.error?.('更新模块失败: ' + (e?.response?.data?.detail?.message || e?.response?.data?.detail || e.message))
+  }
+}
+
+async function handleDeleteModule(mod: any) {
+  if (!confirm(`确定要删除模块 "${mod.displayName}" 吗？此操作将连带删除相关草稿与状态且不可恢复！`)) return
+  try {
+    await deleteModule(mod.id)
+    toast?.success?.('模块删除成功')
+    loadPageModules()
+  } catch (e: any) {
+    toast?.error?.('删除模块失败: ' + (e?.response?.data?.detail?.message || e?.response?.data?.detail || e.message))
+  }
+}
+
 watch(activeTab, (tab) => {
   if (tab === 'users' && users.value.length === 0) loadUsers()
   if (tab === 'logs' && auditLogs.value.length === 0) loadAuditLogs()
   if (tab === 'scanner') loadScannerStatus()
   if (tab === 'sysconfig') loadSystemConfig()
+  if (tab === 'pageconfig' && pageModules.value.length === 0) loadPageModules()
 })
 
 // ---- 文件夹扫描 ----
@@ -341,6 +444,7 @@ async function handleResetScanner() {
       <span class="tab-item" :class="{ active: activeTab === 'logs' }" @click="activeTab = 'logs'">📜 审计日志</span>
       <span class="tab-item" :class="{ active: activeTab === 'scanner' }" @click="activeTab = 'scanner'">📂 文件夹扫描</span>
       <span class="tab-item" :class="{ active: activeTab === 'sysconfig' }" @click="activeTab = 'sysconfig'">⚙️ 全局配置</span>
+      <span class="tab-item" :class="{ active: activeTab === 'pageconfig' }" @click="activeTab = 'pageconfig'">🛠️ 页面配置管理</span>
     </div>
 
     <!-- 用户管理 -->
@@ -702,6 +806,131 @@ async function handleResetScanner() {
         <div class="modal-footer">
           <button class="btn" @click="showScannerConfigModal = false">取消</button>
           <button class="btn btn-primary" :disabled="scannerLoading" @click="handleConfigureScanner">{{ scannerLoading ? '保存中...' : '保存配置' }}</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 页面配置管理 -->
+    <div v-if="activeTab === 'pageconfig'" class="card">
+      <div class="card-header" style="display: flex; justify-content: space-between; align-items: center;">
+        <span class="card-title">页面配置管理 (rules_engine)</span>
+        <button class="btn btn-primary" @click="showAddModuleModal = true">➕ 新增模块</button>
+      </div>
+
+      <div v-if="loadingPageModules" class="loading" style="padding: 40px; text-align: center;">正在加载模块配置...</div>
+      <div v-else-if="pageConfigError" class="error-msg" style="padding: 20px; color: var(--danger-color); text-align: center;">{{ pageConfigError }}</div>
+      <div v-else class="table-container">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>显示名称</th>
+              <th>模块 Key</th>
+              <th>父级 Key</th>
+              <th>图标</th>
+              <th>规则类型</th>
+              <th>排序号</th>
+              <th>状态</th>
+              <th width="220">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="(mod, index) in pageModules" :key="mod.id">
+              <td>{{ mod.displayName }}</td>
+              <td><code>{{ mod.moduleKey }}</code></td>
+              <td><code v-if="mod.parentKey">{{ mod.parentKey }}</code><span v-else class="text-sub">—</span></td>
+              <td>{{ mod.icon || '—' }}</td>
+              <td><span v-if="mod.ruleKind" class="badge">{{ mod.ruleKind }}</span><span v-else class="text-sub">—</span></td>
+              <td>{{ mod.sortOrder }}</td>
+              <td>
+                <span class="status-badge" :class="mod.isActive ? 'success' : 'inactive'">
+                  {{ mod.isActive ? '启用' : '停用' }}
+                </span>
+              </td>
+              <td>
+                <button class="btn btn-sm" @click="openEditModule(mod)">编辑</button>
+                <button class="btn btn-sm btn-danger" style="margin-left: 8px;" @click="handleDeleteModule(mod)">删除</button>
+                <button class="btn btn-sm" style="margin-left: 8px;" :disabled="index === 0" @click="moveModule(index, -1)">▲</button>
+                <button class="btn btn-sm" style="margin-left: 4px;" :disabled="index === pageModules.length - 1" @click="moveModule(index, 1)">▼</button>
+              </td>
+            </tr>
+            <tr v-if="pageModules.length === 0">
+              <td colspan="8" style="text-align: center; padding: 20px; color: var(--text-sub);">暂无模块配置</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- 新增模块弹窗 -->
+    <div v-if="showAddModuleModal" class="modal-overlay active" @click.self="showAddModuleModal = false">
+      <div class="modal" style="width: 500px;">
+        <div class="modal-header">➕ 新增页面模块</div>
+        <div class="modal-body">
+          <div class="form-row">
+            <label class="form-label">模块 Key <span class="required">*</span></label>
+            <input v-model="newModule.moduleKey" class="form-input" placeholder="如: extraction" />
+          </div>
+          <div class="form-row">
+            <label class="form-label">显示名称 <span class="required">*</span></label>
+            <input v-model="newModule.displayName" class="form-input" placeholder="如: 数据提取" />
+          </div>
+          <div class="form-row">
+            <label class="form-label">父级 Key</label>
+            <input v-model="newModule.parentKey" class="form-input" placeholder="选填，子模块对应的父级" />
+          </div>
+          <div class="form-row">
+            <label class="form-label">图标</label>
+            <input v-model="newModule.icon" class="form-input" placeholder="如: 📊" />
+          </div>
+          <div class="form-row">
+            <label class="form-label">规则类型 (ruleKind)</label>
+            <input v-model="newModule.ruleKind" class="form-input" placeholder="如: extraction_rule" />
+          </div>
+          <div class="form-row">
+            <label class="form-label">排序号</label>
+            <input type="number" v-model="newModule.sortOrder" class="form-input" />
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button class="btn" @click="showAddModuleModal = false">取消</button>
+          <button class="btn btn-primary" :disabled="!newModule.moduleKey || !newModule.displayName" @click="handleAddModule">保存</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 编辑模块弹窗 -->
+    <div v-if="showEditModuleModal" class="modal-overlay active" @click.self="showEditModuleModal = false">
+      <div class="modal" style="width: 500px;">
+        <div class="modal-header">✏️ 编辑模块</div>
+        <div class="modal-body" v-if="editingModule">
+          <div class="form-row">
+            <label class="form-label">模块 Key</label>
+            <input :value="editingModule.moduleKey" class="form-input" disabled />
+          </div>
+          <div class="form-row">
+            <label class="form-label">显示名称 <span class="required">*</span></label>
+            <input v-model="editingModule.displayName" class="form-input" />
+          </div>
+          <div class="form-row">
+            <label class="form-label">图标</label>
+            <input v-model="editingModule.icon" class="form-input" />
+          </div>
+          <div class="form-row">
+            <label class="form-label">规则类型 (ruleKind)</label>
+            <input v-model="editingModule.ruleKind" class="form-input" />
+          </div>
+          <div class="form-row">
+            <label class="form-label">排序号</label>
+            <input type="number" v-model="editingModule.sortOrder" class="form-input" />
+          </div>
+          <div class="form-row" style="display: flex; align-items: center; margin-top: 10px;">
+            <input type="checkbox" v-model="editingModule.isActive" id="mod-active" />
+            <label for="mod-active" style="margin-left: 8px;">启用模块</label>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button class="btn" @click="showEditModuleModal = false">取消</button>
+          <button class="btn btn-primary" @click="handleEditModule">更新</button>
         </div>
       </div>
     </div>

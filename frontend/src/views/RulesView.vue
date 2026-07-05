@@ -7,7 +7,6 @@
 import { ref, onMounted, watch } from 'vue'
 import {
   createRule, toggleRule, exportRules, importRules,
-  reloadUfaRules, UfaRulesReloadError, type UfaRuleParseError,
   listUnifiedRules, getRuleCategories, getUnifiedRuleDetail,
   listRuleVersions, rollbackRule, listRuleApprovals,
   testRule,
@@ -20,20 +19,33 @@ import { listExtractionRuleSheets, listExtractionRules, addExtractionRuleRow, up
 import type { ExtractionRuleSheet } from '@/api/extractionRules'
 import { listReconRuleSheets, listReconRules, addReconRuleRow, updateReconRuleRow, deleteReconRuleRow, exportReconRuleSheet, importReconRuleRows } from '@/api/reconRules'
 import type { ReconRuleSheet } from '@/api/reconRules'
+import { getDraft, upsertDraft, deleteDraft, extractConflictError } from '@/api/pageConfig'
+import { usePageConfig } from '@/composables/usePageConfig'
+import { useQuickPagination } from '@/composables/useQuickPagination'
+import { debounce } from '@/utils/debounce'
 import { inject } from 'vue'
 
 const toast: any = inject('toast')
 
+const {
+  tabMeta,
+  loadPageModules,
+  loadPageStates,
+  bindStateToConfig,
+  isHydrating,
+} = usePageConfig('rules_engine')
+
 // ============ Tab 配置：报告分类 | 基金信息 | 数据提取 | 钩稽公式 ============
-type TabKey = 'classification' | 'fundInfo' | 'extraction' | 'reconciliation'
-type RuleTabKey = 'classification'
-const TAB_META: Record<TabKey, { label: string; icon: string; ruleKind?: string }> = {
+type TabKey = 'classification' | 'fundInfo' | 'extraction' | 'reconciliation' | string
+type RuleTabKey = 'classification' | string
+
+const FALLBACK_TAB_META: Record<string, { label: string; icon: string; ruleKind?: string }> = {
   classification: { label: '报告分类', icon: '🏷️', ruleKind: 'classification' },
   fundInfo: { label: '基金信息', icon: '📊' },
   extraction: { label: '数据提取', icon: '📝' },
   reconciliation: { label: '钩稽公式', icon: '🔗', ruleKind: 'reconciliation' },
 }
-const activeTab = ref<TabKey>('classification')
+const activeTab = ref<string>('classification')
 
 const showNewRuleModal = ref(false)
 const showEditRuleModal = ref(false)
@@ -71,7 +83,7 @@ function selectSubCategory(code: string) {
 
 // 当前 tab 对应的二级分类列表
 function currentSubCategories(): RuleCategoryNode[] {
-  const meta = TAB_META[activeTab.value as RuleTabKey]
+  const meta = tabMeta.value[activeTab.value as RuleTabKey]
   const tabRuleKind = meta?.ruleKind
   if (!tabRuleKind) return []
   const parent = ruleCategories.value.find(c => c.ruleKind === tabRuleKind)
@@ -94,6 +106,7 @@ function toggleSelectAll() {
 }
 
 // 新建规则表单（含条件配置器）
+const newRuleDraftVersion = ref(0)
 const newRule = ref({
   name: '',
   category: '',
@@ -121,6 +134,9 @@ const creating = ref(false)
 const editingRule = ref<any>(null)
 const editingDetail = ref<UnifiedRuleDetail | null>(null)
 const loadingDetail = ref(false)
+
+const editRuleDraftVersion = ref(0)
+
 const editRule = ref({
   name: '',
   category: '',
@@ -178,6 +194,22 @@ async function openEditModal(rule: any) {
       editRule.value.outputValue = cls.outputValue || ''
       editRule.value.productionEnabled = cls.productionEnabled
     }
+
+    try {
+      const draft = await getDraft('rule_forms', { draftType: 'edit_rule', targetId: rule.id })
+      if (draft && draft.draftData) {
+        editRule.value = { ...editRule.value, ...(draft.draftData as any) }
+        if (!editRule.value.conditions) editRule.value.conditions = []
+        editRuleDraftVersion.value = draft.version
+        toast?.success?.('已恢复未提交的编辑规则草稿')
+      } else {
+        editRuleDraftVersion.value = 0
+      }
+    } catch (e) {
+      console.warn('Failed to load edit rule draft', e)
+      editRuleDraftVersion.value = 0
+    }
+
   } catch (e) {
     console.warn('加载规则详情失败', e)
     editingDetail.value = null
@@ -186,10 +218,85 @@ async function openEditModal(rule: any) {
   }
 }
 
+const saveEditRuleDraft = debounce(async () => {
+  if (!showEditRuleModal.value || !editingRule.value) return
+  try {
+    const res = await upsertDraft('rule_forms', {
+      pageKey: 'rules_engine',
+      draftType: 'edit_rule',
+      targetId: editingRule.value.id,
+      draftData: editRule.value,
+      version: editRuleDraftVersion.value
+    })
+    editRuleDraftVersion.value = res.version
+  } catch (e: any) {
+    const conflict = extractConflictError(e)
+    if (conflict) {
+      const confirmOverwrite = window.confirm(
+        '当前修改的规则草稿已被其它会话更新。是否覆盖服务端的修改？\n\n点击【确定】将用本地修改覆盖服务端；\n点击【取消】将放弃本地修改，载入服务端最新草稿。'
+      )
+      if (confirmOverwrite) {
+        try {
+          const latest = await getDraft('rule_forms', {
+            draftType: 'edit_rule',
+            targetId: editingRule.value.id,
+            pageKey: 'rules_engine'
+          })
+          if (latest) {
+            editRuleDraftVersion.value = latest.version
+            const retryRes = await upsertDraft('rule_forms', {
+              pageKey: 'rules_engine',
+              draftType: 'edit_rule',
+              targetId: editingRule.value.id,
+              draftData: editRule.value,
+              version: latest.version
+            })
+            editRuleDraftVersion.value = retryRes.version
+            toast?.success?.('已成功覆盖服务端草稿')
+          }
+        } catch (err) {
+          console.error('Failed to overwrite draft', err)
+        }
+      } else {
+        try {
+          const latest = await getDraft('rule_forms', {
+            draftType: 'edit_rule',
+            targetId: editingRule.value.id,
+            pageKey: 'rules_engine'
+          })
+          if (latest) {
+            editRuleDraftVersion.value = latest.version
+            editRule.value = { ...editRule.value, ...(latest.draftData as any) }
+            toast?.success?.('已载入服务端最新草稿')
+          }
+        } catch (err) {
+          console.error('Failed to reload draft', err)
+        }
+      }
+    } else {
+      console.warn('Failed to save edit rule draft', e)
+    }
+  }
+}, 1000)
+
+watch(editRule, () => {
+  if (showEditRuleModal.value) saveEditRuleDraft()
+}, { deep: true })
+
+async function cancelEditRule() {
+  showEditRuleModal.value = false
+  if (editingRule.value) {
+    await deleteDraft('rule_forms', { draftType: 'edit_rule', targetId: editingRule.value.id }).catch(() => {})
+  }
+  editRuleDraftVersion.value = 0
+}
+
 async function handleEditRule() {
   if (!editingRule.value) return
   toast?.success?.(`规则 ${editRule.value.name} 已更新`)
   showEditRuleModal.value = false
+  await deleteDraft('rule_forms', { draftType: 'edit_rule', targetId: editingRule.value.id }).catch(() => {})
+  editRuleDraftVersion.value = 0
 }
 
 // ---- 版本历史 ----
@@ -295,7 +402,7 @@ async function loadRules() {
     const params: any = {
       page: currentPage.value,
       pageSize: pageSize.value,
-      ruleKind: TAB_META[activeTab.value as RuleTabKey].ruleKind,
+      ruleKind: tabMeta.value[activeTab.value as RuleTabKey]?.ruleKind,
     }
     if (activeSubCategory.value) {
       params.categoryCode = activeSubCategory.value
@@ -343,6 +450,90 @@ async function loadCategoryTree() {
   }
 }
 
+watch(showNewRuleModal, async (newVal) => {
+  if (newVal) {
+    try {
+      const draft = await getDraft('rule_forms', { draftType: 'new_rule' })
+      if (draft && draft.draftData) {
+        newRule.value = { ...newRule.value, ...(draft.draftData as any) }
+        if (!newRule.value.conditions) newRule.value.conditions = []
+        newRuleDraftVersion.value = draft.version
+        toast?.success?.('已恢复未提交的新建规则草稿')
+      }
+    } catch (e) {
+      console.warn('Failed to load new rule draft', e)
+    }
+  }
+})
+
+const saveNewRuleDraft = debounce(async () => {
+  if (!showNewRuleModal.value) return
+  try {
+    const res = await upsertDraft('rule_forms', {
+      pageKey: 'rules_engine',
+      draftType: 'new_rule',
+      draftData: newRule.value,
+      version: newRuleDraftVersion.value
+    })
+    newRuleDraftVersion.value = res.version
+  } catch (e: any) {
+    const conflict = extractConflictError(e)
+    if (conflict) {
+      const confirmOverwrite = window.confirm(
+        '当前修改的规则草稿已被其它会话更新。是否覆盖服务端的修改？\n\n点击【确定】将用本地修改覆盖服务端；\n点击【取消】将放弃本地修改，载入服务端最新草稿。'
+      )
+      if (confirmOverwrite) {
+        try {
+          const latest = await getDraft('rule_forms', {
+            draftType: 'new_rule',
+            pageKey: 'rules_engine'
+          })
+          if (latest) {
+            newRuleDraftVersion.value = latest.version
+            const retryRes = await upsertDraft('rule_forms', {
+              pageKey: 'rules_engine',
+              draftType: 'new_rule',
+              draftData: newRule.value,
+              version: latest.version
+            })
+            newRuleDraftVersion.value = retryRes.version
+            toast?.success?.('已成功覆盖服务端草稿')
+          }
+        } catch (err) {
+          console.error('Failed to overwrite draft', err)
+        }
+      } else {
+        try {
+          const latest = await getDraft('rule_forms', {
+            draftType: 'new_rule',
+            pageKey: 'rules_engine'
+          })
+          if (latest) {
+            newRuleDraftVersion.value = latest.version
+            newRule.value = { ...newRule.value, ...(latest.draftData as any) }
+            toast?.success?.('已载入服务端最新草稿')
+          }
+        } catch (err) {
+          console.error('Failed to reload draft', err)
+        }
+      }
+    } else {
+      console.warn('Failed to save new rule draft', e)
+    }
+  }
+}, 1000)
+
+watch(newRule, () => {
+  if (showNewRuleModal.value) saveNewRuleDraft()
+}, { deep: true })
+
+async function cancelNewRule() {
+  showNewRuleModal.value = false
+  newRule.value = { name: '', category: '', scope: '全部', type: 'regex', pattern: '', description: '', conditions: [] }
+  await deleteDraft('rule_forms', { draftType: 'new_rule' }).catch(() => {})
+  newRuleDraftVersion.value = 0
+}
+
 async function handleCreateRule() {
   if (!newRule.value.name || !newRule.value.category) return
   creating.value = true
@@ -365,6 +556,8 @@ async function handleCreateRule() {
       severity: newRule.value.type === 'threshold' ? 'warning' : 'info',
     })
     showNewRuleModal.value = false
+    await deleteDraft('rule_forms', { draftType: 'new_rule' }).catch(() => {})
+    newRuleDraftVersion.value = 0
     newRule.value = { name: '', category: '', scope: '全部', type: 'regex', pattern: '', description: '', conditions: [] }
     toast?.success?.('规则创建成功')
     loadRules()
@@ -392,8 +585,7 @@ const fundInfoHeaders = ref<string[]>([])
 const fundInfoRows = ref<Record<string, string>[]>([])
 const fundInfoTotal = ref(0)
 const fundInfoPage = ref(1)
-const fundInfoPageSize = ref(20)
-const fundInfoTotalPages = ref(0)
+const fundInfoPageSize = 20
 const fundInfoLoading = ref(false)
 const fundInfoError = ref('')
 const fundInfoSearch = ref('')
@@ -416,14 +608,13 @@ async function loadFundInfo() {
     const data = await listFundInfo({
       sheet: fundInfoActiveSheet.value,
       page: fundInfoPage.value,
-      pageSize: fundInfoPageSize.value,
+      pageSize: fundInfoPageSize,
       search: fundInfoSearch.value || undefined,
       reportType: fundInfoReportType.value || undefined,
     })
     fundInfoHeaders.value = data.headers || []
     fundInfoRows.value = data.items || []
     fundInfoTotal.value = data.total || 0
-    fundInfoTotalPages.value = data.total_pages || 0
   } catch (e: any) {
     fundInfoError.value = e?.response?.data?.detail || '加载基金信息失败，请稍后重试'
   } finally {
@@ -453,11 +644,18 @@ function handleFundInfoReportTypeChange() {
   loadFundInfo()
 }
 
-function handleFundInfoPageChange(page: number) {
-  if (page < 1 || page > fundInfoTotalPages.value || fundInfoLoading.value) return
-  fundInfoPage.value = page
-  loadFundInfo()
-}
+const {
+  totalPages: fundInfoTotalPages,
+  pageNumbers: fundInfoPageNumbers,
+  goToPage: goToFundInfoPage,
+  handleGap: handleFundInfoPageGap,
+} = useQuickPagination({
+  total: fundInfoTotal,
+  currentPage: fundInfoPage,
+  pageSize: fundInfoPageSize,
+  loading: fundInfoLoading,
+  onLoad: () => loadFundInfo(),
+})
 
 // 基金信息 CRUD
 const showFundInfoEditModal = ref(false)
@@ -574,8 +772,7 @@ const extHeaders = ref<string[]>([])
 const extRows = ref<Record<string, string>[]>([])
 const extTotal = ref(0)
 const extPage = ref(1)
-const extPageSize = ref(50)
-const extTotalPages = ref(0)
+const extPageSize = 20
 const extLoading = ref(false)
 const extError = ref('')
 const extSearch = ref('')
@@ -604,7 +801,7 @@ async function loadExtractionRules() {
     const data = await listExtractionRules({
       sheet: extActiveSheet.value || undefined,
       page: extPage.value,
-      pageSize: extPageSize.value,
+      pageSize: extPageSize,
       search: extSearch.value || undefined,
       reportType: extReportType.value || undefined,
     })
@@ -612,7 +809,6 @@ async function loadExtractionRules() {
     extHeaders.value = data.headers || []
     extRows.value = data.items || []
     extTotal.value = data.total || 0
-    extTotalPages.value = data.total_pages || 0
   } catch (e: any) {
     extError.value = e?.response?.data?.detail || '加载表格提取规则失败，请稍后重试'
   } finally {
@@ -642,11 +838,18 @@ function handleExtReportTypeChange() {
   loadExtractionRules()
 }
 
-function handleExtPageChange(page: number) {
-  if (page < 1 || page > extTotalPages.value || extLoading.value) return
-  extPage.value = page
-  loadExtractionRules()
-}
+const {
+  totalPages: extTotalPages,
+  pageNumbers: extPageNumbers,
+  goToPage: goToExtPage,
+  handleGap: handleExtPageGap,
+} = useQuickPagination({
+  total: extTotal,
+  currentPage: extPage,
+  pageSize: extPageSize,
+  loading: extLoading,
+  onLoad: () => loadExtractionRules(),
+})
 
 // 数据提取 CRUD
 const showExtEditModal = ref(false)
@@ -763,8 +966,7 @@ const reconHeaders = ref<string[]>([])
 const reconRows = ref<Record<string, string>[]>([])
 const reconTotal = ref(0)
 const reconPage = ref(1)
-const reconPageSize = ref(50)
-const reconTotalPages = ref(0)
+const reconPageSize = 20
 const reconLoading = ref(false)
 const reconError = ref('')
 const reconSearch = ref('')
@@ -792,14 +994,13 @@ async function loadReconRules() {
     const data = await listReconRules({
       sheet: reconActiveSheet.value || undefined,
       page: reconPage.value,
-      pageSize: reconPageSize.value,
+      pageSize: reconPageSize,
       search: reconSearch.value || undefined,
     })
     reconActiveSheet.value = data.sheet
     reconHeaders.value = data.headers || []
     reconRows.value = data.items || []
     reconTotal.value = data.total || 0
-    reconTotalPages.value = data.total_pages || 0
   } catch (e: any) {
     reconError.value = e?.response?.data?.detail || '加载勾稽规则失败，请稍后重试'
   } finally {
@@ -823,11 +1024,18 @@ function handleReconSearch() {
   loadReconRules()
 }
 
-function handleReconPageChange(page: number) {
-  if (page < 1 || page > reconTotalPages.value || reconLoading.value) return
-  reconPage.value = page
-  loadReconRules()
-}
+const {
+  totalPages: reconTotalPages,
+  pageNumbers: reconPageNumbers,
+  goToPage: goToReconPage,
+  handleGap: handleReconPageGap,
+} = useQuickPagination({
+  total: reconTotal,
+  currentPage: reconPage,
+  pageSize: reconPageSize,
+  loading: reconLoading,
+  onLoad: () => loadReconRules(),
+})
 
 // 钩稽公式 CRUD
 const showReconEditModal = ref(false)
@@ -931,7 +1139,84 @@ async function handleReconImport(event: Event) {
   }
 }
 
+// ============ 页面视图状态同步 (View State) ============
+// 列可见性定义
+const classificationColumnVisibility = ref<Record<string, boolean>>({
+  ruleCode: true,
+  ruleName: true,
+  severity: true,
+  enabled: true
+})
+const fundInfoColumnVisibility = ref<Record<string, boolean>>({
+  fundCode: true,
+  fundName: true,
+  reportType: true
+})
+const extColumnVisibility = ref<Record<string, boolean>>({
+  extractCode: true,
+  sheetName: true,
+  fieldName: true
+})
+const reconColumnVisibility = ref<Record<string, boolean>>({
+  ruleNo: true,
+  formula: true,
+  severity: true
+})
+
+const saveGlobalState = bindStateToConfig('_global', { activeTab }, {
+  immediateKeys: ['activeTab']
+})
+const saveClassificationState = bindStateToConfig('classification', {
+  activeSubCategory,
+  filters,
+  page: currentPage,
+  pageSize,
+  selectAll,
+  columnVisibility: classificationColumnVisibility
+}, {
+  immediateKeys: ['activeSubCategory', 'page', 'pageSize', 'selectAll']
+})
+const saveFundInfoState = bindStateToConfig('fundInfo', {
+  activeSheet: fundInfoActiveSheet,
+  page: fundInfoPage,
+  search: fundInfoSearch,
+  reportType: fundInfoReportType,
+  columnVisibility: fundInfoColumnVisibility
+}, {
+  immediateKeys: ['activeSheet', 'page']
+})
+const saveExtractionState = bindStateToConfig('extraction', {
+  activeSheet: extActiveSheet,
+  page: extPage,
+  search: extSearch,
+  reportType: extReportType,
+  columnVisibility: extColumnVisibility
+}, {
+  immediateKeys: ['activeSheet', 'page']
+})
+const saveReconState = bindStateToConfig('reconciliation', {
+  activeSheet: reconActiveSheet,
+  page: reconPage,
+  search: reconSearch,
+  columnVisibility: reconColumnVisibility
+}, {
+  immediateKeys: ['activeSheet', 'page']
+})
+
 onMounted(async () => {
+  await loadPageModules(FALLBACK_TAB_META as any)
+  if (!tabMeta.value[activeTab.value]) {
+    activeTab.value = Object.keys(tabMeta.value)[0] || 'classification'
+  }
+  
+  await loadPageStates({
+    '_global': saveGlobalState,
+    'classification': saveClassificationState,
+    'fundInfo': saveFundInfoState,
+    'extraction': saveExtractionState,
+    'reconciliation': saveReconState
+  })
+  
   await loadCategoryTree()
   loadRules()
   loadFundInfoSheets()
@@ -939,12 +1224,8 @@ onMounted(async () => {
   loadReconSheets()
 })
 
-// Tab 切换时重置筛选并重新加载
 watch(activeTab, () => {
-  activeSubCategory.value = ''
-  filters.value.search = ''
-  filters.value.status = ''
-  currentPage.value = 1
+  if (isHydrating.value) return
   loadRules()
 })
 
@@ -964,12 +1245,12 @@ async function handleExportRules() {
   exporting.value = true
   try {
     const blob = await exportRules({
-      category: TAB_META[activeTab.value].ruleKind,
+      category: tabMeta.value[activeTab.value]?.ruleKind,
     })
     const url = URL.createObjectURL(blob)
     const a = document.createElement('a')
     a.href = url
-    a.download = `${TAB_META[activeTab.value].label}_规则导出_${new Date().toISOString().slice(0, 10)}.xlsx`
+    a.download = `${tabMeta.value[activeTab.value]?.label || '导出'}_规则导出_${new Date().toISOString().slice(0, 10)}.xlsx`
     a.click()
     URL.revokeObjectURL(url)
     toast?.success?.('规则导出成功')
@@ -1002,31 +1283,6 @@ async function handleImportFile(e: Event) {
     input.value = ''
   }
 }
-
-// ---- UFA Excel 规则同步 ----
-const syncingUfaRules = ref(false)
-const showUfaReloadErrorModal = ref(false)
-const ufaReloadErrors = ref<UfaRuleParseError[]>([])
-
-async function handleSyncUfaRules() {
-  syncingUfaRules.value = true
-  try {
-    const result = await reloadUfaRules()
-    toast?.success?.(
-      `Excel 规则同步成功：当期勾稽 ${result.reconciliationCurrent} 条，跨期 ${result.reconciliationCross} 条，提取表 ${result.extractionTables} 张`
-    )
-  } catch (e) {
-    if (e instanceof UfaRulesReloadError) {
-      ufaReloadErrors.value = e.parseErrors
-      showUfaReloadErrorModal.value = true
-      toast?.error?.('Excel 规则同步完成，但存在公式解析错误')
-    } else {
-      toast?.error?.('Excel 规则同步失败，请稍后重试')
-    }
-  } finally {
-    syncingUfaRules.value = false
-  }
-}
 </script>
 
 <template>
@@ -1034,7 +1290,7 @@ async function handleSyncUfaRules() {
     <!-- 顶部 Tab 栏（参照知识库管理页布局）：报告分类 | 数据提取 | 钩稽公式 并列 -->
     <div class="tab-bar" style="margin-bottom: 20px;">
       <span
-        v-for="(meta, key) in TAB_META"
+        v-for="(meta, key) in tabMeta"
         :key="key"
         class="tab-item"
         :class="{ active: activeTab === key }"
@@ -1046,7 +1302,7 @@ async function handleSyncUfaRules() {
     <div v-if="activeTab === 'classification'" class="card">
       <!-- 二级分类筛选条 + 操作按钮 -->
       <div class="card-header rules-header">
-        <span class="card-title">{{ TAB_META[activeTab].label }}规则列表 ({{ total }})</span>
+        <span class="card-title">{{ tabMeta[activeTab]?.label }}规则列表 ({{ total }})</span>
         <div class="rules-toolbar">
           <div class="rules-toolbar-left">
             <span
@@ -1066,9 +1322,6 @@ async function handleSyncUfaRules() {
             <button class="btn btn-sm" :disabled="importing" @click="triggerImport">{{ importing ? '导入中...' : '📥 导入' }}</button>
             <input ref="importFileRef" type="file" accept=".xlsx,.json,.csv" style="display: none;" @change="handleImportFile" />
             <button class="btn btn-sm" :disabled="exporting" @click="handleExportRules">{{ exporting ? '导出中...' : '📤 导出' }}</button>
-            <button class="btn btn-sm btn-ufa-sync" :disabled="syncingUfaRules" @click="handleSyncUfaRules">
-              {{ syncingUfaRules ? '同步中...' : '🔄 同步 Excel' }}
-            </button>
             <button class="btn btn-sm btn-primary" @click="showNewRuleModal = true">＋ 新增规则</button>
           </div>
         </div>
@@ -1092,7 +1345,7 @@ async function handleSyncUfaRules() {
       <!-- 空数据态 -->
       <div v-else-if="rules.length === 0" style="text-align: center; padding: 40px; color: var(--text-sub);">
         <div style="font-size: 32px; margin-bottom: 8px;">📭</div>
-        <div>暂无{{ TAB_META[activeTab].label }}规则，点击「新增规则」创建</div>
+        <div>暂无{{ tabMeta[activeTab]?.label }}规则，点击「新增规则」创建</div>
       </div>
 
       <!-- 规则列表表格 -->
@@ -1225,12 +1478,30 @@ async function handleSyncUfaRules() {
       </div>
 
       <!-- 分页 -->
-      <div v-if="!fundInfoLoading && !fundInfoError && fundInfoTotal > 0" class="pagination fund-info-pagination">
+      <div v-if="!fundInfoLoading && !fundInfoError && fundInfoTotalPages > 1" class="pagination fund-info-pagination">
         <div class="pagination-info">共 {{ fundInfoTotal }} 条 / {{ fundInfoTotalPages }} 页，每页 {{ fundInfoPageSize }} 条</div>
         <div class="pagination-controls">
-          <button class="btn btn-sm" :disabled="fundInfoPage <= 1 || fundInfoLoading" @click="handleFundInfoPageChange(fundInfoPage - 1)">上一页</button>
-          <span class="pagination-current">{{ fundInfoPage }} / {{ fundInfoTotalPages }}</span>
-          <button class="btn btn-sm" :disabled="fundInfoPage >= fundInfoTotalPages || fundInfoLoading" @click="handleFundInfoPageChange(fundInfoPage + 1)">下一页</button>
+          <button class="btn btn-sm" :disabled="fundInfoPage <= 1 || fundInfoLoading" @click="goToFundInfoPage(fundInfoPage - 1)">上一页</button>
+          <template v-for="(p, idx) in fundInfoPageNumbers" :key="idx">
+            <span
+              v-if="p === 'prev-gap' || p === 'next-gap'"
+              class="pagination-ellipsis pagination-ellipsis-clickable"
+              :title="p === 'prev-gap' ? '向前跳转' : '向后跳转'"
+              tabindex="0"
+              role="button"
+              :aria-label="p === 'prev-gap' ? '向前跳转' : '向后跳转'"
+              @click="handleFundInfoPageGap(p as 'prev-gap' | 'next-gap')"
+              @keydown.enter="handleFundInfoPageGap(p as 'prev-gap' | 'next-gap')"
+            >…</span>
+            <button
+              v-else
+              class="btn btn-sm pagination-page-btn"
+              :class="{ 'pagination-page-active': p === fundInfoPage }"
+              :disabled="fundInfoLoading"
+              @click="goToFundInfoPage(p as number)"
+            >{{ p }}</button>
+          </template>
+          <button class="btn btn-sm" :disabled="fundInfoPage >= fundInfoTotalPages || fundInfoLoading" @click="goToFundInfoPage(fundInfoPage + 1)">下一页</button>
         </div>
       </div>
     </div>
@@ -1376,12 +1647,30 @@ async function handleSyncUfaRules() {
       </div>
 
       <!-- 分页 -->
-      <div v-if="!extLoading && !extError && extTotal > 0" class="pagination fund-info-pagination">
+      <div v-if="!extLoading && !extError && extTotalPages > 1" class="pagination fund-info-pagination">
         <div class="pagination-info">共 {{ extTotal }} 条 / {{ extTotalPages }} 页，每页 {{ extPageSize }} 条</div>
         <div class="pagination-controls">
-          <button class="btn btn-sm" :disabled="extPage <= 1 || extLoading" @click="handleExtPageChange(extPage - 1)">上一页</button>
-          <span class="pagination-current">{{ extPage }} / {{ extTotalPages }}</span>
-          <button class="btn btn-sm" :disabled="extPage >= extTotalPages || extLoading" @click="handleExtPageChange(extPage + 1)">下一页</button>
+          <button class="btn btn-sm" :disabled="extPage <= 1 || extLoading" @click="goToExtPage(extPage - 1)">上一页</button>
+          <template v-for="(p, idx) in extPageNumbers" :key="idx">
+            <span
+              v-if="p === 'prev-gap' || p === 'next-gap'"
+              class="pagination-ellipsis pagination-ellipsis-clickable"
+              :title="p === 'prev-gap' ? '向前跳转' : '向后跳转'"
+              tabindex="0"
+              role="button"
+              :aria-label="p === 'prev-gap' ? '向前跳转' : '向后跳转'"
+              @click="handleExtPageGap(p as 'prev-gap' | 'next-gap')"
+              @keydown.enter="handleExtPageGap(p as 'prev-gap' | 'next-gap')"
+            >…</span>
+            <button
+              v-else
+              class="btn btn-sm pagination-page-btn"
+              :class="{ 'pagination-page-active': p === extPage }"
+              :disabled="extLoading"
+              @click="goToExtPage(p as number)"
+            >{{ p }}</button>
+          </template>
+          <button class="btn btn-sm" :disabled="extPage >= extTotalPages || extLoading" @click="goToExtPage(extPage + 1)">下一页</button>
         </div>
       </div>
     </div>
@@ -1515,12 +1804,30 @@ async function handleSyncUfaRules() {
       </div>
 
       <!-- 分页 -->
-      <div v-if="!reconLoading && !reconError && reconTotal > 0" class="pagination fund-info-pagination">
+      <div v-if="!reconLoading && !reconError && reconTotalPages > 1" class="pagination fund-info-pagination">
         <div class="pagination-info">共 {{ reconTotal }} 条 / {{ reconTotalPages }} 页，每页 {{ reconPageSize }} 条</div>
         <div class="pagination-controls">
-          <button class="btn btn-sm" :disabled="reconPage <= 1 || reconLoading" @click="handleReconPageChange(reconPage - 1)">上一页</button>
-          <span class="pagination-current">{{ reconPage }} / {{ reconTotalPages }}</span>
-          <button class="btn btn-sm" :disabled="reconPage >= reconTotalPages || reconLoading" @click="handleReconPageChange(reconPage + 1)">下一页</button>
+          <button class="btn btn-sm" :disabled="reconPage <= 1 || reconLoading" @click="goToReconPage(reconPage - 1)">上一页</button>
+          <template v-for="(p, idx) in reconPageNumbers" :key="idx">
+            <span
+              v-if="p === 'prev-gap' || p === 'next-gap'"
+              class="pagination-ellipsis pagination-ellipsis-clickable"
+              :title="p === 'prev-gap' ? '向前跳转' : '向后跳转'"
+              tabindex="0"
+              role="button"
+              :aria-label="p === 'prev-gap' ? '向前跳转' : '向后跳转'"
+              @click="handleReconPageGap(p as 'prev-gap' | 'next-gap')"
+              @keydown.enter="handleReconPageGap(p as 'prev-gap' | 'next-gap')"
+            >…</span>
+            <button
+              v-else
+              class="btn btn-sm pagination-page-btn"
+              :class="{ 'pagination-page-active': p === reconPage }"
+              :disabled="reconLoading"
+              @click="goToReconPage(p as number)"
+            >{{ p }}</button>
+          </template>
+          <button class="btn btn-sm" :disabled="reconPage >= reconTotalPages || reconLoading" @click="goToReconPage(reconPage + 1)">下一页</button>
         </div>
       </div>
     </div>
@@ -1565,9 +1872,9 @@ async function handleSyncUfaRules() {
     </div>
 
     <!-- 新建规则弹窗（含条件配置器） -->
-    <div v-if="showNewRuleModal" class="modal-overlay active" @click.self="showNewRuleModal = false">
+    <div v-if="showNewRuleModal" class="modal-overlay active" @click.self="cancelNewRule">
       <div class="modal" style="width: 640px;">
-        <div class="modal-header">📐 新建规则 — {{ TAB_META[activeTab].label }}</div>
+        <div class="modal-header">📐 新建规则 — {{ tabMeta[activeTab]?.label }}</div>
         <div class="modal-body">
           <div class="form-row">
             <label class="form-label">规则名称 <span class="required">*</span></label>
@@ -1578,7 +1885,7 @@ async function handleSyncUfaRules() {
             <select v-model="newRule.category" class="form-select">
               <option value="">请选择分类</option>
               <option v-for="child in currentSubCategories()" :key="child.code" :value="child.code">{{ child.name }}</option>
-              <option v-if="currentSubCategories().length === 0" :value="TAB_META[activeTab].ruleKind">{{ TAB_META[activeTab].label }}</option>
+              <option v-if="currentSubCategories().length === 0" :value="tabMeta[activeTab]?.ruleKind">{{ tabMeta[activeTab]?.label }}</option>
             </select>
           </div>
           <div class="form-row">
@@ -1622,7 +1929,7 @@ async function handleSyncUfaRules() {
           </div>
         </div>
         <div class="modal-footer">
-          <button class="btn" @click="showNewRuleModal = false">取消</button>
+          <button class="btn" @click="cancelNewRule">取消</button>
           <button class="btn btn-primary" :disabled="creating || !newRule.name || !newRule.category" @click="handleCreateRule">
             {{ creating ? '创建中...' : '创建规则' }}
           </button>
@@ -1631,7 +1938,7 @@ async function handleSyncUfaRules() {
     </div>
 
     <!-- 编辑规则弹窗 -->
-    <div v-if="showEditRuleModal" class="modal-overlay active" @click.self="showEditRuleModal = false">
+    <div v-if="showEditRuleModal" class="modal-overlay active" @click.self="cancelEditRule">
       <div class="modal" style="width: 600px;">
         <div class="modal-header">✏️ 编辑规则 — {{ editRule.name }}</div>
         <div class="modal-body">
@@ -1643,7 +1950,7 @@ async function handleSyncUfaRules() {
             <label class="form-label">规则分类</label>
             <select v-model="editRule.category" class="form-select">
               <option v-for="child in currentSubCategories()" :key="child.code" :value="child.code">{{ child.name }}</option>
-              <option v-if="currentSubCategories().length === 0" :value="TAB_META[activeTab].ruleKind">{{ TAB_META[activeTab].label }}</option>
+              <option v-if="currentSubCategories().length === 0" :value="tabMeta[activeTab]?.ruleKind">{{ tabMeta[activeTab]?.label }}</option>
             </select>
           </div>
           <div class="form-row">
@@ -1733,7 +2040,7 @@ async function handleSyncUfaRules() {
           </div>
         </div>
         <div class="modal-footer">
-          <button class="btn" @click="showEditRuleModal = false">取消</button>
+          <button class="btn" @click="cancelEditRule">取消</button>
           <button class="btn btn-primary" @click="handleEditRule">保存</button>
         </div>
       </div>
@@ -1830,26 +2137,6 @@ async function handleSyncUfaRules() {
           >
             {{ rollingBack ? '回滚中...' : '确认回滚' }}
           </button>
-        </div>
-      </div>
-    </div>
-
-    <!-- UFA 规则同步错误弹窗 -->
-    <div v-if="showUfaReloadErrorModal" class="modal-overlay active" @click.self="showUfaReloadErrorModal = false">
-      <div class="modal" style="width: 640px;">
-        <div class="modal-header">⚠️ Excel 规则公式解析错误</div>
-        <div class="modal-body">
-          <p class="ufa-error-intro">规则已重载，但以下公式存在语法错误，请修正 Excel 后重新同步：</p>
-          <div class="ufa-error-list">
-            <div v-for="(err, i) in ufaReloadErrors" :key="i" class="ufa-error-item">
-              <div class="ufa-error-title">{{ err.ruleNo }}<span v-if="err.ruleSheet"> · {{ err.ruleSheet }}</span></div>
-              <code v-if="err.formula" class="ufa-error-formula">{{ err.formula }}</code>
-              <div class="ufa-error-message">{{ err.message }}</div>
-            </div>
-          </div>
-        </div>
-        <div class="modal-footer">
-          <button class="btn btn-primary" @click="showUfaReloadErrorModal = false">知道了</button>
         </div>
       </div>
     </div>
@@ -2051,55 +2338,6 @@ async function handleSyncUfaRules() {
   color: var(--text-sub);
 }
 
-.btn-ufa-sync {
-  border-color: #6366F1;
-  color: #6366F1;
-}
-
-.btn-ufa-sync:hover:not(:disabled) {
-  background: #EEF2FF;
-}
-
-.ufa-error-intro {
-  font-size: 13px;
-  color: var(--text-sub);
-  margin-bottom: 12px;
-}
-
-.ufa-error-list {
-  max-height: 320px;
-  overflow-y: auto;
-}
-
-.ufa-error-item {
-  padding: 10px 12px;
-  border: 1px solid #FECACA;
-  border-radius: 6px;
-  background: #FEF2F2;
-  margin-bottom: 8px;
-}
-
-.ufa-error-title {
-  font-weight: 600;
-  font-size: 13px;
-  color: #991B1B;
-  margin-bottom: 4px;
-}
-
-.ufa-error-formula {
-  display: block;
-  font-size: 11px;
-  font-family: 'SF Mono', 'Menlo', monospace;
-  color: var(--text-sub);
-  margin-bottom: 4px;
-  word-break: break-all;
-}
-
-.ufa-error-message {
-  font-size: 12px;
-  color: #B91C1C;
-}
-
 /* 版本历史 */
 .version-list {
   max-height: 280px;
@@ -2277,6 +2515,41 @@ async function handleSyncUfaRules() {
   color: var(--text-sub);
   min-width: 60px;
   text-align: center;
+}
+
+.fund-info-pagination .pagination-page-btn {
+  min-width: 32px;
+  padding: 4px 8px;
+  text-align: center;
+  font-size: 12px;
+}
+
+.fund-info-pagination .pagination-page-active {
+  background: var(--primary);
+  color: white;
+  border-color: var(--primary);
+  cursor: default;
+}
+
+.fund-info-pagination .pagination-ellipsis {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  color: var(--text-sub);
+  font-size: 12px;
+  user-select: none;
+}
+
+.fund-info-pagination .pagination-ellipsis-clickable {
+  cursor: pointer;
+  border-radius: var(--radius-sm);
+  padding: 4px 6px;
+}
+
+.fund-info-pagination .pagination-ellipsis-clickable:hover {
+  background: var(--bg-base);
+  color: var(--text-main);
 }
 
 /* 表格提取规则模块样式 */

@@ -126,6 +126,7 @@ class DraftUpsert(BaseModel):
     target_id: str | None = None
     draft_data: dict
     version: int = Field(..., description="乐观锁版本号")
+    expires_at: datetime | None = None
 
 
 class DraftOut(BaseModel):
