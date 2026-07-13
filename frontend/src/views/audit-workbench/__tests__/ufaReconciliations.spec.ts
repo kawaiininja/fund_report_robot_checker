@@ -1,0 +1,68 @@
+import { describe, it, expect } from 'vitest'
+import type { UfaReconciliationResult } from '@/api/report'
+import { filterUfaReconciliations } from '../auditPanelClassification'
+
+describe('UFA Reconciliations Filtering', () => {
+  const mockResults: UfaReconciliationResult[] = [
+    {
+      id: 'result-001',
+      ruleCode: 'G-001',
+      ruleName: '期末净值与所有者权益',
+      formula: 'nav_end = total_equity',
+      status: 'pass',
+      severity: 'warning',
+      leftValue: '100',
+      rightValue: '100',
+      diffValue: '0',
+      message: '核对一致',
+    },
+    {
+      id: 'result-002',
+      ruleCode: 'G-002',
+      ruleName: '其他应收款核对',
+      formula: 'recv = sum_recv',
+      status: 'failed',
+      severity: 'danger',
+      leftValue: '200',
+      rightValue: '190',
+      diffValue: '10',
+      message: '不一致',
+    },
+    {
+      id: 'result-003',
+      ruleCode: 'G-003',
+      ruleName: '公式解析出错规则',
+      formula: 'bad_formula',
+      status: 'evaluation_failed',
+      severity: 'danger',
+      leftValue: null,
+      rightValue: null,
+      diffValue: null,
+      message: '公式解析异常',
+    },
+    {
+      id: 'result-004',
+      ruleCode: 'G-004',
+      ruleName: '跳过的核对',
+      formula: 'skipped_formula',
+      status: 'skipped',
+      severity: 'info',
+      leftValue: null,
+      rightValue: null,
+      diffValue: null,
+      message: '跳过校验',
+    },
+  ]
+
+  it('returns all results when filter is "all"', () => {
+    const filtered = filterUfaReconciliations(mockResults, 'all')
+    expect(filtered).toHaveLength(4)
+    expect(filtered[0].ruleCode).toBe('G-001')
+  })
+
+  it('returns only mismatch (failed or evaluation_failed) results when filter is "mismatch"', () => {
+    const filtered = filterUfaReconciliations(mockResults, 'mismatch')
+    expect(filtered).toHaveLength(2)
+    expect(filtered.map((r) => r.ruleCode)).toEqual(['G-002', 'G-003'])
+  })
+})

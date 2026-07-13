@@ -3,15 +3,15 @@
 from __future__ import annotations
 
 import uuid
-from typing import Any
+from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from ..core.database import get_db
 from ..core.security import get_current_user
-from ..models.models import AuditIssue, Report, Rule
+from ..models.models import AuditIssue, Report, Rule, UFAExtractionRun, UFAFieldValue, UFAReconciliationRun, UFAReconciliationResult
 from ..services.data_resolver import load_standardized_data
 from ..services.db_validator import DBValidator
 from ..services.rule_utils import approx_eq, parse_num
@@ -54,6 +54,45 @@ class ValidationSummaryOut(BaseModel):
     by_severity: dict[str, int]
     by_priority: dict[str, int]
     p0_rules: list[str]
+
+
+class UFAFieldValueOut(BaseModel):
+    category: str
+    ufa_address: str
+    label: str
+    raw_value: str
+    numeric_value: float | None = None
+    source_table_index: int | None = None
+    source_row: int | None = None
+    source_col: int | None = None
+
+
+class UFAFieldsOut(BaseModel):
+    report_id: str
+    run_id: str | None = None
+    fields: list[UFAFieldValueOut]
+
+
+class UFAReconciliationResultOut(BaseModel):
+    id: str
+    rule_code: str
+    rule_name: str
+    formula: str
+    status: str
+    severity: str
+    left_value: str | None = None
+    right_value: str | None = None
+    diff_value: str | None = None
+    message: str | None = None
+
+
+class UFAReconciliationsOut(BaseModel):
+    report_id: str
+    run_id: str | None = None
+    scope: Literal["current", "cross"]
+    results: list[UFAReconciliationResultOut]
+
+
 
 
 def _priority_for_code(code: str) -> str:
@@ -219,4 +258,98 @@ def cross_period(
         report_id=str(report_id),
         previous_report_id=str(prev.id),
         rows=rows,
+    )
+
+
+@router.get("/reports/{report_id}/ufa-fields", response_model=UFAFieldsOut)
+def get_ufa_fields(
+    report_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    _user=Depends(get_current_user),
+):
+    report = db.query(Report).filter(Report.id == report_id).first()
+    if not report:
+        raise HTTPException(404, "报告不存在")
+
+    extract_run = (
+        db.query(UFAExtractionRun)
+        .filter(UFAExtractionRun.report_id == report_id)
+        .order_by(UFAExtractionRun.created_at.desc())
+        .first()
+    )
+    if not extract_run:
+        return UFAFieldsOut(report_id=str(report_id), run_id=None, fields=[])
+
+    fields = (
+        db.query(UFAFieldValue)
+        .filter(UFAFieldValue.run_id == extract_run.id)
+        .order_by(UFAFieldValue.category, UFAFieldValue.ufa_address)
+        .all()
+    )
+
+    return UFAFieldsOut(
+        report_id=str(report_id),
+        run_id=str(extract_run.id),
+        fields=[
+            UFAFieldValueOut(
+                category=f.category,
+                ufa_address=f.ufa_address,
+                label=f.label,
+                raw_value=f.raw_value,
+                numeric_value=float(f.numeric_value) if f.numeric_value is not None else None,
+                source_table_index=f.source_table_index,
+                source_row=f.source_row,
+                source_col=f.source_col,
+            )
+            for f in fields
+        ]
+    )
+
+
+@router.get("/reports/{report_id}/ufa-reconciliations", response_model=UFAReconciliationsOut)
+def get_ufa_reconciliations(
+    report_id: uuid.UUID,
+    scope: Literal["current", "cross"] = Query("current"),
+    db: Session = Depends(get_db),
+    _user=Depends(get_current_user),
+):
+    report = db.query(Report).filter(Report.id == report_id).first()
+    if not report:
+        raise HTTPException(404, "报告不存在")
+
+    recon_run = (
+        db.query(UFAReconciliationRun)
+        .filter(UFAReconciliationRun.report_id == report_id, UFAReconciliationRun.scope == scope)
+        .order_by(UFAReconciliationRun.created_at.desc())
+        .first()
+    )
+    if not recon_run:
+        return UFAReconciliationsOut(report_id=str(report_id), run_id=None, scope=scope, results=[])
+
+    results = (
+        db.query(UFAReconciliationResult)
+        .filter(UFAReconciliationResult.run_id == recon_run.id)
+        .order_by(UFAReconciliationResult.rule_code)
+        .all()
+    )
+
+    return UFAReconciliationsOut(
+        report_id=str(report_id),
+        run_id=str(recon_run.id),
+        scope=scope,
+        results=[
+            UFAReconciliationResultOut(
+                id=str(r.id),
+                rule_code=r.rule_code,
+                rule_name=r.rule_name,
+                formula=r.formula,
+                status=r.status,
+                severity=r.severity,
+                left_value=r.left_value,
+                right_value=r.right_value,
+                diff_value=r.diff_value,
+                message=r.message,
+            )
+            for r in results
+        ]
     )

@@ -2,17 +2,18 @@
 /**
  * 审核工作台 — 三栏布局
  * 左侧目录树 240px | 中间正文 flex:1 | 右侧审核面板 380px
- * 含右栏4个Tab: 问题清单/多源比对/跨期比对/文字校验
+ * 含右栏5个Tab: 问题清单/多源比对/当期比对/跨期比对/文字校验
  * 含正文高亮联动: highlight-danger/warning/info + 点击闪烁 + 双向联动
  */
 import { inject, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { useAuditWorkbench } from './audit-workbench/useAuditWorkbench'
 import { getIssueSourceLabel, getIssueTypeLabel, isChannelUIssue } from './audit-workbench/issuePresentation'
-import { clearAllData } from '@/api/report'
+import { clearAllData, type Issue } from '@/api/report'
 import { sanitizeReportHtml } from '@/utils/sanitize'
 import SubmitReviewModal from './audit-workbench/SubmitReviewModal.vue'
 import VersionHistoryModal from './audit-workbench/VersionHistoryModal.vue'
+import type { PanelFinding } from './audit-workbench/auditPanelClassification'
 
 const toast: any = inject('toast')
 const router = useRouter()
@@ -23,11 +24,14 @@ const {
   searchVisible, searchText, searchMatches, currentMatchIndex,
   mockMode, loadError, downloading,
   showSubmitModal, submitting, showVersionHistory, versionHistory,
-  compareSources, compareResults, crossPeriods, crossFilter, filteredCrossResults, textChecks, ufaSummary,
+  compareSources, compareResults, crossPeriods, crossFilter, filteredCrossResults,
+  currentFilter, filteredUfaReconciliations, textChecks, ufaSummary, ufaFields,
+  comparisonError, currentError, crossError, crossNoPrevious,
   // 计算属性
-  issueStats, reportTitle, structuredData, flatTree,
+  auditPanelModel, compareTabState, currentTabState, crossTabState, issuesTabState, textTabState,
+  issueStats, reportTitle, structuredData, flatTree, groupedUfaFields,
   // 方法
-  retryLoad, selectNode, selectIssue, selectCrossResult, handleContentClick,
+  retryLoad, retryTab, selectNode, selectIssue, selectCrossResult, handleContentClick,
   handleIssueAction, startAudit, toggleNode, severityLabel,
   zoomIn, zoomOut, zoomReset,
   performSearch, searchNext, searchPrev,
@@ -41,6 +45,27 @@ const viewModes = [
   { key: 'original' as const, label: '原文' },
   { key: 'structured' as const, label: '结构化' },
 ]
+
+function findingAsIssue(finding: PanelFinding): Issue | null {
+  const original = finding.original
+  if (original && typeof original === 'object' && 'reportId' in original) {
+    return original as Issue
+  }
+  return null
+}
+
+function findingAiSuggestion(finding: PanelFinding): string | null {
+  return findingAsIssue(finding)?.aiSuggestion ?? null
+}
+
+function findingDiffValue(finding: PanelFinding): string | null {
+  return findingAsIssue(finding)?.diffValue ?? null
+}
+
+function isUnknownReconStatus(status?: string | null): boolean {
+  if (!status) return true
+  return !['pass', 'passed', 'skipped', 'failed', 'evaluation_failed', 'field_missing', 'formula_parse_failed', 'fail', 'match', 'tolerance', 'success', 'invalid'].includes(status)
+}
 
 interface ReconField {
   label: string
@@ -243,13 +268,39 @@ async function handleClearAllConfirm() {
             <div v-else class="doc-empty">选择左侧章节查看正文内容</div>
           </div>
           <div v-else-if="viewMode === 'structured'" class="structured-view">
-            <div v-if="structuredData.length > 0">
+            <!-- Channel U 249 字段结构化展示 -->
+            <template v-if="ufaFields && ufaFields.length > 0">
+              <div class="structured-header-summary">
+                <div class="summary-badge">Channel U 提取</div>
+                <span>共提取了 <strong>{{ ufaFields.length }}</strong> 个数据稽核字段</span>
+              </div>
+              <div v-for="(fields, categoryName) in groupedUfaFields" :key="categoryName" class="structured-category-group">
+                <div class="category-header">
+                  <span class="category-icon">📂</span>
+                  <span class="category-name">{{ categoryName }}</span>
+                  <span class="category-badge">{{ fields.length }} 个字段</span>
+                </div>
+                <div class="category-fields-grid">
+                  <div v-for="item in fields" :key="item.ufaAddress" class="structured-card">
+                    <div class="structured-card-main">
+                      <span class="structured-card-label" :title="item.label">{{ item.label }}</span>
+                      <span class="structured-card-value">{{ item.rawValue || '—' }}</span>
+                    </div>
+                    <div class="structured-card-footer" :title="item.ufaAddress">
+                      <code>{{ item.ufaAddress }}</code>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </template>
+            <!-- 降级/回退到旧版结构化数据展示 -->
+            <template v-else-if="structuredData.length > 0">
               <div v-for="item in structuredData" :key="item.field" class="structured-row">
                 <span class="structured-label">{{ item.field }}</span>
                 <span class="structured-value" :class="{ 'value-mismatch': item.mismatch }">{{ item.value }}</span>
                 <span v-if="item.source" class="structured-source">{{ item.source }}</span>
               </div>
-            </div>
+            </template>
             <div v-else class="doc-empty">暂无结构化数据，请先执行审核</div>
           </div>
         </div>
@@ -287,163 +338,283 @@ async function handleClearAllConfirm() {
       </div>
       <div class="right-tab-bar">
         <span
-          v-for="tab in [
-            { key: 'issues', label: '问题清单', count: auditStore.issuesTotal },
-            { key: 'compare', label: '多源比对' },
-            { key: 'cross', label: '跨期比对' },
-            { key: 'text', label: '文字校验' },
-          ]"
+          v-for="tab in auditPanelModel.tabs"
           :key="tab.key"
           class="right-tab-item"
           :class="{ active: activeRightTab === tab.key }"
-          @click="activeRightTab = tab.key as any"
+          @click="activeRightTab = tab.key"
         >
           {{ tab.label }}
-          <span v-if="tab.count" class="tab-count">{{ tab.count }}</span>
+          <span v-if="tab.count > 0" class="tab-count">{{ tab.count }}</span>
         </span>
       </div>
 
       <div class="panel-body">
         <!-- Tab: 问题清单 -->
         <div v-if="activeRightTab === 'issues'" class="tab-content">
-          <div
-            v-for="issue in auditStore.issues"
-            :key="issue.id"
-            class="issue-card"
-            :class="[issue.severity, { active: auditStore.selectedIssueId === issue.id }]"
-            :data-issue-id="issue.id"
-            @click="selectIssue(issue.id)"
-          >
-            <div class="issue-header">
-              <span class="tag" :class="'tag-' + issue.severity">{{ severityLabel(issue.severity) }}</span>
-              <span v-if="getIssueSourceLabel(issue.issueSource)" class="issue-source-tag">{{ getIssueSourceLabel(issue.issueSource) }}</span>
-              <span v-if="getIssueTypeLabel(issue)" class="issue-type-tag">{{ getIssueTypeLabel(issue) }}</span>
-              <span class="issue-title">{{ issue.title }}</span>
+          <div v-if="issuesTabState === 'loading'" class="panel-state">正在加载…</div>
+          <div v-else-if="issuesTabState === 'error'" class="panel-state panel-state-error">
+            <span>{{ auditStore.issuesError || '问题清单加载失败' }}</span>
+            <button class="btn btn-sm" @click="retryTab('issues')">重试</button>
+          </div>
+          <template v-else>
+            <div v-if="auditPanelModel.invalidCount > 0" class="panel-invalid-notice">
+              含 {{ auditPanelModel.invalidCount }} 条未分类或数据异常项，已保留展示
             </div>
-            <div class="issue-desc">{{ issue.description }}</div>
-            <div class="issue-recon-detail" v-if="isChannelUIssue(issue)">
-              <div class="recon-field" v-for="field in parseReconDetail(issue)" :key="field.label">
-                <span class="recon-field-label">{{ field.label }}</span>
-                <span class="recon-field-value" :class="field.class">{{ field.value }}</span>
+            <div
+              v-for="finding in auditPanelModel.issues"
+              :key="finding.stableKey"
+              class="issue-card"
+              :class="[finding.severity, `quality-${finding.dataQuality}`, { active: finding.issueId && auditStore.selectedIssueId === finding.issueId }]"
+              :data-issue-id="finding.issueId || undefined"
+              @click="finding.issueId && selectIssue(finding.issueId)"
+            >
+              <div class="issue-header">
+                <span class="tag" :class="'tag-' + finding.severity">{{ severityLabel(finding.severity) }}</span>
+                <span v-if="finding.dataQuality !== 'valid'" class="issue-data-quality">
+                  {{ finding.dataQuality === 'invalid' ? '数据异常' : '未分类' }}
+                </span>
+                <span v-if="findingAsIssue(finding) && getIssueSourceLabel(findingAsIssue(finding)!.issueSource)" class="issue-source-tag">
+                  {{ getIssueSourceLabel(findingAsIssue(finding)!.issueSource) }}
+                </span>
+                <span v-if="findingAsIssue(finding) && getIssueTypeLabel(findingAsIssue(finding)!)" class="issue-type-tag">
+                  {{ getIssueTypeLabel(findingAsIssue(finding)!) }}
+                </span>
+                <span class="issue-title">{{ finding.title || '未命名问题' }}</span>
+              </div>
+              <div class="issue-desc">{{ finding.description || '暂无详情' }}</div>
+              <div class="issue-recon-detail" v-if="findingAsIssue(finding) && isChannelUIssue(findingAsIssue(finding)!)">
+                <div class="recon-field" v-for="field in parseReconDetail(findingAsIssue(finding)!)" :key="field.label">
+                  <span class="recon-field-label">{{ field.label }}</span>
+                  <span class="recon-field-value" :class="field.class">{{ field.value }}</span>
+                </div>
+              </div>
+              <div class="issue-meta">
+                <span v-if="finding.ruleCode" class="issue-rule">规则 {{ finding.ruleCode }}</span>
+                <span v-if="findingDiffValue(finding)" class="issue-diff">差异: {{ findingDiffValue(finding) }}</span>
+                <span>状态：{{ finding.status }}</span>
+              </div>
+              <div v-if="findingAiSuggestion(finding)" class="ai-suggestion">
+                <div class="ai-suggestion-header">🤖 AI建议</div>
+                <div class="ai-suggestion-body">{{ findingAiSuggestion(finding) }}</div>
+                <div class="ai-suggestion-actions" v-if="finding.issueId && finding.status === '待处理'">
+                  <button class="btn btn-sm btn-primary" @click.stop="handleIssueAction(finding.issueId!, '已采纳')">采纳</button>
+                  <button class="btn btn-sm" @click.stop="handleIssueAction(finding.issueId!, '已拒绝')">拒绝</button>
+                </div>
+              </div>
+              <div class="issue-actions" v-if="finding.issueId && finding.status === '待处理' && !findingAiSuggestion(finding)">
+                <button class="btn btn-sm" @click.stop="handleIssueAction(finding.issueId!, '已确认')">确认</button>
+                <button class="btn btn-sm" @click.stop="handleIssueAction(finding.issueId!, '已驳回')">驳回</button>
+                <button class="btn btn-sm" @click.stop="handleIssueAction(finding.issueId!, '已忽略')">忽略</button>
+              </div>
+              <div class="issue-status-badge" v-if="finding.status !== '待处理'">
+                <span :class="'status-' + finding.status">{{ finding.status }}</span>
               </div>
             </div>
-            <div class="issue-meta">
-              <span v-if="issue.ruleId" class="issue-rule">规则 {{ issue.ruleId }}</span>
-              <span v-if="issue.diffValue" class="issue-diff">差异: {{ issue.diffValue }}</span>
-              <span>状态：{{ issue.status }}</span>
+            <div v-if="issuesTabState === 'empty'" class="panel-state">
+              暂无问题，点击「让审文审核」开始审核
             </div>
-            <div v-if="issue.aiSuggestion" class="ai-suggestion">
-              <div class="ai-suggestion-header">🤖 AI建议</div>
-              <div class="ai-suggestion-body">{{ issue.aiSuggestion }}</div>
-              <div class="ai-suggestion-actions" v-if="issue.status === '待处理'">
-                <button class="btn btn-sm btn-primary" @click.stop="handleIssueAction(issue.id, '已采纳')">采纳</button>
-                <button class="btn btn-sm" @click.stop="handleIssueAction(issue.id, '已拒绝')">拒绝</button>
-              </div>
-            </div>
-            <div class="issue-actions" v-if="issue.status === '待处理' && !issue.aiSuggestion">
-              <button class="btn btn-sm" @click.stop="handleIssueAction(issue.id, '已确认')">确认</button>
-              <button class="btn btn-sm" @click.stop="handleIssueAction(issue.id, '已驳回')">驳回</button>
-              <button class="btn btn-sm" @click.stop="handleIssueAction(issue.id, '已忽略')">忽略</button>
-            </div>
-            <div class="issue-status-badge" v-if="issue.status !== '待处理'">
-              <span :class="'status-' + issue.status">{{ issue.status }}</span>
-            </div>
-          </div>
-          <div v-if="auditStore.issues.length === 0 && !auditStore.loading" class="no-issues">
-            暂无问题，点击「让审文审核」开始审核
-          </div>
+          </template>
         </div>
 
         <!-- Tab: 多源比对 -->
         <div v-if="activeRightTab === 'compare'" class="tab-content">
-          <div class="compare-sources">
-            <div class="compare-sources-title">数据源选择</div>
-            <label v-for="src in compareSources" :key="src.id" class="compare-source-item">
-              <input type="checkbox" v-model="src.checked" />
-              <span>{{ src.name }}</span>
-            </label>
+          <div v-if="compareTabState === 'loading'" class="panel-state">正在加载…</div>
+          <div v-else-if="compareTabState === 'error'" class="panel-state panel-state-error">
+            <span>{{ comparisonError || '多源比对加载失败' }}</span>
+            <button class="btn btn-sm" @click="retryTab('compare')">重试</button>
           </div>
-          <table class="compare-table">
-            <thead>
-              <tr>
-                <th>字段</th>
-                <th>报告值</th>
-                <th v-for="src in compareSources.filter(s => s.checked)" :key="src.id">{{ src.name }}</th>
-                <th>匹配</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="row in compareResults" :key="row.field" :class="{ 'row-mismatch': row.matchState === 'mismatch', 'row-tolerance': row.matchState === 'tolerance' }">
-                <td>{{ row.field }}</td>
-                <td>{{ row.reportVal }}</td>
-                <td v-if="compareSources.find(s => s.id === 'val')?.checked">{{ row.valVal }}</td>
-                <td v-if="compareSources.find(s => s.id === 'ta')?.checked">{{ row.taVal }}</td>
-                <td v-if="compareSources.find(s => s.id === 'idx')?.checked">—</td>
-                <td v-if="compareSources.find(s => s.id === 'pos')?.checked">{{ row.posVal }}</td>
-                <td>
-                  <span v-if="row.matchState === 'match'" class="tag tag-success">✓ 一致</span>
-                  <span v-else-if="row.matchState === 'tolerance'" class="tag tag-warning">≈ 容差内</span>
-                  <span v-else class="tag tag-danger">✗ 不一致</span>
-                </td>
-              </tr>
-            </tbody>
-          </table>
+          <template v-else>
+            <div class="compare-sources">
+              <div class="compare-sources-title">数据源选择</div>
+              <label v-for="src in compareSources" :key="src.id" class="compare-source-item">
+                <input type="checkbox" v-model="src.checked" />
+                <span>{{ src.name }}</span>
+              </label>
+            </div>
+            <table v-if="compareTabState === 'ready'" class="compare-table">
+              <thead>
+                <tr>
+                  <th>字段</th>
+                  <th>报告值</th>
+                  <th v-for="src in compareSources.filter(s => s.checked)" :key="src.id">{{ src.name }}</th>
+                  <th>匹配</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr
+                  v-for="row in compareResults"
+                  :key="row.stableKey || row.field"
+                  :class="{ 'row-mismatch': row.matchState === 'mismatch', 'row-tolerance': row.matchState === 'tolerance' }"
+                >
+                  <td>{{ row.field || '—' }}</td>
+                  <td>{{ row.reportValue ?? row.reportVal ?? '—' }}</td>
+                  <td
+                    v-for="src in compareSources.filter(s => s.checked)"
+                    :key="src.id"
+                  >
+                    {{ row.sourceValues?.[src.id] ?? '—' }}
+                  </td>
+                  <td>
+                    <span v-if="row.matchState === 'match'" class="tag tag-success">✓ 一致</span>
+                    <span v-else-if="row.matchState === 'tolerance'" class="tag tag-warning">≈ 容差内</span>
+                    <span v-else class="tag tag-danger">✗ 不一致</span>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+            <div v-else-if="compareTabState === 'empty'" class="panel-state">暂无校验结果</div>
+          </template>
+        </div>
+
+        <!-- Tab: 当期比对 -->
+        <div v-if="activeRightTab === 'current'" class="tab-content">
+          <div v-if="currentTabState === 'loading'" class="panel-state">正在加载…</div>
+          <div v-else-if="currentTabState === 'error'" class="panel-state panel-state-error">
+            <span>{{ currentError || '当期比对加载失败' }}</span>
+            <button class="btn btn-sm" @click="retryTab('current')">重试</button>
+          </div>
+          <template v-else>
+            <div class="current-period-toolbar">
+              <div class="toolbar-title">当期数据稽核比对</div>
+              <div style="flex: 1"></div>
+              <select v-model="currentFilter" class="current-filter-select">
+                <option value="all">全部显示</option>
+                <option value="mismatch">只显示不一致</option>
+              </select>
+            </div>
+            <div class="current-reconciliation-list" v-if="currentTabState === 'ready'">
+              <div
+                v-for="row in filteredUfaReconciliations"
+                :key="row.id || row.ruleCode"
+                class="current-recon-card"
+                :class="['status-' + row.status, { 'status-invalid': isUnknownReconStatus(row.status) }]"
+              >
+                <div class="current-recon-header">
+                  <span class="tag" :class="'tag-' + (row.status === 'pass' ? 'success' : row.status === 'skipped' ? 'info' : 'danger')">
+                    {{ row.ruleCode || '—' }}
+                  </span>
+                  <span class="current-recon-name" :title="row.ruleName">{{ row.ruleName || '未命名规则' }}</span>
+                </div>
+                <div class="current-recon-formula" v-if="row.formula">
+                  <code>{{ row.formula }}</code>
+                </div>
+                <div class="current-recon-values">
+                  <div class="recon-val-item">
+                    <span class="recon-val-label">左值:</span>
+                    <span class="recon-val-text">{{ row.leftValue != null ? row.leftValue : '—' }}</span>
+                  </div>
+                  <div class="recon-val-item">
+                    <span class="recon-val-label">右值:</span>
+                    <span class="recon-val-text">{{ row.rightValue != null ? row.rightValue : '—' }}</span>
+                  </div>
+                  <div class="recon-val-item" v-if="row.diffValue && row.diffValue !== '0' && row.diffValue !== '0.00'">
+                    <span class="recon-val-label">差值:</span>
+                    <span class="recon-val-text diff-active">{{ row.diffValue }}</span>
+                  </div>
+                </div>
+                <div class="current-recon-message" v-if="row.message">
+                  <span class="message-icon">💬</span>
+                  <span class="message-text">{{ row.message }}</span>
+                </div>
+              </div>
+            </div>
+            <div v-else-if="currentTabState === 'empty'" class="panel-state">暂无校验结果</div>
+            <div v-else-if="currentTabState === 'filtered-empty'" class="panel-state">当前筛选无匹配结果</div>
+          </template>
         </div>
 
         <!-- Tab: 跨期比对 -->
         <div v-if="activeRightTab === 'cross'" class="tab-content">
-          <div class="cross-period-select">
-            <select v-model="crossPeriods.current">
-              <option value="2026Q1">2026Q1</option>
-              <option value="2025Q4">2025Q4</option>
-            </select>
-            <span>vs</span>
-            <select v-model="crossPeriods.previous">
-              <option value="2025Q4">2025Q4</option>
-              <option value="2025Q3">2025Q3</option>
-            </select>
-            <div style="flex: 1"></div>
-            <select v-model="crossFilter">
-              <option value="all">全部显示</option>
-              <option value="mismatch">只显示不一致</option>
-            </select>
+          <div v-if="crossTabState === 'loading'" class="panel-state">正在加载…</div>
+          <div v-else-if="crossTabState === 'error'" class="panel-state panel-state-error">
+            <span>{{ crossError || '跨期比对加载失败' }}</span>
+            <button class="btn btn-sm" @click="retryTab('cross')">重试</button>
           </div>
-          <div
-            v-for="row in filteredCrossResults"
-            :key="row.field"
-            class="cross-result-item"
-            :class="'level-' + row.level"
-            @click="selectCrossResult(row)"
-            style="cursor: pointer;"
-          >
-            <div class="cross-header">
-              <span class="tag" :class="'tag-' + row.level">{{ row.type }}</span>
-              <span class="cross-field">{{ row.field }}</span>
+          <template v-else>
+            <div class="cross-period-select">
+              <select v-model="crossPeriods.current">
+                <option value="本期">本期</option>
+                <option value="2026Q1">2026Q1</option>
+                <option value="2025Q4">2025Q4</option>
+              </select>
+              <span>vs</span>
+              <select v-model="crossPeriods.previous">
+                <option value="上期">上期</option>
+                <option value="2025Q4">2025Q4</option>
+                <option value="2025Q3">2025Q3</option>
+              </select>
+              <div style="flex: 1"></div>
+              <select v-model="crossFilter">
+                <option value="all">全部显示</option>
+                <option value="mismatch">只显示不一致</option>
+              </select>
             </div>
-            <div class="cross-values">
-              <span class="cross-val">本期: {{ row.currentVal }}</span>
-              <span class="cross-val">上期: {{ row.previousVal }}</span>
+            <div
+              v-for="row in filteredCrossResults"
+              :key="row.stableKey || row.field"
+              class="cross-result-item"
+              :class="['level-' + (row.severity || row.level), { 'level-danger': isUnknownReconStatus(row.status) }]"
+              @click="selectCrossResult(row)"
+              style="cursor: pointer;"
+            >
+              <div class="cross-header">
+                <span class="tag" :class="'tag-' + (row.severity || row.level)">{{ row.ruleCode || row.type || '—' }}</span>
+                <span class="cross-field">{{ row.field || '—' }}</span>
+              </div>
+              <div class="cross-values">
+                <span class="cross-val">本期: {{ row.currentValue ?? row.currentVal ?? '—' }}</span>
+                <span class="cross-val">上期: {{ row.previousValue ?? row.previousVal ?? '—' }}</span>
+              </div>
             </div>
-          </div>
-          <div v-if="filteredCrossResults.length === 0" class="no-issues">无差异或无符合条件的数据</div>
+            <div v-if="crossTabState === 'empty'" class="panel-state">
+              {{ crossNoPrevious ? '无上期报告，暂无跨期比对结果' : '暂无校验结果' }}
+            </div>
+            <div v-else-if="crossTabState === 'filtered-empty'" class="panel-state">当前筛选无匹配结果</div>
+          </template>
         </div>
 
         <!-- Tab: 文字校验 -->
         <div v-if="activeRightTab === 'text'" class="tab-content">
-          <div
-            v-for="check in textChecks"
-            :key="check.id"
-            class="text-check-item"
-            :class="'level-' + check.level"
-          >
-            <div class="tc-header">
-              <span class="tag" :class="'tag-' + check.level">{{ check.type }}</span>
-              <span class="tc-section">{{ check.section }}</span>
-            </div>
-            <div class="tc-content">"{{ check.content }}"</div>
-            <div class="tc-suggestion">{{ check.suggestion }}</div>
+          <div v-if="textTabState === 'loading'" class="panel-state">正在加载…</div>
+          <div v-else-if="textTabState === 'error'" class="panel-state panel-state-error">
+            <span>{{ auditStore.issuesError || '文字校验加载失败' }}</span>
+            <button class="btn btn-sm" @click="retryTab('text')">重试</button>
           </div>
-          <div v-if="textChecks.length === 0" class="no-issues">文字校验全部通过</div>
+          <template v-else>
+            <div
+              v-for="check in textChecks"
+              :key="check.id"
+              class="text-check-item"
+              :class="[check.level, { active: auditStore.selectedIssueId === check.id }]"
+              @click="selectIssue(check.id)"
+              style="cursor: pointer;"
+            >
+              <div class="tc-header">
+                <span class="tag" :class="'tag-' + check.level">{{ severityLabel(check.level) }}</span>
+                <span class="issue-source-tag">{{ check.displayId }}</span>
+                <span class="tc-section" style="margin-left: 4px;">{{ check.section }}</span>
+              </div>
+              <div class="tc-content" style="margin-top: 4px; font-weight: 500;">"{{ check.content || '未命名问题' }}"</div>
+              <div v-if="check.aiSuggestion" class="ai-suggestion" style="margin-top: 6px;">
+                <div class="ai-suggestion-header">🤖 AI建议</div>
+                <div class="ai-suggestion-body">{{ check.aiSuggestion }}</div>
+                <div class="ai-suggestion-actions" v-if="check.status === '待处理'">
+                  <button class="btn btn-sm btn-primary" @click.stop="handleIssueAction(check.id, '已采纳')">采纳</button>
+                  <button class="btn btn-sm" @click.stop="handleIssueAction(check.id, '已拒绝')">拒绝</button>
+                </div>
+              </div>
+              <div class="issue-actions" v-if="check.status === '待处理' && !check.aiSuggestion" style="margin-top: 6px;">
+                <button class="btn btn-sm" @click.stop="handleIssueAction(check.id, '已确认')">确认</button>
+                <button class="btn btn-sm" @click.stop="handleIssueAction(check.id, '已驳回')">驳回</button>
+                <button class="btn btn-sm" @click.stop="handleIssueAction(check.id, '已忽略')">忽略</button>
+              </div>
+              <div class="issue-status-badge" v-if="check.status !== '待处理'" style="margin-top: 6px;">
+                <span :class="'status-' + check.status">{{ check.status }}</span>
+              </div>
+            </div>
+            <div v-if="textTabState === 'empty'" class="panel-state">文字校验全部通过</div>
+          </template>
         </div>
       </div>
     </div>
@@ -605,6 +776,109 @@ async function handleClearAllConfirm() {
 
 /* 结构化视图 */
 .structured-view { padding: 0; }
+.structured-header-summary {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 16px;
+  background: var(--bg-base);
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+  color: var(--text-main);
+  margin-bottom: 16px;
+  border-radius: 6px;
+}
+.summary-badge {
+  background: var(--primary);
+  color: white;
+  padding: 2px 8px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 600;
+}
+.structured-category-group {
+  margin-bottom: 24px;
+}
+.category-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px;
+  background: #F1F5F9;
+  border-left: 4px solid var(--primary);
+  font-weight: 600;
+  font-size: 14px;
+  color: var(--text-main);
+  border-radius: 0 4px 4px 0;
+  margin-bottom: 12px;
+}
+.category-icon {
+  font-size: 16px;
+}
+.category-name {
+  flex: 1;
+}
+.category-badge {
+  font-size: 11px;
+  background: #E2E8F0;
+  color: #475569;
+  padding: 2px 6px;
+  border-radius: 10px;
+}
+.category-fields-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: 12px;
+  padding: 0 16px;
+}
+.structured-card {
+  background: white;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  transition: all 0.2s;
+  box-shadow: 0 1px 2px rgba(0,0,0,0.05);
+}
+.structured-card:hover {
+  border-color: var(--primary);
+  box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1), 0 2px 4px -1px rgba(0, 0, 0, 0.06);
+}
+.structured-card-main {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.structured-card-label {
+  font-size: 12px;
+  color: var(--text-sub);
+  word-break: break-all;
+  line-height: 1.4;
+  max-width: 60%;
+}
+.structured-card-value {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-main);
+  text-align: right;
+  word-break: break-all;
+  font-family: 'SF Mono', 'Menlo', monospace;
+  line-height: 1.4;
+}
+.structured-card-footer {
+  font-size: 10px;
+  color: var(--text-sub);
+  border-top: 1px dashed var(--border);
+  padding-top: 4px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .structured-row { display: flex; align-items: center; gap: 12px; padding: 8px 12px; border-bottom: 1px solid var(--border); font-size: 13px; }
 .structured-row:last-child { border-bottom: none; }
 .structured-label { width: 180px; color: var(--text-sub); flex-shrink: 0; font-size: 12px; }
@@ -642,6 +916,40 @@ async function handleClearAllConfirm() {
 .tab-count { font-size: 10px; background: var(--danger); color: white; padding: 0 5px; border-radius: 8px; margin-left: 2px; }
 
 /* 问题卡片 */
+.panel-state {
+  padding: 24px 12px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--text-sub);
+}
+.panel-state-error {
+  color: var(--danger);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+.panel-invalid-notice {
+  margin-bottom: 10px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: #FFF7ED;
+  border: 1px solid #FED7AA;
+  color: #9A3412;
+  font-size: 12px;
+}
+.issue-data-quality {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: #FEE2E2;
+  color: #B91C1C;
+  white-space: nowrap;
+}
+.issue-card.quality-unclassified .issue-data-quality {
+  background: #FEF3C7;
+  color: #92400E;
+}
 .issue-card { padding: 10px; border-radius: 6px; border: 1px solid var(--border); margin-bottom: 8px; cursor: pointer; transition: all 0.15s; }
 .issue-card:hover { border-color: var(--primary); }
 .issue-card.active { border-color: var(--primary); background: #EFF6FF; }
@@ -649,6 +957,7 @@ async function handleClearAllConfirm() {
 .issue-card.warning { border-left: 3px solid #F59E0B; }
 .issue-card.info { border-left: 3px solid #3B82F6; }
 .issue-card.skip { border-left: 3px solid #94A3B8; opacity: 0.95; }
+.current-recon-card.status-invalid { border-left-color: #EF4444; outline: 1px dashed #FCA5A5; }
 
 .issue-source-tag {
   font-size: 10px;
@@ -729,14 +1038,143 @@ async function handleClearAllConfirm() {
 .cross-val { }
 
 /* 文字校验 */
-.text-check-item { padding: 10px; border-radius: 6px; border: 1px solid var(--border); margin-bottom: 8px; }
-.text-check-item.level-danger { border-left: 3px solid #EF4444; }
-.text-check-item.level-warning { border-left: 3px solid #F59E0B; }
-.text-check-item.level-info { border-left: 3px solid #3B82F6; }
+.text-check-item { padding: 10px; border-radius: 6px; border: 1px solid var(--border); margin-bottom: 8px; background: white; transition: all 0.15s; }
+.text-check-item:hover { border-color: var(--primary); }
+.text-check-item.active { border-color: var(--primary); background: #EFF6FF; }
+.text-check-item.danger, .text-check-item.level-danger { border-left: 3px solid #EF4444; }
+.text-check-item.warning, .text-check-item.level-warning { border-left: 3px solid #F59E0B; }
+.text-check-item.info, .text-check-item.level-info { border-left: 3px solid #3B82F6; }
 .tc-header { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
 .tc-section { font-size: 12px; color: var(--text-sub); }
 .tc-content { font-size: 12px; color: var(--text-main); margin-bottom: 4px; }
 .tc-suggestion { font-size: 11px; color: var(--text-sub); font-style: italic; }
+
+/* 当期比对 */
+.current-period-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.current-period-toolbar .toolbar-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-main);
+}
+.current-filter-select {
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  font-size: 12px;
+  font-family: inherit;
+}
+.current-reconciliation-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.current-recon-card {
+  padding: 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: white;
+  transition: border-color 0.15s;
+}
+.current-recon-card:hover {
+  border-color: var(--primary);
+}
+.current-recon-card.status-pass {
+  border-left: 3px solid #10B981; /* green */
+}
+.current-recon-card.status-failed,
+.current-recon-card.status-evaluation_failed {
+  border-left: 3px solid #EF4444; /* red */
+}
+.current-recon-card.status-skipped,
+.current-recon-card.status-field_missing {
+  border-left: 3px solid #3B82F6; /* blue */
+  opacity: 0.95;
+}
+.current-recon-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.current-recon-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-main);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+}
+.current-recon-formula {
+  font-size: 11px;
+  background: var(--bg-sub, #f8fafc);
+  border-radius: 4px;
+  padding: 4px 8px;
+  margin-bottom: 6px;
+  border: 1px solid #e2e8f0;
+}
+.current-recon-formula code {
+  font-family: 'SF Mono', 'Menlo', monospace;
+  color: #0f172a;
+}
+.current-recon-values {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  font-size: 12px;
+  color: var(--text-sub);
+  margin-bottom: 4px;
+}
+.recon-val-item {
+  display: flex;
+  gap: 4px;
+  align-items: baseline;
+}
+.recon-val-label {
+  color: var(--text-sub);
+}
+.recon-val-text {
+  font-family: 'SF Mono', 'Menlo', monospace;
+  font-weight: 500;
+  color: var(--text-main);
+}
+.recon-val-text.diff-active {
+  color: var(--danger);
+  font-weight: 600;
+}
+.current-recon-message {
+  margin-top: 6px;
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: 11px;
+  color: #b91c1c;
+  background: #fef2f2;
+  border-radius: 4px;
+  padding: 4px 8px;
+  border: 1px solid #fee2e2;
+}
+.current-recon-card.status-pass .current-recon-message {
+  color: #047857;
+  background: #ecfdf5;
+  border-color: #d1fae5;
+}
+.current-recon-card.status-skipped .current-recon-message {
+  color: #1d4ed8;
+  background: #eff6ff;
+  border-color: #dbeafe;
+}
+.message-icon {
+  flex-shrink: 0;
+}
+.message-text {
+  word-break: break-all;
+}
 
 /* 通用 */
 .no-issues { text-align: center; color: var(--text-sub); padding: 20px; font-size: 13px; }
