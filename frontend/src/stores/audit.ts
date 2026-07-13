@@ -3,7 +3,7 @@ import { ref } from 'vue'
 import {
   getReport,
   getReportContent,
-  getIssues,
+  getAllIssues,
   triggerAudit,
   getTaskProgress,
   type Report,
@@ -25,6 +25,8 @@ interface AuditStage {
   status: 'pending' | 'running' | 'completed' | 'failed'
   progress: number
 }
+
+type ErrorSource = 'report' | 'content' | 'issues' | 'audit' | 'issue-action' | null
 
 export const useAuditStore = defineStore('audit', () => {
   // 报告数据
@@ -54,18 +56,30 @@ export const useAuditStore = defineStore('audit', () => {
   // 加载状态
   const loading = ref(false)
   const error = ref<string | null>(null)
+  const issuesError = ref<string | null>(null)
+  const errorSource = ref<ErrorSource>(null)
+
+  function setError(source: Exclude<ErrorSource, null>, message: string) {
+    errorSource.value = source
+    error.value = message
+  }
+
+  function clearSharedError() {
+    error.value = null
+    errorSource.value = null
+  }
 
   // ---- Actions ----
 
   async function loadReport(reportId: string) {
     loading.value = true
-    error.value = null
+    clearSharedError()
     try {
       const data = await getReport(reportId)
       report.value = data
       documentTree.value = data.documentTree
     } catch (e: any) {
-      error.value = e.message || '加载报告失败'
+      setError('report', e.message || '加载报告失败')
     } finally {
       loading.value = false
     }
@@ -78,7 +92,7 @@ export const useAuditStore = defineStore('audit', () => {
       contentTotalSections.value = data.totalSections
       contentTotalChars.value = data.totalChars
     } catch (e: any) {
-      error.value = e.message || '加载正文失败'
+      setError('content', e.message || '加载正文失败')
     }
   }
 
@@ -87,16 +101,16 @@ export const useAuditStore = defineStore('audit', () => {
     status?: string
     sectionId?: string
   }) {
+    issuesError.value = null
+    if (errorSource.value === 'issues') clearSharedError()
     try {
-      const data = await getIssues(reportId, {
-        ...filters,
-        page: 1,
-        pageSize: 100,
-      })
+      const data = await getAllIssues(reportId, filters ?? {})
       issues.value = data.items
       issuesTotal.value = data.total
     } catch (e: any) {
-      error.value = e.message || '加载问题列表失败'
+      const message = e.message || '加载问题列表失败'
+      issuesError.value = message
+      setError('issues', message)
     }
   }
 
@@ -117,7 +131,7 @@ export const useAuditStore = defineStore('audit', () => {
       // 开始轮询进度
       _pollProgress(reportId)
     } catch (e: any) {
-      error.value = e.message || '触发审核失败'
+      setError('audit', e.message || '触发审核失败')
       auditRunning.value = false
     }
   }
@@ -140,7 +154,7 @@ export const useAuditStore = defineStore('audit', () => {
           return
         } else if (data.status === 'failed') {
           auditRunning.value = false
-          error.value = data.error || '审核失败'
+          setError('audit', data.error || '审核失败')
           return
         }
 
@@ -163,7 +177,7 @@ export const useAuditStore = defineStore('audit', () => {
         issue.status = status
       }
     } catch (e: any) {
-      error.value = e.message || '处理问题失败'
+      setError('issue-action', e.message || '处理问题失败')
     }
   }
 
@@ -224,7 +238,8 @@ export const useAuditStore = defineStore('audit', () => {
   }
 
   function clearError() {
-    error.value = null
+    clearSharedError()
+    issuesError.value = null
   }
 
   function resetState() {
@@ -245,7 +260,8 @@ export const useAuditStore = defineStore('audit', () => {
     robotMessages.value = []
     robotLoading.value = false
     loading.value = false
-    error.value = null
+    clearSharedError()
+    issuesError.value = null
   }
 
   return {
@@ -268,6 +284,7 @@ export const useAuditStore = defineStore('audit', () => {
     robotLoading,
     loading,
     error,
+    issuesError,
 
     // actions
     loadReport,

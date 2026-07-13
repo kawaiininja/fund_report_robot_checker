@@ -36,6 +36,19 @@ export interface Report {
   createdAt: string | null
 }
 
+export type UfaReconciliationScope = 'current' | 'cross'
+
+/** Shared reconciliation detail, used in Issue.highlightPos.recon and Issue.reconDetail */
+export interface ReconciliationDetail {
+  formula?: string
+  leftValue?: string | null
+  rightValue?: string | null
+  status?: string
+  ruleCode?: string | null
+  ruleName?: string | null
+  scope?: UfaReconciliationScope
+}
+
 export interface Issue {
   id: string
   reportId: string
@@ -51,14 +64,7 @@ export interface Issue {
     pageNumber?: number
     startOffset?: number
     endOffset?: number
-    recon?: {
-      formula: string
-      leftValue: string | null
-      rightValue: string | null
-      status: string
-      ruleCode: string | null
-      ruleName: string | null
-    }
+    recon?: ReconciliationDetail
   } | null
   status: string
   handler: string | null
@@ -69,14 +75,7 @@ export interface Issue {
   fundType?: string | null
   issueSource?: string | null
   elementType?: string | null
-  reconDetail?: {
-    formula?: string
-    leftValue?: string | null
-    rightValue?: string | null
-    status?: string
-    ruleCode?: string
-    ruleName?: string
-  } | null
+  reconDetail?: ReconciliationDetail | null
 }
 
 export interface IssueListResponse {
@@ -84,6 +83,14 @@ export interface IssueListResponse {
   page: number
   pageSize: number
   items: Issue[]
+}
+
+export interface IssueQuery {
+  severity?: string
+  status?: string
+  sectionId?: string
+  page?: number
+  pageSize?: number
 }
 
 export interface ReportContent {
@@ -171,6 +178,7 @@ function mapIssue(data: any): Issue {
                 status: data.highlight_pos.recon.status,
                 ruleCode: data.highlight_pos.recon.ruleCode ?? data.highlight_pos.recon.rule_code,
                 ruleName: data.highlight_pos.recon.ruleName ?? data.highlight_pos.recon.rule_name,
+                scope: data.highlight_pos.recon.scope,
               }
             : undefined,
         }
@@ -192,6 +200,7 @@ function mapIssue(data: any): Issue {
           status: data.highlight_pos.recon.status,
           ruleCode: data.highlight_pos.recon.ruleCode ?? data.highlight_pos.recon.rule_code,
           ruleName: data.highlight_pos.recon.ruleName ?? data.highlight_pos.recon.rule_name,
+          scope: data.highlight_pos.recon.scope,
         }
       : null,
   }
@@ -249,13 +258,7 @@ export async function getUfaSummary(reportId: string): Promise<UfaSummary> {
   return mapUfaSummary(res.data)
 }
 
-export async function getIssues(reportId: string, params?: {
-  severity?: string
-  status?: string
-  sectionId?: string
-  page?: number
-  pageSize?: number
-}): Promise<IssueListResponse> {
+export async function getIssues(reportId: string, params?: IssueQuery): Promise<IssueListResponse> {
   const queryParams: any = {}
   if (params?.severity) queryParams.severity = params.severity
   if (params?.status) queryParams.status = params.status
@@ -269,6 +272,50 @@ export async function getIssues(reportId: string, params?: {
     page: res.data.page,
     pageSize: res.data.page_size,
     items: (res.data.items || []).map(mapIssue),
+  }
+}
+
+/**
+ * Fetch all pages of issues, deduplicating by id with last-write-wins.
+ * Stops on an empty page or when a page contains no previously unseen ids.
+ */
+export async function getAllIssues(
+  reportId: string,
+  params: Omit<IssueQuery, 'page' | 'pageSize'> = {},
+  pageSize = 100,
+): Promise<IssueListResponse> {
+  const itemsById = new Map<string, Issue>()
+  let lastReportedTotal = 0
+  let page = 1
+  const maxPages = 1000
+
+  while (true) {
+    if (page > maxPages) {
+      throw new Error(`加载问题列表超过最大分页限制（${maxPages} 页）`)
+    }
+
+    const res = await getIssues(reportId, { ...params, page, pageSize })
+    lastReportedTotal = res.total
+
+    if (res.items.length === 0) break
+
+    let hasNewId = false
+    for (const item of res.items) {
+      if (!itemsById.has(item.id)) hasNewId = true
+      itemsById.set(item.id, item)
+    }
+
+    if (!hasNewId) break
+
+    page++
+  }
+
+  const items = Array.from(itemsById.values())
+  return {
+    total: Math.max(lastReportedTotal, items.length),
+    page: 1,
+    pageSize,
+    items,
   }
 }
 
@@ -557,5 +604,86 @@ export async function clearAllData(): Promise<ClearAllResult> {
       sessions: res.data.deleted?.sessions ?? 0,
       fileUrlsCleaned: res.data.deleted?.file_urls_cleaned ?? 0,
     },
+  }
+}
+
+export interface UfaFieldValue {
+  category: string
+  ufaAddress: string
+  label: string
+  rawValue: string
+  numericValue: number | null
+  sourceTableIndex: number | null
+  sourceRow: number | null
+  sourceCol: number | null
+}
+
+export interface UfaFieldsResponse {
+  reportId: string
+  runId: string | null
+  fields: UfaFieldValue[]
+}
+
+export async function getUfaFields(reportId: string): Promise<UfaFieldsResponse> {
+  const res = await client.get(`/reports/${reportId}/ufa-fields`)
+  return {
+    reportId: res.data.report_id,
+    runId: res.data.run_id,
+    fields: (res.data.fields || []).map((f: any) => ({
+      category: f.category,
+      ufaAddress: f.ufa_address,
+      label: f.label,
+      rawValue: f.raw_value,
+      numericValue: f.numeric_value,
+      sourceTableIndex: f.source_table_index,
+      sourceRow: f.source_row,
+      sourceCol: f.source_col,
+    })),
+  }
+}
+
+export interface UfaReconciliationResult {
+  id: string
+  ruleCode: string
+  ruleName: string
+  formula: string
+  status: string
+  severity: string
+  leftValue: string | null
+  rightValue: string | null
+  diffValue: string | null
+  message: string | null
+}
+
+export interface UfaReconciliationsResponse {
+  reportId: string
+  runId: string | null
+  scope: UfaReconciliationScope
+  results: UfaReconciliationResult[]
+}
+
+export async function getUfaReconciliations(
+  reportId: string,
+  scope: UfaReconciliationScope = 'current',
+): Promise<UfaReconciliationsResponse> {
+  const res = await client.get(`/reports/${reportId}/ufa-reconciliations`, { params: { scope } })
+  const responseScope = res.data.scope
+  const rawResults = Array.isArray(res.data.results) ? res.data.results : []
+  return {
+    reportId: String(res.data.report_id ?? reportId),
+    runId: res.data.run_id == null ? null : String(res.data.run_id),
+    scope: responseScope === 'current' || responseScope === 'cross' ? responseScope : scope,
+    results: rawResults.map((r: any) => ({
+      id: String(r.id ?? ''),
+      ruleCode: String(r.rule_code ?? 'UNKNOWN'),
+      ruleName: String(r.rule_name ?? '未命名规则'),
+      formula: String(r.formula ?? ''),
+      status: String(r.status ?? 'invalid'),
+      severity: String(r.severity ?? 'warning'),
+      leftValue: r.left_value == null ? null : String(r.left_value),
+      rightValue: r.right_value == null ? null : String(r.right_value),
+      diffValue: r.diff_value == null ? null : String(r.diff_value),
+      message: r.message == null ? null : String(r.message),
+    })),
   }
 }

@@ -32,11 +32,11 @@ from app.services.ufa.issue_presentation import (
     format_ufa_issue_title,
     map_ufa_issue_severity,
 )
-from app.services.ufa.reconciliation.engine import ReconciliationEngine
-from app.services.ufa.reconciliation.models import ReconciliationRule
-from app.services.ufa.reconciliation.postgres_data_loader import PostgresDataLoader
-from app.services.ufa.reconciliation.postgres_sink import PostgresReconciliationSink
+from app.services.ufa.pg_data_loader import PostgresDataLoader
+from app.services.ufa.pg_sink import PostgresReconciliationSink
 from app.services.ufa.rules_manager import get_ufa_rules_manager
+from fund_extractor.reconciliation.engine import ReconciliationEngine
+from fund_extractor.reconciliation.models import ReconciliationRule
 
 logger = logging.getLogger(__name__)
 
@@ -392,6 +392,9 @@ def _append_extraction_issue_rows(
     db.flush()
 
 
+_RECON_SKIP_STATUSES = {"pass", "skipped"}
+
+
 def _reconciliation_results_to_issues(
     rows: list[UFAReconciliationResult],
     *,
@@ -401,8 +404,7 @@ def _reconciliation_results_to_issues(
 
     issues: list[IssueCandidate] = []
     for row in rows:
-        is_pass = row.status == "pass"
-        if not is_pass and row.status not in {"failed", "evaluation_failed", "skipped", "field_missing", "formula_parse_failed"}:
+        if row.status in _RECON_SKIP_STATUSES:
             continue
         node_id = f"table_{row.source_table_index}" if row.source_table_index is not None else ""
         if not node_id and table_lookup:
@@ -412,6 +414,8 @@ def _reconciliation_results_to_issues(
             idx = resolve_table_index(row.formula or "", missing, table_lookup)
             if idx is not None:
                 node_id = f"table_{idx}"
+        run_obj = getattr(row, "run", None)
+        scope = getattr(run_obj, "scope", None) or "current"
         recon_detail = {
             "formula": row.formula or "",
             "leftValue": row.left_value,
@@ -419,19 +423,19 @@ def _reconciliation_results_to_issues(
             "status": row.status,
             "ruleCode": row.rule_code,
             "ruleName": row.rule_name or "",
+            "scope": scope,
         }
-        title = format_ufa_issue_title(row)
-        if is_pass:
-            title = f"✓ {title}"
         issues.append(IssueCandidate(
             rule_code=row.rule_code,
-            severity="info" if is_pass else map_ufa_issue_severity(row),
+            severity=map_ufa_issue_severity(row),
             section_id=node_id or "数据稽核",
-            title=title,
+            title=format_ufa_issue_title(row),
             description=format_ufa_issue_description(row),
             diff_value=format_ufa_issue_diff(row),
             node_id=node_id,
             recon_detail=recon_detail,
+            issue_source="data_validator",
+            element_type="data",
         ))
     return issues
 
@@ -484,6 +488,8 @@ def _missing_collection_table_issues(
                     "leftValue": None,
                     "rightValue": None,
                 },
+                issue_source="data_validator",
+                element_type="data",
             ))
     return issues
 

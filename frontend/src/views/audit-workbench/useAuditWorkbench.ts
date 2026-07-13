@@ -14,12 +14,30 @@ import {
   getReconciliationMatrix,
   getCrossPeriod,
   getUfaSummary,
+  getUfaFields,
+  getUfaReconciliations,
+  type Issue,
   type UfaSummary,
+  type UfaFieldValue,
+  type UfaReconciliationResult,
 } from '@/api/report'
 import { flashIssueTarget, focusIssueHighlight, getIssueHighlightPos, scrollToHighlightTarget } from './highlight'
 import { loadMockData } from './mockData'
+import {
+  buildAuditPanelModel,
+  filterUfaReconciliations,
+  isActionableStatus,
+  mapLegacyCrossRowToCrossPanelRow,
+  mapMatrixRowToComparisonPanelRow,
+  mapUfaCrossResultToCrossPanelRow,
+  resolvePanelResourceStatus,
+  type ComparisonPanelRow,
+  type CrossPanelRow,
+  type PanelTabKey,
+  type UfaFilter,
+} from './auditPanelClassification'
 
-export type RightTabKey = 'issues' | 'compare' | 'cross' | 'text'
+export type RightTabKey = PanelTabKey
 
 /** 正文默认视觉倍率：工具栏显示 100% 时，实际渲染等同旧版 110% 缩放 */
 export const CONTENT_BASE_ZOOM_PERCENT = 110
@@ -73,31 +91,113 @@ export function useAuditWorkbench() {
 
   // ---- 比对数据 ----
   const compareSources = ref([
-    { id: 'sec3', name: '§3 主要财务指标', checked: true },
-    { id: 'bs', name: '资产负债表', checked: true },
-    { id: 'eq', name: '净资产变动表', checked: true },
-    { id: 'port', name: '投资组合', checked: true },
+    { id: 'sec3' as const, name: '§3 主要财务指标', checked: true },
+    { id: 'bs' as const, name: '资产负债表', checked: true },
+    { id: 'eq' as const, name: '净资产变动表', checked: true },
+    { id: 'port' as const, name: '投资组合', checked: true },
   ])
-  const compareResults = ref<
-    { field: string; reportVal: string; valVal: string; taVal: string; posVal: string; matchState: 'match' | 'tolerance' | 'mismatch' }[]
-  >([])
+  const compareResults = ref<ComparisonPanelRow[]>([])
   const crossPeriods = ref({ current: '本期', previous: '上期' })
-  const crossResults = ref<
-    { field: string; currentVal: string; previousVal: string; type: string; level: 'danger' | 'warning' | 'info'; status: string }[]
-  >([])
+  const crossResults = ref<CrossPanelRow[]>([])
+  const crossNoPrevious = ref(false)
   const ufaSummary = ref<UfaSummary | null>(null)
-  const textChecks = ref<
-    { id: string; type: string; content: string; section: string; suggestion: string; level: string }[]
-  >([])
+  const ufaFields = ref<UfaFieldValue[]>([])
+  const ufaCurrentResults = ref<UfaReconciliationResult[]>([])
+  const ufaCrossResults = ref<UfaReconciliationResult[]>([])
+  /** @deprecated Task7 前 View 兼容别名，等同 ufaCurrentResults */
+  const ufaReconciliations = ufaCurrentResults
+
+  const comparisonError = ref<string | null>(null)
+  const currentError = ref<string | null>(null)
+  const crossError = ref<string | null>(null)
+  const comparisonLoading = ref(false)
+  const currentLoading = ref(false)
+  const crossLoading = ref(false)
+  const currentFilter = ref<UfaFilter>('all')
+  const crossFilter = ref<UfaFilter>('all')
 
   // ---- 计算属性 ----
+  const groupedUfaFields = computed(() => {
+    const groups: Record<string, UfaFieldValue[]> = {}
+    for (const f of ufaFields.value) {
+      const cat = f.category || '其他字段'
+      if (!groups[cat]) {
+        groups[cat] = []
+      }
+      groups[cat].push(f)
+    }
+    return groups
+  })
+
+  const auditPanelModel = computed(() =>
+    buildAuditPanelModel({
+      issues: auditStore.issues,
+      comparisons: compareResults.value,
+      current: ufaCurrentResults.value,
+      cross: crossResults.value,
+    }),
+  )
+
+  /** View 兼容：优先还原真实 Issue，合成失败项映射为最小 Issue 形状 */
+  const filteredIssues = computed(() => {
+    return auditPanelModel.value.issues.map((finding) => {
+      const original = finding.original
+      if (finding.issueId && original && typeof original === 'object' && 'reportId' in original) {
+        return original as Issue
+      }
+      return {
+        id: finding.id,
+        reportId: reportId.value || '',
+        severity: finding.severity,
+        section: '',
+        sectionTitle: '',
+        title: finding.title,
+        description: finding.description,
+        ruleId: null,
+        highlightPos: null,
+        status: finding.status === '待处理' ? finding.status : '待处理',
+        handler: null,
+        handledAt: null,
+        createdAt: null,
+        diffValue: null,
+        aiSuggestion: null,
+        fundType: null,
+        issueSource:
+          finding.source === 'text'
+            ? 'ai_audit'
+            : finding.source === 'issues'
+              ? null
+              : 'data_validator',
+        elementType: finding.source === 'text' ? 'text' : 'data',
+        reconDetail: null,
+        dataQuality: finding.dataQuality,
+        stableKey: finding.stableKey,
+      } as Issue & { dataQuality?: string; stableKey?: string }
+    })
+  })
+
+  const textChecks = computed(() => {
+    return auditPanelModel.value.text.map((i, idx) => ({
+      id: i.id,
+      displayId: `TC-${idx + 1}`,
+      type: i.ruleId || '规则检出',
+      content: i.title,
+      section: i.sectionTitle || i.section,
+      suggestion: i.aiSuggestion || i.description,
+      level: i.severity,
+      status: i.status,
+      aiSuggestion: i.aiSuggestion,
+      description: i.description,
+    }))
+  })
+
   const issueStats = computed(() => {
-    const issues = auditStore.issues
+    const issues = auditPanelModel.value.issues
     return {
       danger: issues.filter((i) => i.severity === 'danger').length,
       warning: issues.filter((i) => i.severity === 'warning').length,
       info: issues.filter((i) => i.severity === 'info').length,
-      skip: issues.filter((i) => i.status === '已忽略').length,
+      skip: issues.filter((i) => i.status === '已忽略' || i.severity === 'skip').length,
     }
   })
 
@@ -113,7 +213,7 @@ export function useAuditWorkbench() {
     for (const row of compareResults.value) {
       items.push({
         field: row.field,
-        value: row.reportVal,
+        value: row.reportValue,
         source: row.matchState === 'match' ? '各源一致' : row.matchState === 'tolerance' ? '容差内' : '存在差异',
         mismatch: row.matchState === 'mismatch',
       })
@@ -133,6 +233,136 @@ export function useAuditWorkbench() {
 
   const flatTree = computed(() => renderTree(auditStore.documentTree))
 
+  const filteredUfaReconciliations = computed(() =>
+    filterUfaReconciliations(ufaCurrentResults.value, currentFilter.value),
+  )
+
+  const filteredCrossResults = computed(() => {
+    if (crossFilter.value === 'all') return crossResults.value
+    return crossResults.value.filter((row) => isActionableStatus(row.status))
+  })
+
+  /** View 兼容：旧模板期望 currentVal/previousVal/type/level */
+  const filteredCrossResultsLegacy = computed(() =>
+    filteredCrossResults.value.map((row) => ({
+      ...row,
+      currentVal: row.currentValue,
+      previousVal: row.previousValue,
+      type: row.ruleCode,
+      level: row.severity,
+    })),
+  )
+
+  /** View 兼容：旧模板期望 reportVal/valVal/taVal/posVal */
+  const compareResultsLegacy = computed(() =>
+    compareResults.value.map((row) => ({
+      ...row,
+      reportVal: row.reportValue,
+      valVal: row.sourceValues.sec3,
+      taVal: row.sourceValues.bs,
+      posVal: row.sourceValues.port,
+    })),
+  )
+
+  const compareTabState = computed(() =>
+    resolvePanelResourceStatus({
+      loading: comparisonLoading.value,
+      error: comparisonError.value,
+      total: compareResults.value.length,
+      visible: compareResults.value.length,
+    }),
+  )
+  const currentTabState = computed(() =>
+    resolvePanelResourceStatus({
+      loading: currentLoading.value,
+      error: currentError.value,
+      total: ufaCurrentResults.value.length,
+      visible: filteredUfaReconciliations.value.length,
+    }),
+  )
+  const crossTabState = computed(() => {
+    if (crossNoPrevious.value && !crossLoading.value && !crossError.value && crossResults.value.length === 0) {
+      return 'empty' as const
+    }
+    return resolvePanelResourceStatus({
+      loading: crossLoading.value,
+      error: crossError.value,
+      total: crossResults.value.length,
+      visible: filteredCrossResults.value.length,
+    })
+  })
+  const issuesTabState = computed(() =>
+    resolvePanelResourceStatus({
+      loading: auditStore.loading,
+      error: auditStore.issuesError ?? null,
+      total: auditPanelModel.value.issues.length,
+      visible: auditPanelModel.value.issues.length,
+    }),
+  )
+  const textTabState = computed(() =>
+    resolvePanelResourceStatus({
+      loading: auditStore.loading,
+      error: auditStore.issuesError ?? null,
+      total: auditPanelModel.value.text.length,
+      visible: auditPanelModel.value.text.length,
+    }),
+  )
+
+  async function loadComparisonData(rid: string) {
+    comparisonLoading.value = true
+    comparisonError.value = null
+    try {
+      const matrix = await getReconciliationMatrix(rid)
+      compareResults.value = matrix.map(mapMatrixRowToComparisonPanelRow)
+    } catch (e: any) {
+      comparisonError.value = e?.message || '多源比对加载失败'
+    } finally {
+      comparisonLoading.value = false
+    }
+  }
+
+  async function loadCurrentReconciliations(rid: string) {
+    currentLoading.value = true
+    currentError.value = null
+    try {
+      const ufaReconRes = await getUfaReconciliations(rid, 'current')
+      ufaCurrentResults.value = ufaReconRes.results
+    } catch (e: any) {
+      currentError.value = e?.message || '当期比对加载失败'
+    } finally {
+      currentLoading.value = false
+    }
+  }
+
+  async function loadCrossReconciliations(rid: string) {
+    crossLoading.value = true
+    crossError.value = null
+    crossNoPrevious.value = false
+    try {
+      const [ufaCrossRes, legacyCross] = await Promise.all([
+        getUfaReconciliations(rid, 'cross').catch((e: any) => {
+          throw new Error(e?.message || 'UFA 跨期加载失败')
+        }),
+        getCrossPeriod(rid).catch((e: any) => {
+          // 无上期报告属于空态，不是致命错误
+          if (String(e?.message || e).includes('上期') || e?.response?.status === 404) {
+            return { previousReportId: null as string | null, rows: [] as Awaited<ReturnType<typeof getCrossPeriod>>['rows'] }
+          }
+          throw e
+        }),
+      ])
+      ufaCrossResults.value = ufaCrossRes.results
+      const ufaRows = ufaCrossRes.results.map(mapUfaCrossResultToCrossPanelRow)
+      const legacyRows = legacyCross.rows.map(mapLegacyCrossRowToCrossPanelRow)
+      crossResults.value = [...ufaRows, ...legacyRows]
+      crossNoPrevious.value = !legacyCross.previousReportId && legacyRows.length === 0 && ufaRows.length === 0
+    } catch (e: any) {
+      crossError.value = e?.message || '跨期比对加载失败'
+    } finally {
+      crossLoading.value = false
+    }
+  }
+
   // ---- 数据加载 ----
   async function loadReconciliationData(rid: string) {
     try {
@@ -141,37 +371,24 @@ export function useAuditWorkbench() {
       ufaSummary.value = null
     }
     try {
-      const matrix = await getReconciliationMatrix(rid)
-      compareResults.value = matrix.map((row) => ({
-        field: `${row.field} (${row.ruleCode})`,
-        reportVal: row.left?.value != null ? String(row.left.value) : '—',
-        valVal: row.right?.source === '§3' ? String(row.right.value ?? '—') : '—',
-        taVal: row.right?.source === 'balance_sheet' ? String(row.right.value ?? '—') : '—',
-        posVal: row.delta != null ? String(row.delta) : '—',
-        matchState: row.status === 'pass' ? 'match' as const : row.status === 'fail' ? 'mismatch' as const : 'tolerance' as const,
-      }))
-    } catch { /* 无数据时保留空表 */ }
-    try {
-      const cross = await getCrossPeriod(rid)
-      crossResults.value = cross.rows.map((row) => ({
-        field: row.field,
-        currentVal: row.currentValue != null ? String(row.currentValue) : '—',
-        previousVal: row.previousValue != null ? String(row.previousValue) : '—',
-        type: row.ruleCode,
-        level: row.level as 'danger' | 'warning' | 'info',
-        status: row.status,
-      }))
-    } catch { /* 无上期报告 */ }
-    textChecks.value = auditStore.issues
-      .filter((i) => i.severity === 'info' || (i.title && /文字|披露|模板|用词/.test(i.title)))
-      .map((i, idx) => ({
-        id: `TC-${idx + 1}`,
-        type: i.ruleId || '规则检出',
-        content: i.title,
-        section: i.sectionTitle || i.section,
-        suggestion: i.aiSuggestion || i.description,
-        level: i.severity,
-      }))
+      const ufaRes = await getUfaFields(rid)
+      ufaFields.value = ufaRes.fields
+    } catch {
+      ufaFields.value = []
+    }
+    await Promise.allSettled([
+      loadComparisonData(rid),
+      loadCurrentReconciliations(rid),
+      loadCrossReconciliations(rid),
+    ])
+  }
+
+  async function retryTab(tab: RightTabKey) {
+    if (!reportId.value) return
+    if (tab === 'compare') await loadComparisonData(reportId.value)
+    else if (tab === 'current') await loadCurrentReconciliations(reportId.value)
+    else if (tab === 'cross') await loadCrossReconciliations(reportId.value)
+    else if (tab === 'issues' || tab === 'text') await auditStore.loadIssues(reportId.value)
   }
 
   async function loadFromBackend(rid: string) {
@@ -371,8 +588,9 @@ export function useAuditWorkbench() {
     nextTick(() => {
       if (!contentRef.value) return
       let searchText = ''
-      if (row.currentVal && row.currentVal !== '—') {
-        searchText = String(row.currentVal).trim()
+      const currentVal = row.currentVal ?? row.currentValue
+      if (currentVal && currentVal !== '—') {
+        searchText = String(currentVal).trim()
       } else if (row.field) {
         searchText = String(row.field).trim()
       }
@@ -597,25 +815,45 @@ export function useAuditWorkbench() {
     }
   }
 
-  const crossFilter = ref<'all' | 'mismatch'>('all')
-
-  const filteredCrossResults = computed(() => {
-    if (crossFilter.value === 'all') return crossResults.value
-    return crossResults.value.filter((r) => r.status === 'fail' || r.level === 'danger' || r.level === 'warning')
-  })
-
   return {
     // 状态
     contentRef, expandedNodes, activeRightTab, zoomLevel, contentScale, viewMode,
     searchVisible, searchText, searchMatches, currentMatchIndex,
     mockMode, loadError, reportId, downloading,
     showSubmitModal, submitting, showVersionHistory, versionHistory,
-    compareSources, compareResults, crossPeriods, crossResults, 
-    crossFilter, filteredCrossResults, textChecks, ufaSummary,
+    compareSources,
+    compareResults: compareResultsLegacy,
+    compareResultsNormalized: compareResults,
+    crossPeriods,
+    crossResults: filteredCrossResultsLegacy,
+    crossResultsNormalized: crossResults,
+    crossFilter,
+    filteredCrossResults: filteredCrossResultsLegacy,
+    currentFilter,
+    filteredUfaReconciliations,
+    textChecks,
+    ufaSummary,
+    ufaFields,
+    ufaReconciliations,
+    ufaCurrentResults,
+    ufaCrossResults,
+    comparisonError,
+    currentError,
+    crossError,
+    comparisonLoading,
+    currentLoading,
+    crossLoading,
+    crossNoPrevious,
     // 计算属性
-    issueStats, reportTitle, structuredData, flatTree,
+    auditPanelModel,
+    compareTabState,
+    currentTabState,
+    crossTabState,
+    issuesTabState,
+    textTabState,
+    issueStats, reportTitle, structuredData, flatTree, groupedUfaFields, filteredIssues,
     // 方法
-    retryLoad, selectNode, selectIssue, selectCrossResult, handleContentClick,
+    retryLoad, retryTab, selectNode, selectIssue, selectCrossResult, handleContentClick,
     handleIssueAction, startAudit, toggleNode, severityLabel,
     zoomIn, zoomOut, zoomReset,
     performSearch, searchNext, searchPrev,

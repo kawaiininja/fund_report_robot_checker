@@ -168,6 +168,39 @@ async def _batch_llm_review(
     return results
 
 
+def _stamp_issue_origin(
+    candidates: list,
+    *,
+    issue_source: str,
+    element_type: str,
+) -> list:
+    """为 IssueCandidate 列表打上来源标记，返回新对象列表。
+
+    仅在字段为 None 时填充默认值；已有值的 candidate 保留原值（provenance 优先）。
+    不修改传入的原对象。
+    """
+    return [
+        candidate.model_copy(update={
+            "issue_source": candidate.issue_source or issue_source,
+            "element_type": candidate.element_type or element_type,
+        })
+        for candidate in candidates
+    ]
+
+
+def _resolve_issue_origin(candidate) -> tuple[str | None, str | None]:
+    """解析落库 provenance，仅对 None 值应用兼容 fallback。"""
+    issue_source = candidate.issue_source
+    if issue_source is None and candidate.rule_code.startswith("UFA-"):
+        issue_source = "data_validator"
+
+    element_type = candidate.element_type
+    if element_type is None and issue_source == "data_validator":
+        element_type = "data"
+
+    return issue_source, element_type
+
+
 def _markdown_table_to_html(markdown_text: str) -> str:
     """将 Markdown 格式的表格转换为 HTML <table> 元素"""
     import html as html_lib
@@ -286,6 +319,7 @@ async def run_audit_pipeline(
         structured = None
         preprocessing_ctx = None
         _cached_sections_dict: list[dict] | None = None
+        file_path_str: str | None = None
 
         def _get_sections_dict() -> list[dict]:
             nonlocal _cached_sections_dict
@@ -331,6 +365,27 @@ async def run_audit_pipeline(
                 report_type=report.report_type,
                 fund_type=fund_type,
             )
+
+            # 解析文件路径供 Channel U（UFA 提取+勾稽）使用
+            # audit_only 路径跳过了 else 分支的文件路径解析，需在此补充
+            if report.file_url:
+                try:
+                    from ..core.file_safety import safe_resolve_upload_path
+                    _file_path_obj = safe_resolve_upload_path(report.file_url)
+                    if _file_path_obj and _file_path_obj.exists():
+                        file_path_str = str(_file_path_obj)
+                        logger.debug(
+                            "[Pipeline] audit_only: 文件路径解析成功: %s", file_path_str
+                        )
+                    else:
+                        logger.warning(
+                            "[Pipeline] audit_only: 文件不存在，Channel U 将跳过: %s",
+                            report.file_url,
+                        )
+                except Exception as e:
+                    logger.warning(
+                        "[Pipeline] audit_only: 文件路径解析失败，Channel U 将跳过: %s", e
+                    )
         else:
             # ---- Stage 1: 文件类型检测与路由 ----
             update_task_progress(task_id, "doc_parse", 0.1)
@@ -621,7 +676,7 @@ async def run_audit_pipeline(
             ufa_store = None
             try:
                 from ..services.channel_u_service import run_channel_u
-                from ..services.ufa.reconciliation.postgres_data_loader import PostgresDataLoader
+                from ..services.ufa.pg_data_loader import PostgresDataLoader
 
                 channel_u = run_channel_u(
                     db=db,
@@ -630,7 +685,12 @@ async def run_audit_pipeline(
                     disabled_rule_codes=disabled_codes,
                 )
                 if channel_u:
-                    numeric_issues.extend(channel_u.issues)
+                    stamped_u = _stamp_issue_origin(
+                        channel_u.issues,
+                        issue_source="data_validator",
+                        element_type="data",
+                    )
+                    numeric_issues.extend(stamped_u)
                     logger.info(
                         "[Pipeline] 通道U（UFA稽核）: %s issues, summary=%s",
                         len(channel_u.issues),
@@ -668,7 +728,12 @@ async def run_audit_pipeline(
                     db_fund_type=fund_type_from_db,
                 )
                 rule_issues = await asyncio.to_thread(run_rules, ctx)
-                numeric_issues.extend(rule_issues)
+                stamped_a = _stamp_issue_origin(
+                    rule_issues,
+                    issue_source="rule",
+                    element_type="data",
+                )
+                numeric_issues.extend(stamped_a)
                 logger.info(f"[Pipeline] 通道A（规则引擎）: {len(rule_issues)} issues")
             except Exception as e:
                 logger.error(f"[Pipeline] 通道A异常（不阻塞）: {e}", exc_info=True)
@@ -678,7 +743,12 @@ async def run_audit_pipeline(
                 try:
                     db_result = await asyncio.to_thread(run_db_validation, report_id, extracted_data)
                     db_issues = db_result.issues
-                    numeric_issues.extend(db_issues)
+                    stamped_b = _stamp_issue_origin(
+                        db_issues,
+                        issue_source="data_validator",
+                        element_type="data",
+                    )
+                    numeric_issues.extend(stamped_b)
                     logger.info(f"[Pipeline] 通道B（DB验证）: {len(db_issues)} issues, checked={db_result.checked_fields}")
                 except Exception as e:
                     logger.error(f"[Pipeline] 通道B异常（不阻塞）: {e}", exc_info=True)
@@ -717,6 +787,8 @@ async def run_audit_pipeline(
                         section_id=ti.get("section_id", "sec1"),
                         title=ti.get("title", "文字审核问题"),
                         description=ti.get("description", ""),
+                        issue_source="ai_audit",
+                        element_type="text",
                     ))
                 logger.info(f"[Pipeline] 通道C（文字AI审核）: {len(text_issues_raw)} issues")
             except Exception as e:
@@ -769,7 +841,6 @@ async def run_audit_pipeline(
             ai_suggestion = review_result.get("ai_suggestion")
 
             highlight_type = "table" if candidate.node_id.startswith("table_") else "text"
-            is_channel_u = candidate.rule_code.startswith("UFA-")
             highlight_pos = None
             if candidate.node_id:
                 highlight_pos = {
@@ -778,6 +849,9 @@ async def run_audit_pipeline(
                 }
                 if candidate.recon_detail:
                     highlight_pos["recon"] = candidate.recon_detail
+
+            issue_source, element_type = _resolve_issue_origin(candidate)
+
             issue = AuditIssue(
                 report_id=uuid.UUID(report_id),
                 severity=candidate.severity,
@@ -790,8 +864,8 @@ async def run_audit_pipeline(
                 diff_value=candidate.diff_value or "",
                 ai_suggestion=ai_suggestion,
                 status="待处理",
-                issue_source="data_validator" if is_channel_u else None,
-                element_type="data" if is_channel_u else None,
+                issue_source=issue_source,
+                element_type=element_type,
             )
             db.add(issue)
             saved_count += 1

@@ -161,6 +161,8 @@ class IssueCandidate(BaseModel):
     page_number: int = 0
     diff_value: str = ""
     recon_detail: dict | None = None
+    issue_source: str | None = None
+    element_type: str | None = None
 
 class RuleContext(BaseModel):
     """规则执行上下文"""
