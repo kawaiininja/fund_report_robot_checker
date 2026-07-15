@@ -345,6 +345,12 @@ def _persist_field_values(
         # Clean multi-line content from UFA address to prevent duplicate keys.
         # Extraction may include \n from multi-line table headers.
         clean_address = _clean_ufa_address(row.get("ufa_address", ""))
+        if row.get("is_code_field"):
+            numeric_value = None
+        elif row.get("numeric_value") is not None:
+            numeric_value = row["numeric_value"]
+        else:
+            numeric_value = _to_decimal(row["raw_value"])
         db.add(UFAFieldValue(
             run_id=run.id,
             report_id=report.id,
@@ -352,7 +358,7 @@ def _persist_field_values(
             ufa_address=clean_address,
             label=row["label"],
             raw_value=row["raw_value"],
-            numeric_value=_to_decimal(row["raw_value"]),
+            numeric_value=numeric_value,
             source_table_index=row.get("source_table_index"),
             source_row=row.get("source_row"),
             source_col=row.get("source_col"),
@@ -386,14 +392,21 @@ def _append_extraction_issue_rows(
     field_count: int = 0,
 ) -> None:
     if meta.errors:
+        joined = "；".join(meta.errors)
+        # Conflicting duplicate UFA keys are data-quality defects, not soft noise.
+        severity = (
+            "danger"
+            if any("duplicate UFA values ignored" in err for err in meta.errors)
+            else "warning"
+        )
         db.add(UFAReconciliationResult(
             run_id=recon_run.id,
             rule_code="UFA-EXTRACT-001",
             rule_name="UFA 提取过程异常",
             formula="",
             status="evaluation_failed",
-            severity="warning",
-            message="；".join(meta.errors),
+            severity=severity,
+            message=joined,
         ))
         recon_run.rules_total = (recon_run.rules_total or 0) + 1
         recon_run.rules_skipped = (recon_run.rules_skipped or 0) + 1

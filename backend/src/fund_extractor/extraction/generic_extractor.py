@@ -5,6 +5,7 @@
 """
 
 from ..cleaning.cleaner import DataCleaner
+from ..reconciliation.formula_semantics import is_code_field_text
 from ..ufa.address import ExtractedField
 from ..ufa.mapper import build_ufa_key
 
@@ -45,13 +46,13 @@ class GenericNumericExtractor:
                 if not text:
                     continue
                 col_name = col_labels[col_idx] if col_idx < len(col_labels) else f"列{col_idx + 1}"
-                numeric = self.cleaner.clean(text, col_name)
-                if numeric is None:
-                    continue
-
                 item = row_label or f"行{row_idx + 1}"
                 period = col_name or f"列{col_idx + 1}"
                 ufa = build_ufa_key(table_name, item, period, share, sub_table)
+                is_code = is_code_field_text(item, col_name, ufa)
+                numeric = None if is_code else self.cleaner.clean(text, col_name)
+                if numeric is None and not is_code:
+                    continue
 
                 fields.append(ExtractedField(
                     table_name=table_name,

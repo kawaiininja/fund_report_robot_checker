@@ -48,7 +48,22 @@ def run_extract_pipeline(
     errors: list[str] = []
     duplicate_count = int(result.summary.get("duplicate_ufa_count") or 0)
     if duplicate_count:
-        errors.append(f"duplicate UFA values ignored: {duplicate_count}")
+        details = result.summary.get("duplicate_ufa_keys") or []
+        if not details and hasattr(result.store, "duplicate_details"):
+            details = result.store.duplicate_details(limit=20)
+        key_bits = [
+            f"{d.get('ufa')} ({d.get('kept')}≠{d.get('ignored')})"
+            for d in details
+            if isinstance(d, dict) and d.get("ufa")
+        ]
+        suffix = ""
+        if key_bits:
+            shown = ", ".join(key_bits[:10])
+            more = duplicate_count - min(len(key_bits), 10)
+            suffix = f"；keys: {shown}"
+            if more > 0:
+                suffix += f" (+{more} more)"
+        errors.append(f"duplicate UFA values ignored: {duplicate_count}{suffix}")
 
     return PipelineExtractionResult(
         fields=fields,

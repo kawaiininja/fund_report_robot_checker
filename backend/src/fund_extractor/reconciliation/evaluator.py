@@ -8,6 +8,11 @@ from ..ufa.store import UFAStore
 from .formula_ast import BinaryOp, Equation, Expression, FieldRef, FormulaParseError, FunctionCall, Number
 from .formula_cache import FormulaAstCache
 from .formula_parser import FormulaParser
+from .formula_semantics import (
+    is_code_field_text,
+    is_component_subset_equation,
+    normalize_code_value,
+)
 from .models import ReconciliationResult
 
 
@@ -48,10 +53,15 @@ class FormulaEvaluator:
         return self.evaluate_equation(equation, store)
 
     def evaluate_equation(self, equation: Equation, store: UFAStore) -> ReconciliationResult:
+        code_result = self._try_code_string_equality(equation, store)
+        if code_result is not None:
+            return code_result
+
         missing: list[str] = []
+        blank: list[str] = []
         try:
-            left = self._eval(equation.left, store, missing)
-            right = self._eval(equation.right, store, missing)
+            left = self._eval(equation.left, store, missing, blank)
+            right = self._eval(equation.right, store, missing, blank)
         except FormulaEvaluationError as exc:
             if str(exc) == ErrorCode.E_SUBTABLE_AMBIGUOUS.value:
                 return ReconciliationResult(
@@ -76,6 +86,18 @@ class FormulaEvaluator:
                 missing_fields=self._dedupe(missing),
             )
 
+        # Blank ("—"/"") coerced to 0 on one side only → treat as extraction gap,
+        # not a numeric mismatch (e.g. 股票公允价值本年度 blank while 股票投资有值).
+        if blank and ((left == 0 and right != 0) or (right == 0 and left != 0)):
+            return ReconciliationResult(
+                formula=equation.source,
+                status="field_missing",
+                left_value=left,
+                right_value=right,
+                missing_fields=self._dedupe(blank),
+                message="一侧字段为空（非数值零），按提取缺失处理",
+            )
+
         diff = left - right
         status = "pass" if abs(diff) <= self.tolerance else "failed"
         if status == "failed":
@@ -86,12 +108,76 @@ class FormulaEvaluator:
                     left = alt_left
                     diff = alt_diff
                     status = "pass"
+
+        # 应付交易费用 = 其中：交易所市场 → component ⊆ total
+        if status == "failed":
+            is_subset, component_side = is_component_subset_equation(equation.source)
+            if is_subset:
+                component = left if component_side == "left" else right
+                total = right if component_side == "left" else left
+                if component >= 0 and total + self.tolerance >= component:
+                    status = "pass"
+                    diff = total - component
+                    return ReconciliationResult(
+                        formula=equation.source,
+                        status=status,
+                        left_value=left,
+                        right_value=right,
+                        diff_value=diff,
+                        message="子集口径：含「其中」一侧不超过另一侧，视为通过",
+                    )
+
         return ReconciliationResult(
             formula=equation.source,
             status=status,
             left_value=left,
             right_value=right,
             diff_value=diff,
+        )
+
+    def _try_code_string_equality(
+        self,
+        equation: Equation,
+        store: UFAStore,
+    ) -> ReconciliationResult | None:
+        """Compare fund/share codes as strings so leading zeros are preserved."""
+        if not isinstance(equation.left, FieldRef) or not isinstance(equation.right, FieldRef):
+            return None
+        left_token = equation.left.token
+        right_token = equation.right.token
+        if not (
+            is_code_field_text(left_token)
+            and is_code_field_text(right_token)
+        ):
+            return None
+
+        missing: list[str] = []
+        left_raw = store.get_raw_by_formula_token(left_token)
+        right_raw = store.get_raw_by_formula_token(right_token)
+        if left_raw is None or not str(left_raw).strip():
+            missing.append(left_token)
+        if right_raw is None or not str(right_raw).strip():
+            missing.append(right_token)
+        if missing:
+            return ReconciliationResult(
+                formula=equation.source,
+                status="field_missing",
+                left_value=normalize_code_value(left_raw),
+                right_value=normalize_code_value(right_raw),
+                missing_fields=self._dedupe(missing),
+                message="代码字段缺失，按字符串比对跳过数值清洗",
+            )
+
+        left_s = normalize_code_value(left_raw)
+        right_s = normalize_code_value(right_raw)
+        status = "pass" if left_s == right_s else "failed"
+        return ReconciliationResult(
+            formula=equation.source,
+            status=status,
+            left_value=left_s,
+            right_value=right_s,
+            diff_value="" if status == "pass" else f"{left_s} ≠ {right_s}",
+            message="代码字段按字符串等比对（保留前导零）",
         )
 
     def _is_table_extracted(self, token: str, store: UFAStore) -> bool:
@@ -120,7 +206,15 @@ class FormulaEvaluator:
                 return True
         return False
 
-    def _eval(self, expr: Expression, store: UFAStore, missing: list[str]) -> Decimal:
+    def _eval(
+        self,
+        expr: Expression,
+        store: UFAStore,
+        missing: list[str],
+        blank: list[str] | None = None,
+    ) -> Decimal:
+        if blank is None:
+            blank = []
         if isinstance(expr, Number):
             return expr.value
         if isinstance(expr, FieldRef):
@@ -135,6 +229,7 @@ class FormulaEvaluator:
             if value is None:
                 if store.has_field(expr.token):
                     if store.is_blank_numeric_field(expr.token):
+                        blank.append(expr.token)
                         return Decimal("0")
                     missing.append(expr.token)
                     return Decimal("0")
@@ -145,8 +240,8 @@ class FormulaEvaluator:
             return value
         if isinstance(expr, BinaryOp):
             missing_before = len(missing)
-            left = self._eval(expr.left, store, missing)
-            right = self._eval(expr.right, store, missing)
+            left = self._eval(expr.left, store, missing, blank)
+            right = self._eval(expr.right, store, missing, blank)
             if expr.op == "+":
                 return left + right
             if expr.op == "-":
@@ -159,14 +254,22 @@ class FormulaEvaluator:
                 return left / right
             raise FormulaEvaluationError(f"unsupported operator: {expr.op}")
         if isinstance(expr, FunctionCall):
-            return self._eval_function(expr, store, missing)
+            return self._eval_function(expr, store, missing, blank)
         raise FormulaEvaluationError(f"unsupported expression: {expr!r}")
 
-    def _eval_function(self, expr: FunctionCall, store: UFAStore, missing: list[str]) -> Decimal:
+    def _eval_function(
+        self,
+        expr: FunctionCall,
+        store: UFAStore,
+        missing: list[str],
+        blank: list[str] | None = None,
+    ) -> Decimal:
+        if blank is None:
+            blank = []
         name = expr.name.upper()
         if name == "ROUND":
-            value = self._eval(expr.args[0], store, missing)
-            places = self._eval(expr.args[1], store, missing)
+            value = self._eval(expr.args[0], store, missing, blank)
+            places = self._eval(expr.args[1], store, missing, blank)
             try:
                 quant = Decimal("1").scaleb(-int(places))
                 return value.quantize(quant, rounding=ROUND_HALF_UP)
@@ -174,10 +277,10 @@ class FormulaEvaluator:
                 raise FormulaEvaluationError("invalid ROUND precision") from exc
 
         if name == "SUM":
-            return self._eval_sum(expr.args[0], store, missing)
+            return self._eval_sum(expr.args[0], store, missing, blank)
 
         if name == "MIN":
-            values = [self._eval(arg, store, missing) for arg in expr.args]
+            values = [self._eval(arg, store, missing, blank) for arg in expr.args]
             return min(values)
 
         raise FormulaEvaluationError(f"unsupported function: {expr.name}")
@@ -186,7 +289,15 @@ class FormulaEvaluator:
         r"(?:本年度|上年度|前年度)（份额[一二三四五六]）$"
     )
 
-    def _eval_sum(self, expr: Expression, store: UFAStore, missing: list[str]) -> Decimal:
+    def _eval_sum(
+        self,
+        expr: Expression,
+        store: UFAStore,
+        missing: list[str],
+        blank: list[str] | None = None,
+    ) -> Decimal:
+        if blank is None:
+            blank = []
         if isinstance(expr, FieldRef):
             if store.has_sub_table_ambiguity(expr.token):
                 missing.append(expr.token)
@@ -204,6 +315,7 @@ class FormulaEvaluator:
                 return exact
             if store.has_field(expr.token):
                 if store.is_blank_numeric_field(expr.token):
+                    blank.append(expr.token)
                     return Decimal("0")
                 missing.append(expr.token)
                 return Decimal("0")
@@ -225,7 +337,7 @@ class FormulaEvaluator:
             missing.append(expr.token)
             return Decimal("0")
 
-        return self._eval(expr, store, missing)
+        return self._eval(expr, store, missing, blank)
 
     @staticmethod
     def _subordinate_share_total_alias(token: str) -> str | None:

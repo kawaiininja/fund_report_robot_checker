@@ -9,6 +9,7 @@ import {
   mapMatrixRowToComparisonPanelRow,
   mapLegacyCrossRowToCrossPanelRow,
   mapUfaCrossResultToCrossPanelRow,
+  areReciprocalFormulas,
   type ComparisonPanelRow,
   type CrossPanelRow,
 } from '../auditPanelClassification'
@@ -379,6 +380,128 @@ describe('buildAuditPanelModel', () => {
     const ufaFindings = model.issues.filter((f) => f.ruleCode === 'G-001')
     expect(ufaFindings).toHaveLength(1)
     expect(ufaFindings[0].issueId).toBe('real-issue-1')
+  })
+
+  it('detects reciprocal A=B / B=A formulas', () => {
+    expect(
+      areReciprocalFormulas(
+        '中报_基金主代码_（份额二） = 四季报_交易代码_（份额二）',
+        '中报_交易代码_（份额二） = 四季报_基金主代码_（份额二）',
+      ),
+    ).toBe(true)
+    expect(areReciprocalFormulas('A = B', 'A = B')).toBe(false)
+    expect(areReciprocalFormulas('A = B', 'C = D')).toBe(false)
+  })
+
+  it('clusters reciprocal formula findings into one rule-cluster card', () => {
+    const model = buildAuditPanelModel({
+      issues: [
+        issue({
+          id: 'iss-708',
+          issueSource: 'data_validator',
+          elementType: 'data',
+          title: '[规则配置错误] 数据稽核：跨期勾稽',
+          description: '配置错误',
+          reconDetail: {
+            ruleCode: 'UFA-708',
+            scope: 'cross',
+            status: 'formula_parse_failed',
+            formula:
+              '中报_2.1 基金基本情况_基金主代码_（份额二） = 四季报_2 基金产品概况_下属分级基金的交易代码_（份额二）',
+          },
+        }),
+        issue({
+          id: 'iss-712',
+          issueSource: 'data_validator',
+          elementType: 'data',
+          title: '[规则配置错误] 数据稽核：跨期勾稽',
+          description: '配置错误',
+          reconDetail: {
+            ruleCode: 'UFA-712',
+            scope: 'cross',
+            status: 'formula_parse_failed',
+            formula:
+              '中报_2.1 基金基本情况_下属分级基金的交易代码_（份额二） = 四季报_2 基金产品概况_基金主代码_（份额二）',
+          },
+        }),
+      ],
+      comparisons: [],
+      current: [],
+      cross: [],
+    })
+
+    expect(model.tabs.find((t) => t.key === 'issues')?.count).toBe(1)
+    const cluster = model.issues[0]
+    expect(cluster.title).toContain('规则簇')
+    expect(cluster.clusteredRuleCodes).toEqual(['UFA-708', 'UFA-712'])
+    expect(cluster.ruleCode).toBe('UFA-708+UFA-712')
+    expect(cluster.issueId).toBeTruthy()
+  })
+
+  it('legacy issues without reconDetail still dedupe UFA synthetics by values/message', () => {
+    const model = buildAuditPanelModel({
+      issues: [
+        issue({
+          id: 'legacy-extract',
+          issueSource: 'data_validator',
+          elementType: 'data',
+          title: '[系统警示] 数据稽核：UFA 提取过程异常',
+          description: 'UFA 提取过程异常；duplicate UFA values ignored: 241',
+          reconDetail: null,
+          highlightPos: null,
+        }),
+        issue({
+          id: 'legacy-cross',
+          issueSource: 'data_validator',
+          elementType: 'data',
+          title: '数据稽核：跨期勾稽',
+          description: '跨期勾稽；左值 1071.000000，右值 13620.000000；差值 -12549.000000',
+          reconDetail: null,
+          highlightPos: null,
+        }),
+      ],
+      comparisons: [],
+      current: [
+        ufa({
+          id: 'ufa-extract',
+          ruleCode: 'UFA-EXTRACT-001',
+          ruleName: 'UFA 提取过程异常',
+          status: 'evaluation_failed',
+          message: 'duplicate UFA values ignored: 241',
+        }),
+      ],
+      cross: [
+        crossRow({
+          stableKey: 'ufa-cross:708',
+          source: 'ufa-cross',
+          ruleCode: 'UFA-708',
+          field: '跨期勾稽',
+          currentValue: '1071.000000',
+          previousValue: '13620.000000',
+          status: 'failed',
+          severity: 'danger',
+        }),
+        crossRow({
+          stableKey: 'ufa-cross:other',
+          source: 'ufa-cross',
+          ruleCode: 'UFA-999',
+          field: '跨期勾稽',
+          currentValue: '1',
+          previousValue: '2',
+          status: 'failed',
+          severity: 'danger',
+        }),
+      ],
+    })
+
+    expect(model.tabs.find((t) => t.key === 'issues')?.count).toBe(3)
+    expect(model.issues.map((f) => f.issueId).filter(Boolean).sort()).toEqual([
+      'legacy-cross',
+      'legacy-extract',
+    ])
+    expect(model.issues.some((f) => f.stableKey === 'ufa-current:ufa-extract')).toBe(false)
+    expect(model.issues.some((f) => f.stableKey === 'cross:ufa-cross:708')).toBe(false)
+    expect(model.issues.some((f) => f.stableKey === 'cross:ufa-cross:other')).toBe(true)
   })
 
   it('keeps two real issues with the same scope and rule while removing their synthetic', () => {

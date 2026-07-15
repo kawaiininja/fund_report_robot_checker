@@ -18,6 +18,7 @@ from .evaluator import FormulaEvaluator
 from .formula_ast import BinaryOp, FieldRef, FunctionCall, Number
 from .formula_cache import FormulaAstCache
 from .formula_parser import FormulaParseError, FormulaParser
+from .formula_semantics import semantic_block_message, validate_formula_semantics
 from .models import ReconciliationResult, ReconciliationRule, ReconciliationSummary
 
 logger = logging.getLogger(__name__)
@@ -205,6 +206,23 @@ class ReconciliationEngine:
                     formula=rule.formula,
                     status=ReconStatus.SKIPPED.value,
                     message=ErrorCode.E_CRITICAL_SKIPPED.value,
+                ))
+                rule_meta.append({
+                    "rule_sheet": rule.rule_sheet,
+                    "rule_no": rule.rule_no,
+                })
+                continue
+
+            semantic_warnings = validate_formula_semantics(
+                rule.formula,
+                rule_no=str(rule.rule_no),
+                rule_sheet=rule.rule_sheet or "",
+            )
+            if semantic_warnings:
+                results.append(ReconciliationResult(
+                    formula=rule.formula,
+                    status="formula_parse_failed",
+                    message=semantic_block_message(semantic_warnings),
                 ))
                 rule_meta.append({
                     "rule_sheet": rule.rule_sheet,

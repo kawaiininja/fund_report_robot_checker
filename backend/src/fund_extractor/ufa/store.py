@@ -31,7 +31,8 @@ class UFAStore:
         self._field_keys: set[str] = set()
         self._raw_values: dict[str, str] = {}
         self._fields: list[ExtractedField] = []
-        self._duplicates: list[tuple[str, Decimal, Decimal]] = []
+        # (ufa, kept_text, ignored_text) — numeric or identifier conflicts
+        self._duplicates: list[tuple[str, str, str]] = []
 
     def _norm(self, key: str) -> str:
         """Normalize whitespaces (spaces, newlines, tabs) in keys."""
@@ -41,16 +42,39 @@ class UFAStore:
         self._fields.append(field)
         norm_ufa = self._norm(field.ufa)
         self._field_keys.add(norm_ufa)
-        self._raw_values.setdefault(norm_ufa, field.raw_value)
+        incoming_raw = field.raw_value or ""
+        if norm_ufa in self._raw_values:
+            kept_raw = self._raw_values[norm_ufa]
+            if incoming_raw and kept_raw != incoming_raw and field.numeric_value is None:
+                # Identifier / blank-numeric conflict (no Decimal path)
+                self._duplicates.append((norm_ufa, kept_raw, incoming_raw))
+        else:
+            self._raw_values[norm_ufa] = incoming_raw
+
         if field.numeric_value is not None:
             existing = self._data.get(norm_ufa)
             if existing is None:
                 self._data[norm_ufa] = field.numeric_value
             elif existing != field.numeric_value:
-                self._duplicates.append((norm_ufa, existing, field.numeric_value))
+                self._duplicates.append(
+                    (norm_ufa, str(existing), str(field.numeric_value)),
+                )
 
     def get(self, ufa_key: str) -> Decimal | None:
         return self._data.get(self._norm(ufa_key))
+
+    def get_raw(self, ufa_key: str) -> str | None:
+        """Return first-wins raw text for a UFA key (preserves leading zeros)."""
+        norm_key = self._norm(ufa_key)
+        if norm_key in self._raw_values:
+            return self._raw_values[norm_key]
+        alias = self._norm(self.formula_alias(norm_key))
+        if alias in self._raw_values:
+            return self._raw_values[alias]
+        return None
+
+    def get_raw_by_formula_token(self, token: str) -> str | None:
+        return self.get_raw(token)
 
     def get_by_formula_token(self, token: str) -> Decimal | None:
         norm_token = self._norm(token)
@@ -225,9 +249,16 @@ class UFAStore:
         return len(self._data)
 
     @property
-    def duplicates(self) -> list[tuple[str, Decimal, Decimal]]:
+    def duplicates(self) -> list[tuple[str, str, str]]:
         return self._duplicates
 
     @property
     def duplicate_count(self) -> int:
         return len(self._duplicates)
+
+    def duplicate_details(self, limit: int = 20) -> list[dict[str, str]]:
+        """Compact list for summary / issue messages."""
+        rows: list[dict[str, str]] = []
+        for ufa, kept, ignored in self._duplicates[: max(0, limit)]:
+            rows.append({"ufa": ufa, "kept": kept, "ignored": ignored})
+        return rows

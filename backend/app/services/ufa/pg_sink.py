@@ -101,7 +101,7 @@ class PostgresReconciliationSink:
         return
 
 
-def _decimal_text(value: Decimal | None) -> str | None:
+def _decimal_text(value: Decimal | str | None) -> str | None:
     if value is None:
         return None
     return str(value)

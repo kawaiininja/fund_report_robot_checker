@@ -25,11 +25,10 @@ def _row(**kwargs):
     return SimpleNamespace(**defaults)
 
 
-def test_format_description_includes_rule_name_and_values():
+def test_format_description_leads_with_rule_code_formula_and_values():
     text = format_ufa_issue_description(_row())
-    assert "测试规则" in text
-    assert "110.00" in text
-    assert "105.00" in text
+    assert text.startswith("TEST-SCOPE-001；公式 A == B；")
+    assert "左值 110.00，右值 105.00" in text
     assert "差值 5.00" in text
 
 
@@ -42,13 +41,21 @@ def test_format_description_uses_message_for_skipped_rows():
         message="缺少跨期底稿，无法比对",
     ))
     assert "缺少跨期底稿" in text
+    assert text.startswith("TEST-SCOPE-001；公式")
 
 
 def test_map_severity_marks_skipped_as_skip():
     assert map_ufa_issue_severity(_row(status="skipped")) == "skip"
 
 
-def test_title_prefixes_system_warning_for_skipped():
+def test_title_includes_rule_code_and_prefixes_system_warning():
     title = format_ufa_issue_title(_row(status="skipped"))
     assert title.startswith("[系统警示]")
     assert "测试规则" in title
+    assert "TEST-SCOPE-001" in title
+
+
+def test_title_prefixes_config_error_for_formula_parse_failed():
+    title = format_ufa_issue_title(_row(status="formula_parse_failed", rule_name="跨期勾稽"))
+    assert title.startswith("[规则配置错误]")
+    assert "跨期勾稽 · TEST-SCOPE-001" in title

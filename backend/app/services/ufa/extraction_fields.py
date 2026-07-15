@@ -16,6 +16,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Iterable
 
 from app.services.ufa.address import ExtractedField
+from fund_extractor.reconciliation.formula_semantics import is_code_field_text
 
 
 def builtin_reconciliation_rules():
@@ -31,11 +32,15 @@ def builtin_reconciliation_rules():
 def field_rows_for_persistence(fields: Iterable[ExtractedField]) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for field in fields:
+        is_code = is_code_field_text(field.item, field.column_name, field.ufa)
         rows.append({
             "category": field.table_name,
             "ufa_address": field.ufa,
             "label": field.item,
             "raw_value": field.raw_value,
+            # Codes keep numeric_value=None so leading zeros survive in raw_value only.
+            "numeric_value": None if is_code else field.numeric_value,
+            "is_code_field": is_code,
             "source_table_index": field.source_table_index or None,
             "source_row": field.source_row or None,
             "source_col": field.source_col or None,
@@ -50,6 +55,7 @@ def field_rows_for_persistence(fields: Iterable[ExtractedField]) -> list[dict[st
                 "share": field.share,
                 "column_name": field.column_name,
                 "ufa": field.ufa,
+                "value_type": "code" if is_code else "numeric",
             },
         })
     return rows

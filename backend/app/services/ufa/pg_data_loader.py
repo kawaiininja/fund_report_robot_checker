@@ -131,17 +131,26 @@ class PostgresDataLoader:
         return resolved
 
     def _row_to_field(self, row: UFAFieldValue, prefix: str) -> ExtractedField:
+        from fund_extractor.reconciliation.formula_semantics import is_code_field_text
+
         extra = row.extra or {}
         ufa = f"{prefix}{row.ufa_address or extra.get('ufa', '')}"
+        item = extra.get("project") or extra.get("item") or row.label or ""
+        column_name = extra.get("column_name")
+        is_code = (
+            extra.get("value_type") == "code"
+            or is_code_field_text(item, column_name, ufa, row.label)
+        )
         return ExtractedField(
             table_name=extra.get("table_name", row.category or ""),
             share=extra.get("share_label") or extra.get("share"),
             sub_table=extra.get("sub_table"),
-            item=extra.get("project") or extra.get("item") or row.label or "",
+            item=item,
             period=extra.get("period_label") or extra.get("period") or "",
-            column_name=extra.get("column_name"),
+            column_name=column_name,
             raw_value=row.raw_value or "",
-            numeric_value=self._to_decimal(row.numeric_value),
+            # Never re-Decimalize identifier fields (would strip leading zeros).
+            numeric_value=None if is_code else self._to_decimal(row.numeric_value),
             ufa=ufa,
             source_table_index=row.source_table_index or extra.get("source_table_index") or 0,
             source_row=row.source_row or extra.get("source_row") or 0,

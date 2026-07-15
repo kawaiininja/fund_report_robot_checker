@@ -29,7 +29,10 @@ def resolve_reconciliation_scope(scope: str) -> str:
 
 def format_ufa_issue_title(row: UfaIssueRow) -> str:
     label = row.rule_name or row.rule_code
-    base = f"数据稽核：{label}"
+    code = ""
+    if row.rule_code and row.rule_code not in {label, row.rule_name}:
+        code = f" · {row.rule_code}"
+    base = f"数据稽核：{label}{code}"
     if row.status == "field_missing":
         return f"[提取缺失] {base}"
     if row.status == "formula_parse_failed":
@@ -40,24 +43,28 @@ def format_ufa_issue_title(row: UfaIssueRow) -> str:
 
 
 def format_ufa_issue_description(row: UfaIssueRow) -> str:
+    """Structured description: ruleCode → formula → values → diff → message."""
     parts: list[str] = []
-    if row.rule_name:
+    if row.rule_code:
+        parts.append(row.rule_code)
+    elif row.rule_name:
         parts.append(row.rule_name)
+
+    if row.formula:
+        parts.append(f"公式 {row.formula}")
 
     if row.left_value is not None and row.right_value is not None:
         parts.append(f"左值 {row.left_value}，右值 {row.right_value}")
-    elif row.message:
-        parts.append(row.message)
-    elif row.formula:
-        parts.append(f"公式 {row.formula}")
 
     if row.diff_value:
         parts.append(f"差值 {row.diff_value}")
 
-    if row.status == "skipped" and row.message and row.message not in parts:
-        parts.append(row.message)
+    if row.message:
+        msg = row.message.strip()
+        if msg and msg not in parts and not any(msg in p for p in parts):
+            parts.append(msg)
 
-    return "；".join(parts) if parts else (row.message or row.formula or row.rule_code)
+    return "；".join(parts) if parts else (row.message or row.formula or row.rule_code or "")
 
 
 def format_ufa_issue_diff(row: UfaIssueRow) -> str:

@@ -22,6 +22,9 @@ from app.models.models import (
     UnifiedRule, ReconciliationRule as ReconciliationRuleModel,
     RuleVersion, RuleCategory,
 )
+from fund_extractor.reconciliation.formula_semantics import (
+    validate_formula_semantics as _validate_formula_semantics,
+)
 
 
 @dataclass
@@ -40,66 +43,6 @@ class ReconImportResult:
 def _formula_hash(formula: str) -> str:
     """公式的稳定 hash。"""
     return hashlib.md5(formula.encode("utf-8")).hexdigest()[:16]
-
-
-# Known code-field keywords — comparing different code types is a semantic error.
-_CODE_FIELD_KEYWORDS = ("基金主代码", "交易代码", "基金代码", "下属分级基金的交易代码")
-
-# Time-window keywords — comparing different time windows is a semantic error.
-_TIME_WINDOW_KEYWORDS = ("过去三年", "过去六个月", "过去一年", "过去五年", "成立以来")
-
-
-def _validate_formula_semantics(
-    formula: str,
-    rule_no: str,
-    rule_sheet: str,
-) -> list[dict[str, Any]]:
-    """非阻塞式公式语义校验：检测常见的逻辑配置错误。
-
-    检测项：
-    1. 公式左右两侧同时包含不同代码字段（如 基金主代码 vs 交易代码）
-    2. 公式左右两侧包含不同的时间窗口标签（如 过去三年 vs 过去六个月）
-    """
-    warnings: list[dict[str, Any]] = []
-    if "=" not in formula:
-        return warnings
-
-    left, right = formula.split("=", 1)
-    left, right = left.strip(), right.strip()
-
-    # Check 1: different code field types compared for equality
-    left_codes = [kw for kw in _CODE_FIELD_KEYWORDS if kw in left]
-    right_codes = [kw for kw in _CODE_FIELD_KEYWORDS if kw in right]
-    if left_codes and right_codes:
-        left_set = set(left_codes)
-        right_set = set(right_codes)
-        if left_set != right_set:
-            warnings.append({
-                "rule_no": rule_no,
-                "rule_sheet": rule_sheet,
-                "warning_type": "code_field_mismatch",
-                "message": (
-                    f"公式左侧代码字段 {left_codes} 与右侧代码字段 {right_codes} 不同，"
-                    "等值比对可能产生误报"
-                ),
-            })
-
-    # Check 2: different time windows
-    left_windows = [kw for kw in _TIME_WINDOW_KEYWORDS if kw in left]
-    right_windows = [kw for kw in _TIME_WINDOW_KEYWORDS if kw in right]
-    if left_windows and right_windows:
-        if set(left_windows) != set(right_windows):
-            warnings.append({
-                "rule_no": rule_no,
-                "rule_sheet": rule_sheet,
-                "warning_type": "time_window_mismatch",
-                "message": (
-                    f"公式左侧时间窗口 {left_windows} 与右侧时间窗口 {right_windows} 不同，"
-                    "等值比对无业务意义"
-                ),
-            })
-
-    return warnings
 
 
 def _fingerprint(rule_sheet: str, rule_no: str, formula: str) -> str:

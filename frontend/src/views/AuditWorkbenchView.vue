@@ -8,7 +8,13 @@
 import { inject, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { useAuditWorkbench } from './audit-workbench/useAuditWorkbench'
-import { getIssueSourceLabel, getIssueTypeLabel, isChannelUIssue } from './audit-workbench/issuePresentation'
+import {
+  findingSummaryText,
+  getIssueSourceLabel,
+  getIssueTypeLabel,
+  isReconFinding,
+  parseFindingReconFields,
+} from './audit-workbench/issuePresentation'
 import { clearAllData, type Issue } from '@/api/report'
 import { sanitizeReportHtml } from '@/utils/sanitize'
 import SubmitReviewModal from './audit-workbench/SubmitReviewModal.vue'
@@ -59,57 +65,13 @@ function findingAiSuggestion(finding: PanelFinding): string | null {
 }
 
 function findingDiffValue(finding: PanelFinding): string | null {
-  return findingAsIssue(finding)?.diffValue ?? null
+  return finding.diffValue || findingAsIssue(finding)?.diffValue || null
 }
 
 function isUnknownReconStatus(status?: string | null): boolean {
   if (!status) return true
   return !['pass', 'passed', 'skipped', 'failed', 'evaluation_failed', 'field_missing', 'formula_parse_failed', 'fail', 'match', 'tolerance', 'success', 'invalid'].includes(status)
 }
-
-interface ReconField {
-  label: string
-  value: string
-  class: string
-}
-
-function parseReconDetail(issue: any): ReconField[] {
-  const fields: ReconField[] = []
-  const recon = issue.reconDetail || issue.highlightPos?.recon
-  if (recon) {
-    if (recon.leftValue != null && recon.leftValue !== '') {
-      fields.push({ label: '左值', value: String(recon.leftValue), class: '' })
-    }
-    if (recon.rightValue != null && recon.rightValue !== '') {
-      fields.push({ label: '右值', value: String(recon.rightValue), class: '' })
-    }
-    if (recon.formula) {
-      fields.push({ label: '公式', value: recon.formula, class: 'recon-formula' })
-    }
-    if (issue.diffValue) {
-      fields.push({ label: '差值', value: issue.diffValue, class: 'recon-diff' })
-    }
-    return fields
-  }
-
-  const desc = issue.description || ''
-  const parts = desc.split('；')
-  for (const part of parts) {
-    if (part.startsWith('左值') || part.startsWith('右值')) {
-      const [label, ...rest] = part.split(' ')
-      fields.push({ label, value: rest.join(' '), class: '' })
-    } else if (part.startsWith('差值')) {
-      fields.push({ label: '差值', value: part.replace('差值 ', ''), class: 'recon-diff' })
-    } else if (part.startsWith('公式')) {
-      fields.push({ label: '公式', value: part.replace('公式 ', ''), class: 'recon-formula' })
-    }
-  }
-  if (issue.diffValue) {
-    fields.push({ label: '差值', value: issue.diffValue, class: 'recon-diff' })
-  }
-  return fields
-}
-
 
 // ---- 清空数据 ----
 const showClearConfirm = ref(false)
@@ -371,6 +333,7 @@ async function handleClearAllConfirm() {
             >
               <div class="issue-header">
                 <span class="tag" :class="'tag-' + finding.severity">{{ severityLabel(finding.severity) }}</span>
+                <span v-if="finding.clusteredRuleCodes?.length" class="issue-cluster-tag">规则簇</span>
                 <span v-if="finding.dataQuality !== 'valid'" class="issue-data-quality">
                   {{ finding.dataQuality === 'invalid' ? '数据异常' : '未分类' }}
                 </span>
@@ -382,15 +345,21 @@ async function handleClearAllConfirm() {
                 </span>
                 <span class="issue-title">{{ finding.title || '未命名问题' }}</span>
               </div>
-              <div class="issue-desc">{{ finding.description || '暂无详情' }}</div>
-              <div class="issue-recon-detail" v-if="findingAsIssue(finding) && isChannelUIssue(findingAsIssue(finding)!)">
-                <div class="recon-field" v-for="field in parseReconDetail(findingAsIssue(finding)!)" :key="field.label">
+              <div class="issue-desc">{{ findingSummaryText(finding) }}</div>
+              <div class="issue-recon-detail" v-if="isReconFinding(finding)">
+                <div
+                  class="recon-field"
+                  v-for="field in parseFindingReconFields(finding)"
+                  :key="field.label + ':' + field.value"
+                >
                   <span class="recon-field-label">{{ field.label }}</span>
                   <span class="recon-field-value" :class="field.class">{{ field.value }}</span>
                 </div>
               </div>
               <div class="issue-meta">
-                <span v-if="finding.ruleCode" class="issue-rule">规则 {{ finding.ruleCode }}</span>
+                <span v-if="finding.ruleCode && finding.ruleCode !== 'UNKNOWN'" class="issue-rule">
+                  规则 {{ finding.ruleCode }}
+                </span>
                 <span v-if="findingDiffValue(finding)" class="issue-diff">差异: {{ findingDiffValue(finding) }}</span>
                 <span>状态：{{ finding.status }}</span>
               </div>
@@ -979,6 +948,14 @@ async function handleClearAllConfirm() {
   color: #4B5563;
   white-space: nowrap;
 }
+.issue-cluster-tag {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: #FEF3C7;
+  color: #92400E;
+  white-space: nowrap;
+}
 .ufa-summary-bar {
   display: flex;
   flex-wrap: wrap;
@@ -1010,7 +987,12 @@ async function handleClearAllConfirm() {
 .recon-field-label { color: var(--text-sub); min-width: 36px; font-weight: 500; }
 .recon-field-value { color: var(--text-main, #333); word-break: break-all; }
 .recon-field-value.recon-diff { color: var(--danger, #e74c3c); font-weight: 600; }
-.recon-field-value.recon-formula { font-family: monospace; font-size: 10px; color: var(--text-sub); }
+.recon-field-value.recon-formula {
+  font-family: monospace;
+  font-size: 10px;
+  color: var(--text-sub);
+  white-space: pre-wrap;
+}
 .issue-meta { font-size: 11px; color: var(--text-sub); margin-bottom: 6px; display: flex; gap: 8px; flex-wrap: wrap; }
 .issue-rule { color: var(--primary); }
 .issue-diff { color: var(--danger); font-weight: 500; }

@@ -6,6 +6,7 @@
 
 from ..config.extraction_rules import ExtractionRules
 from ..cleaning.cleaner import DataCleaner
+from ..reconciliation.formula_semantics import is_code_field_text
 from ..ufa.address import ExtractedField
 from ..ufa.mapper import build_ufa_key
 from .period_splitter import PeriodSplitter
@@ -144,15 +145,17 @@ class FieldExtractor:
                 share = shares[col_idx - 1] if col_idx - 1 < len(shares) else None
                 col_name = col_names[col_idx - 1] if col_idx - 1 < len(col_names) else ""
 
-                numeric = self.cleaner.clean(text, col_name)
                 raw = text
-
                 ufa = build_ufa_key(
                     table_name="3.1 主要会计数据和财务指标",
                     item=item,
                     period=period,
                     share=share,
                 )
+                if is_code_field_text(item, col_name, ufa):
+                    numeric = None
+                else:
+                    numeric = self.cleaner.clean(text, col_name)
 
                 fields.append(ExtractedField(
                     table_name="3.1 主要会计数据和财务指标",
@@ -207,7 +210,6 @@ class FieldExtractor:
                     col_idx,
                     max_data_cols > 1,
                 )
-                numeric = self.cleaner.clean(text, col_name)
                 period_key = self._period_key(
                     segment_period=period,
                     column_name=col_name,
@@ -216,6 +218,10 @@ class FieldExtractor:
                     include_segment_period=include_segment_period,
                 )
                 ufa = build_ufa_key(table_name, item, period_key, share, sub_table)
+                if is_code_field_text(item, col_name, ufa):
+                    numeric = None
+                else:
+                    numeric = self.cleaner.clean(text, col_name)
 
                 fields.append(ExtractedField(
                     table_name=table_name,

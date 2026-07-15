@@ -4,6 +4,7 @@ import pytest
 
 from app.services.audit_pipeline import (
     _attach_child,
+    _build_highlight_pos,
     _resolve_issue_origin,
     _stamp_issue_origin,
 )
@@ -168,3 +169,42 @@ class TestResolveIssueOrigin:
         )
 
         assert _resolve_issue_origin(candidate) == ("", "")
+
+
+class TestBuildHighlightPos:
+    """无表锚点时仍应持久化 recon，供前端按 ruleCode+scope 去重。"""
+
+    def test_none_when_no_node_and_no_recon(self):
+        assert _build_highlight_pos(_make_candidate(node_id="", recon_detail=None)) is None
+
+    def test_recon_only_without_node_id(self):
+        recon = {
+            "formula": "A = B",
+            "leftValue": "1",
+            "rightValue": "2",
+            "status": "failed",
+            "ruleCode": "UFA-708",
+            "ruleName": "跨期勾稽",
+            "scope": "cross",
+        }
+        pos = _build_highlight_pos(_make_candidate(node_id="", recon_detail=recon))
+        assert pos == {
+            "type": "recon",
+            "nodeId": "",
+            "recon": recon,
+        }
+
+    def test_node_id_with_recon(self):
+        recon = {"ruleCode": "UFA-100", "scope": "current", "status": "failed"}
+        pos = _build_highlight_pos(
+            _make_candidate(node_id="table_6", recon_detail=recon),
+        )
+        assert pos == {
+            "type": "table",
+            "nodeId": "table_6",
+            "recon": recon,
+        }
+
+    def test_text_node_without_recon(self):
+        pos = _build_highlight_pos(_make_candidate(node_id="sec1", recon_detail=None))
+        assert pos == {"type": "text", "nodeId": "sec1"}

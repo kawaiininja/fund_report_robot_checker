@@ -265,6 +265,7 @@ class ExtractPipeline:
             if store.duplicate_count:
                 sink.write_event(run_id, "warning", "ufa", "duplicate UFA values ignored", {
                     "duplicate_count": store.duplicate_count,
+                    "duplicate_keys": store.duplicate_details(limit=20),
                 })
             sink.finish_run(run_id, "success" if unnamed_count == 0 else "partial", {
                 "tables_found": len(tables),
@@ -282,6 +283,7 @@ class ExtractPipeline:
             "generic_fill_count": generic_fill_count,
             "store_count": store.count,
             "duplicate_ufa_count": store.duplicate_count,
+            "duplicate_ufa_keys": store.duplicate_details(limit=20),
             "actual_shares": actual_shares,
             "run_id": run_id,
         }

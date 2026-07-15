@@ -8,9 +8,10 @@ from decimal import Decimal
 class ReconciliationResult:
     formula: str
     status: str
-    left_value: Decimal | None = None
-    right_value: Decimal | None = None
-    diff_value: Decimal | None = None
+    # Decimal for numeric rules; str for identifier (code) equality
+    left_value: Decimal | str | None = None
+    right_value: Decimal | str | None = None
+    diff_value: Decimal | str | None = None
     missing_fields: list[str] = field(default_factory=list)
     message: str = ""
 

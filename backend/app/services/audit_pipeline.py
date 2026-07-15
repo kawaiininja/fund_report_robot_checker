@@ -201,6 +201,32 @@ def _resolve_issue_origin(candidate) -> tuple[str | None, str | None]:
     return issue_source, element_type
 
 
+def _build_highlight_pos(candidate) -> dict | None:
+    """构建 highlight_pos：表锚点与 recon 溯源可独立存在。
+
+    历史缺陷：仅在 node_id 非空时写入，导致无表锚点的 UFA 问题丢失
+    ruleCode/scope，前端问题清单无法与 UFA 结果去重。
+    """
+    if not candidate.node_id and not candidate.recon_detail:
+        return None
+
+    if candidate.node_id:
+        highlight_type = "table" if candidate.node_id.startswith("table_") else "text"
+        pos: dict = {
+            "type": highlight_type,
+            "nodeId": candidate.node_id,
+        }
+    else:
+        pos = {
+            "type": "recon",
+            "nodeId": "",
+        }
+
+    if candidate.recon_detail:
+        pos["recon"] = candidate.recon_detail
+    return pos
+
+
 def _markdown_table_to_html(markdown_text: str) -> str:
     """将 Markdown 格式的表格转换为 HTML <table> 元素"""
     import html as html_lib
@@ -840,15 +866,7 @@ async def run_audit_pipeline(
 
             ai_suggestion = review_result.get("ai_suggestion")
 
-            highlight_type = "table" if candidate.node_id.startswith("table_") else "text"
-            highlight_pos = None
-            if candidate.node_id:
-                highlight_pos = {
-                    "type": highlight_type,
-                    "nodeId": candidate.node_id,
-                }
-                if candidate.recon_detail:
-                    highlight_pos["recon"] = candidate.recon_detail
+            highlight_pos = _build_highlight_pos(candidate)
 
             issue_source, element_type = _resolve_issue_origin(candidate)
 
