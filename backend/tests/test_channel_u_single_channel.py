@@ -30,104 +30,32 @@ from app.services.ufa.extract_pipeline_service import PipelineExtractionResult
 from tests.conftest import seed_fund, seed_report
 
 
-def _make_share_fields() -> list[ExtractedField]:
-    """构造份额变动字段（SHARE-001 规则会失败：100+20-10=110≠105）。"""
+def _make_basic_fields() -> list[ExtractedField]:
+    """构造基本测试字段（使用显式 UFA 地址，不依赖已移除的抽象代码）。"""
     return [
         ExtractedField(
             table_name="10 开放式基金份额变动",
             item="报告期期初基金份额总额",
             period="本年度",
-            raw_value="100.00",
-            numeric_value=Decimal("100"),
-            ufa="SHARE_BEGIN",
-        ),
-        ExtractedField(
-            table_name="10 开放式基金份额变动",
-            item="期间基金总申购份额",
-            period="本年度",
-            raw_value="20.00",
-            numeric_value=Decimal("20"),
-            ufa="SHARE_SUB",
-        ),
-        ExtractedField(
-            table_name="10 开放式基金份额变动",
-            item="期间基金总赎回份额",
-            period="本年度",
-            raw_value="10.00",
-            numeric_value=Decimal("10"),
-            ufa="SHARE_RED",
+            raw_value="1000.00",
+            numeric_value=Decimal("1000"),
+            ufa="10 开放式基金份额变动_报告期期初基金份额总额_（份额一）_本年度",
         ),
         ExtractedField(
             table_name="10 开放式基金份额变动",
             item="报告期期末基金份额总额",
             period="本年度",
-            raw_value="105.00",
-            numeric_value=Decimal("105"),
-            ufa="SHARE_END",
+            raw_value="1000.00",
+            numeric_value=Decimal("1000"),
+            ufa="10 开放式基金份额变动_报告期期末基金份额总额_（份额一）_本年度",
         ),
     ]
-
-
-def _make_holder_fields() -> list[ExtractedField]:
-    """构造持有人比例字段（HOLDER-001 规则会失败：60+39=99≠100）。"""
-    return [
-        ExtractedField(
-            table_name="9.1 期末基金份额持有人户数及持有人结构",
-            item="机构投资者持有比例",
-            period="本年度",
-            raw_value="60.00",
-            numeric_value=Decimal("60"),
-            ufa="HOLDER_INST_RATIO",
-        ),
-        ExtractedField(
-            table_name="9.1 期末基金份额持有人户数及持有人结构",
-            item="个人投资者持有比例",
-            period="本年度",
-            raw_value="39.00",
-            numeric_value=Decimal("39"),
-            ufa="HOLDER_IND_RATIO",
-        ),
-    ]
-
-
-def _make_nav_fields() -> list[ExtractedField]:
-    """构造净值表现字段（NAV-001 规则会通过：5-3=2=2）。"""
-    return [
-        ExtractedField(
-            table_name="3.2.1 基金份额净值增长率及同期业绩比较基准",
-            item="净值增长率",
-            period="本年度",
-            raw_value="5.00",
-            numeric_value=Decimal("5"),
-            ufa="NAV_GROWTH",
-        ),
-        ExtractedField(
-            table_name="3.2.1 基金份额净值增长率及同期业绩比较基准",
-            item="业绩比较基准收益率",
-            period="本年度",
-            raw_value="3.00",
-            numeric_value=Decimal("3"),
-            ufa="NAV_BENCHMARK",
-        ),
-        ExtractedField(
-            table_name="3.2.1 基金份额净值增长率及同期业绩比较基准",
-            item="净值增长率减业绩比较基准收益率",
-            period="本年度",
-            raw_value="2.00",
-            numeric_value=Decimal("2"),
-            ufa="NAV_DIFF",
-        ),
-    ]
-
-
-def _all_fields() -> list[ExtractedField]:
-    return [*_make_share_fields(), *_make_holder_fields(), *_make_nav_fields()]
 
 
 def _make_pipeline_result(fields: list[ExtractedField]) -> PipelineExtractionResult:
     return PipelineExtractionResult(
         fields=fields,
-        summary={"tables_found": 3, "tables_named": 3, "fields_extracted": len(fields), "store_count": len(fields)},
+        summary={"tables_found": 1, "tables_named": 1, "fields_extracted": len(fields), "store_count": len(fields)},
         errors=[],
     )
 
@@ -168,23 +96,17 @@ class TestSingleChannelNormalExtraction:
 
         with patch(
             "app.services.channel_u_service.run_extract_pipeline",
-            return_value=_make_pipeline_result(_all_fields()),
+            return_value=_make_pipeline_result(_make_basic_fields()),
         ):
             result = run_channel_u(db=db, report=report, file_path=_docx_path)
         db.commit()
 
         assert result is not None
-        assert result.summary["fields_persisted"] == len(_all_fields())
-
-        rule_codes = {issue.rule_code for issue in result.issues if issue.severity != "info"}
-        assert "UFA-SHARE-001" in rule_codes, f"UFA-SHARE-001 未触发，got: {rule_codes}"
-        assert "UFA-HOLDER-001" in rule_codes, f"UFA-HOLDER-001 未触发，got: {rule_codes}"
-        # UFA-NAV-001 (5-3=2=2) 应通过，不产生 issue
-        assert "UFA-NAV-001" not in rule_codes
+        assert result.summary["fields_persisted"] == len(_make_basic_fields())
 
         # 验证持久化
         assert db.query(UFAExtractionRun).count() == 1
-        assert db.query(UFAFieldValue).count() == len(_all_fields())
+        assert db.query(UFAFieldValue).count() == len(_make_basic_fields())
         assert db.query(UFAReconciliationRun).count() >= 1
 
         extract_run = db.query(UFAExtractionRun).one()
@@ -197,7 +119,7 @@ class TestSingleChannelNormalExtraction:
 
         with patch(
             "app.services.channel_u_service.run_extract_pipeline",
-            return_value=_make_pipeline_result(_all_fields()),
+            return_value=_make_pipeline_result(_make_basic_fields()),
         ):
             result = run_channel_u(db=db, report=report, file_path=_docx_path)
         db.commit()

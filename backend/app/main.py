@@ -1,5 +1,8 @@
 """主应用入口"""
 
+from .services.ufa.fund_extractor_bridge import ensure_fund_extractor_path
+ensure_fund_extractor_path()
+
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware

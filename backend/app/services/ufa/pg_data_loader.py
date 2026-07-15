@@ -1,9 +1,13 @@
-"""PostgreSQL data loader for UFA reconciliation."""
+"""PostgreSQL data loader for UFA reconciliation.
+
+Implements the fund_extractor DataLoader Protocol, reading from UFAFieldValue
+and UFAExtractionRun tables in PostgreSQL.
+"""
 
 from __future__ import annotations
 
+import logging
 import re
-import uuid
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 
@@ -13,19 +17,17 @@ from app.models.models import UFAExtractionRun, UFAFieldValue
 from app.services.ufa.address import ExtractedField
 from app.services.ufa.store import UFAStore
 
+# Re-export ExtractionRunMeta from fund_extractor for consumers that import from here
+from fund_extractor.reconciliation.data_loader import ExtractionRunMeta  # noqa: F401
 
-@dataclass(frozen=True)
-class ExtractionRunMeta:
-    run_id: str
-    fund_code: str
-    report_type: str
-    period: str
-    source_file: str
-    status: str
+logger = logging.getLogger(__name__)
 
 
 class PostgresDataLoader:
-    """Load extracted UFA fields from PostgreSQL into UFAStore."""
+    """Load extracted UFA fields from PostgreSQL into UFAStore.
+
+    Implements the fund_extractor DataLoader Protocol.
+    """
 
     def __init__(self, db: Session):
         self.db = db
@@ -99,9 +101,18 @@ class PostgresDataLoader:
         if year is None:
             return {}
 
+        current_quarter = self._extract_quarter(current_meta.period)
+        current_report_type = current_meta.report_type or ""
+
         resolved: dict[str, ExtractionRunMeta] = {}
         for prefix in sorted(prefixes):
-            for report_type, period in self._period_candidates(prefix, year):
+            candidates = self._period_candidates(
+                prefix, year,
+                current_quarter=current_quarter,
+                current_report_type=current_report_type,
+            )
+            found = False
+            for report_type, period in candidates:
                 meta = self.find_latest_run(
                     fund_code=current_meta.fund_code,
                     report_type=report_type,
@@ -109,7 +120,14 @@ class PostgresDataLoader:
                 )
                 if meta is not None and meta.run_id != current_meta.run_id:
                     resolved[prefix] = meta
+                    found = True
                     break
+            if not found:
+                logger.info(
+                    "[CrossPeriod] 历史报告未找到，跳过相关勾稽 (fund=%s, period=%s, prefix=%s, candidates=%s)",
+                    current_meta.fund_code, current_meta.period, prefix,
+                    candidates[:2] if candidates else [],
+                )
         return resolved
 
     def _row_to_field(self, row: UFAFieldValue, prefix: str) -> ExtractedField:
@@ -149,19 +167,75 @@ class PostgresDataLoader:
             return None
         return int(match.group(1))
 
-    def _period_candidates(self, prefix: str, year: int) -> list[tuple[str, str]]:
+    def _extract_quarter(self, period: str) -> int | None:
+        """Extract quarter number from period string like '2025Q1'."""
+        match = re.search(r"Q(\d)", period or "", re.IGNORECASE)
+        if not match:
+            return None
+        return int(match.group(1))
+
+    def _period_candidates(
+        self,
+        prefix: str,
+        year: int,
+        current_quarter: int | None = None,
+        current_report_type: str = "",
+    ) -> list[tuple[str, str]]:
+        """Generate (report_type, period) candidates for a cross-period prefix.
+
+        The target year is determined by the current report's quarter and type:
+        - Annual reports (年报): all quarterly prefixes use the SAME year
+          (annual covers Jan-Dec, all Q1-Q4 reports exist for the same year).
+        - Semi-annual reports (中报): Q1-Q2 use same year, Q3-Q4 use previous year
+          (中报 covers Jan-Jun; Q3-Q4 haven't been published yet).
+        - Quarterly reports (季报): prefix quarters BEFORE current quarter use
+          same year; prefix quarters AT OR AFTER current quarter use previous year
+          (those quarters haven't happened yet in the current year).
+        - 中报 prefix: for 中报 reports, use previous year (cross-period comparison);
+          for Q3/Q4/annual reports, use same year (中报 already published);
+          for Q1/Q2, use previous year (中报 not yet published).
+        """
         if prefix == "去年年报":
             return [("年报", str(year - 1))]
         if prefix == "前年年报":
             return [("年报", str(year - 2))]
+
+        # Determine effective quarter for ordering
+        if current_report_type in {"年报", "annual", "yearly"}:
+            eff_quarter = 4  # Annual covers full year
+        elif current_report_type in {"中报", "semi", "semiannual"}:
+            eff_quarter = 2  # Semi-annual covers Jan-Jun
+        elif current_quarter is not None:
+            eff_quarter = current_quarter
+        else:
+            eff_quarter = 4  # Default: assume full year coverage
+
         if prefix == "中报":
-            return [("中报", str(year))]
-        if prefix in {"2季度报", "3季度报", "4季度报"}:
-            quarter = prefix[0]
+            if current_report_type in {"中报", "semi", "semiannual"}:
+                target_year = year - 1
+            elif eff_quarter >= 3:
+                target_year = year
+            else:
+                target_year = year - 1
+            return [("中报", str(target_year))]
+
+        if prefix in {"1季度报", "2季度报", "3季度报", "4季度报"}:
+            quarter = int(prefix[0])
+
+            if current_report_type in {"年报", "annual", "yearly"}:
+                target_year = year
+            elif current_report_type in {"中报", "semi", "semiannual"}:
+                target_year = year if quarter <= 2 else year - 1
+            elif quarter < eff_quarter:
+                target_year = year
+            else:
+                target_year = year - 1
+
             return [
-                ("季报", f"{year}Q{quarter}"),
-                ("季报", f"{year}-Q{quarter}"),
-                ("季报", f"{year}第{quarter}季度"),
-                ("季报", str(year)),
+                ("季报", f"{target_year}Q{quarter}"),
+                ("季报", f"{target_year}-Q{quarter}"),
+                ("季报", f"{target_year}第{quarter}季度"),
+                ("季报", str(target_year)),
             ]
+
         return []

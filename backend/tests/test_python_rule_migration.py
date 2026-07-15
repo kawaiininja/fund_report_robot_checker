@@ -5,6 +5,11 @@ from app.models.models import UnifiedRule
 from scripts.rule_migration.category_seed import seed_categories
 from scripts.rule_migration.python_rule_migration import migrate_python_rules
 
+try:
+    import app.services.rules.registry
+except ModuleNotFoundError:
+    pytestmark = pytest.mark.skip(reason="Python rules retired under Strategy A")
+
 
 class TestMigratePythonRules:
     """Python 规则元数据迁移。"""

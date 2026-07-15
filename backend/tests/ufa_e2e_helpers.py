@@ -81,7 +81,7 @@ def discover_sample_report(*, report_type: str, period: str | None = None) -> di
     registry = loader.get_fund_registry()
     matches = [
         item
-        for item in discover_reports(center, registry)
+        for item in discover_reports(center, registry).reports
         if item["report_type"] == report_type
         and (period is None or item["period"] == period)
         and registry.has_fund(item["fund_code"])

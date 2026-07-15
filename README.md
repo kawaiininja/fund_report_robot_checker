@@ -14,7 +14,18 @@
 
 ## 方式一：本地开发启动
 
-### 1. 启动后端
+### 1. 启动 PostgreSQL 与 Redis
+
+```bash
+# 优先复用已有独立容器（推荐，容器名见 docker ps -a）：
+docker start audit-postgres audit-redis
+
+# 或使用项目自带 Compose（注意：docker-compose.yml 用了 ${VAR:?} 必填语法，需先 export）：
+export POSTGRES_USER=audit POSTGRES_PASSWORD=auditpwd123 JWT_SECRET=dev-secret-change-in-production
+docker-compose up -d postgres redis
+```
+
+### 2. 启动后端
 
 ```bash
 cd backend
@@ -34,7 +45,7 @@ python -m app.seed
 uvicorn app.main:app --reload --port 8000
 ```
 
-### 2. 启动前端
+### 3. 启动前端
 
 ```bash
 cd frontend
@@ -60,7 +71,7 @@ npm run dev
 > cd frontend && nohup npm run dev > frontend.log 2>&1 &
 > ```
 
-### 3. 关闭应用
+### 4. 关闭应用
 
 在各自终端按 `Ctrl + C` 停止后端和前端进程。
 
@@ -79,7 +90,8 @@ docker-compose stop
 ### 1. 启动
 
 ```bash
-# 设置 LLM API Key（必须）
+# 设置必填环境变量（docker-compose.yml 用了 ${VAR:?} 必填语法）
+export POSTGRES_USER=audit POSTGRES_PASSWORD=auditpwd123 JWT_SECRET=dev-secret-change-in-production
 export LLM_API_KEY=your-key-here
 
 # 启动所有服务（后端 + PostgreSQL + Redis）
@@ -133,3 +145,5 @@ docker-compose down -v       # 停止容器并删除数据卷（清空数据库�
 | `APP_DEBUG` | 调试模式 | `false` |
 
 > 生产环境须将 `APP_DEBUG` 设为 `false`，并更换强随机 `JWT_SECRET`。
+>
+> 完整环境变量列表（含 `RULE_SOURCE`、`UFA_RULES_DIR`、`CORS_ORIGINS` 等 23 项）见 [AGENTS.md §10](AGENTS.md#10-关键环境变量)。

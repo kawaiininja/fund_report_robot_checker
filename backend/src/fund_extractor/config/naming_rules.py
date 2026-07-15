@@ -6,10 +6,16 @@
 
 from pathlib import Path
 from collections import defaultdict
+import re
 
 import pandas as pd
 
 from .models import NamingRule
+from ..ufa.mapper import strip_share
+
+
+# Keep in sync with table_namer.SUB_TABLE_PATTERN
+_SUB_TABLE_PATTERN = re.compile(r"-([23])\s*$")
 
 
 class NamingRules:
@@ -26,28 +32,46 @@ class NamingRules:
         if not xlsx_path.exists():
             raise FileNotFoundError(f"表格提取规则表.xlsx 未找到: {xlsx_path}")
 
-        # 合并后的单 sheet："表格命名规则（关键词）"，含"报告类型"列（年报/中报/季报/审计报告）
-        sheet_name = "表格命名规则（关键词）"
-        report_type_map = {
-            "年报": "年报",
-            "中报": "中报",
-            "季报": "季报",
-            "审计报告": "审计报告",
-        }
+        xls = pd.ExcelFile(xlsx_path)
+        if "表格命名规则（关键词）" in xls.sheet_names:
+            try:
+                df = pd.read_excel(xlsx_path, sheet_name="表格命名规则（关键词）", dtype=str)
+                for report_type in ["年报", "中报", "季报"]:
+                    df_filtered = df[df["报告类型"] == report_type]
+                    rules = self._parse_naming_sheet(df_filtered, report_type)
+                    self.rules[report_type] = rules
+                    self._build_index(report_type, rules)
+            except Exception as e:
+                raise RuntimeError(f"加载命名规则失败 [表格命名规则（关键词）]: {e}") from e
+        else:
+            sheet_map = {
+                "表格命名规则（关键词）-年报": "年报",
+                "表格命名规则（关键词）-中报": "中报",
+                "表格命名规则（关键词）-季报": "季报",
+            }
 
-        try:
-            df = pd.read_excel(xlsx_path, sheet_name=sheet_name, dtype=str)
-        except Exception as e:
-            raise RuntimeError(f"加载命名规则失败 [{sheet_name}]: {e}") from e
-
-        for rt_str, report_type in report_type_map.items():
-            rt_df = df[df["报告类型"].astype(str).str.strip() == rt_str]
-            rules = self._parse_naming_sheet(rt_df, report_type)
-            self.rules[report_type] = rules
-            self._build_index(report_type, rules)
+            for sheet_name, report_type in sheet_map.items():
+                try:
+                    df = pd.read_excel(xlsx_path, sheet_name=sheet_name, dtype=str)
+                    rules = self._parse_naming_sheet(df, report_type)
+                    self.rules[report_type] = rules
+                    self._build_index(report_type, rules)
+                except Exception as e:
+                    raise RuntimeError(f"加载命名规则失败 [{sheet_name}]: {e}") from e
 
     def get_rules(self, report_type: str) -> list[NamingRule]:
         return self.rules.get(report_type, [])
+
+    def get_standard_table_names(self, report_type: str) -> set[str]:
+        """Return canonical table names (without share/sub-table suffix) defined for report_type."""
+        names: set[str] = set()
+        for rule in self.rules.get(report_type, []):
+            for name in rule.table_names:
+                stripped = _SUB_TABLE_PATTERN.sub("", name)
+                stripped = strip_share(stripped)
+                if stripped:
+                    names.add(stripped)
+        return names
 
     def get_candidates(self, report_type: str, text_blob: str) -> list[tuple[NamingRule, float]]:
         """通过倒排索引快速筛选候选规则，返回 (rule, score)"""

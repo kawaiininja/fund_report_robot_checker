@@ -22,8 +22,8 @@ if str(_BACKEND) not in sys.path:
 
 from fund_extractor.config.loader import ConfigLoader
 from fund_extractor.config.models import ReportType
-from app.services.ufa.reconciliation.formula_parser import FormulaParser
-from app.services.ufa.reconciliation.formula_ast import FieldRef
+from fund_extractor.reconciliation.formula_parser import FormulaParser
+from fund_extractor.reconciliation.formula_ast import FieldRef
 
 
 def main() -> int:
@@ -54,16 +54,9 @@ def main() -> int:
     rule_31_keys = sorted(extraction_rules.rule_31.keys())
     print(f"[2] 3.1 专项规则份额列数: {rule_31_keys}")
 
-    # ---- 收集 fund_extraction 降级路径的 UFA 键 ----
-    # extraction_fields.py 中硬编码的 UFA 键
-    legacy_ufa_keys = {
-        "SHARE_BEGIN", "SHARE_SUB", "SHARE_RED", "SHARE_END",
-        "HOLDER_INST_RATIO", "HOLDER_IND_RATIO",
-        "NAV_GROWTH", "NAV_BENCHMARK", "NAV_DIFF",
-    }
-    print(f"\n[3] fund_extraction 降级路径硬编码 UFA 键 ({len(legacy_ufa_keys)}):")
-    for key in sorted(legacy_ufa_keys):
-        print(f"    - {key}")
+    # ---- 注意 ----
+    # 内置抽象代码规则（SHARE_BEGIN/NAV_GROWTH/HOLDER_INST_RATIO 等）已于 2026-07 移除。
+    # 所有勾稽规则现由 DB 存储的显式 UFA 地址规则覆盖。
 
     # ---- 加载钩稽规则并提取公式中的 FieldRef token ----
     recon_rules = loader.get_reconciliation_rules()
@@ -90,20 +83,19 @@ def main() -> int:
     simple_tokens = {t for t in all_tokens if not _is_complex_address(t)}
     complex_tokens = {t for t in all_tokens if _is_complex_address(t)}
 
-    print(f"    简单 token（如 SHARE_BEGIN）: {len(simple_tokens)}")
+    print(f"    简单 token（如显式 UFA 地址）: {len(simple_tokens)}")
     print(f"    复杂 token（四层地址式）: {len(complex_tokens)}")
 
-    # ---- 检查简单 token 是否在 fund_extraction 硬编码键中 ----
-    simple_in_legacy = simple_tokens & legacy_ufa_keys
-    simple_not_in_legacy = simple_tokens - legacy_ufa_keys
-
-    print(f"\n[5] 简单 token 覆盖分析:")
-    print(f"    在 fund_extraction 硬编码键中: {len(simple_in_legacy)}")
-    for t in sorted(simple_in_legacy):
-        print(f"      ✓ {t}")
-    print(f"    不在 fund_extraction 硬编码键中（需 fund_extractor 覆盖）: {len(simple_not_in_legacy)}")
-    for t in sorted(simple_not_in_legacy):
-        print(f"      ? {t}")
+    # ---- 简单 token 分析 ----
+    # 抽象代码已移除，所有简单 token 应来自 DB 规则中的显式字段引用
+    if simple_tokens:
+        print(f"\n[5] 简单 token 列表 ({len(simple_tokens)}):")
+        for t in sorted(simple_tokens)[:20]:
+            print(f"      - {t}")
+        if len(simple_tokens) > 20:
+            print(f"      ... 及其他 {len(simple_tokens) - 20} 个")
+    else:
+        print(f"\n[5] 无简单 token（全部为四层地址式）")
 
     # ---- 检查复杂 token 的表名是否在 fund_extractor 提取规则中 ----
     complex_covered = set()
@@ -130,25 +122,13 @@ def main() -> int:
 
     # ---- 汇总 ----
     total_tokens = len(all_tokens)
-    covered = len(simple_in_legacy) + len(complex_covered)
+    covered = len(complex_covered)
     coverage_pct = (covered / total_tokens * 100) if total_tokens > 0 else 0
 
     print(f"\n[7] 覆盖率汇总:")
     print(f"    总 FieldRef token: {total_tokens}")
-    print(f"    已覆盖: {covered} ({coverage_pct:.1f}%)")
+    print(f"    已覆盖（表名在提取规则中）: {covered} ({coverage_pct:.1f}%)")
     print(f"    未覆盖: {total_tokens - covered} ({100 - coverage_pct:.1f}%)")
-
-    # ---- 检查 fund_extraction 降级路径是否补充了 fund_extractor 不覆盖的 token ----
-    # 降级路径的 SHARE_*/HOLDER_*/NAV_* 是否在复杂 token 中被引用？
-    legacy_needed = simple_tokens & legacy_ufa_keys
-    if legacy_needed:
-        print(f"\n[8] 风险评估:")
-        print(f"    fund_extraction 降级路径产出的 {len(legacy_needed)} 个 UFA 键被钩稽公式引用:")
-        for t in sorted(legacy_needed):
-            formulas = token_to_formulas.get(t, [])
-            print(f"      {t} → 被 {len(formulas)} 条公式引用")
-        print(f"    若移除 fund_extraction，这些键需由 fund_extractor 提取规则覆盖")
-        print(f"    或由 extract_pipeline_service 的补全逻辑映射")
 
     print("\n验证完成。")
     return 0
@@ -156,7 +136,7 @@ def main() -> int:
 
 def _collect_field_refs(equation) -> set[str]:
     """递归收集 AST 中的所有 FieldRef token。"""
-    from app.services.ufa.reconciliation.formula_ast import (
+    from fund_extractor.reconciliation.formula_ast import (
         Equation, BinaryOp, FunctionCall, FieldRef, Number,
     )
     tokens: set[str] = set()
@@ -180,7 +160,7 @@ def _collect_field_refs(equation) -> set[str]:
 
 def _is_complex_address(token: str) -> bool:
     """判断是否为四层地址式 token（含下划线分隔的表名）。"""
-    # 简单 token: SHARE_BEGIN, HOLDER_INST_RATIO, NAV_GROWTH 等纯大写
+    # 简单 token: 纯大写字母+下划线组成的简式字段引用
     if re.match(r"^[A-Z][A-Z_]*$", token):
         return False
     return True

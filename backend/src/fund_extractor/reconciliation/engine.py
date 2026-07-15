@@ -1,9 +1,11 @@
 """Phase 6D orchestration for reconciliation runs."""
 
+import logging
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
 from collections.abc import Iterable
+from typing import Protocol, runtime_checkable
 import re
 
 from ..config.fund_registry import FundRegistry
@@ -18,26 +20,95 @@ from .formula_cache import FormulaAstCache
 from .formula_parser import FormulaParseError, FormulaParser
 from .models import ReconciliationResult, ReconciliationRule, ReconciliationSummary
 
+logger = logging.getLogger(__name__)
+
+
+@runtime_checkable
+class DataLoader(Protocol):
+    """Protocol for data loaders (SQLite, PostgreSQL, or custom)."""
+
+    def load_run_meta(self, run_id: str) -> ExtractionRunMeta: ...
+    def load_store(self, run_id: str, prefix: str | None = None) -> UFAStore: ...
+    def find_latest_run(
+        self, fund_code: str, report_type: str, period: str | None = None,
+    ) -> ExtractionRunMeta | None: ...
+    def load_combined_store(
+        self, current_run_id: str, prefixed_run_ids: dict[str, str],
+    ) -> UFAStore: ...
+    def resolve_cross_period_runs(
+        self, current_meta: ExtractionRunMeta, prefixes: set[str],
+    ) -> dict[str, ExtractionRunMeta]: ...
+
+
+@runtime_checkable
+class ReconciliationSink(Protocol):
+    """Protocol for reconciliation result sinks (SQLite, PostgreSQL, or custom)."""
+
+    def ensure_schema(self) -> None: ...
+    def begin_reconciliation_run(self, extract_run_id: str, scope: str = "current") -> str: ...
+    def write_reconciliation_results(
+        self, recon_run_id: str, results: list[ReconciliationResult],
+        rule_meta: list[dict] | None = None,
+    ) -> None: ...
+    def finish_reconciliation_run(self, recon_run_id: str, status: str, summary: dict) -> None: ...
+    def close(self) -> None: ...
+
 
 class ReconciliationEngine:
     """Coordinate loading extracted data, evaluating rules, and persisting results."""
 
-    CROSS_PERIOD_PREFIXES = ("去年年报", "前年年报", "中报", "4季度报", "3季度报", "2季度报")
+    # Canonical prefixes used when loading historical runs into the store.
+    CROSS_PERIOD_PREFIXES = (
+        "去年年报",
+        "前年年报",
+        "中报",
+        "4季度报",
+        "3季度报",
+        "2季度报",
+        "1季度报",
+    )
+    # Formula aliases that also mark a field as cross-period (see UFAStore.PREFIX_MAP).
+    CROSS_PERIOD_PREFIX_ALIASES = {
+        "去年报": "去年年报",
+        "前年报": "前年年报",
+        "四季报": "4季度报",
+        "三季报": "3季度报",
+        "二季报": "2季度报",
+        "一季报": "1季度报",
+    }
 
     def __init__(
         self,
-        db_path: Path,
+        db_path: Path | None = None,
+        *,
         tolerance: Decimal | str = Decimal("0.01"),
-        data_loader: SQLiteReconciliationDataLoader | None = None,
-        sink: SQLiteSink | None = None,
+        data_loader: DataLoader | None = None,
+        sink: ReconciliationSink | None = None,
         evaluator: FormulaEvaluator | None = None,
     ):
-        self.db_path = Path(db_path)
-        self.data_loader = data_loader or SQLiteReconciliationDataLoader(self.db_path)
-        self.sink = sink or SQLiteSink(self.db_path)
+        if data_loader is None and db_path is not None:
+            data_loader = SQLiteReconciliationDataLoader(db_path)
+        if sink is None and db_path is not None:
+            sink = SQLiteSink(db_path)
+        if data_loader is None or sink is None:
+            raise ValueError(
+                "Either db_path or both data_loader and sink must be provided"
+            )
+        self.db_path = Path(db_path) if db_path else None
+        self.data_loader = data_loader
+        self.sink = sink
         self.evaluator = evaluator or FormulaEvaluator(tolerance=tolerance)
         self.parser = self.evaluator.parser if isinstance(self.evaluator, FormulaEvaluator) else FormulaParser()
         self._ast_cache: FormulaAstCache | None = None
+
+    # Closed-end / non-share-class products: do not infer phantom 份额二…六
+    # from duplicated note tables (e.g. REIT 7.4.7.8 template expansion).
+    CLOSED_END_FUND_TYPES = frozenset({
+        "REITS基金",
+        "REITs基金",
+        "REIT",
+        "封闭式基金",
+    })
 
     def reconcile_run(
         self,
@@ -48,12 +119,25 @@ class ReconciliationEngine:
         is_new_fund: bool = False,
         fund_registry: FundRegistry | None = None,
         ast_cache: FormulaAstCache | None = None,
+        disabled_rule_codes: Iterable[str] | None = None,
     ) -> ReconciliationSummary:
         self.sink.ensure_schema()
         meta = self.data_loader.load_run_meta(extract_run_id)
+        disabled = set(disabled_rule_codes or [])
+        resolved_fund_type = fund_type
+        if not resolved_fund_type and fund_registry is not None:
+            fund = fund_registry.get_fund(meta.fund_code)
+            if fund is not None and getattr(fund, "fund_type", None):
+                resolved_fund_type = fund.fund_type or ""
         rule_list = [
             rule for rule in rules
-            if rule.is_applicable(meta.fund_code, fund_type=fund_type, is_new_fund=is_new_fund)
+            if rule.is_applicable(
+                meta.fund_code,
+                fund_type=resolved_fund_type,
+                is_new_fund=is_new_fund,
+            )
+            and f"UFA-{rule.rule_no}" not in disabled
+            and str(rule.rule_no) not in disabled
         ]
         evaluator = self._evaluator_for_run(ast_cache)
         current_store = self.data_loader.load_store(extract_run_id)
@@ -70,18 +154,50 @@ class ReconciliationEngine:
             store = current_store
 
         establish_date = self._resolve_establish_date(meta, fund_registry)
-        rule_list = self._filter_rules_for_context(
+        rule_list, skipped_new_fund_rules, skipped_missing_history = self._filter_rules_for_context(
             rules=rule_list,
             scope=scope,
             current_store=current_store,
             available_prefixes=set(history_runs),
             meta=meta,
             establish_date=establish_date,
+            fund_type=resolved_fund_type,
+            is_new_fund=is_new_fund,
         )
 
         recon_run_id = self.sink.begin_reconciliation_run(extract_run_id, scope=scope)
         results: list[ReconciliationResult] = []
         rule_meta: list[dict] = []
+
+        for rule in skipped_new_fund_rules:
+            results.append(ReconciliationResult(
+                formula=rule.formula,
+                status=ReconStatus.SKIPPED.value,
+                message="新基金豁免跨期对比",
+            ))
+            rule_meta.append({
+                "rule_sheet": rule.rule_sheet,
+                "rule_no": rule.rule_no,
+            })
+
+        for rule, reason in skipped_missing_history:
+            results.append(ReconciliationResult(
+                formula=rule.formula,
+                status=ReconStatus.SKIPPED.value,
+                message=reason,
+            ))
+            rule_meta.append({
+                "rule_sheet": rule.rule_sheet,
+                "rule_no": rule.rule_no,
+            })
+
+        if skipped_missing_history:
+            logger.info(
+                "[Reconcile] scope=%s: %d rules skipped (historical report missing), "
+                "%d rules skipped (new fund), %d rules active",
+                scope, len(skipped_missing_history),
+                len(skipped_new_fund_rules), len(rule_list),
+            )
 
         for rule in rule_list:
             if rule.is_critical_101_skip():
@@ -127,6 +243,7 @@ class ReconciliationEngine:
         scope: str = "current",
         fund_type: str = "",
         is_new_fund: bool = False,
+        disabled_rule_codes: Iterable[str] | None = None,
     ) -> ReconciliationSummary:
         rules = ReconciliationRules(Path(rules_dir))
         rules.load()
@@ -135,6 +252,13 @@ class ReconciliationEngine:
         if fund_info_path.exists():
             registry = FundRegistry(Path(rules_dir))
             registry.load()
+
+        resolved_fund_type = fund_type
+        if not resolved_fund_type and registry is not None:
+            meta = self.data_loader.load_run_meta(extract_run_id)
+            fund = registry.get_fund(meta.fund_code)
+            if fund is not None and fund.fund_type:
+                resolved_fund_type = fund.fund_type
 
         rule_list = rules.get_rules(scope)
         ast_cache = FormulaAstCache(self.parser)
@@ -150,10 +274,11 @@ class ReconciliationEngine:
             extract_run_id=extract_run_id,
             rules=rule_list,
             scope=scope,
-            fund_type=fund_type,
+            fund_type=resolved_fund_type,
             is_new_fund=is_new_fund,
             fund_registry=registry,
             ast_cache=ast_cache,
+            disabled_rule_codes=disabled_rule_codes,
         )
 
     def close(self) -> None:
@@ -210,12 +335,23 @@ class ReconciliationEngine:
         prefixed_run_ids = {prefix: history.run_id for prefix, history in histories.items()}
         return self.data_loader.load_combined_store(extract_run_id, prefixed_run_ids)
 
+    def _canonical_cross_prefix(self, prefix: str) -> str | None:
+        if prefix in self.CROSS_PERIOD_PREFIXES:
+            return prefix
+        return self.CROSS_PERIOD_PREFIX_ALIASES.get(prefix)
+
+    def _all_cross_period_prefix_tokens(self) -> set[str]:
+        return set(self.CROSS_PERIOD_PREFIXES) | set(self.CROSS_PERIOD_PREFIX_ALIASES)
+
     def _extract_cross_period_prefixes(self, formulas: Iterable[str]) -> set[str]:
         prefixes: set[str] = set()
+        tokens = self._all_cross_period_prefix_tokens()
         for formula in formulas:
-            for prefix in self.CROSS_PERIOD_PREFIXES:
+            for prefix in tokens:
                 if re.search(rf"(^|[^\w]){re.escape(prefix)}_", formula):
-                    prefixes.add(prefix)
+                    canonical = self._canonical_cross_prefix(prefix)
+                    if canonical:
+                        prefixes.add(canonical)
         return prefixes
 
     def _filter_rules_for_context(
@@ -226,11 +362,22 @@ class ReconciliationEngine:
         available_prefixes: set[str],
         meta: ExtractionRunMeta | None = None,
         establish_date: date | None = None,
-    ) -> list[ReconciliationRule]:
-        actual_shares = self._actual_shares(current_store)
+        fund_type: str = "",
+        is_new_fund: bool = False,
+    ) -> tuple[list[ReconciliationRule], list[ReconciliationRule], list[tuple[ReconciliationRule, str]]]:
+        """Filter rules applicable to the current context.
+
+        Returns:
+            (active_rules, skipped_new_fund, skipped_missing_history)
+            where skipped_missing_history is a list of (rule, reason) tuples
+            for rules skipped because referenced historical reports are absent.
+        """
+        actual_shares = self._actual_shares(current_store, fund_type=fund_type)
         current_tables = self._current_tables(current_store)
 
         result = []
+        skipped_for_new_fund = []
+        skipped_missing_history: list[tuple[ReconciliationRule, str]] = []
         for rule in rules:
             refs = self._formula_field_refs(rule.formula)
             if refs is None:
@@ -238,12 +385,29 @@ class ReconciliationEngine:
                 continue
             if actual_shares and self._references_absent_share(refs, actual_shares):
                 continue
-            if scope in {"cross", "all"}:
-                needed_prefixes = {
-                    prefix for prefix in self._field_ref_prefixes(refs)
-                    if prefix in self.CROSS_PERIOD_PREFIXES
-                }
+            needed_prefixes = self._cross_period_prefixes_in_refs(refs)
+            if scope == "current":
+                # Current-period runs must not evaluate cross-period formulas.
+                if needed_prefixes:
+                    continue
+                # Skip rules that need note tables never extracted for this fund
+                # (stock notes on bond funds, open-end tables on REITs, …).
+                if self._references_missing_current_table(refs, current_tables):
+                    continue
+            elif scope in {"cross", "all"}:
+                # 跳过被标记为不适用跨期的规则（如 3.2.1 滚动窗口指标）
+                if rule.skip_cross:
+                    skipped_missing_history.append(
+                        (rule, "不适用跨期比对（公式涉及滚动窗口指标，不同报告期计算窗口不同）")
+                    )
+                    continue
                 if not needed_prefixes.issubset(available_prefixes):
+                    missing = needed_prefixes - available_prefixes
+                    reason = f"历史报告缺失，跳过跨期勾稽（缺失前缀: {', '.join(sorted(missing))}）"
+                    if is_new_fund:
+                        skipped_for_new_fund.append(rule)
+                    else:
+                        skipped_missing_history.append((rule, reason))
                     continue
                 if self._references_missing_current_table(refs, current_tables):
                     continue
@@ -252,9 +416,23 @@ class ReconciliationEngine:
                     and establish_date is not None
                     and self._rule_references_before_establish(rule, establish_date, meta)
                 ):
+                    if is_new_fund:
+                        skipped_for_new_fund.append(rule)
+                    else:
+                        skipped_missing_history.append(
+                            (rule, "引用期间早于基金成立日期，跳过跨期勾稽")
+                        )
                     continue
             result.append(rule)
-        return result
+        return result, skipped_for_new_fund, skipped_missing_history
+
+    def _cross_period_prefixes_in_refs(self, refs: list[str]) -> set[str]:
+        needed: set[str] = set()
+        for prefix in self._field_ref_prefixes(refs):
+            canonical = self._canonical_cross_prefix(prefix)
+            if canonical:
+                needed.add(canonical)
+        return needed
 
     def _resolve_establish_date(
         self,
@@ -285,6 +463,8 @@ class ReconciliationEngine:
             return date(current_year - 2, 12, 31)
         if prefix == "中报":
             return date(current_year, 6, 30)
+        if prefix == "1季度报":
+            return date(current_year, 3, 31)
         if prefix == "2季度报":
             return date(current_year, 6, 30)
         if prefix == "3季度报":
@@ -308,10 +488,7 @@ class ReconciliationEngine:
         if not refs:
             return False
 
-        prefixes = {
-            prefix for prefix in self._field_ref_prefixes(refs)
-            if prefix in self.CROSS_PERIOD_PREFIXES
-        }
+        prefixes = self._cross_period_prefixes_in_refs(refs)
         for prefix in prefixes:
             period_end = self._reference_period_end(prefix, year)
             if period_end is not None and establish_date > period_end:
@@ -341,22 +518,40 @@ class ReconciliationEngine:
         elif isinstance(expr, Number):
             return
 
-    def _actual_shares(self, store: UFAStore) -> set[str]:
+    def _actual_shares(self, store: UFAStore, fund_type: str = "") -> set[str]:
         fund_info_shares: set[str] = set()
+        shares_31: set[str] = set()
+        shares_paid_in: set[str] = set()
         shares: set[str] = set()
         for field in store.fields:
+            found: set[str] = set()
             if field.share:
-                shares.add(field.share)
-                if field.table_name == "2.1 基金基本情况":
-                    fund_info_shares.add(field.share)
+                found.add(field.share)
             for token in (field.ufa, field.table_name, field.item, field.period, field.column_name or ""):
-                for match in re.findall(r"（份额[一二三四五六]）", token):
-                    shares.add(match)
-                    if field.table_name == "2.1 基金基本情况":
-                        fund_info_shares.add(match)
+                found.update(re.findall(r"（份额[一二三四五六]）", token))
+            if not found:
+                continue
+            shares.update(found)
+            if field.table_name == "2.1 基金基本情况":
+                fund_info_shares.update(found)
+            elif field.table_name.startswith("3.1 ") and field.numeric_value is not None:
+                shares_31.update(found)
+            elif "实收基金" in field.table_name and field.numeric_value is not None:
+                shares_paid_in.update(found)
+
         if fund_info_shares:
             return fund_info_shares
-        return shares
+        if fund_type in self.CLOSED_END_FUND_TYPES:
+            # Closed-end products are single-class unless 2.1 says otherwise.
+            return {"（份额一）"}
+        if shares_31:
+            return shares_31
+        if shares_paid_in:
+            return shares_paid_in
+        if shares:
+            return shares
+        # No share markers at all → treat as single-class so 份额二… rules skip.
+        return {"（份额一）"}
 
     def _current_tables(self, store: UFAStore) -> set[str]:
         tables = {field.table_name for field in store.fields if field.table_name}
@@ -380,8 +575,9 @@ class ReconciliationEngine:
         return prefixes
 
     def _references_missing_current_table(self, refs: list[str], current_tables: set[str]) -> bool:
+        cross_tokens = self._all_cross_period_prefix_tokens()
         for ref in refs:
-            if any(ref.startswith(f"{prefix}_") for prefix in self.CROSS_PERIOD_PREFIXES):
+            if any(ref.startswith(f"{prefix}_") for prefix in cross_tokens):
                 continue
             table = self._formula_table_name(ref)
             if table and table not in current_tables:

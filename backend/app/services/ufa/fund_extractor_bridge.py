@@ -25,12 +25,17 @@ def default_fund_extractor_src() -> Path | None:
 
     Priority:
     1. Vendored copy: ``backend/fund_extractor`` (sys.path entry = ``backend/``)
-    2. Legacy sibling: ``<repo-parent>/数据提取/fund-extractor/src``
+    2. Refactored copy: ``backend/src/fund_extractor`` (sys.path entry = ``backend/src``)
+    3. Legacy sibling: ``<repo-parent>/数据提取/fund-extractor/src``
     """
     backend = _backend_root()
     vendored_pkg = backend / "fund_extractor" / "pipeline" / "orchestrator.py"
     if vendored_pkg.is_file():
         return backend
+
+    src_pkg = backend / "src" / "fund_extractor" / "pipeline" / "orchestrator.py"
+    if src_pkg.is_file():
+        return backend / "src"
 
     legacy = _repo_root().parent / "数据提取" / "fund-extractor" / "src"
     if legacy.is_dir():
@@ -66,5 +71,10 @@ def fund_extractor_status() -> dict[str, str | bool]:
     if root is None:
         return {"available": False, "source": "none", "path": ""}
     backend = _backend_root()
-    source = "vendored" if root.resolve() == backend.resolve() else "legacy"
+    if root.resolve() == backend.resolve():
+        source = "vendored"
+    elif root.resolve() == (backend / "src").resolve():
+        source = "refactored"
+    else:
+        source = "legacy"
     return {"available": True, "source": source, "path": str(root.resolve())}

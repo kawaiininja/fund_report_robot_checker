@@ -39,35 +39,58 @@ class FundRegistry:
                 self.funds[code] = FundInfo(
                     fund_code=code,
                     fund_name=name,
+                    fund_type=(
+                        str(row["基金类型"]).strip()
+                        if "基金类型" in row.index
+                        and str(row.get("基金类型", "")).strip() not in {"", "nan"}
+                        else None
+                    ),
                     establish_date=establish_date,
                 )
 
-        # 合并后的单 sheet："基金表格信息"，含"报告类型"列（年报/中报/季报）
-        report_type_map = {
-            "年报": ReportType.ANNUAL,
-            "中报": ReportType.SEMI_ANNUAL,
-            "季报": ReportType.QUARTERLY,
-        }
-        try:
-            df = pd.read_excel(
-                xlsx_path, sheet_name="基金表格信息", dtype={"基金代码": str}
-            )
-            for _, row in df.iterrows():
-                code = str(row["基金代码"]).strip()
-                tables_str = str(row.get("采集到的sheet名称", ""))
-                rt_str = str(row.get("报告类型", "")).strip()
-                if code and code != "nan" and tables_str and tables_str != "nan":
-                    report_type = report_type_map.get(rt_str)
-                    if report_type is None:
-                        continue
-                    tables = [t.strip() for t in tables_str.split(",") if t.strip()]
-                    self.fund_tables[code][report_type] = tables
-                    normalized = {
-                        normalize_collected_table(t, report_type.value) for t in tables
-                    }
-                    self._normalized_tables[code][report_type] = normalized
-        except Exception:
-            pass
+        xls = pd.ExcelFile(xlsx_path)
+        if "基金表格信息" in xls.sheet_names:
+            try:
+                df = pd.read_excel(xlsx_path, sheet_name="基金表格信息", dtype={"基金代码": str})
+                for _, row in df.iterrows():
+                    code = str(row.get("基金代码", "")).strip()
+                    r_type_str = str(row.get("报告类型", "")).strip()
+                    r_type = None
+                    for rt in ReportType:
+                        if rt.value == r_type_str:
+                            r_type = rt
+                            break
+                    tables_str = str(row.get("采集到的sheet名称", ""))
+                    if code and code != "nan" and r_type and tables_str and tables_str != "nan":
+                        tables = [t.strip() for t in tables_str.split(",") if t.strip()]
+                        self.fund_tables[code][r_type] = tables
+                        normalized = {
+                            normalize_collected_table(t, r_type.value) for t in tables
+                        }
+                        self._normalized_tables[code][r_type] = normalized
+            except Exception:
+                pass
+        else:
+            sheet_map = {
+                "基金表格信息-年报": ReportType.ANNUAL,
+                "基金表格信息-中报": ReportType.SEMI_ANNUAL,
+                "基金表格信息-季报": ReportType.QUARTERLY,
+            }
+            for sheet_name, report_type in sheet_map.items():
+                try:
+                    df = pd.read_excel(xlsx_path, sheet_name=sheet_name, dtype={"基金代码": str})
+                    for _, row in df.iterrows():
+                        code = str(row["基金代码"]).strip()
+                        tables_str = str(row.get("采集到的sheet名称", ""))
+                        if code and code != "nan" and tables_str and tables_str != "nan":
+                            tables = [t.strip() for t in tables_str.split(",") if t.strip()]
+                            self.fund_tables[code][report_type] = tables
+                            normalized = {
+                                normalize_collected_table(t, report_type.value) for t in tables
+                            }
+                            self._normalized_tables[code][report_type] = normalized
+                except Exception:
+                    pass
 
     def get_fund(self, fund_code: str) -> FundInfo | None:
         return self.funds.get(fund_code)

@@ -1,8 +1,8 @@
 """Tests for UFARulesManager and reload API."""
 
-from app.services.ufa.reconciliation.formula_cache import FormulaAstCache
-from app.services.ufa.reconciliation.formula_parser import FormulaParser
-from app.services.ufa.reconciliation.models import ReconciliationRule
+from fund_extractor.reconciliation.formula_cache import FormulaAstCache
+from fund_extractor.reconciliation.formula_parser import FormulaParser
+from fund_extractor.reconciliation.models import ReconciliationRule
 from app.services.ufa.rules_manager import UFARulesManager
 
 

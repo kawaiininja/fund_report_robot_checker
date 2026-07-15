@@ -50,6 +50,7 @@ export interface CrossPanelRow {
   field: string
   currentValue: string
   previousValue: string
+  formula?: string
   status: string
   severity: 'danger' | 'warning' | 'info'
 }
@@ -399,6 +400,7 @@ export function mapLegacyCrossRowToCrossPanelRow(row: CrossPeriodRow, index: num
     field: row.field,
     currentValue: row.currentValue != null ? String(row.currentValue) : '—',
     previousValue: row.previousValue != null ? String(row.previousValue) : '—',
+    formula: (row as any).formula,
     status: row.status,
     severity: severityMap[row.level] ?? 'warning',
   }
@@ -421,6 +423,7 @@ export function mapUfaCrossResultToCrossPanelRow(row: UfaReconciliationResult): 
     field: row.ruleName,
     currentValue: row.leftValue ?? '—',
     previousValue: row.rightValue ?? '—',
+    formula: row.formula,
     status: row.status,
     severity: severityMap[row.severity] ?? 'warning',
   }

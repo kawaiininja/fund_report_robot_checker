@@ -5,7 +5,7 @@ from typing import Any
 
 import pandas as pd
 
-from app.services.ufa.reconciliation.models import ReconciliationRule
+from fund_extractor.reconciliation.models import ReconciliationRule
 
 
 class ReconciliationRules:
@@ -15,13 +15,6 @@ class ReconciliationRules:
     with standardized formulas (formerly a separate ``勾稽公式标准化.xlsx``).
     Optional sheets ``当期勾稽`` / ``跨期勾稽`` in the same workbook supply
     filter metadata (不适用新基金, 适用基金类型, …).
-
-    ``审计明细`` sheet supports two column layouts:
-    - Legacy: ``Sheet``, ``序号``, ``原公式``, ``标准化公式``, ``问题类型``, ``严重级别``
-    - Current: ``序号``, ``钩稽类型``, ``标准化公式``, ``适用基金类型``,
-      ``不适用基金类型``, ``适用报告类型``
-    The loader auto-detects which layout is present and reads metadata from
-    whichever columns exist.
     """
 
     WORKBOOK = "勾稽规则表.xlsx"
@@ -71,21 +64,24 @@ class ReconciliationRules:
                 df = pd.read_excel(xlsx_path, sheet_name=sheet, dtype=str)
             except Exception:
                 continue
-            for _, row in df.iterrows():
-                rule_no = self._clean(row.get("序号"))
+            for idx, row in df.iterrows():
+                rule_no = self._clean(row.get("序号")) if "序号" in row.index else ""
+                if not rule_no:
+                    rule_no = str(idx + 1)
                 formula = self._clean(row.get("勾稽公式"))
-                if not rule_no or not formula:
+                if not formula:
                     continue
                 meta[(sheet, rule_no)] = {
                     "rule_sheet": sheet,
                     "rule_no": rule_no,
                     "raw_formula": formula,
-                    "skip_new_fund": self._is_yes(row.get("不适用新基金")),
+                    "skip_new_fund": self._is_yes(row.get("不适用新基金") if "不适用新基金" in row.index else row.get("排除新基金")),
+                    "skip_cross": self._is_yes(row.get("不适用跨期")),
                     "applicable_fund_types": self._split_list(row.get("适用基金类型")),
-                    "excluded_fund_types": self._split_list(row.get("不适用基金类型")),
+                    "excluded_fund_types": self._split_list(row.get("不适用基金类型") if "不适用基金类型" in row.index else row.get("排除基金类型")),
                     "applicable_fund_codes": self._split_list(row.get("适用基金代码")),
-                    "excluded_fund_codes": self._split_list(row.get("不适用基金代码")),
-                    "remark": self._clean(row.get("备注")),
+                    "excluded_fund_codes": self._split_list(row.get("不适用基金代码") if "不适用基金代码" in row.index else row.get("排除基金代码")),
+                    "remark": self._clean(row.get("备注")) if "备注" in row.index else "",
                 }
         return meta
 
@@ -147,6 +143,7 @@ class ReconciliationRules:
                     problem_type=self._clean(row.get("问题类型")),
                     severity=self._clean(row.get("严重级别")),
                     skip_new_fund=bool(meta.get("skip_new_fund", False)),
+                    skip_cross=bool(meta.get("skip_cross", False)),
                     applicable_fund_types=list(applicable_types),
                     excluded_fund_types=list(excluded_types),
                     applicable_fund_codes=list(meta.get("applicable_fund_codes", [])),
@@ -172,6 +169,7 @@ class ReconciliationRules:
                 rule_no=rule_no,
                 raw_formula=raw_formula,
                 skip_new_fund=bool(meta.get("skip_new_fund", False)),
+                skip_cross=bool(meta.get("skip_cross", False)),
                 applicable_fund_types=list(meta.get("applicable_fund_types", [])),
                 excluded_fund_types=list(meta.get("excluded_fund_types", [])),
                 applicable_fund_codes=list(meta.get("applicable_fund_codes", [])),
@@ -204,4 +202,3 @@ class ReconciliationRules:
             return []
         normalized = text.replace("，", ",").replace("、", ",").replace(";", ",").replace("；", ",")
         return [part.strip() for part in normalized.split(",") if part.strip()]
-

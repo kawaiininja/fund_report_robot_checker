@@ -133,8 +133,8 @@ def compare_ast(excel_rules: dict, db_rules: dict) -> tuple[int, list[dict]]:
 
     对同一公式，检查 Excel AST cache 和 DB AST cache 的解析结果是否一致。
     """
-    from app.services.ufa.reconciliation.formula_parser import FormulaParser
-    from app.services.ufa.reconciliation.formula_cache import FormulaAstCache
+    from fund_extractor.reconciliation.formula_parser import FormulaParser
+    from fund_extractor.reconciliation.formula_cache import FormulaAstCache
 
     parser = FormulaParser()
     cache = FormulaAstCache(parser)

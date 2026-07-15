@@ -562,6 +562,9 @@ async function handleClearAllConfirm() {
                 <span class="tag" :class="'tag-' + (row.severity || row.level)">{{ row.ruleCode || row.type || '—' }}</span>
                 <span class="cross-field">{{ row.field || '—' }}</span>
               </div>
+              <div class="cross-recon-formula" v-if="row.formula">
+                <code>{{ row.formula }}</code>
+              </div>
               <div class="cross-values">
                 <span class="cross-val">本期: {{ row.currentValue ?? row.currentVal ?? '—' }}</span>
                 <span class="cross-val">上期: {{ row.previousValue ?? row.previousVal ?? '—' }}</span>
@@ -1036,6 +1039,18 @@ async function handleClearAllConfirm() {
 .cross-field { font-size: 13px; font-weight: 600; }
 .cross-values { font-size: 12px; color: var(--text-sub); display: flex; gap: 12px; }
 .cross-val { }
+.cross-recon-formula {
+  font-size: 11px;
+  background: var(--bg-sub, #f8fafc);
+  border-radius: 4px;
+  padding: 4px 8px;
+  margin-bottom: 6px;
+  border: 1px solid #e2e8f0;
+}
+.cross-recon-formula code {
+  font-family: 'SF Mono', 'Menlo', monospace;
+  color: #0f172a;
+}
 
 /* 文字校验 */
 .text-check-item { padding: 10px; border-radius: 6px; border: 1px solid var(--border); margin-bottom: 8px; background: white; transition: all 0.15s; }

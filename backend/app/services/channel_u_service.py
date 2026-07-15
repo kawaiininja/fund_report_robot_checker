@@ -6,6 +6,9 @@
 
 from __future__ import annotations
 
+from app.services.ufa.fund_extractor_bridge import ensure_fund_extractor_path
+ensure_fund_extractor_path()
+
 import logging
 import uuid
 from dataclasses import dataclass, field
@@ -339,11 +342,14 @@ def _persist_field_values(
 ) -> int:
     rows = field_rows_for_persistence(extracted_fields)
     for row in rows:
+        # Clean multi-line content from UFA address to prevent duplicate keys.
+        # Extraction may include \n from multi-line table headers.
+        clean_address = _clean_ufa_address(row.get("ufa_address", ""))
         db.add(UFAFieldValue(
             run_id=run.id,
             report_id=report.id,
             category=row["category"],
-            ufa_address=row["ufa_address"],
+            ufa_address=clean_address,
             label=row["label"],
             raw_value=row["raw_value"],
             numeric_value=_to_decimal(row["raw_value"]),
@@ -354,6 +360,23 @@ def _persist_field_values(
         ))
     db.flush()
     return len(rows)
+
+
+def _clean_ufa_address(address: str) -> str:
+    """Remove newlines, carriage returns, and normalize whitespace in UFA addresses.
+
+    Multi-line table headers produce addresses containing \\n and date ranges
+    like '国泰君安证券股份有限公司_本期\\n2025年1月1日至2025年12月31日'.
+    This causes duplicate address variants for the same logical field.
+    """
+    if not address:
+        return address
+    # Replace newlines/tabs with single space, then collapse multiple spaces
+    cleaned = address.replace("\n", " ").replace("\r", " ").replace("\t", " ")
+    # Collapse consecutive spaces
+    while "  " in cleaned:
+        cleaned = cleaned.replace("  ", " ")
+    return cleaned.strip()
 
 
 def _append_extraction_issue_rows(
@@ -382,7 +405,7 @@ def _append_extraction_issue_rows(
             rule_code="UFA-EXTRACT-002",
             rule_name="UFA 未提取到有效底稿数据",
             formula="",
-            status="skipped",
+            status="evaluation_failed",
             severity="warning",
             message="未能从报告中提取到可用于数据稽核的结构化字段",
         ))
@@ -450,7 +473,10 @@ def _missing_collection_table_issues(
     if not registry or not fund_code or not registry.has_fund(fund_code):
         return []
 
-    from app.services.ufa.config.chapter_mapping import normalize_collected_table
+    from app.services.ufa.config.chapter_mapping import (
+        normalize_collected_table,
+        normalize_collected_table_fuzzy,
+    )
     from app.services.ufa.config.models import ReportType
 
     rt_map = {"年报": ReportType.ANNUAL, "中报": ReportType.SEMI_ANNUAL, "季报": ReportType.QUARTERLY}
@@ -462,7 +488,7 @@ def _missing_collection_table_issues(
     if not expected:
         return []
 
-    extracted_norm = {
+    extracted_categories = {
         normalize_collected_table(getattr(field, "table_name", ""), report_type)
         for field in extracted_fields
         if getattr(field, "table_name", "")
@@ -470,7 +496,8 @@ def _missing_collection_table_issues(
     issues: list[IssueCandidate] = []
     for table_name in expected:
         norm = normalize_collected_table(table_name, report_type)
-        if norm and norm not in extracted_norm:
+        matched = normalize_collected_table_fuzzy(table_name, report_type, extracted_categories)
+        if not matched:
             issues.append(IssueCandidate(
                 rule_code="UFA-SCOPE-MISSING",
                 severity="warning",

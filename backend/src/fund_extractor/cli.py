@@ -9,7 +9,7 @@ from .utils.report_discovery import discover_reports
 app = typer.Typer(help="基金报告数据提取工具")
 
 
-def _auto_discover(report_dir: Path, registry=None) -> list[dict]:
+def _auto_discover(report_dir: Path, registry=None):
     """从文件名+目录解析基金代码/报告期/报告类型。"""
     return discover_reports(report_dir, registry=registry)
 
@@ -54,7 +54,9 @@ def batch(
     reports = []
 
     if auto_discover:
-        reports = _auto_discover(Path(report_dir), registry=pipeline.loader.get_fund_registry())
+        discovery = _auto_discover(Path(report_dir), registry=pipeline.loader.get_fund_registry())
+        reports = discovery.reports
+        unmatched_files = discovery.unmatched
     elif fund_codes:
         codes = [c.strip() for c in fund_codes.split(",")]
         for code in codes:
@@ -62,7 +64,7 @@ def batch(
                 reports.append({"path": f, "fund_code": code, "period": "", "report_type": "年报"})
     elif fund_list:
         with open(fund_list) as fh:
-            codes = [l.strip() for l in fh if l.strip()]
+            codes = [line.strip() for line in fh if line.strip()]
         for code in codes:
             for f in Path(report_dir).rglob(f"*{code}*.docx"):
                 reports.append({"path": f, "fund_code": code, "period": "", "report_type": "年报"})
@@ -71,6 +73,11 @@ def batch(
     registry = pipeline.loader.get_fund_registry()
     skipped = 0
     failed = 0
+    unmatched_files = unmatched_files if auto_discover else []
+    unmatched_count = len(unmatched_files)
+    for item in unmatched_files:
+        typer.echo(f"无法识别: {item['path']} ({item['reason']})")
+
     for r in reports:
         if not registry.has_fund(r["fund_code"]):
             typer.echo(f"跳过(非白名单): {r['fund_code']} {r['report_type']}")
@@ -90,7 +97,8 @@ def batch(
 
     total = sum(r.summary["fields_extracted"] for r in results)
     typer.echo(
-        f"\n总计: {len(results)} 成功, {skipped} 跳过(非白名单), {failed} 失败, {total} fields"
+        f"\n总计: {len(results)} 成功, {skipped} 跳过(非白名单), {failed} 失败, "
+        f"{unmatched_count} 无法识别, {total} fields"
     )
 
 
@@ -110,17 +118,23 @@ def inspect_run(
 @app.command()
 def export_fields(
     run_id: str = typer.Option(..., help="Run ID"),
-    format: str = typer.Option("json", help="json/csv"),
+    format: str = typer.Option("json", help="json/csv/simple"),
     output: str = typer.Option(..., help="输出文件路径"),
     db: str = typer.Option("./output/extract.db", help="SQLite 路径"),
+    clean_names: bool = typer.Option(False, help="清洗项目名（去除编号前缀/列号后缀）"),
+    recon_style: bool = typer.Option(False, help="项目名前追加报告类型前缀以匹配勾稽规则表"),
 ):
-    """导出字段到 JSON/CSV"""
-    from .output.exporters import export_json, export_csv
+    """导出字段到 JSON/CSV/简洁项目名+数值 CSV"""
+    from .output.exporters import export_json, export_csv, export_project_value_csv
 
     if format == "json":
         export_json(Path(db), run_id, Path(output))
     elif format == "csv":
         export_csv(Path(db), run_id, Path(output))
+    elif format == "simple":
+        export_project_value_csv(Path(db), run_id, Path(output), clean_names=clean_names, recon_style=recon_style)
+    else:
+        raise typer.BadParameter("format must be json, csv, or simple")
     typer.echo(f"导出完成: {output}")
 
 
@@ -192,6 +206,20 @@ def reconcile_only(
         else:
             raise typer.BadParameter("format must be json, csv, or markdown")
         typer.echo(f"导出完成: {output}")
+
+
+@app.command()
+def export_all_simple(
+    output: str = typer.Option(..., help="输出 CSV 路径"),
+    db: str = typer.Option("./output/extract.db", help="SQLite 路径"),
+    clean_names: bool = typer.Option(False, help="清洗项目名（去除编号前缀/列号后缀）"),
+    recon_style: bool = typer.Option(False, help="项目名前追加报告类型前缀以匹配勾稽规则表"),
+):
+    """导出数据库中所有 run 的数值结果为“基金代码+项目名+数值”CSV"""
+    from .output.exporters import export_all_simple_csv
+
+    export_all_simple_csv(Path(db), Path(output), clean_names=clean_names, recon_style=recon_style)
+    typer.echo(f"导出完成: {output}")
 
 
 if __name__ == "__main__":

@@ -24,6 +24,7 @@ class ReconciliationRule:
     problem_type: str = ""
     severity: str = ""
     skip_new_fund: bool = False
+    skip_cross: bool = False
     applicable_fund_types: list[str] = field(default_factory=list)
     excluded_fund_types: list[str] = field(default_factory=list)
     applicable_fund_codes: list[str] = field(default_factory=list)

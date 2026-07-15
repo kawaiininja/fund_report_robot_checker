@@ -62,7 +62,7 @@ def _make_ufa_recon_rule(
     remark: str = "",
 ):
     """构造模拟 UFA ReconciliationRule dataclass。"""
-    from app.services.ufa.reconciliation.models import ReconciliationRule
+    from fund_extractor.reconciliation.models import ReconciliationRule
     return ReconciliationRule(
         formula=formula,
         rule_sheet=rule_sheet,

@@ -1,8 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import {
   listModules,
-  listStates,
-  getState,
   putState,
   patchState,
   extractConflictError

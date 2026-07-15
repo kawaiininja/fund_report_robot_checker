@@ -69,6 +69,14 @@ def infer_period(file_path: Path, report_dir: Path) -> str:
 
 
 @dataclass
+class DiscoveryResult:
+    """发现结果：成功解析的报告 + 无法识别的文件。"""
+
+    reports: list[dict] = field(default_factory=list)
+    unmatched: list[dict] = field(default_factory=list)
+
+
+@dataclass
 class FundNameIndex:
     """Longest-first fund name → code lookup built from registry and prefixed reports."""
 
@@ -115,20 +123,28 @@ class FundNameIndex:
 def discover_reports(
     report_dir: Path,
     registry: FundRegistry | None = None,
-) -> list[dict]:
+) -> DiscoveryResult:
     """Discover parseable reports under report_dir.
 
     Strategy:
     1. Prefer explicit fund code prefix: 《001028_...》
     2. Fall back to longest fund-name substring match (registry + prefixed legal names)
+
+    Files that cannot be resolved are returned in ``unmatched`` instead of being
+    silently dropped, so callers can surface them in batch summaries.
     """
     report_dir = Path(report_dir)
     name_index = FundNameIndex.build(registry, report_dir) if registry else None
 
     reports: list[dict] = []
+    unmatched: list[dict] = []
     for file_path in sorted(report_dir.rglob("*.docx")):
         year_match = YEAR_PATTERN.search(file_path.name)
         if not year_match:
+            unmatched.append({
+                "path": file_path,
+                "reason": "no_year",
+            })
             continue
 
         fund_code: str | None = None
@@ -139,6 +155,10 @@ def discover_reports(
             fund_code = name_index.match_code(file_path.name)
 
         if not fund_code:
+            unmatched.append({
+                "path": file_path,
+                "reason": "no_fund_match",
+            })
             continue
 
         reports.append({
@@ -147,4 +167,4 @@ def discover_reports(
             "period": infer_period(file_path, report_dir),
             "report_type": infer_report_type(file_path, report_dir),
         })
-    return reports
+    return DiscoveryResult(reports=reports, unmatched=unmatched)

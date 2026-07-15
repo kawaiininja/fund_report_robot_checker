@@ -31,7 +31,10 @@ from ..services.export import (
     batch_count_issues as _batch_count_issues,
     reports_csv_stream as _reports_csv_stream,
 )
-from ..services.report_cleanup import clear_all_reports_and_issues as _clear_all_reports_and_issues
+from ..services.report_cleanup import (
+    clear_all_reports_and_issues as _clear_all_reports_and_issues,
+    delete_single_report as _delete_single_report,
+)
 from ..services.report_helpers import (
     make_download_url as _make_download_url,
     parse_upload_filename as _parse_upload_filename,
@@ -58,6 +61,26 @@ async def clear_all_reports_and_issues(
     """清空报告中心和审核工作台的全部文档数据（仅 admin）。"""
     return _clear_all_reports_and_issues(
         db,
+        current_user,
+        ip_address=request.client.host if request else None,
+    )
+
+
+@router.delete("/reports/{report_id}")
+async def delete_report(
+    report_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_role("admin", "reviewer")),
+):
+    """删除单个报告及其关联的审核数据（admin / reviewer）。
+
+    仅删除数据库记录和审核产物（问题、提取数据、UFA稽核结果等），
+    不删除原始上传文件。
+    """
+    return _delete_single_report(
+        db,
+        report_id,
         current_user,
         ip_address=request.client.host if request else None,
     )

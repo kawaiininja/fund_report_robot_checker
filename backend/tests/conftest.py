@@ -28,6 +28,10 @@ import uuid as _uuid_mod
 
 sqlite.base.SQLiteTypeCompiler.visit_JSONB = sqlite.base.SQLiteTypeCompiler.visit_JSON
 
+# Ensure backend/src/fund_extractor is first on sys.path (before any legacy copies)
+from app.services.ufa.fund_extractor_bridge import ensure_fund_extractor_path
+ensure_fund_extractor_path()
+
 
 class UUIDForSQLite(TypeDecorator):
     """跨数据库 UUID 适配器：SQLite 存为 CHAR(36) 字符串"""

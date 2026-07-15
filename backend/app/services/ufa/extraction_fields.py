@@ -1,10 +1,11 @@
 """UFA 提取字段工具函数。
 
 保留项（无 fund_extraction 依赖）：
-- builtin_reconciliation_rules() — UFA bootstrap 规则（3 条内置钩稽公式）
+- builtin_reconciliation_rules() — 内置兜底规则（已移除抽象代码规则，当前为空）
 - field_rows_for_persistence() — ExtractedField → DB 持久化行转换
 
-已移除项（依赖 fund_extraction）：
+已移除项：
+- UFA-SHARE-001 / UFA-HOLDER-001 / UFA-NAV-001 — 抽象代码关键词匹配机制存在多份额/多时段匹配混乱缺陷，已由 DB 存储的显式 UFA 地址规则替代
 - build_extracted_fields() — 降级路径专用，已随 fund_extraction 移除
 - _share_change_fields() / _holder_fields() / _nav_fields() / _financial_statement_fields()
 """
@@ -18,29 +19,13 @@ from app.services.ufa.address import ExtractedField
 
 
 def builtin_reconciliation_rules():
-    """Deterministic rules expressed as AST formulas for Phase 2 bootstrap."""
-    from app.services.ufa.reconciliation.models import ReconciliationRule
+    """返回内置兜底勾稽规则列表（当前为空）。
 
-    return [
-        ReconciliationRule(
-            formula="SHARE_BEGIN + SHARE_SUB - SHARE_RED = SHARE_END",
-            rule_sheet="当期勾稽",
-            rule_no="SHARE-001",
-            severity="danger",
-        ),
-        ReconciliationRule(
-            formula="HOLDER_INST_RATIO + HOLDER_IND_RATIO = 100",
-            rule_sheet="当期勾稽",
-            rule_no="HOLDER-001",
-            severity="warning",
-        ),
-        ReconciliationRule(
-            formula="NAV_GROWTH - NAV_BENCHMARK = NAV_DIFF",
-            rule_sheet="当期勾稽",
-            rule_no="NAV-001",
-            severity="warning",
-        ),
-    ]
+    历史上包含 UFA-SHARE-001、UFA-HOLDER-001、UFA-NAV-001 三条抽象代码规则，
+    已于 2026-07 移除。这些规则由 DB 存储的显式 UFA 地址规则替代。
+    保留此函数以维持 UFARulesManager 的降级路径兼容性。
+    """
+    return []
 
 
 def field_rows_for_persistence(fields: Iterable[ExtractedField]) -> list[dict[str, Any]]:

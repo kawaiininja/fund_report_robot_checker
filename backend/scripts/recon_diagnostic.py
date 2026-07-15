@@ -187,7 +187,7 @@ class FormulaAuditor:
         """审查全部勾稽公式"""
         from app.services.ufa.config.reconciliation_rules import ReconciliationRules
         from app.core.config import settings
-        from app.services.ufa.reconciliation.formula_parser import FormulaParser, FormulaParseError
+        from fund_extractor.reconciliation.formula_parser import FormulaParser, FormulaParseError
 
         rules_dir = Path(settings.UFA_RULES_DIR) if settings.UFA_RULES_DIR else None
         if not rules_dir or not rules_dir.exists():
@@ -280,7 +280,7 @@ class FormulaAuditor:
 
     def _collect_refs(self, expr) -> list[str]:
         """递归收集公式中的字段引用"""
-        from app.services.ufa.reconciliation.formula_ast import FieldRef, BinaryOp, FunctionCall, Number
+        from fund_extractor.reconciliation.formula_ast import FieldRef, BinaryOp, FunctionCall, Number
         refs = []
         if isinstance(expr, FieldRef):
             refs.append(expr.token)
@@ -293,100 +293,12 @@ class FormulaAuditor:
         return refs
 
     def run_unit_tests(self) -> list[FormulaUnitTest]:
-        """对内置公式执行单元测试"""
-        from app.services.ufa.extraction_fields import builtin_reconciliation_rules
-        from app.services.ufa.reconciliation.evaluator import FormulaEvaluator
-        from app.services.ufa.reconciliation.formula_cache import FormulaAstCache
-        from app.services.ufa.reconciliation.formula_parser import FormulaParser
-        from app.services.ufa.store import UFAStore
-        from app.services.ufa.address import ExtractedField
-
-        parser = FormulaParser()
-        cache = FormulaAstCache(parser)
-        evaluator = FormulaEvaluator(tolerance=Decimal("0.01"), ast_cache=cache)
-        builtin = builtin_reconciliation_rules()
-
-        test_cases = [
-            # SHARE-001: 期初+申购-赎回=期末
-            FormulaUnitTest(
-                formula="SHARE_BEGIN + SHARE_SUB - SHARE_RED = SHARE_END",
-                rule_no="SHARE-001",
-                category="exact_match",
-                test_inputs={
-                    "SHARE_BEGIN": Decimal("1000"),
-                    "SHARE_SUB": Decimal("500"),
-                    "SHARE_RED": Decimal("200"),
-                    "SHARE_END": Decimal("1300"),
-                },
-                expected_status="pass",
-            ),
-            FormulaUnitTest(
-                formula="SHARE_BEGIN + SHARE_SUB - SHARE_RED = SHARE_END",
-                rule_no="SHARE-001",
-                category="mismatch",
-                test_inputs={
-                    "SHARE_BEGIN": Decimal("1000"),
-                    "SHARE_SUB": Decimal("500"),
-                    "SHARE_RED": Decimal("200"),
-                    "SHARE_END": Decimal("1400"),
-                },
-                expected_status="failed",
-            ),
-            # HOLDER-001: 机构+个人=100
-            FormulaUnitTest(
-                formula="HOLDER_INST_RATIO + HOLDER_IND_RATIO = 100",
-                rule_no="HOLDER-001",
-                category="exact_match",
-                test_inputs={
-                    "HOLDER_INST_RATIO": Decimal("52.62"),
-                    "HOLDER_IND_RATIO": Decimal("47.38"),
-                },
-                expected_status="pass",
-            ),
-            # NAV-001: 净值增长率-基准=差值
-            FormulaUnitTest(
-                formula="NAV_GROWTH - NAV_BENCHMARK = NAV_DIFF",
-                rule_no="NAV-001",
-                category="exact_match",
-                test_inputs={
-                    "NAV_GROWTH": Decimal("42.06"),
-                    "NAV_BENCHMARK": Decimal("6.20"),
-                    "NAV_DIFF": Decimal("35.86"),
-                },
-                expected_status="pass",
-            ),
-            # 边界：缺失字段
-            FormulaUnitTest(
-                formula="SHARE_BEGIN + SHARE_SUB - SHARE_RED = SHARE_END",
-                rule_no="SHARE-001",
-                category="boundary_missing",
-                test_inputs={"SHARE_BEGIN": Decimal("1000")},
-                expected_status="field_missing",
-            ),
-        ]
-
-        results = []
-        for tc in test_cases:
-            # 构建 UFAStore
-            store = UFAStore()
-            for ufa_key, value in tc.test_inputs.items():
-                field = ExtractedField(
-                    table_name="test",
-                    item="test",
-                    period="本年度",
-                    raw_value=str(value),
-                    numeric_value=value,
-                    ufa=ufa_key,
-                )
-                store.add(field)
-
-            result = evaluator.evaluate_formula(tc.formula, store)
-            tc.actual_status = result.status
-            if tc.actual_status != tc.expected_status:
-                tc.error_detail = f"期望={tc.expected_status} 实际={tc.actual_status} msg={result.message}"
-            results.append(tc)
-
-        return results
+        """对内置公式执行单元测试。
+        
+        注意：内置抽象代码规则（SHARE-001/HOLDER-001/NAV-001）已于 2026-07 移除，
+        当前内置规则列表为空。单元测试应针对 DB 存储的显式 UFA 地址规则执行。
+        """
+        return []
 
 
 # ============================================================

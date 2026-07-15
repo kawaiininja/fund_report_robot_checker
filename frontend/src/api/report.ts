@@ -585,6 +585,28 @@ export async function batchExportDocs(params?: { tab?: string; ids?: string[]; f
   return res.data
 }
 
+// ---- 删除单个报告 ----
+export interface DeleteReportResult {
+  success: boolean
+  message: string
+  deleted: {
+    reportId: string
+    issues: number
+  }
+}
+
+export async function deleteReport(reportId: string): Promise<DeleteReportResult> {
+  const res = await client.delete(`/reports/${reportId}`)
+  return {
+    success: res.data.success,
+    message: res.data.message,
+    deleted: {
+      reportId: res.data.deleted?.report_id ?? reportId,
+      issues: res.data.deleted?.issues ?? 0,
+    },
+  }
+}
+
 // ---- 清空全部数据 ----
 export interface ClearAllResult {
   success: boolean

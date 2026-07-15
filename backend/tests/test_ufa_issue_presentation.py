@@ -11,9 +11,9 @@ from app.services.ufa.issue_presentation import (
 
 def _row(**kwargs):
     defaults = {
-        "rule_code": "UFA-SHARE-001",
-        "rule_name": "份额变动勾稽",
-        "formula": "SHARE_BEGIN + SHARE_SUB - SHARE_RED = SHARE_END",
+        "rule_code": "TEST-SCOPE-001",
+        "rule_name": "测试规则",
+        "formula": "A == B",
         "status": "failed",
         "severity": "danger",
         "left_value": "110.00",
@@ -27,7 +27,7 @@ def _row(**kwargs):
 
 def test_format_description_includes_rule_name_and_values():
     text = format_ufa_issue_description(_row())
-    assert "份额变动勾稽" in text
+    assert "测试规则" in text
     assert "110.00" in text
     assert "105.00" in text
     assert "差值 5.00" in text
@@ -51,4 +51,4 @@ def test_map_severity_marks_skipped_as_skip():
 def test_title_prefixes_system_warning_for_skipped():
     title = format_ufa_issue_title(_row(status="skipped"))
     assert title.startswith("[系统警示]")
-    assert "份额变动勾稽" in title
+    assert "测试规则" in title

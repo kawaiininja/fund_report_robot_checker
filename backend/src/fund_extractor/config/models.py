@@ -39,6 +39,7 @@ class FundInfo(BaseModel):
     """基金基本信息"""
     fund_code: str
     fund_name: str
+    fund_type: str | None = None  # 货币型 / 债券型 / …
     establish_date: str | None = None  # YYYY-MM-DD，用于跨期勾稽跳过
 
 

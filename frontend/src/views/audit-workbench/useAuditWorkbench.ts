@@ -238,8 +238,17 @@ export function useAuditWorkbench() {
   )
 
   const filteredCrossResults = computed(() => {
-    if (crossFilter.value === 'all') return crossResults.value
-    return crossResults.value.filter((row) => isActionableStatus(row.status))
+    let items: CrossPanelRow[] = crossResults.value
+    if (crossFilter.value !== 'all') {
+      items = items.filter((row) => isActionableStatus(row.status))
+    }
+    // 过滤掉本期与上期值同时为空的记录（无实际比对内容，不展示）
+    return items.filter((row) => {
+      const curr = (row.currentValue ?? '').trim()
+      const prev = (row.previousValue ?? '').trim()
+      const isEmpty = (v: string) => v === '' || v === '—' || v === '-'
+      return !(isEmpty(curr) && isEmpty(prev))
+    })
   })
 
   /** View 兼容：旧模板期望 currentVal/previousVal/type/level */

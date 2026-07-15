@@ -1,0 +1,1 @@
+{"type":"click","text":"后端补齐来源\n        +\n        前端统一分类器\n      \n    \n    \n      A · 混合治理（推荐）\n      新结果写入明确的 issueSource / elementType；前端用单一纯函数分类，并为历史数据提供 ruleCode 与标题兜底。\n      优点：新旧数据都可靠、无需迁移表结构、测试边界清晰。\n      代价：需要同时修改流水线和审核工作台。","choice":"hybrid","id":null,"timestamp":1783921312916}

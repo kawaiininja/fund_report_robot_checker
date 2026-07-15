@@ -43,6 +43,8 @@ class FormulaParser:
 
     def _normalize(self, formula: str) -> str:
         source = " ".join((formula or "").replace("\n", " ").split())
+        for i in ("一", "二", "三", "四", "五"):
+            source = source.replace(f"(份额{i})", f"（份额{i}）")
         return self._normalize_fullwidth_functions(source)
 
     def _normalize_fullwidth_functions(self, formula: str) -> str:
@@ -244,13 +246,13 @@ class _Tokenizer:
                 self.pos += 1
                 continue
             if char.isdigit():
-                number_or_ident = self._read_identifier()
+                number_or_ident = self._read_identifier(tokens)
                 if _NUMBER_RE.match(number_or_ident):
                     tokens.append(Token("NUMBER", number_or_ident))
                 else:
                     tokens.append(Token("IDENT", number_or_ident))
                 continue
-            tokens.append(Token("IDENT", self._read_identifier()))
+            tokens.append(Token("IDENT", self._read_identifier(tokens)))
         return tokens
 
     def _looks_like_negative_number(self, tokens: list[Token]) -> bool:
@@ -261,16 +263,36 @@ class _Tokenizer:
             return True
         return tokens[-1].kind in {"OP", "LPAREN", "COMMA"}
 
+    def _is_hyphen_in_quotes(self, text: str, pos: int) -> bool:
+        """Check if '-' is part of quotes (like \"-\" or “-” or '-') inside a field name."""
+        if pos > 0 and pos < len(text) - 1:
+            prev_char = text[pos - 1]
+            next_char = text[pos + 1]
+            if (prev_char == "“" and next_char == "”") or \
+               (prev_char == '"' and next_char == '"') or \
+               (prev_char == "'" and next_char == "'"):
+                return True
+        return False
+
+    def _is_hyphen_in_word(self, text: str, pos: int) -> bool:
+        """Check if '-' is inside a word like '贵金属投资-金交所黄金合约' (both sides are Chinese characters)."""
+        if pos > 0 and pos < len(text) - 1:
+            prev_char = text[pos - 1]
+            next_char = text[pos + 1]
+            is_chinese = lambda c: "\u4e00" <= c <= "\u9fa5"
+            if is_chinese(prev_char) and is_chinese(next_char):
+                return True
+        return False
+
     def _is_operator(self, tokens: list[Token]) -> bool:
         char = self.text[self.pos]
-        if char == "-" and self._looks_like_negative_number(tokens):
+        if char == "-":
+            if self._is_hyphen_in_quotes(self.text, self.pos):
+                return False
+            if self._is_hyphen_in_word(self.text, self.pos):
+                return False
             return True
-
-        prev_pos = self.pos - 1
-        next_pos = self.pos + 1
-        prev_is_space = prev_pos < 0 or self.text[prev_pos].isspace()
-        next_is_space = next_pos >= len(self.text) or self.text[next_pos].isspace()
-        return prev_is_space or next_is_space
+        return char in "+/"
 
     def _read_number(self) -> Token:
         start = self.pos
@@ -279,13 +301,13 @@ class _Tokenizer:
             self.pos += 1
         return Token("NUMBER", self.text[start:self.pos])
 
-    def _read_identifier(self) -> str:
+    def _read_identifier(self, tokens: list[Token]) -> str:
         start = self.pos
         while self.pos < len(self.text):
             char = self.text[self.pos]
             if char in "(),":
                 break
-            if char in "+-/" and self._is_operator([]):
+            if char in "+-/" and self._is_operator(tokens):
                 break
             self.pos += 1
         return self.text[start:self.pos].strip()

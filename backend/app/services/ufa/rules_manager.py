@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from app.services.ufa.fund_extractor_bridge import ensure_fund_extractor_path
+ensure_fund_extractor_path()
+
 import logging
 import threading
 from dataclasses import dataclass, field
@@ -13,9 +16,9 @@ from app.services.ufa.config.extraction_rules import ExtractionRules
 from app.services.ufa.config.fund_registry import FundRegistry
 from app.services.ufa.config.reconciliation_rules import ReconciliationRules
 from app.services.ufa.extraction_fields import builtin_reconciliation_rules
-from app.services.ufa.reconciliation.formula_cache import FormulaAstCache
-from app.services.ufa.reconciliation.formula_parser import FormulaParser
-from app.services.ufa.reconciliation.models import ReconciliationRule
+from fund_extractor.reconciliation.formula_cache import FormulaAstCache
+from fund_extractor.reconciliation.formula_parser import FormulaParser
+from fund_extractor.reconciliation.models import ReconciliationRule
 
 logger = logging.getLogger(__name__)
 
@@ -196,6 +199,7 @@ class UFARulesManager:
                     problem_type=sub.problem_type or "",
                     severity=ur.severity or "warning",
                     skip_new_fund=ur.skip_new_fund,
+                    skip_cross=False,
                     applicable_fund_types=ur.applicable_fund_types or [],
                     excluded_fund_types=ur.excluded_fund_types or [],
                     applicable_fund_codes=ur.applicable_fund_codes or [],

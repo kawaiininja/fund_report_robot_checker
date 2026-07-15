@@ -5,9 +5,10 @@
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterator
+from typing import Any, Iterator
 
 import docx
+from docx.table import _Cell
 from lxml import etree
 
 
@@ -76,91 +77,102 @@ class DocxRawAdapter:
                 text_blob=text_blob,
             )
 
-    def _normalize_grid(self, table) -> list[list[str]] | None:
-        """合并单元格网格化：将 Word 表格展开为标准二维矩阵"""
-        # 计算物理最大列数
-        max_cols = 0
-        for row in table.rows:
-            max_cols = max(max_cols, len(row.cells))
+    def load_paragraphs(self, source: Path) -> list[str]:
+        """提取文档中所有段落纯文本（按文档顺序）。"""
+        doc = docx.Document(str(source))
+        return [p.text for p in doc.paragraphs]
 
+    _W_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+
+    def _normalize_grid(self, table) -> list[list[str]] | None:
+        """合并单元格网格化：将 Word 表格展开为标准二维矩阵
+
+        直接基于 Word XML 迭代，正确处理 gridSpan（水平合并）和
+        vMerge（垂直合并），避免 python-docx 的 row.cells 对垂直合并
+        单元格的归并导致列错位。
+        """
+        ns = self._W_NS
+        tbl = table._tbl
+        rows = tbl.findall(f"{ns}tr")
+        rows_count = len(rows)
+        if rows_count == 0:
+            return None
+
+        # 用 tblGrid 计算物理最大列数
+        tbl_grid = tbl.find(f"{ns}tblGrid")
+        if tbl_grid is not None:
+            max_cols = len(tbl_grid.findall(f"{ns}gridCol"))
+        else:
+            max_cols = 0
+            for row in rows:
+                cols = 0
+                for tc in row.findall(f"{ns}tc"):
+                    cols += self._xml_grid_span(tc)
+                max_cols = max(max_cols, cols)
         if max_cols == 0:
             return None
 
-        rows_count = len(table.rows)
-        # 用二维标记数组追踪已被合并填充的格子
-        filled: list[list[bool]] = [[False] * max_cols for _ in range(rows_count)]
         grid: list[list[str]] = [[""] * max_cols for _ in range(rows_count)]
 
-        for row_idx, row in enumerate(table.rows):
+        for row_idx, row in enumerate(rows):
             col_idx = 0
-            for cell in row.cells:
-                # 跳过已被上方垂直合并填充的位置
-                while col_idx < max_cols and filled[row_idx][col_idx]:
-                    col_idx += 1
+            for tc in row.findall(f"{ns}tc"):
                 if col_idx >= max_cols:
                     break
+                text = _Cell(tc, table).text
+                grid_span = self._xml_grid_span(tc)
+                v_merge = self._xml_vmerge(tc)
 
-                text = cell.text or ""
-
-                # 解析合并属性
-                grid_span, v_merge = self._parse_merge_attrs(cell)
-                for c in range(grid_span):
-                    target_col = col_idx + c
-                    if target_col < max_cols:
-                        grid[row_idx][target_col] = text
-                        filled[row_idx][target_col] = True
-
-                # 垂直合并：往下填到第一个 vMerge=0 的行
-                if v_merge:
-                    for vr in range(row_idx + 1, rows_count):
-                        v_text, v_span, v_next = self._get_vmerge_cell(table, vr, col_idx)
-                        if v_span > 0:
-                            for c in range(v_span):
-                                tc = col_idx + c
-                                if tc < max_cols:
-                                    grid[vr][tc] = v_text
-                                    filled[vr][tc] = True
-                            if not v_next:
-                                break
-                        else:
-                            break
+                if v_merge == "continue" and row_idx > 0:
+                    # Vertical merge continuation: copy from the cell directly above
+                    for c in range(grid_span):
+                        if col_idx + c < max_cols:
+                            grid[row_idx][col_idx + c] = grid[row_idx - 1][col_idx + c]
+                else:
+                    for c in range(grid_span):
+                        if col_idx + c < max_cols:
+                            grid[row_idx][col_idx + c] = text
 
                 col_idx += grid_span
 
         return grid
 
-    def _parse_merge_attrs(self, cell) -> tuple[int, bool]:
-        """解析 gridSpan 和 vMerge 属性"""
-        tc = cell._tc
-        tcPr = tc.find("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}tcPr")
+    def _xml_grid_span(self, tc) -> int:
+        """解析 <w:tc> 的 gridSpan 属性"""
+        ns = self._W_NS
+        tcPr = tc.find(f"{ns}tcPr")
         if tcPr is None:
-            return 1, False
+            return 1
+        gs = tcPr.find(f"{ns}gridSpan")
+        if gs is None:
+            return 1
+        val = gs.get(f"{ns}val")
+        return int(val) if val else 1
 
-        grid_span = 1
-        gs = tcPr.find("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}gridSpan")
-        if gs is not None:
-            val = gs.get("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}val")
-            if val:
-                grid_span = int(val)
+    def _xml_vmerge(self, tc) -> str | None:
+        """解析 <w:tc> 的 vMerge 属性
 
-        v_merge = False
-        vm = tcPr.find("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}vMerge")
-        if vm is not None:
-            val = vm.get("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}val")
-            v_merge = val != "0"  # 无 val 或 val!="0" 都表示继续合并
+        返回 None（无 vMerge）、"restart"、"continue" 或 "0"。
+        """
+        ns = self._W_NS
+        tcPr = tc.find(f"{ns}tcPr")
+        if tcPr is None:
+            return None
+        vm = tcPr.find(f"{ns}vMerge")
+        if vm is None:
+            return None
+        val = vm.get(f"{ns}val")
+        if val is None:
+            return "continue"
+        return val
 
-        return grid_span, v_merge
-
-    def _get_vmerge_cell(self, table, row_idx: int, col_idx: int) -> tuple[str, int, bool]:
-        """获取垂直合并的下一行单元格"""
-        try:
-            row = table.rows[row_idx]
-            # 简单方案：匹配第 col_idx 个单元格（近似）
-            if col_idx < len(row.cells):
-                cell = row.cells[col_idx]
-                text = cell.text or ""
-                span, v_merge = self._parse_merge_attrs(cell)
-                return text, span, v_merge
-        except Exception:
-            pass
-        return "", 0, False
+    def _xml_cell_at_col(self, row, col_idx: int) -> tuple[Any, int]:
+        """在 XML <w:tr> 中找到覆盖指定列的 <w:tc>"""
+        ns = self._W_NS
+        current_col = 0
+        for tc in row.findall(f"{ns}tc"):
+            span = self._xml_grid_span(tc)
+            if current_col <= col_idx < current_col + span:
+                return tc, span
+            current_col += span
+        return None, 0

@@ -187,7 +187,7 @@ class SQLiteReconciliationDataLoader:
             return [("年报", str(year - 2))]
         if prefix == "中报":
             return [("中报", str(year))]
-        if prefix in {"2季度报", "3季度报", "4季度报"}:
+        if prefix in {"1季度报", "2季度报", "3季度报", "4季度报"}:
             quarter = prefix[0]
             return [
                 ("季报", f"{year}Q{quarter}"),

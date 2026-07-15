@@ -6,7 +6,26 @@ import re
 from .address import ExtractedField
 
 
+# Abstract field codes dictionary (empty since 2026-07).
+# Previously mapped SHARE_BEGIN/NAV_GROWTH/HOLDER_INST_RATIO etc. to Chinese
+# field name keywords for formula_alias resolution.  Removed because the
+# keyword-based match was unable to distinguish share classes or time periods
+# in multi-class funds and multi-period tables, causing false reconciliation
+# failures.  These rules are now covered by DB-stored reconciliation rules
+# with explicit UFA addresses.
+_ABSTRACT_CODE_KEYWORDS: dict[str, tuple[str, ...]] = {}
+
+
 class UFAStore:
+    PREFIX_MAP = {
+        "去年报": "去年年报",
+        "前年报": "前年年报",
+        "四季报": "4季度报",
+        "三季报": "3季度报",
+        "二季报": "2季度报",
+        "一季报": "1季度报",
+    }
+
     def __init__(self):
         self._data: dict[str, Decimal] = {}
         self._field_keys: set[str] = set()
@@ -14,40 +33,48 @@ class UFAStore:
         self._fields: list[ExtractedField] = []
         self._duplicates: list[tuple[str, Decimal, Decimal]] = []
 
+    def _norm(self, key: str) -> str:
+        """Normalize whitespaces (spaces, newlines, tabs) in keys."""
+        return re.sub(r"\s+", " ", key).strip()
+
     def add(self, field: ExtractedField) -> None:
         self._fields.append(field)
-        self._field_keys.add(field.ufa)
-        self._raw_values.setdefault(field.ufa, field.raw_value)
+        norm_ufa = self._norm(field.ufa)
+        self._field_keys.add(norm_ufa)
+        self._raw_values.setdefault(norm_ufa, field.raw_value)
         if field.numeric_value is not None:
-            existing = self._data.get(field.ufa)
+            existing = self._data.get(norm_ufa)
             if existing is None:
-                self._data[field.ufa] = field.numeric_value
+                self._data[norm_ufa] = field.numeric_value
             elif existing != field.numeric_value:
-                self._duplicates.append((field.ufa, existing, field.numeric_value))
+                self._duplicates.append((norm_ufa, existing, field.numeric_value))
 
     def get(self, ufa_key: str) -> Decimal | None:
-        return self._data.get(ufa_key)
+        return self._data.get(self._norm(ufa_key))
 
     def get_by_formula_token(self, token: str) -> Decimal | None:
-        value = self._data.get(token)
+        norm_token = self._norm(token)
+        value = self._data.get(norm_token)
         if value is not None:
             return value
-        return self._data.get(self.formula_alias(token))
+        return self._data.get(self._norm(self.formula_alias(norm_token)))
 
     def get_sub_table_values(self, token: str) -> list[tuple[str, Decimal]]:
         """Return numeric values stored under sub-table keys for a formula token."""
-        alias = self.formula_alias(token)
-        prefix = f"{token}_sub"
+        norm_token = self._norm(token)
+        alias = self.formula_alias(norm_token)
+        prefix = f"{norm_token}_sub"
         alias_prefix = f"{alias}_sub"
         matches: list[tuple[str, Decimal]] = []
         seen: set[str] = set()
         for field in self._fields:
             if field.numeric_value is None or not field.sub_table:
                 continue
-            if field.ufa.startswith(prefix) or field.ufa.startswith(alias_prefix):
-                if field.ufa not in seen:
-                    seen.add(field.ufa)
-                    matches.append((field.ufa, field.numeric_value))
+            norm_ufa = self._norm(field.ufa)
+            if norm_ufa.startswith(prefix) or norm_ufa.startswith(alias_prefix):
+                if norm_ufa not in seen:
+                    seen.add(norm_ufa)
+                    matches.append((norm_ufa, field.numeric_value))
         return matches
 
     def has_sub_table_ambiguity(self, token: str) -> bool:
@@ -57,19 +84,137 @@ class UFAStore:
         return len(self.get_sub_table_values(token)) > 1
 
     def has_field(self, ufa_key: str) -> bool:
-        return ufa_key in self._field_keys or self.formula_alias(ufa_key) in self._field_keys
+        norm_key = self._norm(ufa_key)
+        return norm_key in self._field_keys or self._norm(self.formula_alias(norm_key)) in self._field_keys
 
     def is_blank_numeric_field(self, ufa_key: str) -> bool:
-        key = ufa_key if ufa_key in self._raw_values else self.formula_alias(ufa_key)
+        norm_key = self._norm(ufa_key)
+        key = norm_key if norm_key in self._raw_values else self._norm(self.formula_alias(norm_key))
         raw = (self._raw_values.get(key) or "").strip()
         return raw in {"", "-", "—", "–"}
 
     def formula_alias(self, token: str) -> str:
-        match = re.match(r"^(3\.1 主要会计数据和财务指标)_(.+)_(本年度|上年度|前年度)（份额([一二三四五六])）$", token)
-        if not match:
-            return token
-        table, item, period, share_no = match.groups()
-        return f"{table}_（份额{share_no}）_{item}_{period}"
+        # Abstract code resolution was removed; skip to explicit UFA address matching below.
+        if token in _ABSTRACT_CODE_KEYWORDS and self._field_keys:
+            keywords = _ABSTRACT_CODE_KEYWORDS[token]
+            for key in self._field_keys:
+                if all(kw in key for kw in keywords):
+                    return key
+            # Partial match: try matching any single keyword
+            for key in self._field_keys:
+                if any(kw in key for kw in keywords):
+                    return key
+
+        # Match optional report prefix (like 去年报_)
+        prefix = ""
+        main_token = token
+        prefix_match = re.match(
+            r"^(去年报|前年报|中报|一季报|二季报|三季报|四季报|去年年报|前年年报|4季度报|3季度报|2季度报|1季度报)_(.+)$",
+            token,
+        )
+        if prefix_match:
+            raw_prefix = prefix_match.group(1)
+            mapped_prefix = self.PREFIX_MAP.get(raw_prefix, raw_prefix)
+            prefix = mapped_prefix + "_"
+            main_token = prefix_match.group(2)
+
+        # REITs / enterprise BS labels ↔ open-end fund labels.
+        # Keep item_period order (7.1 keys are 项目_期间, not 期间_项目).
+        for open_end, reit in (
+            ("净资产合计", "所有者权益合计"),
+            ("负债和净资产总计", "负债和所有者权益总计"),
+        ):
+            if open_end in main_token:
+                alt = f"{prefix}{main_token.replace(open_end, reit)}"
+                if alt in self._field_keys:
+                    return alt
+            elif reit in main_token:
+                alt = f"{prefix}{main_token.replace(reit, open_end)}"
+                if alt in self._field_keys:
+                    return alt
+
+        # Suffix / period reordering (e.g. _公允价值本年度 -> _本年度_公允价值)
+        # 净资产合计 stays here for 7.3-style …_净资产合计上年度 tokens.
+        # 7.1 REIT labels were resolved above before reordering.
+        main_token = re.sub(
+            r"_(合计|公允价值|公允价值变动|应计利息|成本|实收基金|未分配利润|净资产合计)(本年度|上年度|前年度)$",
+            r"_\2_\1",
+            main_token,
+        )
+
+        # Match 3.1 table — accept both annual (本年度/上年度/前年度)
+        # and semi-annual/quarterly (本期/上期/前期) period labels.
+        match_31 = re.match(
+            r"^(3\.1 主要会计数据和财务指标)_(.+)_(本年度|上年度|前年度|本期|上期|前期)（份额([一二三四五六])）$",
+            main_token,
+        )
+        if match_31:
+            table, item, period, share_no = match_31.groups()
+            ret = f"{prefix}{table}_（份额{share_no}）_{item}_{period}"
+            if ret in self._field_keys:
+                return ret
+            # Period alias fallback: try swapping 本期↔本年度, 上期↔上年度, etc.
+            ret_alt = self._try_period_alias(ret)
+            if ret_alt is not None:
+                return ret_alt
+
+        # Match other tables with share class
+        match_other = re.match(r"^(.+)（份额([一二三四五六])）_(.+)$", main_token)
+        if match_other:
+            table_base, share_no, rest = match_other.groups()
+            rest = re.sub(r"([一二三四五六1-9])_([^_]+)$", r"_\2", rest)
+            ret = f"{prefix}{table_base}_（份额{share_no}）_{rest}"
+            if ret in self._field_keys:
+                return ret
+            # Fallback for 债券合计 -> 债券
+            if "债券合计" in ret:
+                alt_ret = ret.replace("债券合计", "债券")
+                if alt_ret in self._field_keys:
+                    return alt_ret
+            # Period alias fallback
+            ret_alt = self._try_period_alias(ret)
+            if ret_alt is not None:
+                return ret_alt
+            return ret
+
+        # Tables without share class
+        main_token = re.sub(r"([一二三四五六1-9])_([^_]+)$", r"_\2", main_token)
+        ret = f"{prefix}{main_token}"
+        if ret in self._field_keys:
+            return ret
+        if "债券合计" in ret:
+            alt_ret = ret.replace("债券合计", "债券")
+            if alt_ret in self._field_keys:
+                return alt_ret
+        # Period alias fallback
+        ret_alt = self._try_period_alias(ret)
+        if ret_alt is not None:
+            return ret_alt
+        return ret
+
+    # Period aliases used when the formula references an annual-report column
+    # name (本年度/上年度) but the extraction uses a different period label
+    # (本期 for semi-annual/quarterly reports).
+    # Also includes reverse mappings (本期→本年度) for rules that use 本期
+    # but the extraction output uses 本年度.
+    _PERIOD_ALIASES: dict[str, list[str]] = {
+        "本年度": ["本期"],
+        "上年度": ["上年度末"],
+        "本期": ["本年度"],
+        "上期": ["上年度"],
+        "前期": ["前年度"],
+    }
+
+    def _try_period_alias(self, key: str) -> str | None:
+        """Return an alias key with substituted period suffix, or None."""
+        for original, alternates in self._PERIOD_ALIASES.items():
+            if key.endswith(f"_{original}"):
+                base = key[: -len(original) - 1]  # strip _original suffix
+                for alt in alternates:
+                    alt_key = f"{base}_{alt}"
+                    if alt_key in self._field_keys:
+                        return alt_key
+        return None
 
     @property
     def fields(self) -> list[ExtractedField]:

@@ -20,25 +20,38 @@ class ExtractionRules:
         if not xlsx_path.exists():
             raise FileNotFoundError(f"表格提取规则表.xlsx 未找到: {xlsx_path}")
 
-        # 合并后的单 sheet："表格要素提取规则"，含"报告类型"列（年报/中报/季报/审计报告）
-        sheet_name = "表格要素提取规则"
-        report_types = ["年报", "中报", "季报", "审计报告"]
+        xls = pd.ExcelFile(xlsx_path)
+        if "表格要素提取规则" in xls.sheet_names:
+            try:
+                df = pd.read_excel(xlsx_path, sheet_name="表格要素提取规则", dtype=str)
+                for report_type in ["年报", "中报", "季报"]:
+                    df_filtered = df[df["报告类型"] == report_type]
+                    self._parse_extraction_sheet(df_filtered, report_type)
+            except Exception as e:
+                raise RuntimeError(f"加载要素规则失败 [表格要素提取规则]: {e}") from e
+        else:
+            sheet_map = {
+                "表格要素提取规则-年报": "年报",
+                "表格要素提取规则-中报": "中报",
+                "表格要素提取规则-季报": "季报",
+            }
 
-        try:
-            df = pd.read_excel(xlsx_path, sheet_name=sheet_name, dtype=str)
-        except Exception as e:
-            raise RuntimeError(f"加载要素规则失败 [{sheet_name}]: {e}") from e
-
-        for report_type in report_types:
-            rt_df = df[df["报告类型"].astype(str).str.strip() == report_type]
-            if not rt_df.empty:
-                self._parse_extraction_sheet(rt_df, report_type)
+            for sheet_name, report_type in sheet_map.items():
+                try:
+                    df = pd.read_excel(xlsx_path, sheet_name=sheet_name, dtype=str)
+                    self._parse_extraction_sheet(df, report_type)
+                except Exception as e:
+                    raise RuntimeError(f"加载要素规则失败 [{sheet_name}]: {e}") from e
 
         # 加载 3.1 专项规则
         self._load_rule_31(xlsx_path)
 
     def get_rule(self, report_type: str, table_name: str) -> ExtractRule | None:
         return self.rule_map.get(report_type, {}).get(table_name)
+
+    def get_table_names(self, report_type: str) -> set[str]:
+        """Return all table names that have an extraction rule for report_type."""
+        return set(self.rule_map.get(report_type, {}).keys())
 
     def get_rule_31(self, share_count: int) -> ExtractRule31 | None:
         return self.rule_31.get(share_count)

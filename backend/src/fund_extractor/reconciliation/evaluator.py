@@ -94,6 +94,32 @@ class FormulaEvaluator:
             diff_value=diff,
         )
 
+    def _is_table_extracted(self, token: str, store: UFAStore) -> bool:
+        """Check if the table for a missing token was successfully extracted in the current run."""
+        # Cross-period prefixed fields must not fall back to 0 when history is absent.
+        cross_prefixes = (
+            "去年报", "前年报", "中报", "一季报", "二季报", "三季报", "四季报",
+            "去年年报", "前年年报", "4季度报", "3季度报", "2季度报", "1季度报",
+        )
+        if any(token.startswith(f"{prefix}_") for prefix in cross_prefixes):
+            return False
+        parts = token.split("_")
+        if not parts:
+            return False
+        prefix = ""
+        table_name = parts[0]
+        if parts[0] in store.PREFIX_MAP.values() or parts[0] in store.PREFIX_MAP.keys():
+            if len(parts) > 1:
+                prefix = parts[0] + "_"
+                table_name = parts[1]
+            else:
+                return False
+        table_key = prefix + table_name
+        for key in store._field_keys:
+            if key.startswith(table_key + "_") or key == table_key:
+                return True
+        return False
+
     def _eval(self, expr: Expression, store: UFAStore, missing: list[str]) -> Decimal:
         if isinstance(expr, Number):
             return expr.value
@@ -103,7 +129,16 @@ class FormulaEvaluator:
                 raise FormulaEvaluationError(ErrorCode.E_SUBTABLE_AMBIGUOUS.value)
             value = store.get_by_formula_token(expr.token)
             if value is None:
-                if store.has_field(expr.token) and store.is_blank_numeric_field(expr.token):
+                alias_token = self._subordinate_share_total_alias(expr.token)
+                if alias_token is not None:
+                    value = store.get_by_formula_token(alias_token)
+            if value is None:
+                if store.has_field(expr.token):
+                    if store.is_blank_numeric_field(expr.token):
+                        return Decimal("0")
+                    missing.append(expr.token)
+                    return Decimal("0")
+                if self._is_table_extracted(expr.token, store):
                     return Decimal("0")
                 missing.append(expr.token)
                 return Decimal("0")
@@ -158,12 +193,19 @@ class FormulaEvaluator:
                 raise FormulaEvaluationError(ErrorCode.E_SUBTABLE_AMBIGUOUS.value)
 
             exact = store.get_by_formula_token(expr.token)
+            if exact is None:
+                alias_token = self._subordinate_share_total_alias(expr.token)
+                if alias_token is not None:
+                    exact = store.get_by_formula_token(alias_token)
             if exact is not None:
                 share_values = self._share_sibling_values(expr.token, store)
                 if share_values:
                     return sum(share_values, Decimal("0"))
                 return exact
-            if store.has_field(expr.token) and store.is_blank_numeric_field(expr.token):
+            if store.has_field(expr.token):
+                if store.is_blank_numeric_field(expr.token):
+                    return Decimal("0")
+                missing.append(expr.token)
                 return Decimal("0")
 
             prefix_values = [
@@ -177,10 +219,21 @@ class FormulaEvaluator:
             if prefix_values:
                 return sum(prefix_values, Decimal("0"))
 
+            if self._is_table_extracted(expr.token, store):
+                return Decimal("0")
+
             missing.append(expr.token)
             return Decimal("0")
 
         return self._eval(expr, store, missing)
+
+    @staticmethod
+    def _subordinate_share_total_alias(token: str) -> str | None:
+        """Single-share funds often omit 下属分级总额; fall back to 基金份额总额."""
+        marker = "报告期末下属分级基金的份额总额"
+        if marker not in token:
+            return None
+        return token.replace(marker, "报告期末基金份额总额", 1)
 
     def _try_31_fund_level_sum(
         self,

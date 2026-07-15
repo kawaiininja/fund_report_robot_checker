@@ -1,0 +1,51 @@
+<h2>选择分类实现边界</h2>
+<p class="subtitle">三种方案都能实现标签独立；差别在于分类依据是否可靠、改动范围和兼容历史数据的能力。</p>
+
+<div class="cards">
+  <div class="card" data-choice="hybrid" onclick="toggleSelect(this)">
+    <div class="card-image" style="padding:20px">
+      <div style="display:flex;gap:8px;align-items:center;justify-content:center">
+        <span style="padding:8px;border:2px solid #10b981;border-radius:6px">后端补齐来源</span>
+        <b>+</b>
+        <span style="padding:8px;border:2px solid #10b981;border-radius:6px">前端统一分类器</span>
+      </div>
+    </div>
+    <div class="card-body">
+      <h3>A · 混合治理（推荐）</h3>
+      <p>新结果写入明确的 issueSource / elementType；前端用单一纯函数分类，并为历史数据提供 ruleCode 与标题兜底。</p>
+      <p><b>优点：</b>新旧数据都可靠、无需迁移表结构、测试边界清晰。</p>
+      <p><b>代价：</b>需要同时修改流水线和审核工作台。</p>
+    </div>
+  </div>
+
+  <div class="card" data-choice="frontend" onclick="toggleSelect(this)">
+    <div class="card-image" style="padding:20px">
+      <div style="text-align:center;padding:8px;border:2px solid #3b82f6;border-radius:6px">仅前端统一分类器<br><small>字段 → ruleCode → 标题</small></div>
+    </div>
+    <div class="card-body">
+      <h3>B · 纯前端修复</h3>
+      <p>不改后端，集中现有启发式规则并消除模板内重复过滤。</p>
+      <p><b>优点：</b>改动最小、交付快。</p>
+      <p><b>代价：</b>后端元数据缺失继续存在，未知规则码仍依赖猜测。</p>
+    </div>
+  </div>
+
+  <div class="card" data-choice="backend" onclick="toggleSelect(this)">
+    <div class="card-image" style="padding:20px">
+      <div style="text-align:center;padding:8px;border:2px solid #8b5cf6;border-radius:6px">后端返回统一 displayCategory<br><small>前端只按字段渲染</small></div>
+    </div>
+    <div class="card-body">
+      <h3>C · 后端统一分类 DTO</h3>
+      <p>扩展 API，为每条结果返回规范化标签分类和展示状态。</p>
+      <p><b>优点：</b>分类权威、多个客户端可复用。</p>
+      <p><b>代价：</b>API 与测试改动最大，当前五类结果来自不同端点，容易过度设计。</p>
+    </div>
+  </div>
+</div>
+
+<div class="section">
+  <h3>推荐 A 的目标结构</h3>
+  <p><b>专属标签：</b>多源 / 当期 / 跨期 / 文字各自展示完整数据集，并拥有独立 loading、empty、error、invalid 状态。</p>
+  <p><b>问题清单：</b>汇总专属数据的失败项 + 未分类普通问题；同一 issue 只出现一次，未知或畸形记录带“未分类/数据异常”标记。</p>
+  <p><b>唯一规则：</b>标签、计数、列表、空态全部消费同一个分类结果，避免规则漂移。</p>
+</div>

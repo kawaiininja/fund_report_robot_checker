@@ -11,6 +11,37 @@ from ..ufa.mapper import build_ufa_key
 from .period_splitter import PeriodSplitter
 from .special_tables import SpecialTables31
 
+# Map generic column names (列N) to semantic names for tables where
+# the extraction rules Excel does not define column_names for all data columns.
+# Key: table name pattern (matched via substring).  Value: {列N: semantic_name}.
+COLUMN_NAME_OVERRIDES: dict[str, dict[str, str]] = {
+    "3.2.1": {
+        "列7": "业绩表现标准差差额",
+    },
+}
+
+
+def _resolve_column_name(
+    table_name: str,
+    col_name: str,
+    col_idx: int,
+    has_multiple_data_cols: bool,
+) -> str:
+    """Resolve generic column names (列N) to semantic names for known tables.
+
+    When the extraction rules Excel defines fewer column_names than actual
+    data columns, _period_key() generates generic names like 列7.  This
+    function maps those generic names to the expected semantic names so
+    reconciliation formulas can reference extracted fields correctly.
+    """
+    if col_name or not has_multiple_data_cols:
+        return col_name
+    generic = f"列{col_idx + 1}"
+    for pattern, overrides in COLUMN_NAME_OVERRIDES.items():
+        if pattern in table_name:
+            return overrides.get(generic, col_name)
+    return col_name
+
 
 class FieldExtractor:
     COL_LETTERS = {chr(65 + i): i for i in range(26)}  # A→0, B→1, ...
@@ -20,12 +51,14 @@ class FieldExtractor:
         extraction_rules: ExtractionRules,
         cleaner: DataCleaner | None = None,
         fund_share_count: int = 2,
+        report_type: str = "年报",
     ):
         self.extraction_rules = extraction_rules
         self.cleaner = cleaner or DataCleaner()
         self.period_splitter = PeriodSplitter()
-        self.special_31 = SpecialTables31(extraction_rules, fund_share_count)
+        self.special_31 = SpecialTables31(extraction_rules, fund_share_count, report_type=report_type)
         self.fund_share_count = fund_share_count
+        self.report_type = report_type
 
     def extract(
         self,
@@ -78,11 +111,16 @@ class FieldExtractor:
         headers: list[list[str]],
         data: list[list[str | None]],
         table_index: int = 0,
+        header_offset: int = 0,
     ) -> list[ExtractedField]:
         """3.1 表专用提取"""
+        # Track where the actual data starts in the full grid. If we borrow the
+        # first data row as a second header row, the data shifts down by one.
+        data_start_row = header_offset
         if len(headers) < 2 and data:
             headers = headers + [data[0]]
             data = data[1:]
+            data_start_row = header_offset + 1
 
         periods, shares, col_names = self.special_31.parse_two_row_header(headers)
         if not periods or not shares:
@@ -126,11 +164,14 @@ class FieldExtractor:
                     numeric_value=numeric,
                     ufa=ufa,
                     source_table_index=table_index,
-                    source_row=row_idx,
+                    source_row=data_start_row + row_idx,
                     source_col=col_idx,
                 ))
 
         return fields
+
+    # Rows that are section/column headers, not extractable line items.
+    _HEADER_ITEMS = frozenset({"项目", "科目", "栏目"})
 
     def _extract_segment(
         self, grid, seg_start, seg_end,
@@ -140,12 +181,17 @@ class FieldExtractor:
         include_segment_period=False,
     ) -> list[ExtractedField]:
         fields = []
+        col_name_set = {c for c in column_names if c}
         for row_idx in range(seg_start, seg_end):
             if row_idx < item_start:
                 continue
             row = grid[row_idx] if row_idx < len(grid) else []
-            item = (row[item_col] or "").strip() if item_col < len(row) else ""
+            item = self._resolve_item(row, item_col, data_start)
             if not item:
+                continue
+            # Skip repeated column-header rows inside later period segments
+            # (e.g. 7.4.7.2 上年度 block starts with 项目/成本/…).
+            if item in self._HEADER_ITEMS or item in col_name_set:
                 continue
 
             max_data_cols = len(row) - data_start
@@ -155,7 +201,12 @@ class FieldExtractor:
                 if not text:
                     continue
 
-                col_name = column_names[c] if c < len(column_names) else ""
+                col_name = _resolve_column_name(
+                    table_name,
+                    column_names[c] if c < len(column_names) else "",
+                    col_idx,
+                    max_data_cols > 1,
+                )
                 numeric = self.cleaner.clean(text, col_name)
                 period_key = self._period_key(
                     segment_period=period,
@@ -182,6 +233,33 @@ class FieldExtractor:
                 ))
 
         return fields
+
+    def _resolve_item(
+        self,
+        row: list[str | None],
+        item_col: int,
+        data_start: int,
+    ) -> str:
+        """Resolve hierarchical note rows (e.g. 债券 / 合计 → 债券合计).
+
+        When 数据起始列 leaves an intermediate column between the item column
+        and numeric data, that cell is a subcategory label used by formulas
+        such as ``债券合计_公允价值本年度``.
+        """
+        item = (row[item_col] or "").strip() if item_col < len(row) else ""
+        if not item:
+            return ""
+        if data_start <= item_col + 1:
+            return item
+        sub_col = item_col + 1
+        if sub_col >= len(row) or sub_col >= data_start:
+            return item
+        sub = (row[sub_col] or "").strip()
+        if not sub or sub == item:
+            return item
+        if sub in {"合计", "小计"}:
+            return f"{item}{sub}"
+        return f"{item}_{sub}"
 
     def _col_index(self, col_letter: str) -> int:
         return self.COL_LETTERS.get(col_letter.upper(), 0)

@@ -15,7 +15,6 @@ import pytest
 
 from app.models.models import UnifiedRule, ReconciliationRule as ReconRuleModel
 from app.services.ufa.rules_manager import UFARulesManager, get_ufa_rules_manager
-from app.services.ufa.extraction_fields import builtin_reconciliation_rules
 from tests.helpers_ufa import make_ufa_reconciliation_rules
 
 
@@ -66,8 +65,8 @@ class TestRuleSourceDb:
             snapshot = manager.load_at_startup(None)
 
         current_rules = snapshot.get_reconciliation_rules("current")
-        # 内置 + DB 规则
-        assert len(current_rules) > len(builtin_reconciliation_rules())
+        # 内置列表为空，current 应包含 DB 规则
+        assert len(current_rules) > 0
         # DB 规则应在列表中
         formulas = [r.formula for r in current_rules]
         assert "[资产总计] == [负债合计] + [所有者权益合计]" in formulas
@@ -83,7 +82,7 @@ class TestRuleSourceDb:
             snapshot = manager.load_at_startup(None)
 
         current_rules = snapshot.get_reconciliation_rules("current")
-        assert len(current_rules) == len(builtin_reconciliation_rules())
+        assert len(current_rules) == 0
         assert any("DB 中无 active" in w for w in snapshot.load_warnings)
 
     def test_status_returns_rules_source(self, db, monkeypatch):
@@ -114,7 +113,7 @@ class TestRuleSourceLegacy:
         snapshot = manager.load_at_startup(None)
 
         current_rules = snapshot.get_reconciliation_rules("current")
-        assert len(current_rules) == len(builtin_reconciliation_rules())
+        assert len(current_rules) == 0
         # DB 规则不在列表中
         formulas = [r.formula for r in current_rules]
         assert all("LEGACY-SKIP" not in r.rule_no for r in current_rules)
@@ -135,9 +134,9 @@ class TestFallbackOnDbFailure:
             mock_session.side_effect = Exception("DB 连接失败")
             snapshot = manager.load_at_startup(None)
 
-        # fallback 到内置规则
+        # fallback 到内置规则（当前为空）
         current_rules = snapshot.get_reconciliation_rules("current")
-        assert len(current_rules) == len(builtin_reconciliation_rules())
+        assert len(current_rules) == 0
         assert any("fallback" in w.lower() for w in snapshot.load_warnings)
 
 
@@ -174,7 +173,7 @@ class TestRuleSourceExcel:
         manager = UFARulesManager()
         snapshot = manager.load_at_startup(None)
 
-        # 无 rules_dir 时仅内置规则
+        # 无 rules_dir 时仅内置规则（当前为空）
         current_rules = snapshot.get_reconciliation_rules("current")
-        assert len(current_rules) == len(builtin_reconciliation_rules())
+        assert len(current_rules) == 0
         assert snapshot.rules_dir is None

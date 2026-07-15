@@ -1,0 +1,38 @@
+<h2>审核面板：当前分类链路</h2>
+<p class="subtitle">蓝色为独立 API 数据，橙色为同一问题列表经过前端规则切分；虚线表示存在误分或重复展示风险。</p>
+
+<div class="mockup">
+  <div class="mockup-header">后端结果 → 前端状态 → 审核面板标签</div>
+  <div class="mockup-body">
+    <div style="display:grid;grid-template-columns:1fr 48px 1.2fr;gap:14px;align-items:start">
+      <div>
+        <div class="label">独立数据源</div>
+        <div style="padding:12px;border:2px solid #3b82f6;border-radius:8px;margin:8px 0">多源矩阵 API</div>
+        <div style="padding:12px;border:2px solid #3b82f6;border-radius:8px;margin:8px 0">UFA 当期稽核 API</div>
+        <div style="padding:12px;border:2px solid #3b82f6;border-radius:8px;margin:8px 0">跨期比对 API</div>
+        <div style="padding:12px;border:2px solid #f59e0b;border-radius:8px;margin:8px 0">审核问题 issues</div>
+      </div>
+      <div style="font-size:28px;text-align:center;padding-top:64px">→</div>
+      <div>
+        <div class="label">当前标签</div>
+        <div style="padding:12px;background:#eff6ff;border-left:4px solid #3b82f6;margin:8px 0"><b>多源比对</b><br><small>matrix → compareResults</small></div>
+        <div style="padding:12px;background:#eff6ff;border-left:4px solid #3b82f6;margin:8px 0"><b>当期比对</b><br><small>UFA reconciliation results</small></div>
+        <div style="padding:12px;background:#eff6ff;border-left:4px solid #3b82f6;margin:8px 0"><b>跨期比对</b><br><small>cross-period results</small></div>
+        <div style="padding:12px;background:#fff7ed;border-left:4px solid #f59e0b;margin:8px 0"><b>文字校验</b><br><small>severity=info 或标题命中文字/披露/模板/用词</small></div>
+        <div style="padding:12px;background:#fff7ed;border-left:4px solid #f59e0b;margin:8px 0"><b>问题清单</b><br><small>排除上述“文字校验”结果后的其余 issues</small></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="section">
+  <h3>已发现的边界风险</h3>
+  <ul>
+    <li><b>误分：</b>任何 info 级别问题都会进入“文字校验”，即使它实际属于数据或规则校验。</li>
+    <li><b>规则分散：</b>标签计数、列表过滤和状态样式分别在模板与 composable 中定义，容易不一致。</li>
+    <li><b>异常吞没：</b>独立 API 请求失败时直接变成空数组，用户无法区分“无结果”和“加载异常”。</li>
+    <li><b>键冲突：</b>当期结果仅以 ruleCode 作为渲染 key，重复规则码可能造成渲染复用错误。</li>
+  </ul>
+</div>
+
+<p class="subtitle">下一步将在对话中确认“问题清单”是否应作为兜底分类，然后给出 2–3 种实现方案。</p>

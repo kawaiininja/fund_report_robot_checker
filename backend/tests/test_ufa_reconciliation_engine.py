@@ -4,13 +4,12 @@ from decimal import Decimal
 from pathlib import Path
 
 from app.services.ufa.address import ExtractedField
-from app.services.ufa.extraction_fields import builtin_reconciliation_rules
-from app.services.ufa.reconciliation.engine import ReconciliationEngine
-from app.services.ufa.reconciliation.models import ReconciliationRule
-from app.services.ufa.reconciliation.postgres_data_loader import PostgresDataLoader
-from app.services.ufa.reconciliation.postgres_sink import PostgresReconciliationSink
+from fund_extractor.reconciliation.engine import ReconciliationEngine
+from fund_extractor.reconciliation.models import ReconciliationRule
+from app.services.ufa.pg_data_loader import PostgresDataLoader
+from app.services.ufa.pg_sink import PostgresReconciliationSink
 from app.services.ufa.store import UFAStore
-from app.services.ufa.reconciliation.evaluator import FormulaEvaluator
+from fund_extractor.reconciliation.evaluator import FormulaEvaluator
 from tests.conftest import seed_fund, seed_report
 
 
@@ -28,57 +27,6 @@ def test_formula_evaluator_reports_missing_field():
     result = FormulaEvaluator().evaluate_formula("MISSING = 1", store)
     assert result.status == "field_missing"
     assert "MISSING" in result.missing_fields
-
-
-def test_postgres_engine_runs_builtin_share_rule(db):
-    fund = seed_fund(db, code="040001", name="测试基金")
-    report = seed_report(db, fund=fund, report_type="年报")
-
-    from app.models.models import UFAExtractionRun, UFAFieldValue
-
-    extract_run = UFAExtractionRun(
-        report_id=report.id,
-        fund_code="040001",
-        report_type="年报",
-        period="2024",
-        source_file="sample.docx",
-        status="success",
-    )
-    db.add(extract_run)
-    db.flush()
-
-    rows = [
-        ("SHARE_BEGIN", "100"),
-        ("SHARE_SUB", "20"),
-        ("SHARE_RED", "10"),
-        ("SHARE_END", "105"),
-    ]
-    for ufa, value in rows:
-        db.add(UFAFieldValue(
-            run_id=extract_run.id,
-            report_id=report.id,
-            category="7.2 基金份额变动情况",
-            ufa_address=ufa,
-            label=ufa,
-            raw_value=value,
-            numeric_value=Decimal(value),
-            extra={"table_name": "7.2 基金份额变动情况", "project": ufa, "period_label": "本年度", "ufa": ufa},
-        ))
-    db.flush()
-
-    engine = ReconciliationEngine(
-        data_loader=PostgresDataLoader(db),
-        sink=PostgresReconciliationSink(db, report.id),
-    )
-    summary = engine.reconcile_run(
-        extract_run_id=str(extract_run.id),
-        rules=[rule for rule in builtin_reconciliation_rules() if rule.rule_no == "SHARE-001"],
-    )
-    engine.close()
-
-    assert summary.rules_total == 1
-    assert summary.rules_failed == 1
-    assert summary.status == "failed"
 
 
 def test_postgres_loader_round_trip(db):

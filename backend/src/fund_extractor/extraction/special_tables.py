@@ -4,16 +4,62 @@ AGENTS.md §2.2: 3.1 表结构为"年度 × 份额"矩阵，
 真实 Word 报告表头为两行: R0=期间(2025/2024/2023), R1=份额名(A/C)。
 """
 
+from __future__ import annotations
+
+import re
+
 from ..config.extraction_rules import ExtractionRules
 
 
 class SpecialTables31:
-    PERIOD_LABELS = ["本年度", "上年度", "前年度"]
+    PERIOD_LABELS_ANNUAL = ["本年度", "上年度", "前年度"]
+    PERIOD_LABELS_SEMI = ["本期", "上年度"]
+    PERIOD_LABELS_QUARTERLY = ["本期", "上年度"]
     SHARE_LABELS = ["（份额一）", "（份额二）", "（份额三）", "（份额四）", "（份额五）", "（份额六）"]
+    _YEAR_RE = re.compile(r"(20\d{2})")
 
-    def __init__(self, extraction_rules: ExtractionRules, fund_share_count: int = 2):
+    def __init__(self, extraction_rules: ExtractionRules, fund_share_count: int = 2, report_type: str = "年报"):
         self.extraction_rules = extraction_rules
         self.fund_share_count = fund_share_count
+        self.report_type = report_type
+        self.period_labels = self._period_labels_for(report_type)
+
+    @classmethod
+    def _period_labels_for(cls, report_type: str) -> list[str]:
+        if report_type == "中报":
+            return cls.PERIOD_LABELS_SEMI
+        if report_type == "季报":
+            return cls.PERIOD_LABELS_QUARTERLY
+        return cls.PERIOD_LABELS_ANNUAL
+
+    def _normalize_period(self, raw_period: str) -> str:
+        """Normalize raw header period text to a canonical label for the report type."""
+        text = raw_period.strip().replace(" ", "").replace("\n", "")
+        if not text:
+            return self.period_labels[0]
+        # Mid-year / quarterly headers usually contain 本期 or 报告期
+        if self.report_type in ("中报", "季报"):
+            if "本期" in text or "报告期" in text or "报告期末" in text:
+                return "本期"
+            if "上年度" in text:
+                return "上年度"
+            return "本期"
+        # Annual: keep hard-coded cycle
+        for label in self.period_labels:
+            if label in text:
+                return label
+        return self.period_labels[0]
+
+    @classmethod
+    def _period_group_key(cls, raw_period: str) -> str:
+        """Collapse year headers so '2024年' and '2024年3月12日…' stay one period group."""
+        text = (raw_period or "").strip().replace(" ", "").replace("\n", "")
+        if not text:
+            return ""
+        year = cls._YEAR_RE.search(text)
+        if year:
+            return year.group(1)
+        return text
 
     def parse_two_row_header(
         self, headers: list[list[str]]
@@ -33,23 +79,53 @@ class SpecialTables31:
 
         r0 = headers[0]
         r1 = headers[1]
+        max_cols = min(len(r0), len(r1))
+        if max_cols <= 1:
+            return [], [], []
+
+        # Group by calendar year (not raw header text). New share classes often
+        # use headers like "2024年3月12日(基金合同生效日)-2024年12月31日" which
+        # must stay in the same 上年度 bucket as plain "2024年".
+        period_assignments: list[str] = []
+        share_indexes: list[int] = []
+        current_group_key: str | None = None
+        group_index = -1
+        index_in_group = -1
+        for col_idx in range(1, max_cols):
+            text = (r0[col_idx] or "").strip()
+            group_key = self._period_group_key(text)
+            if group_key != current_group_key:
+                current_group_key = group_key
+                group_index += 1
+                index_in_group = 0
+            else:
+                index_in_group += 1
+            period_assignments.append(
+                self.period_labels[group_index]
+                if group_index < len(self.period_labels)
+                else self.period_labels[-1]
+            )
+            share_indexes.append(index_in_group)
 
         periods = []
         shares = []
         column_names = []
 
-        for data_col_idx, col_idx in enumerate(range(1, min(len(r0), len(r1)))):
-            p = r0[col_idx].strip()
-            s = r1[col_idx].strip()
-            if p and s:
-                period_index = data_col_idx // self.fund_share_count
-                period = self.PERIOD_LABELS[period_index] if period_index < len(self.PERIOD_LABELS) else p
-                share_index = data_col_idx % self.fund_share_count
-                share = self.SHARE_LABELS[share_index] if share_index < len(self.SHARE_LABELS) else s
+        for data_col_idx, col_idx in enumerate(range(1, max_cols)):
+            p = (r0[col_idx] or "").strip()
+            s = (r1[col_idx] or "").strip()
+            if not p or not s:
+                continue
 
-                periods.append(period)
-                shares.append(share)
-                column_names.append(f"{period}{share}")
+            period = period_assignments[data_col_idx]
+            share_index = share_indexes[data_col_idx]
+            if self.fund_share_count > 0:
+                share_index = share_index % self.fund_share_count
+            share = self.SHARE_LABELS[share_index] if share_index < len(self.SHARE_LABELS) else s
+
+            periods.append(period)
+            shares.append(share)
+            column_names.append(f"{period}{share}")
 
         return periods, shares, column_names
 

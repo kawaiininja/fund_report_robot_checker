@@ -64,6 +64,31 @@ export function flashIssueTarget(el: Element) {
   })
 }
 
+function findHighlightTargetByText(container: HTMLElement | null | undefined, sectionTitle: string | undefined): Element | null {
+  if (!container || !sectionTitle) return null
+  const searchText = sectionTitle.replace(/^[§\d.\s]+/, '').trim()
+  if (!searchText || searchText.length < 2) return null
+
+  const allNodes = container.querySelectorAll('[data-node-id]')
+  for (const node of allNodes) {
+    const text = node.textContent || ''
+    if (text.includes(searchText)) {
+      return node
+    }
+  }
+  // 宽松匹配
+  const shortText = searchText.slice(0, 4)
+  if (shortText.length >= 2) {
+    for (const node of allNodes) {
+      const text = node.textContent || ''
+      if (text.includes(shortText)) {
+        return node
+      }
+    }
+  }
+  return null
+}
+
 export function focusIssueHighlight(
   container: HTMLElement | null | undefined,
   issue: any,
@@ -71,10 +96,20 @@ export function focusIssueHighlight(
 ): boolean {
   const highlightPos = getIssueHighlightPos(issue)
   const nodeId = highlightPos?.nodeId || fallbackNodeId || ''
-  if (!nodeId) return false
-  const target = findHighlightTarget(container, nodeId)
+  
+  let target: Element | null = null
+  if (nodeId) {
+    target = findHighlightTarget(container, nodeId)
+  }
+  
+  if (!target && issue?.sectionTitle) {
+    target = findHighlightTargetByText(container, issue.sectionTitle)
+  }
+
   if (!target) return false
+  
   scrollToHighlightTarget(container, target)
   flashIssueTarget(target)
   return true
 }
+

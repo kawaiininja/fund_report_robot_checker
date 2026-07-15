@@ -11,13 +11,20 @@ from pathlib import Path
 from collections import Counter
 
 from app.services.ufa.config.reconciliation_rules import ReconciliationRules
-from app.services.ufa.reconciliation.formula_parser import FormulaParser, FormulaParseError
-from app.services.ufa.reconciliation.formula_ast import FieldRef, BinaryOp, FunctionCall, Number
+from fund_extractor.reconciliation.formula_parser import FormulaParser, FormulaParseError
+from fund_extractor.reconciliation.formula_ast import FieldRef, BinaryOp, FunctionCall, Number
 
 
 @pytest.fixture(scope="module")
 def all_rules():
-    rules_dir = Path('/Users/amonmiao/Documents/virtual_env/数据治理/数据提取')
+    from app.core.config import settings
+    rules_dir = settings.resolved_ufa_rules_dir()
+    if rules_dir:
+        rules_dir = rules_dir / "rule_engine"
+    if not rules_dir or not (rules_dir / "勾稽规则表.xlsx").exists():
+        rules_dir = Path('/Users/amonmiao/Documents/virtual_env/数据治理/数据提取/rule_engine')
+    if not rules_dir or not (rules_dir / "勾稽规则表.xlsx").exists():
+        rules_dir = Path('/Users/amonmiao/Documents/virtual_env/数据治理/数据提取')
     if not rules_dir.exists():
         pytest.skip("生产规则目录不存在")
     loader = ReconciliationRules(rules_dir)

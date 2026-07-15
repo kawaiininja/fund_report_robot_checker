@@ -16,6 +16,10 @@ from ..models.models import (
     ExtractedNavPerformance,
     ExtractedPortfolio,
     ExtractedShareChange,
+    UFAExtractionRun,
+    UFAReconciliationRun,
+    UFAReconciliationResult,
+    UFAFieldValue,
     User,
 )
 from .audit_logger import log_action
@@ -52,6 +56,152 @@ def delete_upload_files(file_urls: list[str]) -> None:
             pass
     if deleted > 0:
         logger.info("已删除 %d 个上传文件", deleted)
+
+
+def delete_single_report(
+    db: Session,
+    report_id: str,
+    current_user: User,
+    ip_address: str | None = None,
+) -> dict:
+    """删除单个报告及其关联的全部审核数据。
+
+    删除范围：
+      - 关联的 AuditIssue（审核问题）
+      - 关联的 UFA 提取/勾稽数据（UFAFieldValue, UFAReconciliationResult,
+        UFAReconciliationRun, UFAExtractionRun）
+      - 关联的 Extracted* 提取表
+      - 关联的 AuditSession + RobotChatMessage
+      - 关联的 AuditTask
+      - Report 记录本身
+
+    注意：不删除物理上传文件，仅清理数据库记录。
+    """
+    from uuid import UUID as _UUID
+
+    try:
+        rid = _UUID(report_id)
+    except (ValueError, AttributeError):
+        raise HTTPException(status_code=404, detail={"code": "REPORT_NOT_FOUND", "message": "报告不存在"})
+
+    report = db.query(Report).filter(Report.id == rid).first()
+    if not report:
+        raise HTTPException(status_code=404, detail={"code": "REPORT_NOT_FOUND", "message": "报告不存在"})
+
+    report_title = f"{report.fund.code if report.fund else ''} {report.fund.name if report.fund else ''}"
+    logger.info("开始删除报告: %s (id=%s)", report_title, report_id)
+
+    try:
+        # 1. 删除审核问题
+        deleted_issues = db.query(AuditIssue).filter(
+            AuditIssue.report_id == rid,
+        ).delete(synchronize_session=False)
+
+        # 2. 删除 UFA 数据（按外键依赖顺序）
+        extract_runs = db.query(UFAExtractionRun).filter(
+            UFAExtractionRun.report_id == rid,
+        ).all()
+        extract_run_ids = [run.id for run in extract_runs]
+
+        if extract_run_ids:
+            recon_runs = db.query(UFAReconciliationRun).filter(
+                UFAReconciliationRun.extract_run_id.in_(extract_run_ids),
+            ).all()
+            recon_run_ids = [r.id for r in recon_runs]
+
+            if recon_run_ids:
+                db.query(UFAReconciliationResult).filter(
+                    UFAReconciliationResult.run_id.in_(recon_run_ids),
+                ).delete(synchronize_session=False)
+
+            db.query(UFAReconciliationRun).filter(
+                UFAReconciliationRun.extract_run_id.in_(extract_run_ids),
+            ).delete(synchronize_session=False)
+
+            db.query(UFAFieldValue).filter(
+                UFAFieldValue.run_id.in_(extract_run_ids),
+            ).delete(synchronize_session=False)
+
+        db.query(UFAExtractionRun).filter(
+            UFAExtractionRun.report_id == rid,
+        ).delete(synchronize_session=False)
+
+        # 3. 删除提取的结构化数据
+        db.query(ExtractedBasicInfo).filter(
+            ExtractedBasicInfo.report_id == rid,
+        ).delete(synchronize_session=False)
+        db.query(ExtractedFinancialIndicator).filter(
+            ExtractedFinancialIndicator.report_id == rid,
+        ).delete(synchronize_session=False)
+        db.query(ExtractedNavPerformance).filter(
+            ExtractedNavPerformance.report_id == rid,
+        ).delete(synchronize_session=False)
+        db.query(ExtractedPortfolio).filter(
+            ExtractedPortfolio.report_id == rid,
+        ).delete(synchronize_session=False)
+        db.query(ExtractedShareChange).filter(
+            ExtractedShareChange.report_id == rid,
+        ).delete(synchronize_session=False)
+
+        # 4. 删除审核会话及聊天记录
+        sessions = db.query(AuditSession).filter(
+            AuditSession.report_id == rid,
+        ).all()
+        session_ids = [s.id for s in sessions]
+        if session_ids:
+            db.query(RobotChatMessage).filter(
+                RobotChatMessage.session_id.in_(session_ids),
+            ).delete(synchronize_session=False)
+        db.query(AuditSession).filter(
+            AuditSession.report_id == rid,
+        ).delete(synchronize_session=False)
+
+        # 5. 删除审核任务（AuditTask 用 source_id + task_type='report' 关联报告）
+        db.query(AuditTask).filter(
+            AuditTask.source_id == rid,
+            AuditTask.task_type == "report",
+        ).delete(synchronize_session=False)
+
+        # 6. 解除该报告作为 parent_version 的引用（避免 FK 约束）
+        db.query(Report).filter(Report.parent_version_id == rid).update(
+            {"parent_version_id": None}, synchronize_session=False,
+        )
+
+        # 7. 删除报告记录
+        db.query(Report).filter(Report.id == rid).delete(synchronize_session=False)
+
+        log_action(
+            db,
+            user_id=current_user.id,
+            action="delete_report",
+            target_type="report",
+            target_id=report_id,
+            new_value={"description": f"删除报告: {report_title}", "issues_deleted": deleted_issues},
+            ip_address=ip_address,
+        )
+
+        db.commit()
+
+        logger.info(
+            "报告删除成功: %s, issues=%d",
+            report_title, deleted_issues,
+        )
+
+        return {
+            "success": True,
+            "message": f"已删除报告「{report_title}」",
+            "deleted": {
+                "report_id": report_id,
+                "issues": deleted_issues,
+            },
+        }
+    except Exception as e:
+        db.rollback()
+        logger.error("删除报告失败 %s: %s", report_id, e, exc_info=True)
+        raise HTTPException(
+            status_code=500,
+            detail={"code": "DELETE_REPORT_FAILED", "message": f"删除报告失败：{e}"},
+        ) from e
 
 
 def clear_all_reports_and_issues(

@@ -58,17 +58,6 @@ def run_extract_pipeline(
 
 
 def _convert_field(field) -> ExtractedField:
-    return ExtractedField(
-        table_name=field.table_name,
-        share=field.share,
-        sub_table=field.sub_table,
-        item=field.item,
-        period=field.period,
-        column_name=field.column_name,
-        raw_value=field.raw_value,
-        numeric_value=field.numeric_value,
-        ufa=field.ufa,
-        source_table_index=field.source_table_index,
-        source_row=field.source_row,
-        source_col=field.source_col,
-    )
+    # ExtractedField is now unified (app re-exports from fund_extractor),
+    # so field is already the correct type — return directly.
+    return field

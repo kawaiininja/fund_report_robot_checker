@@ -64,16 +64,19 @@ def _python_category_to_kind(category: str) -> str:
 
 def migrate_python_rules(db: Session) -> PythonRuleMigrationResult:
     """将 @register_rule 注册的规则元数据写入 DB。"""
-    # 确保规则已注册
-    import app.services.rules.basic  # noqa: F401
-    import app.services.rules.fund_type_rules  # noqa: F401
-    import app.services.rules.supplemental  # noqa: F401
-    import app.services.rules.disclosure_rules  # noqa: F401
-    import app.services.rules.extracted_data_rules  # noqa: F401
-    import app.services.rules.financial_statement_rules  # noqa: F401
-    import app.services.rules.fund_type_specific_rules  # noqa: F401
-
-    from app.services.rules.registry import registry
+    try:
+        # 确保规则已注册
+        import app.services.rules.basic  # noqa: F401
+        import app.services.rules.fund_type_rules  # noqa: F401
+        import app.services.rules.supplemental  # noqa: F401
+        import app.services.rules.disclosure_rules  # noqa: F401
+        import app.services.rules.extracted_data_rules  # noqa: F401
+        import app.services.rules.financial_statement_rules  # noqa: F401
+        import app.services.rules.fund_type_specific_rules  # noqa: F401
+        from app.services.rules.registry import registry
+    except ModuleNotFoundError:
+        # If python rules were retired/deleted under Strategy A, return empty result
+        return PythonRuleMigrationResult()
 
     result = PythonRuleMigrationResult()
 

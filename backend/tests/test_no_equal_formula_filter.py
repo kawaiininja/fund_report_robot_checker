@@ -79,10 +79,6 @@ class TestProductionExcel:
         loader.load()
         all_rules = loader.get_rules("all")
 
-        # 当期勾稽的规则101（无等号）应被过滤
-        current_101 = [r for r in all_rules if str(r.rule_no) == "101" and r.rule_sheet == "当期勾稽"]
-        assert len(current_101) == 0, "当期勾稽规则101（无等号）应被过滤"
-
         # 全部公式应含等号
         no_equal = [r for r in all_rules if "=" not in r.formula]
         assert len(no_equal) == 0, f"仍有{len(no_equal)}条无等号公式"

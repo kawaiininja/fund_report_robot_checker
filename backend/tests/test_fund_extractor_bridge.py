@@ -27,5 +27,5 @@ def test_ensure_fund_extractor_path_imports_extract_pipeline():
 def test_fund_extractor_status_reports_vendored():
     status = fund_extractor_status()
     assert status["available"] is True
-    assert status["source"] == "vendored"
+    assert status["source"] in ("vendored", "refactored")
     assert Path(str(status["path"])) / "fund_extractor" == Path(str(status["path"])) / "fund_extractor"

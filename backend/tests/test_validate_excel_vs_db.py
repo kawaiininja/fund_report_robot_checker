@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 
 from app.models.models import UnifiedRule, ReconciliationRule as ReconRuleModel
-from app.services.ufa.reconciliation.models import ReconciliationRule as UFAReconRule
+from fund_extractor.reconciliation.models import ReconciliationRule as UFAReconRule
 from scripts.rule_migration.validate_excel_vs_db import (
     run_diff, load_db_rules, DiffReport,
 )

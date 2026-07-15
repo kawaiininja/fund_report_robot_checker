@@ -45,7 +45,7 @@ class TestImportReconciliationRules:
         for r in rules:
             assert r.source == "excel_import"
             assert r.engine_type == "ufa_ast"
-            assert r.status == "draft"
+            assert r.status == "active"
             assert r.current_version_id is not None
 
     def test_version_snapshot_created(self, db):

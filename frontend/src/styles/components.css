@@ -233,6 +233,8 @@ tr:hover td {
   margin-bottom: -1px;
   white-space: nowrap;
   transition: color var(--transition-normal);
+  writing-mode: horizontal-tb;
+  text-orientation: mixed;
 }
 
 .tab-item:hover {

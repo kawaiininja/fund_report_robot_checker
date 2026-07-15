@@ -1,0 +1,44 @@
+<h2>方案 A：统一分类架构</h2>
+<p class="subtitle">保留现有五个标签和 API，用一个可测试的分类层统一“列表、角标、空态、错误态”。</p>
+
+<div class="mockup">
+  <div class="mockup-header">写入端：明确结果身份</div>
+  <div class="mockup-body">
+    <div style="display:flex;gap:10px;align-items:center;justify-content:center;flex-wrap:wrap">
+      <span style="padding:10px;border:1px solid #94a3b8;border-radius:6px">规则/DB 校验</span>
+      <span style="padding:10px;border:1px solid #94a3b8;border-radius:6px">Channel U</span>
+      <span style="padding:10px;border:1px solid #94a3b8;border-radius:6px">AI 文字审核</span>
+      <b>→</b>
+      <span style="padding:10px;border:2px solid #10b981;border-radius:6px"><b>audit_issue</b><br><small>issueSource + elementType</small></span>
+    </div>
+  </div>
+</div>
+
+<div style="text-align:center;font-size:28px;margin:10px">↓</div>
+
+<div class="mockup">
+  <div class="mockup-header">读取端：单一分类器与独立数据集</div>
+  <div class="mockup-body">
+    <div style="text-align:center;padding:12px;border:2px solid #3b82f6;border-radius:8px;margin-bottom:14px">
+      <b>buildAuditPanelModel()</b><br>
+      <small>结构化字段优先 → ruleCode 兼容旧数据 → 标题仅作最后兜底 → 未知数据保留并标记</small>
+    </div>
+    <div style="display:grid;grid-template-columns:repeat(5,1fr);gap:8px">
+      <div style="padding:10px;background:#f8fafc;border-top:4px solid #ef4444"><b>问题清单</b><br><small>失败汇总 + 普通问题 + 未分类异常</small></div>
+      <div style="padding:10px;background:#f8fafc;border-top:4px solid #6366f1"><b>多源比对</b><br><small>完整 matrix</small></div>
+      <div style="padding:10px;background:#f8fafc;border-top:4px solid #0ea5e9"><b>当期比对</b><br><small>完整 current UFA</small></div>
+      <div style="padding:10px;background:#f8fafc;border-top:4px solid #8b5cf6"><b>跨期比对</b><br><small>UFA cross + legacy</small></div>
+      <div style="padding:10px;background:#f8fafc;border-top:4px solid #f59e0b"><b>文字校验</b><br><small>elementType=text / AI text</small></div>
+    </div>
+  </div>
+</div>
+
+<div class="section">
+  <h3>关键不变量</h3>
+  <ul>
+    <li>每个专属标签的数据源相互独立，切换标签不会污染或重算其他标签。</li>
+    <li>同一套模型同时驱动列表与角标，避免数量和内容不一致。</li>
+    <li>问题清单只重复失败项，不重复通过/跳过项；同一失败 issue 只出现一次。</li>
+    <li>加载失败、无数据、无匹配、畸形记录是四种不同状态。</li>
+  </ul>
+</div>

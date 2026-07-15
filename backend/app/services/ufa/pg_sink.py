@@ -1,4 +1,8 @@
-"""PostgreSQL persistence for UFA reconciliation runs."""
+"""PostgreSQL persistence for UFA reconciliation runs.
+
+Implements the fund_extractor ReconciliationSink Protocol, writing results
+into UFAReconciliationRun and UFAReconciliationResult tables.
+"""
 
 from __future__ import annotations
 
@@ -8,12 +12,15 @@ from decimal import Decimal
 from sqlalchemy.orm import Session
 
 from app.models.models import UFAReconciliationResult, UFAReconciliationRun
-from app.services.ufa.reconciliation.models import ReconciliationResult
 from app.services.ufa.table_index import build_ufa_table_index_lookup, resolve_table_index
+from fund_extractor.reconciliation.models import ReconciliationResult
 
 
 class PostgresReconciliationSink:
-    """Persist reconciliation results into ufa_reconciliation_* tables."""
+    """Persist reconciliation results into ufa_reconciliation_* tables.
+
+    Implements the fund_extractor ReconciliationSink Protocol.
+    """
 
     def __init__(self, db: Session, report_id: uuid.UUID):
         self.db = db

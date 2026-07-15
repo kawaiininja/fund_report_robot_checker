@@ -45,12 +45,18 @@ def merge_issues_to_task(
 
         existing_issues = db.query(AuditIssue).filter(AuditIssue.task_id == uid).all()
         existing_map = {
-            (i.section or "", i.title, i.severity): i for i in existing_issues
+            (i.section or "", i.title, i.severity, i.description or ""): i for i in existing_issues
         }
         new_keys = set()
 
         for issue in issues:
-            key = (issue.get("section", ""), issue.get("title", ""), issue.get("severity", "warning"))
+            desc = issue.get("description", "")
+            key = (
+                issue.get("section", ""),
+                issue.get("title", ""),
+                issue.get("severity", "warning"),
+                desc,
+            )
             new_keys.add(key)
             if key in existing_map:
                 existing = existing_map[key]

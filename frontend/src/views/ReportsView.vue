@@ -6,7 +6,7 @@
  */
 import { ref, onMounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { listReports, uploadReports, exportReports, downloadReport, triggerAudit, getTaskProgress, clearAllData } from '@/api/report'
+import { listReports, uploadReports, exportReports, downloadReport, triggerAudit, getTaskProgress, clearAllData, deleteReport } from '@/api/report'
 import { useAuditStore } from '@/stores/audit'
 import { useQuickPagination } from '@/composables/useQuickPagination'
 import { inject } from 'vue'
@@ -338,6 +338,51 @@ async function handleBatchAudit() {
   setTimeout(loadReports, 3000)
 }
 
+// ---- 删除单个报告 ----
+const showDeleteModal = ref(false)
+const deletingReportId = ref('')
+const deletingReportName = ref('')
+const deleting = ref(false)
+
+function handleDeleteClick(report: any) {
+  deletingReportId.value = report.id
+  deletingReportName.value = `${report.fundName} (${report.fundCode}) - ${reportTypeLabel(report.reportType)}`
+  showDeleteModal.value = true
+}
+
+async function handleDeleteConfirm() {
+  if (!deletingReportId.value) return
+  deleting.value = true
+  try {
+    const result = await deleteReport(deletingReportId.value)
+    if (result.success) {
+      toast?.success?.(result.message || '删除成功')
+      showDeleteModal.value = false
+      await loadReports()
+    } else {
+      toast?.error?.(result.message || '删除失败')
+    }
+  } catch (e: any) {
+    const status = e?.response?.status
+    if (status === 404) {
+      toast?.error?.('报告不存在或已被删除')
+    } else if (status === 403) {
+      toast?.error?.('权限不足，仅管理员和复核员可执行删除操作')
+    } else {
+      const msg = e?.response?.data?.detail?.message || e?.response?.data?.message || '删除失败，请稍后重试'
+      toast?.error?.(msg)
+    }
+  } finally {
+    deleting.value = false
+  }
+}
+
+function handleDeleteCancel() {
+  showDeleteModal.value = false
+  deletingReportId.value = ''
+  deletingReportName.value = ''
+}
+
 // ---- 清空全部数据 ----
 const showClearConfirm = ref(false)
 const clearConfirmText = ref('')
@@ -501,10 +546,11 @@ async function handleClearAllConfirm() {
               <td>{{ r.handler || '—' }}</td>
               <td>
                 <div class="action-btns">
-                  <button v-if="r.status === '待审核'" class="btn btn-sm btn-primary" :disabled="auditingIds.includes(r.id)" @click="handleTriggerAudit(r.id)">{{ auditingIds.includes(r.id) ? '启动中...' : '🔍 开始审核' }}</button>
-                  <button v-if="r.status === '审核中'" class="btn btn-sm btn-primary" :disabled="auditingIds.includes(r.id)" @click="handleTriggerAudit(r.id)">{{ auditingIds.includes(r.id) ? '启动中...' : '🔄 重新审核' }}</button>
+                  <button v-if="r.status === '待审核'" class="btn btn-sm btn-primary" :disabled="auditingIds.includes(r.id)" @click="handleTriggerAudit(r.id)">{{ auditingIds.includes(r.id) ? '启动中...' : '开始审核' }}</button>
+                  <button v-if="r.status === '审核中'" class="btn btn-sm btn-primary" :disabled="auditingIds.includes(r.id)" @click="handleTriggerAudit(r.id)">{{ auditingIds.includes(r.id) ? '启动中...' : '重新审核' }}</button>
                   <button class="btn btn-sm" @click="goToAudit(r.id)">{{ ['审核完成', '已完成', '已归档'].includes(r.status) ? '查看' : r.status === '待复核' ? '复核' : '进入审核' }}</button>
-                  <button v-if="['审核完成', '已完成', '已归档', '待复核'].includes(r.status)" class="btn btn-sm" :disabled="downloadingId === r.id" @click="handleDownload(r.id, r.fundName)">{{ downloadingId === r.id ? '下载中...' : '📥 下载' }}</button>
+                  <button v-if="['审核完成', '已完成', '已归档', '待复核'].includes(r.status)" class="btn btn-sm" :disabled="downloadingId === r.id" @click="handleDownload(r.id, r.fundName)">{{ downloadingId === r.id ? '下载中...' : '下载' }}</button>
+                  <button class="btn btn-sm action-btn-danger" @click="handleDeleteClick(r)">删除</button>
                 </div>
               </td>
             </tr>
@@ -586,6 +632,39 @@ async function handleClearAllConfirm() {
       </div>
     </div>
 
+    <!-- 删除单个报告确认弹窗 -->
+    <div v-if="showDeleteModal" class="modal-overlay active" @click.self="!deleting && handleDeleteCancel()">
+      <div class="modal" style="max-width: 440px;">
+        <div class="modal-header">⚠️ 确认删除报告</div>
+        <div class="modal-body">
+          <p style="margin-bottom: 12px; color: var(--text-sub);">
+            此操作将<strong style="color: var(--danger, #e74c3c);">永久删除</strong>该报告的所有审核数据，包括：
+          </p>
+          <ul style="margin: 0 0 12px 20px; color: var(--text-sub); line-height: 1.8;">
+            <li>审核问题记录</li>
+            <li>UFA 提取与勾稽数据</li>
+            <li>审核会话与对话记录</li>
+            <li>结构化抽取数据</li>
+          </ul>
+          <p style="margin-bottom: 12px; color: var(--text-sub);">
+            原始上传文件<strong>不会被删除</strong>。
+          </p>
+          <p style="font-weight: 500; margin-bottom: 8px;">
+            确认删除以下报告？
+          </p>
+          <p style="padding: 8px 12px; background: var(--bg-base, #F3F4F6); border-radius: 6px; font-size: 13px; word-break: break-all;">
+            {{ deletingReportName }}
+          </p>
+        </div>
+        <div class="modal-footer">
+          <button class="btn" :disabled="deleting" @click="handleDeleteCancel">取消</button>
+          <button class="btn btn-danger" :disabled="deleting" @click="handleDeleteConfirm">
+            {{ deleting ? '删除中...' : '确认删除' }}
+          </button>
+        </div>
+      </div>
+    </div>
+
     <!-- 清空数据二次确认弹窗 -->
     <div v-if="showClearConfirm" class="modal-overlay active" @click.self="!clearing && (showClearConfirm = false)">
       <div class="modal" style="max-width: 460px;">
@@ -630,6 +709,17 @@ async function handleClearAllConfirm() {
 .action-btns {
   display: flex;
   gap: 8px;
+  align-items: center;
+}
+
+/* 删除按钮：与 .btn .btn-sm 尺寸一致，仅文字颜色区分危险操作 */
+.action-btn-danger {
+  color: var(--danger, #e74c3c);
+}
+
+.action-btn-danger:hover {
+  background: #FEE2E2;
+  color: var(--danger, #e74c3c);
 }
 
 .filter-input {
@@ -912,5 +1002,50 @@ async function handleClearAllConfirm() {
 
 @keyframes spin {
   to { transform: rotate(360deg); }
+}
+
+/* ===== 全局横向文字强制规则 ===== */
+.reports-page,
+.reports-page * {
+  writing-mode: horizontal-tb !important;
+}
+
+.reports-page .card-title,
+.reports-page .filter-bar,
+.reports-page .filter-bar select,
+.reports-page .filter-bar input,
+.reports-page .filter-bar button,
+.reports-page table th,
+.reports-page table td,
+.reports-page .btn,
+.reports-page .tag,
+.reports-page .page-info,
+.reports-page .page-num-btn,
+.reports-page .card-header,
+.reports-page .action-btns,
+.reports-page .upload-zone,
+.reports-page .modal-header,
+.reports-page .modal-body,
+.reports-page .form-label,
+.reports-page .radio-group label,
+.reports-page .progress-text,
+.reports-page .vc-label {
+  writing-mode: horizontal-tb;
+  text-orientation: mixed;
+  word-break: keep-all;
+  overflow-wrap: normal;
+}
+
+/* 窄屏下表头/按钮不换行，溢出用省略号 */
+@media (max-width: 1200px) {
+  .reports-page table th {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .reports-page .btn {
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
 }
 </style>

@@ -1,0 +1,58 @@
+<h2>审核面板：状态与展示规范</h2>
+<p class="subtitle">每个标签独立呈现加载、正常、空、无匹配、异常五种状态；单个坏记录不阻断同标签的其他结果。</p>
+
+<div class="cards">
+  <div class="card">
+    <div class="card-image" style="padding:18px">
+      <div style="padding:10px;background:#f8fafc;border-radius:6px">
+        <div style="height:10px;background:#cbd5e1;border-radius:5px;margin:8px"></div>
+        <div style="height:10px;background:#e2e8f0;border-radius:5px;margin:8px;width:75%"></div>
+      </div>
+    </div>
+    <div class="card-body"><h3>加载中</h3><p>显示骨架或“正在加载”，保留其他标签已有数据。</p></div>
+  </div>
+  <div class="card">
+    <div class="card-image" style="padding:18px;text-align:center">
+      <div style="font-size:30px">✓</div><b>暂无校验结果</b>
+    </div>
+    <div class="card-body"><h3>真正空态</h3><p>说明尚未执行、无上期报告或该来源没有结果，不误称“全部通过”。</p></div>
+  </div>
+  <div class="card">
+    <div class="card-image" style="padding:18px;text-align:center">
+      <div style="font-size:30px">⌕</div><b>当前筛选无匹配</b>
+    </div>
+    <div class="card-body"><h3>筛选空态</h3><p>保留“清除筛选/显示全部”入口，与源数据为空严格区分。</p></div>
+  </div>
+  <div class="card">
+    <div class="card-image" style="padding:18px;text-align:center;color:#b91c1c">
+      <div style="font-size:30px">!</div><b>加载失败，可重试</b>
+    </div>
+    <div class="card-body"><h3>请求异常</h3><p>仅影响当前标签，显示可读错误与重试按钮，不清空其他标签。</p></div>
+  </div>
+</div>
+
+<div class="mockup">
+  <div class="mockup-header">结果卡片统一层级</div>
+  <div class="mockup-body">
+    <div style="border:1px solid #e2e8f0;border-left:4px solid #ef4444;border-radius:6px;padding:12px">
+      <div style="display:flex;gap:8px;align-items:center">
+        <span style="background:#fee2e2;color:#991b1b;padding:3px 7px;border-radius:10px">失败</span>
+        <b style="flex:1">规则名称</b>
+        <code>UFA-C-001</code>
+      </div>
+      <div style="margin-top:8px;color:#475569">左值 / 右值 / 差值或关键摘要</div>
+      <div style="margin-top:6px;font-size:12px;color:#64748b">来源 · 章节 · 规则类型</div>
+      <div style="margin-top:8px;background:#fef2f2;padding:8px;border-radius:4px">可读错误消息；缺失字段统一显示“—”</div>
+    </div>
+  </div>
+</div>
+
+<div class="section">
+  <h3>畸形与未知数据</h3>
+  <ul>
+    <li>缺少名称、状态或规则码：使用安全默认值，不拼接 `undefined`，卡片标记“数据异常”。</li>
+    <li>未知状态：按异常而非通过处理，保留原始状态便于排查。</li>
+    <li>重复结果：优先后端 id；无 id 时使用来源、scope、ruleCode 与定位字段组成稳定键。</li>
+    <li>API 部分返回坏记录：展示有效记录，同时在标签顶部提示跳过/降级的异常数量。</li>
+  </ul>
+</div>
