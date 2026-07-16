@@ -176,14 +176,22 @@ class TestSingleChannelPipelineError:
         db.commit()
 
         assert result is not None
-        # 应生成提取异常 warning issue
+        # EXTRACT-001 is diagnostic-only (not an auditor issue); soft failure still marks extract partial.
         rule_codes = {issue.rule_code for issue in result.issues}
-        assert "UFA-EXTRACT-001" in rule_codes, f"UFA-EXTRACT-001 未触发，got: {rule_codes}"
+        assert "UFA-EXTRACT-001" not in rule_codes
 
         # 持久化验证
         assert db.query(UFAExtractionRun).count() == 1
         extract_run = db.query(UFAExtractionRun).one()
         assert extract_run.status == "partial"
+        from app.models.models import UFAReconciliationResult
+        extract_rows = (
+            db.query(UFAReconciliationResult)
+            .filter(UFAReconciliationResult.rule_code == "UFA-EXTRACT-001")
+            .all()
+        )
+        assert extract_rows, "应保留 EXTRACT-001 诊断勾稽行"
+        assert all(r.status == "skipped" for r in extract_rows)
 
 
 class TestSingleChannelNoRulesDir:
@@ -203,8 +211,8 @@ class TestSingleChannelNoRulesDir:
         db.commit()
 
         assert result is not None
-        # 应生成提取异常或未提取到数据 warning issue
+        # EXTRACT-001 不再进审核清单；无底稿时仍可出现 EXTRACT-002
         rule_codes = {issue.rule_code for issue in result.issues}
-        assert rule_codes & {"UFA-EXTRACT-001", "UFA-EXTRACT-002"}, (
-            f"期望 UFA-EXTRACT-001 或 UFA-EXTRACT-002，got: {rule_codes}"
-        )
+        assert "UFA-EXTRACT-001" not in rule_codes
+        assert rule_codes & {"UFA-EXTRACT-002"} or not rule_codes
+        assert db.query(UFAExtractionRun).count() >= 1

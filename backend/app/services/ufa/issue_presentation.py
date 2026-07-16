@@ -80,9 +80,9 @@ def format_ufa_issue_diff(row: UfaIssueRow) -> str:
 
 
 def map_ufa_issue_severity(row: UfaIssueRow) -> str:
-    if row.status in {"skipped"}:
+    if row.status in {"skipped", "formula_parse_failed"}:
         return "skip"
-    if row.status in {"failed", "evaluation_failed", "formula_parse_failed"}:
+    if row.status in {"failed", "evaluation_failed"}:
         return row.severity or "warning"
     if row.status == "field_missing":
         return "info"

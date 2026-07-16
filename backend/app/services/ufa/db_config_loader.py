@@ -1,0 +1,278 @@
+"""DB-backed ConfigLoader — 替代 Excel 版 ConfigLoader。
+
+从 8 张独立规则业务表查询数据，构建与 fund_extractor.config.loader.ConfigLoader
+相同的返回类型（FundRegistry / NamingRules / ExtractionRules / ReconciliationRules），
+但数据来自 DB 而非 Excel 文件。
+
+对应设计文档：docs/superpowers/specs/2026-07-16-excel-to-db-migration-design.md §4.2
+"""
+
+from __future__ import annotations
+
+import logging
+from collections import defaultdict
+from typing import Optional
+
+from sqlalchemy.orm import Session
+
+logger = logging.getLogger(__name__)
+
+
+class DbConfigLoader:
+    """DB-backed configuration loader — replaces Excel-based ConfigLoader.
+
+    Produces instances compatible with fund_extractor.config.loader.ConfigLoader:
+    - FundRegistry (fund_extractor.config.fund_registry)
+    - NamingRules (fund_extractor.config.naming_rules)
+    - ExtractionRules (fund_extractor.config.extraction_rules)
+    - ReconciliationRules (fund_extractor.config.reconciliation_rules)
+    """
+
+    def __init__(self, db: Session):
+        self._db = db
+        self._fund_registry = None
+        self._naming_rules = None
+        self._extraction_rules = None
+        self._reconciliation_rules = None
+        self._loaded = False
+
+    def load_all(self) -> None:
+        """Load all configuration from DB tables."""
+        self._fund_registry = self._load_fund_registry()
+        self._naming_rules = self._load_naming_rules()
+        self._extraction_rules = self._load_extraction_rules()
+        self._reconciliation_rules = self._load_reconciliation_rules()
+        self._loaded = True
+        logger.info(
+            "[DbConfigLoader] Loaded: funds=%d, extraction_tables=%d, recon_sheets=%d",
+            self._fund_registry.fund_count,
+            sum(len(v) for v in self._extraction_rules.rule_map.values()),
+            len(self._reconciliation_rules.rules),
+        )
+
+    def get_fund_registry(self):
+        self._ensure_loaded()
+        return self._fund_registry
+
+    def get_naming_rules(self, report_type=None):
+        self._ensure_loaded()
+        return self._naming_rules
+
+    def get_extraction_rules(self):
+        self._ensure_loaded()
+        return self._extraction_rules
+
+    def get_reconciliation_rules(self):
+        self._ensure_loaded()
+        return self._reconciliation_rules
+
+    def _ensure_loaded(self) -> None:
+        if not self._loaded:
+            raise RuntimeError("DbConfigLoader not loaded — call load_all() first")
+
+    # ---- 基金信息 ----
+
+    def _load_fund_registry(self):
+        from app.models.models import FundCategoryInfo, FundTableInfo
+        from fund_extractor.config.fund_registry import FundRegistry
+        from fund_extractor.config.models import FundInfo, ReportType
+        from fund_extractor.utils.chapter_mapping import normalize_collected_table
+
+        registry = FundRegistry.__new__(FundRegistry)
+        registry.config_dir = None
+        registry.funds = {}
+        registry.fund_tables = defaultdict(dict)
+        registry._normalized_tables = defaultdict(dict)
+
+        for row in self._db.query(FundCategoryInfo).all():
+            code = row.fund_code.strip()
+            if code:
+                registry.funds[code] = FundInfo(
+                    fund_code=code,
+                    fund_name=row.fund_name.strip(),
+                    fund_type=row.fund_type,
+                    establish_date=None,
+                )
+
+        report_type_map = {
+            "年报": ReportType.ANNUAL,
+            "中报": ReportType.SEMI_ANNUAL,
+            "季报": ReportType.QUARTERLY,
+        }
+        for row in self._db.query(FundTableInfo).all():
+            code = row.fund_code.strip()
+            rt = report_type_map.get(row.report_type.strip())
+            tables_str = row.collected_sheet_names or ""
+            if code and rt and tables_str.strip():
+                tables = [t.strip() for t in tables_str.split(",") if t.strip()]
+                if tables:
+                    registry.fund_tables[code][rt] = tables
+                    registry._normalized_tables[code][rt] = {
+                        normalize_collected_table(t, rt.value) for t in tables
+                    }
+
+        return registry
+
+    # ---- 命名规则 ----
+
+    def _load_naming_rules(self):
+        from app.models.models import ExtNamingRule
+        from fund_extractor.config.naming_rules import NamingRules
+        from fund_extractor.config.models import NamingRule
+
+        naming = NamingRules.__new__(NamingRules)
+        naming.config_dir = None
+        naming.rules = {}
+        naming._index = defaultdict(lambda: defaultdict(list))
+
+        all_rows = self._db.query(ExtNamingRule).all()
+        by_report_type: dict[str, list[NamingRule]] = defaultdict(list)
+
+        for row in all_rows:
+            rt = row.report_type.strip()
+            keywords_raw = row.keywords if isinstance(row.keywords, list) else []
+            table_names_raw = row.table_names if isinstance(row.table_names, list) else []
+            if keywords_raw and table_names_raw:
+                by_report_type[rt].append(NamingRule(
+                    keywords=keywords_raw,
+                    table_names=table_names_raw,
+                ))
+
+        for rt, rules in by_report_type.items():
+            naming.rules[rt] = rules
+            naming._build_index(rt, rules)
+
+        return naming
+
+    # ---- 提取规则 ----
+
+    def _load_extraction_rules(self):
+        from app.models.models import ExtElementRule, ExtRule31
+        from fund_extractor.config.extraction_rules import ExtractionRules
+        from fund_extractor.config.models import ExtractRule, ExtractRule31
+
+        ext = ExtractionRules.__new__(ExtractionRules)
+        ext.config_dir = None
+        ext.rule_map = {}
+        ext.rule_31 = {}
+
+        for row in self._db.query(ExtElementRule).all():
+            rt = row.report_type.strip()
+            table_name = row.table_name.strip()
+            if not rt or not table_name:
+                continue
+
+            total_cols_raw = (row.total_cols or "X").strip()
+            try:
+                total_cols: str | int = int(total_cols_raw)
+            except (ValueError, TypeError):
+                total_cols = total_cols_raw
+
+            column_names = row.column_names if isinstance(row.column_names, list) else []
+
+            rule = ExtractRule(
+                table_name=table_name,
+                total_cols=total_cols,
+                item_col=(row.item_col or "A").strip(),
+                data_start_col=(row.data_start_col or "B").strip(),
+                item_start_row=row.item_start_row if row.item_start_row else 1,
+                column_names=column_names,
+                split_col=row.split_col,
+                split_keyword=row.split_keyword,
+            )
+            ext.rule_map.setdefault(rt, {})[table_name] = rule
+
+        for row in self._db.query(ExtRule31).all():
+            column_names = row.column_names if isinstance(row.column_names, list) else []
+            if row.share_count and row.share_count >= 2 and column_names:
+                ext.rule_31[row.share_count] = ExtractRule31(
+                    share_count=row.share_count,
+                    total_cols=len(column_names),
+                    column_names=column_names,
+                )
+
+        return ext
+
+    # ---- 勾稽规则 ----
+
+    def _load_reconciliation_rules(self):
+        from app.models.models import ReconAuditDetail, ReconCurrentRule, ReconCrossRule
+        from fund_extractor.config.reconciliation_rules import ReconciliationRules
+        from fund_extractor.reconciliation.models import ReconciliationRule
+
+        recon = ReconciliationRules.__new__(ReconciliationRules)
+        recon.config_dir = None
+        recon.rules = {}
+
+        rules_by_sheet: dict[str, list[ReconciliationRule]] = {
+            "当期勾稽": [],
+            "跨期勾稽": [],
+        }
+
+        # 优先从审计明细加载（标准化公式，权威源）
+        audit_rows = self._db.query(ReconAuditDetail).all()
+        if audit_rows:
+            # 合并当期勾稽/跨期勾稽元数据
+            meta_by_sheet_no: dict[tuple[str, str], dict] = {}
+            for meta_row in self._db.query(ReconCurrentRule).all():
+                key = ("当期勾稽", meta_row.rule_no)
+                meta_by_sheet_no[key] = {
+                    "skip_new_fund": meta_row.skip_new_fund,
+                    "skip_cross": meta_row.skip_cross,
+                    "applicable_fund_codes": meta_row.applicable_fund_codes or [],
+                    "excluded_fund_codes": meta_row.excluded_fund_codes or [],
+                    "remark": meta_row.remark or "",
+                }
+            for meta_row in self._db.query(ReconCrossRule).all():
+                key = ("跨期勾稽", meta_row.rule_no)
+                meta_by_sheet_no[key] = {
+                    "skip_new_fund": meta_row.skip_new_fund,
+                    "skip_cross": meta_row.skip_cross,
+                    "applicable_fund_codes": meta_row.applicable_fund_codes or [],
+                    "excluded_fund_codes": meta_row.excluded_fund_codes or [],
+                    "remark": meta_row.remark or "",
+                }
+
+            for row in audit_rows:
+                sheet = row.rule_sheet.strip()
+                if sheet not in rules_by_sheet:
+                    continue
+
+                meta = meta_by_sheet_no.get((sheet, row.rule_no), {})
+                rule = ReconciliationRule(
+                    formula=row.standardized_formula,
+                    rule_sheet=sheet,
+                    rule_no=row.rule_no,
+                    raw_formula=row.raw_formula or row.standardized_formula,
+                    problem_type=row.problem_type or "",
+                    severity=row.severity or "",
+                    skip_new_fund=meta.get("skip_new_fund", False),
+                    skip_cross=meta.get("skip_cross", False),
+                    applicable_fund_types=row.applicable_fund_types or [],
+                    excluded_fund_types=row.excluded_fund_types or [],
+                    applicable_fund_codes=meta.get("applicable_fund_codes", []),
+                    excluded_fund_codes=meta.get("excluded_fund_codes", []),
+                    remark=meta.get("remark", "") or (row.applicable_report_types and "; ".join(row.applicable_report_types)) or "",
+                )
+                rules_by_sheet[sheet].append(rule)
+        else:
+            # 审计明细为空时，从原始规则表加载
+            for model, sheet in [(ReconCurrentRule, "当期勾稽"), (ReconCrossRule, "跨期勾稽")]:
+                for row in self._db.query(model).all():
+                    rule = ReconciliationRule(
+                        formula=row.formula,
+                        rule_sheet=sheet,
+                        rule_no=row.rule_no,
+                        raw_formula=row.formula,
+                        skip_new_fund=row.skip_new_fund,
+                        skip_cross=row.skip_cross,
+                        applicable_fund_types=row.applicable_fund_types or [],
+                        excluded_fund_types=row.excluded_fund_types or [],
+                        applicable_fund_codes=row.applicable_fund_codes or [],
+                        excluded_fund_codes=row.excluded_fund_codes or [],
+                        remark=row.remark or "",
+                    )
+                    rules_by_sheet[sheet].append(rule)
+
+        recon.rules = rules_by_sheet
+        return recon

@@ -396,6 +396,7 @@ class ReconciliationEngine:
         result = []
         skipped_for_new_fund = []
         skipped_missing_history: list[tuple[ReconciliationRule, str]] = []
+        routed_foreign_internal = 0
         for rule in rules:
             refs = self._formula_field_refs(rule.formula)
             if refs is None:
@@ -413,6 +414,11 @@ class ReconciliationEngine:
                 if self._references_missing_current_table(refs, current_tables):
                     continue
             elif scope in {"cross", "all"}:
+                # 分流：仅引用单一历史前缀、无本期字段的公式（如 中报_A=中报_B）
+                # 属于该历史报告的内部勾稽，不应出现在本期跨期结果里。
+                if self._is_foreign_period_internal_rule(refs):
+                    routed_foreign_internal += 1
+                    continue
                 # 跳过被标记为不适用跨期的规则（如 3.2.1 滚动窗口指标）
                 if rule.skip_cross:
                     skipped_missing_history.append(
@@ -442,6 +448,11 @@ class ReconciliationEngine:
                         )
                     continue
             result.append(rule)
+        if routed_foreign_internal:
+            logger.info(
+                "[Reconcile] routed %d foreign-period-internal rules out of cross scope",
+                routed_foreign_internal,
+            )
         return result, skipped_for_new_fund, skipped_missing_history
 
     def _cross_period_prefixes_in_refs(self, refs: list[str]) -> set[str]:
@@ -451,6 +462,23 @@ class ReconciliationEngine:
             if canonical:
                 needed.add(canonical)
         return needed
+
+    def _is_foreign_period_internal_rule(self, refs: list[str]) -> bool:
+        """True when formula only compares fields inside one historical prefix.
+
+        Example: ``中报_A = 中报_B`` (mid-year internal) must not run as part of
+        an annual report's cross-period reconciliation. True cross rules either
+        mix current (unprefixed) fields with history, or span 2+ prefixes.
+        """
+        cross_prefixes = self._cross_period_prefixes_in_refs(refs)
+        if len(cross_prefixes) != 1:
+            return False
+        cross_tokens = self._all_cross_period_prefix_tokens()
+        for ref in refs:
+            head = ref.split("_", 1)[0] if "_" in ref else ""
+            if head not in cross_tokens:
+                return False
+        return True
 
     def _resolve_establish_date(
         self,

@@ -80,7 +80,6 @@ export const ACTIONABLE_STATUSES = new Set([
   'failed',
   'evaluation_failed',
   'field_missing',
-  'formula_parse_failed',
   'fail',
   'invalid',
 ])
@@ -89,6 +88,7 @@ const NON_ACTIONABLE_STATUSES = new Set([
   'pass',
   'passed',
   'skipped',
+  'formula_parse_failed', // rule-config block; not an auditor finding
   'match',
   'tolerance',
   'success',

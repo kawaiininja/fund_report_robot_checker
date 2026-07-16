@@ -65,9 +65,20 @@ class SQLiteReconciliationDataLoader:
                 (run_id,),
             ).fetchall()
 
+        from ..cleaning.cleaner import heal_percent_numeric
+
         normalized_prefix = self._normalize_prefix(prefix)
         for row in rows:
             ufa = f"{normalized_prefix}{row['ufa_address']}"
+            numeric = self._to_decimal(row["numeric_value"])
+            if numeric is not None:
+                numeric = heal_percent_numeric(
+                    row["raw_value"],
+                    numeric,
+                    row["column_name"],
+                    ufa,
+                    row["project"],
+                )
             field = ExtractedField(
                 table_name=row["table_name"],
                 share=row["share_label"],
@@ -76,7 +87,7 @@ class SQLiteReconciliationDataLoader:
                 period=row["period_label"] or "",
                 column_name=row["column_name"],
                 raw_value=row["raw_value"] or "",
-                numeric_value=self._to_decimal(row["numeric_value"]),
+                numeric_value=numeric,
                 ufa=ufa,
                 source_table_index=row["source_table_index"] or 0,
                 source_row=row["source_row"] or 0,

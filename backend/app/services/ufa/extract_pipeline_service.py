@@ -25,11 +25,11 @@ def run_extract_pipeline(
     fund_code: str,
     report_type: str,
     period: str,
-    rules_dir: Path,
+    config_loader,
 ) -> PipelineExtractionResult:
-    """Extract UFA fields from a DOCX report using the full Excel-driven pipeline."""
+    """Extract UFA fields from a DOCX report using a DB-backed config loader."""
     ExtractPipeline = get_extract_pipeline_class()
-    pipeline = ExtractPipeline(rules_dir)
+    pipeline = ExtractPipeline(config_loader=config_loader)
     pipeline.initialize()
 
     try:
@@ -54,7 +54,7 @@ def run_extract_pipeline(
         key_bits = [
             f"{d.get('ufa')} ({d.get('kept')}≠{d.get('ignored')})"
             for d in details
-            if isinstance(d, dict) and d.get("ufa")
+            if isinstance(d, dict) and d.get('ufa')
         ]
         suffix = ""
         if key_bits:

@@ -44,6 +44,11 @@ class TableNamingRules:
         return None
 
     def load(self) -> None:
+        raise NotImplementedError(
+            "Excel loading removed — use DbConfigLoader from app.services.ufa.db_config_loader"
+        )
+
+    def _load_from_excel_deprecated(self) -> None:
         xlsx_path = self._find_workbook()
         if xlsx_path is None:
             return
@@ -111,6 +116,11 @@ class ExtractionRules:
         )
 
     def load(self) -> None:
+        raise NotImplementedError(
+            "Excel loading removed — use DbConfigLoader from app.services.ufa.db_config_loader"
+        )
+
+    def _load_from_excel_deprecated(self) -> None:
         xlsx_path = self._find_workbook()
 
         # 合并后的单 sheet："表格要素提取规则"，含"报告类型"列（年报/中报/季报/审计报告）

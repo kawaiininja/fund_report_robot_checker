@@ -1,57 +1,125 @@
 """
 勾稽规则表管理路由
-- 读取 docs/rule_engine/勾稽规则表.xlsx
+- 数据源：DB（recon_current_rule / recon_cross_rule / recon_audit_report_rule / recon_accounting_data_rule 表）
 - 支持 sheet 切换、分页、搜索、行级 CRUD、导入导出
-- 数据与底层 Excel 文件持久化同步
+- 对应设计文档：docs/superpowers/specs/2026-07-16-excel-to-db-migration-design.md §3
 """
 
 import logging
-from pathlib import Path
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
-from urllib.parse import quote
+from sqlalchemy.orm import Session
 
-import openpyxl
-
-from ..core.config import settings
-from ..core.security import get_current_user, require_role
-from ..core.excel_crud import (
-    read_sheet_data,
-    add_row_to_sheet,
-    update_row_in_sheet,
-    delete_row_from_sheet,
+from ..core.database import get_db
+from ..core.db_sheet_crud import (
+    SheetConfig,
+    list_sheet_data,
+    add_row,
+    update_row,
+    delete_row,
     export_sheet_to_bytes,
     import_rows_from_upload,
+    list_sheet_names,
 )
-from ..models.models import User
+from ..core.security import get_current_user, require_role
+from ..models.models import (
+    ReconCurrentRule,
+    ReconCrossRule,
+    ReconAuditReportRule,
+    ReconAccountingDataRule,
+    User,
+)
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
 
-_EXCEL_FILENAME = "勾稽规则表.xlsx"
+_FILENAME = "勾稽规则表.xlsx"
 
-
-def _excel_path() -> Path:
-    path = (settings.repo_root / "docs" / "rule_engine" / _EXCEL_FILENAME).resolve()
-    if not path.exists():
-        raise HTTPException(status_code=404, detail=f"文件不存在: {_EXCEL_FILENAME}")
-    return path
+SHEET_CONFIGS: dict[str, SheetConfig] = {
+    "当期勾稽": SheetConfig(
+        model=ReconCurrentRule,
+        column_map={
+            "rule_no": "序号",
+            "formula": "勾稽公式",
+            "skip_new_fund": "排除新基金",
+            "skip_cross": "不适用跨期",
+            "remark": "备注",
+        },
+        join_fields={
+            "applicable_fund_types": "适用基金类型",
+            "excluded_fund_types": "排除基金类型",
+            "applicable_fund_codes": "适用基金代码",
+            "excluded_fund_codes": "排除基金代码",
+            "applicable_report_types": "适用报告类型",
+        },
+        search_columns=["formula", "rule_no"],
+    ),
+    "跨期勾稽": SheetConfig(
+        model=ReconCrossRule,
+        column_map={
+            "rule_no": "序号",
+            "formula": "勾稽公式",
+            "skip_new_fund": "排除新基金",
+            "skip_cross": "不适用跨期",
+            "remark": "备注",
+        },
+        join_fields={
+            "applicable_fund_types": "适用基金类型",
+            "excluded_fund_types": "排除基金类型",
+            "applicable_fund_codes": "适用基金代码",
+            "excluded_fund_codes": "排除基金代码",
+            "applicable_report_types": "适用报告类型",
+        },
+        search_columns=["formula", "rule_no"],
+    ),
+    "审计报告勾稽": SheetConfig(
+        model=ReconAuditReportRule,
+        column_map={
+            "rule_no": "序号",
+            "formula": "勾稽公式",
+            "skip_new_fund": "排除新基金",
+            "skip_cross": "不适用跨期",
+            "remark": "备注",
+        },
+        join_fields={
+            "applicable_fund_types": "适用基金类型",
+            "excluded_fund_types": "排除基金类型",
+            "applicable_fund_codes": "适用基金代码",
+            "excluded_fund_codes": "排除基金代码",
+            "applicable_report_types": "适用报告类型",
+        },
+        search_columns=["formula", "rule_no"],
+    ),
+    "账务数据勾稽": SheetConfig(
+        model=ReconAccountingDataRule,
+        column_map={
+            "rule_no": "序号",
+            "formula": "勾稽公式",
+            "skip_new_fund": "排除新基金",
+            "skip_cross": "不适用跨期",
+            "remark": "备注",
+        },
+        join_fields={
+            "applicable_fund_types": "适用基金类型",
+            "excluded_fund_types": "排除基金类型",
+            "applicable_fund_codes": "适用基金代码",
+            "excluded_fund_codes": "排除基金代码",
+            "applicable_report_types": "适用报告类型",
+        },
+        search_columns=["formula", "rule_no"],
+    ),
+}
 
 
 @router.get("/sheets")
-def list_sheets(current_user: User = Depends(get_current_user)):
+def list_sheets(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     """列出勾稽规则表所有 sheet 名称"""
-    path = _excel_path()
-    wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
-    sheets = []
-    for name in wb.sheetnames:
-        ws = wb[name]
-        row_count = ws.max_row - 1 if ws.max_row > 0 else 0
-        sheets.append({"name": name, "rows": row_count})
-    wb.close()
-    return {"sheets": sheets, "filename": _EXCEL_FILENAME}
+    return {"sheets": list_sheet_names(db, SHEET_CONFIGS), "filename": _FILENAME}
 
 
 @router.get("")
@@ -60,94 +128,90 @@ def list_reconciliation_rules(
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=500),
     search: str = Query("", description="搜索关键词"),
+    db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     """读取指定 sheet 的勾稽规则数据（分页 + 搜索）"""
-    path = _excel_path()
-    wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
-
     if not sheet:
-        sheet = wb.sheetnames[0]
-    if sheet not in wb.sheetnames:
-        wb.close()
+        sheet = next(iter(SHEET_CONFIGS))
+    config = SHEET_CONFIGS.get(sheet)
+    if config is None:
         raise HTTPException(status_code=400, detail=f"Sheet 不存在: {sheet}")
 
-    ws = wb[sheet]
-    sheet_data = read_sheet_data(ws)
-    wb.close()
-
-    all_rows = sheet_data["rows"]
-    headers = sheet_data["headers"]
-
-    if search.strip():
-        kw = search.strip().lower()
-        all_rows = [row for row in all_rows if any(kw in str(v).lower() for v in row.values())]
-
-    total = len(all_rows)
-    start = (page - 1) * page_size
-    page_rows = all_rows[start:start + page_size]
-
-    return {
-        "sheet": sheet,
-        "headers": headers,
-        "items": page_rows,
-        "total": total,
-        "page": page,
-        "page_size": page_size,
-        "total_pages": (total + page_size - 1) // page_size if total > 0 else 0,
-    }
-
-
-class RowData(BaseModel):
-    data: dict[str, str]
+    result = list_sheet_data(
+        db, config,
+        page=page,
+        page_size=page_size,
+        search=search,
+    )
+    result["sheet"] = sheet
+    return result
 
 
 @router.post("/rows")
-def add_row(
+def add_row_endpoint(
     sheet: str = Query(..., description="Sheet 名称"),
-    payload: RowData = ...,
+    payload: dict = ...,
+    db: Session = Depends(get_db),
     current_user: User = Depends(require_role("admin", "rule_admin")),
 ):
     """新增一行数据"""
-    path = _excel_path()
-    result = add_row_to_sheet(path, sheet, payload.data)
+    config = SHEET_CONFIGS.get(sheet)
+    if config is None:
+        raise HTTPException(status_code=400, detail=f"Sheet 不存在: {sheet}")
+    result = add_row(db, config, payload.get("data", payload))
+    if not result.get("success"):
+        raise HTTPException(status_code=400, detail=result.get("error", "新增失败"))
     return result
 
 
-@router.put("/rows/{row_index}")
-def update_row(
+@router.put("/rows/{record_id}")
+def update_row_endpoint(
     sheet: str = Query(..., description="Sheet 名称"),
-    row_index: int = ...,
-    payload: RowData = ...,
+    record_id: str = ...,
+    payload: dict = ...,
+    db: Session = Depends(get_db),
     current_user: User = Depends(require_role("admin", "rule_admin")),
 ):
     """更新指定行数据"""
-    path = _excel_path()
-    result = update_row_in_sheet(path, sheet, row_index, payload.data)
+    config = SHEET_CONFIGS.get(sheet)
+    if config is None:
+        raise HTTPException(status_code=400, detail=f"Sheet 不存在: {sheet}")
+    result = update_row(db, config, record_id, payload.get("data", payload))
+    if not result.get("success"):
+        raise HTTPException(status_code=404, detail=result.get("error", "记录不存在"))
     return result
 
 
-@router.delete("/rows/{row_index}")
-def delete_row(
+@router.delete("/rows/{record_id}")
+def delete_row_endpoint(
     sheet: str = Query(..., description="Sheet 名称"),
-    row_index: int = ...,
+    record_id: str = ...,
+    db: Session = Depends(get_db),
     current_user: User = Depends(require_role("admin", "rule_admin")),
 ):
     """删除指定行数据"""
-    path = _excel_path()
-    result = delete_row_from_sheet(path, sheet, row_index)
+    config = SHEET_CONFIGS.get(sheet)
+    if config is None:
+        raise HTTPException(status_code=400, detail=f"Sheet 不存在: {sheet}")
+    result = delete_row(db, config, record_id)
+    if not result.get("success"):
+        raise HTTPException(status_code=404, detail=result.get("error", "记录不存在"))
     return result
 
 
 @router.get("/export")
 def export_sheet(
     sheet: str = Query(..., description="Sheet 名称"),
+    db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     """导出指定 sheet 为 Excel 文件"""
-    path = _excel_path()
-    content = export_sheet_to_bytes(path, sheet)
-    filename = f"{_EXCEL_FILENAME.replace('.xlsx', '')}_{sheet}.xlsx"
+    config = SHEET_CONFIGS.get(sheet)
+    if config is None:
+        raise HTTPException(status_code=400, detail=f"Sheet 不存在: {sheet}")
+    content = export_sheet_to_bytes(db, config)
+    filename = f"{_FILENAME.replace('.xlsx', '')}_{sheet}.xlsx"
     return StreamingResponse(
         iter([content]),
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -156,12 +220,16 @@ def export_sheet(
 
 
 @router.post("/import")
-def import_rows(
+async def import_rows(
     sheet: str = Query(..., description="Sheet 名称"),
     file: UploadFile = File(...),
+    db: Session = Depends(get_db),
     current_user: User = Depends(require_role("admin", "rule_admin")),
 ):
     """从上传的 Excel 文件导入数据到指定 sheet（追加模式）"""
-    path = _excel_path()
-    result = import_rows_from_upload(path, sheet, file)
+    config = SHEET_CONFIGS.get(sheet)
+    if config is None:
+        raise HTTPException(status_code=400, detail=f"Sheet 不存在: {sheet}")
+    file_content = await file.read()
+    result = import_rows_from_upload(db, config, file_content, file.filename or "")
     return result

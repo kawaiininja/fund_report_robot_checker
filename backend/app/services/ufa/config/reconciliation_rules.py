@@ -34,6 +34,11 @@ class ReconciliationRules:
         self.rules: dict[str, list[ReconciliationRule]] = {}
 
     def load(self) -> None:
+        raise NotImplementedError(
+            "Excel loading removed — use DbConfigLoader from app.services.ufa.db_config_loader"
+        )
+
+    def _load_from_excel_deprecated(self) -> None:
         raw_meta = self._load_raw_rules()
         standardized = self._load_standardized_rules(raw_meta)
 

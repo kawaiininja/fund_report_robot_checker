@@ -28,7 +28,7 @@ const {
   // 状态
   contentRef, activeRightTab, zoomLevel, contentScale, viewMode,
   searchVisible, searchText, searchMatches, currentMatchIndex,
-  mockMode, loadError, downloading,
+  mockMode, loadError, downloading, isRecentReport,
   showSubmitModal, submitting, showVersionHistory, versionHistory,
   compareSources, compareResults, crossPeriods, crossFilter, filteredCrossResults,
   currentFilter, filteredUfaReconciliations, textChecks, ufaSummary, ufaFields,
@@ -71,6 +71,20 @@ function findingDiffValue(finding: PanelFinding): string | null {
 function isUnknownReconStatus(status?: string | null): boolean {
   if (!status) return true
   return !['pass', 'passed', 'skipped', 'failed', 'evaluation_failed', 'field_missing', 'formula_parse_failed', 'fail', 'match', 'tolerance', 'success', 'invalid'].includes(status)
+}
+
+/** Align cross-tab tag colors with current-period recon cards (pass → green). */
+function crossReconTagTone(row: { status?: string | null; severity?: string | null; level?: string | null }): string {
+  const status = (row.status || '').toLowerCase()
+  if (status === 'pass' || status === 'passed' || status === 'match' || status === 'success' || status === 'tolerance') {
+    return 'success'
+  }
+  if (status === 'skipped' || status === 'formula_parse_failed') return 'info'
+  if (status === 'failed' || status === 'evaluation_failed' || status === 'fail' || status === 'field_missing') {
+    return 'danger'
+  }
+  if (isUnknownReconStatus(row.status)) return 'danger'
+  return row.severity || row.level || 'warning'
 }
 
 // ---- 清空数据 ----
@@ -120,6 +134,10 @@ async function handleClearAllConfirm() {
       当前为离线演示数据<template v-if="loadError">（{{ loadError }}）</template>，不代表真实报告内容。
     </span>
     <button class="mock-banner__retry" @click="retryLoad">重试加载</button>
+  </div>
+  <div v-if="isRecentReport && !mockMode" class="recent-banner" role="status">
+    <span class="recent-banner__icon">📋</span>
+    <span class="recent-banner__text">当前无审核中的报告，已加载您最近查看的报告。</span>
   </div>
   <div class="workbench">
     <!-- 左侧目录树 -->
@@ -523,12 +541,16 @@ async function handleClearAllConfirm() {
               v-for="row in filteredCrossResults"
               :key="row.stableKey || row.field"
               class="cross-result-item"
-              :class="['level-' + (row.severity || row.level), { 'level-danger': isUnknownReconStatus(row.status) }]"
+              :class="[
+                'status-' + (row.status || 'unknown'),
+                'level-' + (row.severity || row.level || 'info'),
+                { 'status-invalid': isUnknownReconStatus(row.status) },
+              ]"
               @click="selectCrossResult(row)"
               style="cursor: pointer;"
             >
               <div class="cross-header">
-                <span class="tag" :class="'tag-' + (row.severity || row.level)">{{ row.ruleCode || row.type || '—' }}</span>
+                <span class="tag" :class="'tag-' + crossReconTagTone(row)">{{ row.ruleCode || row.type || '—' }}</span>
                 <span class="cross-field">{{ row.field || '—' }}</span>
               </div>
               <div class="cross-recon-formula" v-if="row.formula">
@@ -677,6 +699,21 @@ async function handleClearAllConfirm() {
   transition: background 0.15s ease;
 }
 .mock-banner__retry:hover { background: rgba(255, 255, 255, 0.35); }
+
+.recent-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 16px;
+  margin-bottom: 8px;
+  background: #eff6ff;
+  color: #1e40af;
+  border: 1px solid #bfdbfe;
+  border-radius: 8px;
+  font-size: 13px;
+}
+.recent-banner__icon { font-size: 16px; line-height: 1; }
+.recent-banner__text { flex: 1; }
 
 /* ===== 三栏布局 ===== */
 .workbench { display: flex; height: calc(100vh - var(--header-height) - 40px); gap: 12px; }
@@ -1017,6 +1054,26 @@ async function handleClearAllConfirm() {
 .cross-result-item.level-danger { border-left: 3px solid #EF4444; }
 .cross-result-item.level-warning { border-left: 3px solid #F59E0B; }
 .cross-result-item.level-info { border-left: 3px solid #3B82F6; }
+/* Status wins over severity so pass rows match current-period green */
+.cross-result-item.status-pass,
+.cross-result-item.status-passed,
+.cross-result-item.status-match,
+.cross-result-item.status-success,
+.cross-result-item.status-tolerance {
+  border-left: 3px solid #10B981;
+}
+.cross-result-item.status-failed,
+.cross-result-item.status-evaluation_failed,
+.cross-result-item.status-fail,
+.cross-result-item.status-invalid {
+  border-left: 3px solid #EF4444;
+}
+.cross-result-item.status-skipped,
+.cross-result-item.status-field_missing,
+.cross-result-item.status-formula_parse_failed {
+  border-left: 3px solid #3B82F6;
+  opacity: 0.95;
+}
 .cross-header { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
 .cross-field { font-size: 13px; font-weight: 600; }
 .cross-values { font-size: 12px; color: var(--text-sub); display: flex; gap: 12px; }

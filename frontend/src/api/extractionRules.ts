@@ -51,14 +51,14 @@ export async function addExtractionRuleRow(sheet: string, data: Record<string, s
 }
 
 /** 更新行 */
-export async function updateExtractionRuleRow(sheet: string, rowIndex: number, data: Record<string, string>): Promise<{ message: string; row: Record<string, string> }> {
-  const res = await client.put(`/extraction-rules/rows/${rowIndex}`, { data }, { params: { sheet } })
+export async function updateExtractionRuleRow(sheet: string, recordId: string, data: Record<string, string>): Promise<{ success: boolean; id: string }> {
+  const res = await client.put(`/extraction-rules/rows/${recordId}`, { data }, { params: { sheet } })
   return res.data
 }
 
 /** 删除行 */
-export async function deleteExtractionRuleRow(sheet: string, rowIndex: number): Promise<{ message: string; row_index: number }> {
-  const res = await client.delete(`/extraction-rules/rows/${rowIndex}`, { params: { sheet } })
+export async function deleteExtractionRuleRow(sheet: string, recordId: string): Promise<{ success: boolean; id: string }> {
+  const res = await client.delete(`/extraction-rules/rows/${recordId}`, { params: { sheet } })
   return res.data
 }
 

@@ -37,6 +37,12 @@ client.interceptors.response.use(
   async (error) => {
     const originalRequest = error.config
 
+    // 登录请求的 401 是凭据错误，不触发 token 刷新/页面跳转，
+    // 直接 reject 交由调用方（LoginView handleLogin 的 catch）显示错误提示
+    if (error.response?.status === 401 && originalRequest?.url?.includes('/auth/login')) {
+      return Promise.reject(error)
+    }
+
     if (error.response?.status === 401 && !originalRequest._retry) {
       const refreshToken = localStorage.getItem('refresh_token')
       if (!refreshToken) {

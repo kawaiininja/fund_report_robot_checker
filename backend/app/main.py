@@ -45,15 +45,13 @@ async def lifespan(app: FastAPI):
         from .services.ufa.rules_manager import get_ufa_rules_manager
         manager = get_ufa_rules_manager()
         snapshot = manager.load_at_startup(
-            settings.resolved_ufa_rules_dir(),
             fail_fast=settings.UFA_RULES_FAIL_FAST,
         )
         status = manager.status()
         from .services.ufa.fund_extractor_bridge import fund_extractor_status
         fx = fund_extractor_status()
         print(
-            "[startup] UFA rules loaded:"
-            f" dir={status.get('rules_dir') or '(builtin only)'},"
+            "[startup] UFA rules loaded from DB:"
             f" current_rules={status.get('reconciliation_current', 0)},"
             f" parse_errors={len(status.get('parse_errors', []))},"
             f" extract_pipeline={fx.get('source', 'none')}"
@@ -182,7 +180,6 @@ async def health():
     ufa_status = get_ufa_rules_manager().status()
     from .services.ufa.fund_extractor_bridge import fund_extractor_status
     fx_status = fund_extractor_status()
-    resolved_rules = settings.resolved_ufa_rules_dir()
 
     # 规则修订号（DB 查询，失败时不影响 health）
     revision = 0
@@ -203,13 +200,10 @@ async def health():
         "worker_id": worker_id,
         "ruleset_revision": revision,
         "rules_loaded": ufa_status.get("loaded", False),
-        "rules_source": ufa_status.get("rules_source", "unknown"),
-        "ufa_rules_dir": ufa_status.get("rules_dir"),
-        "ufa_rules_dir_resolved": str(resolved_rules) if resolved_rules else None,
         "extract_pipeline": fx_status,
         "reconciliation_current": ufa_status.get("reconciliation_current", 0),
         "reconciliation_cross": ufa_status.get("reconciliation_cross", 0),
         "extraction_tables": ufa_status.get("extraction_tables", 0),
-        "fund_registry_count": ufa_status.get("fund_registry_count", 0),
+        "fund_count": ufa_status.get("fund_count", 0),
         "parse_errors": len(ufa_status.get("parse_errors", [])),
     }

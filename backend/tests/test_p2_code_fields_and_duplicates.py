@@ -143,13 +143,15 @@ class TestPersistenceMarksCodeFields:
 
 
 class TestExtractIssueSeverity:
-    def test_duplicate_error_maps_to_danger(self):
-        from app.services.ufa.issue_presentation import map_ufa_issue_severity
+    def test_extract_001_does_not_enter_auditor_issue_list(self):
         from types import SimpleNamespace
 
+        from app.services.channel_u_service import _reconciliation_results_to_issues
+
         row = SimpleNamespace(
-            status="evaluation_failed",
-            severity="danger",
+            id=None,
+            status="skipped",
+            severity="info",
             rule_code="UFA-EXTRACT-001",
             rule_name="x",
             formula="",
@@ -157,5 +159,7 @@ class TestExtractIssueSeverity:
             right_value=None,
             diff_value=None,
             message="duplicate UFA values ignored: 2；keys: A (1≠2)",
+            source_table_index=None,
+            run=SimpleNamespace(scope="current"),
         )
-        assert map_ufa_issue_severity(row) == "danger"
+        assert _reconciliation_results_to_issues([row]) == []

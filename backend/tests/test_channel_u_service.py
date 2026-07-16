@@ -75,7 +75,7 @@ def test_pass_and_skipped_do_not_generate_issues():
 
 
 def test_failed_and_unknown_generate_issues():
-    """failed、evaluation_failed、field_missing、formula_parse_failed 及未知状态应全部生成 issue。"""
+    """failed、evaluation_failed、field_missing 及未知状态应生成 issue；规则配置错误不进入审核清单。"""
     rows = [
         _make_row("failed", "FAIL-001"),
         _make_row("evaluation_failed", "EVAL-001"),
@@ -84,11 +84,25 @@ def test_failed_and_unknown_generate_issues():
         _make_row("unknown_future_status", "UNK-001"),
     ]
     issues = _reconciliation_results_to_issues(rows)
-    assert len(issues) == 5, (
-        f"期望 5 个 issue，实际得到 {len(issues)}：{[i.rule_code for i in issues]}"
+    assert len(issues) == 4, (
+        f"期望 4 个 issue，实际得到 {len(issues)}：{[i.rule_code for i in issues]}"
     )
     codes = {i.rule_code for i in issues}
-    assert codes == {"FAIL-001", "EVAL-001", "MISS-001", "PARSE-001", "UNK-001"}
+    assert codes == {"FAIL-001", "EVAL-001", "MISS-001", "UNK-001"}
+    assert "PARSE-001" not in codes
+
+
+def test_formula_parse_failed_does_not_generate_auditor_issue():
+    issues = _reconciliation_results_to_issues([_make_row("formula_parse_failed", "PARSE-001")])
+    assert issues == []
+
+
+def test_extract_001_does_not_generate_auditor_issue():
+    issues = _reconciliation_results_to_issues([
+        _make_row("evaluation_failed", "UFA-EXTRACT-001"),
+        _make_row("skipped", "UFA-EXTRACT-001"),
+    ])
+    assert issues == []
 
 
 def test_issue_candidate_provenance_fields():

@@ -79,6 +79,7 @@ export function useAuditWorkbench() {
   const mockMode = ref(false)
   const loadError = ref('')
   const reportId = ref('')
+  const isRecentReport = ref(false)
   const downloading = ref(false)
 
   // ---- 提交复核 ----
@@ -436,6 +437,14 @@ export function useAuditWorkbench() {
         rid = current.reportId || ''
       } catch { rid = '' }
     }
+    // 无审核中报告时，优先加载用户最近查看的报告（localStorage 持久化）
+    if (!rid) {
+      const lastOpenedId = localStorage.getItem('lastOpenedReportId')
+      if (lastOpenedId) {
+        rid = lastOpenedId
+        isRecentReport.value = true
+      }
+    }
     if (!rid) {
       loadError.value = '暂无审核中的报告'
       mockMode.value = true
@@ -447,9 +456,16 @@ export function useAuditWorkbench() {
       await loadFromBackend(rid)
       mockMode.value = false
       loadError.value = ''
+      // 持久化最近打开的报告 ID，供下次无审核中报告时自动恢复
+      localStorage.setItem('lastOpenedReportId', rid)
     } catch (e: any) {
       const status = e?.response?.status
       if (status === 401) { router.push('/login'); return }
+      // 最近查看的报告已被删除，清除过期记录
+      if (status === 404) {
+        localStorage.removeItem('lastOpenedReportId')
+        isRecentReport.value = false
+      }
       loadError.value = status ? `加载失败（HTTP ${status}）` : '加载失败（网络异常）'
       mockMode.value = true
       loadMockData(auditStore, reportId)
@@ -828,7 +844,7 @@ export function useAuditWorkbench() {
     // 状态
     contentRef, expandedNodes, activeRightTab, zoomLevel, contentScale, viewMode,
     searchVisible, searchText, searchMatches, currentMatchIndex,
-    mockMode, loadError, reportId, downloading,
+    mockMode, loadError, reportId, downloading, isRecentReport,
     showSubmitModal, submitting, showVersionHistory, versionHistory,
     compareSources,
     compareResults: compareResultsLegacy,

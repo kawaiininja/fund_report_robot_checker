@@ -131,6 +131,7 @@ class PostgresDataLoader:
         return resolved
 
     def _row_to_field(self, row: UFAFieldValue, prefix: str) -> ExtractedField:
+        from fund_extractor.cleaning.cleaner import heal_percent_numeric
         from fund_extractor.reconciliation.formula_semantics import is_code_field_text
 
         extra = row.extra or {}
@@ -141,6 +142,16 @@ class PostgresDataLoader:
             extra.get("value_type") == "code"
             or is_code_field_text(item, column_name, ufa, row.label)
         )
+        numeric = None if is_code else self._to_decimal(row.numeric_value)
+        if numeric is not None:
+            numeric = heal_percent_numeric(
+                row.raw_value,
+                numeric,
+                column_name,
+                ufa,
+                item,
+                row.label,
+            )
         return ExtractedField(
             table_name=extra.get("table_name", row.category or ""),
             share=extra.get("share_label") or extra.get("share"),
@@ -150,7 +161,7 @@ class PostgresDataLoader:
             column_name=column_name,
             raw_value=row.raw_value or "",
             # Never re-Decimalize identifier fields (would strip leading zeros).
-            numeric_value=None if is_code else self._to_decimal(row.numeric_value),
+            numeric_value=numeric,
             ufa=ufa,
             source_table_index=row.source_table_index or extra.get("source_table_index") or 0,
             source_row=row.source_row or extra.get("source_row") or 0,

@@ -1125,3 +1125,232 @@ class Dictionary(Base):
 
     def __repr__(self):
         return f"<Dictionary {self.dict_type}/{self.code}>"
+
+
+# ============================================================================
+# 独立规则业务表（迁移自 Excel，对应设计文档 §2）
+# ============================================================================
+
+
+class FundCategoryInfo(Base):
+    """基金类别信息 — 来源 Excel sheet '基金类别信息'。"""
+    __tablename__ = "fund_category_info"
+    __table_args__ = (
+        Index("ix_fund_cat_info_code", "fund_code"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    fund_code: Mapped[str] = mapped_column(String(10), nullable=False)
+    fund_name: Mapped[str] = mapped_column(String(100), nullable=False)
+    fund_type: Mapped[str | None] = mapped_column(String(50), comment="基金类型：混合型/债券型/货币型等")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+    def __repr__(self):
+        return f"<FundCategoryInfo {self.fund_code} {self.fund_name}>"
+
+
+class FundTableInfo(Base):
+    """基金表格信息 — 来源 Excel sheet '基金表格信息'。"""
+    __tablename__ = "fund_table_info"
+    __table_args__ = (
+        Index("ix_fund_tbl_info_code", "fund_code"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    fund_code: Mapped[str] = mapped_column(String(10), nullable=False)
+    report_type: Mapped[str] = mapped_column(String(10), nullable=False, comment="年报/中报/季报")
+    collected_sheet_names: Mapped[str | None] = mapped_column(Text, comment="采集到的sheet名称，逗号分隔")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+    def __repr__(self):
+        return f"<FundTableInfo {self.fund_code} {self.report_type}>"
+
+
+class ExtElementRule(Base):
+    """表格要素提取规则 — 来源 Excel sheet '表格要素提取规则'。"""
+    __tablename__ = "ext_element_rule"
+    __table_args__ = (
+        Index("ix_ext_elem_rule_type", "report_type"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    report_type: Mapped[str] = mapped_column(String(10), nullable=False, comment="年报/中报/季报/审计报告")
+    table_name: Mapped[str] = mapped_column(String(100), nullable=False)
+    total_cols: Mapped[str | None] = mapped_column(String(10), comment="总列数，X=动态")
+    item_col: Mapped[str | None] = mapped_column(String(5), comment="项目所在列 A/B/C")
+    data_start_col: Mapped[str | None] = mapped_column(String(5))
+    item_start_row: Mapped[int | None] = mapped_column(Integer)
+    column_names: Mapped[dict | None] = mapped_column(JSONB, comment="列名数组")
+    split_col: Mapped[str | None] = mapped_column(String(5))
+    split_keyword: Mapped[str | None] = mapped_column(String(50))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+    def __repr__(self):
+        return f"<ExtElementRule {self.report_type} {self.table_name}>"
+
+
+class ExtNamingRule(Base):
+    """表格命名规则（关键词）— 来源 Excel sheet '表格命名规则（关键词）'。"""
+    __tablename__ = "ext_naming_rule"
+    __table_args__ = (
+        Index("ix_ext_naming_rule_type", "report_type"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    report_type: Mapped[str] = mapped_column(String(10), nullable=False)
+    keywords: Mapped[dict | None] = mapped_column(JSONB, comment="关键词数组，原 & 分隔")
+    table_names: Mapped[dict | None] = mapped_column(JSONB, comment="匹配表名数组 1~6")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+    def __repr__(self):
+        return f"<ExtNamingRule {self.report_type}>"
+
+
+class ExtRule31(Base):
+    """3.1 主要会计数据和财务指标提取规则 — 来源 Excel sheet 同名。"""
+    __tablename__ = "ext_rule_31"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    share_count: Mapped[int] = mapped_column(Integer, nullable=False, comment="2.1 基金基本情况列数")
+    column_names: Mapped[dict | None] = mapped_column(JSONB, comment="列名数组 1~21")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+    def __repr__(self):
+        return f"<ExtRule31 share_count={self.share_count}>"
+
+
+class ReconAuditDetail(Base):
+    """钩稽规则审计明细 — 来源 Excel sheet '审计明细'（标准化公式，权威源）。"""
+    __tablename__ = "recon_audit_detail"
+    __table_args__ = (
+        Index("ix_recon_audit_sheet", "rule_sheet"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    rule_sheet: Mapped[str] = mapped_column(String(20), nullable=False, comment="当期勾稽/跨期勾稽")
+    rule_no: Mapped[str] = mapped_column(String(20), nullable=False)
+    standardized_formula: Mapped[str] = mapped_column(Text, nullable=False)
+    raw_formula: Mapped[str | None] = mapped_column(Text)
+    problem_type: Mapped[str | None] = mapped_column(String(50))
+    severity: Mapped[str | None] = mapped_column(String(20))
+    applicable_fund_types: Mapped[dict | None] = mapped_column(JSONB)
+    excluded_fund_types: Mapped[dict | None] = mapped_column(JSONB)
+    applicable_report_types: Mapped[dict | None] = mapped_column(JSONB)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+    def __repr__(self):
+        return f"<ReconAuditDetail {self.rule_sheet}:{self.rule_no}>"
+
+
+class ReconCurrentRule(Base):
+    """当期勾稽规则 — 来源 Excel sheet '当期勾稽'（原始规则 + 元数据）。"""
+    __tablename__ = "recon_current_rule"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    rule_no: Mapped[str] = mapped_column(String(20), nullable=False)
+    formula: Mapped[str] = mapped_column(Text, nullable=False)
+    skip_new_fund: Mapped[bool] = mapped_column(Boolean, default=False)
+    skip_cross: Mapped[bool] = mapped_column(Boolean, default=False)
+    applicable_fund_types: Mapped[dict | None] = mapped_column(JSONB)
+    excluded_fund_types: Mapped[dict | None] = mapped_column(JSONB)
+    applicable_fund_codes: Mapped[dict | None] = mapped_column(JSONB)
+    excluded_fund_codes: Mapped[dict | None] = mapped_column(JSONB)
+    applicable_report_types: Mapped[dict | None] = mapped_column(JSONB)
+    remark: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+    def __repr__(self):
+        return f"<ReconCurrentRule {self.rule_no}>"
+
+
+class ReconCrossRule(Base):
+    """跨期勾稽规则 — 来源 Excel sheet '跨期勾稽'。"""
+    __tablename__ = "recon_cross_rule"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    rule_no: Mapped[str] = mapped_column(String(20), nullable=False)
+    formula: Mapped[str] = mapped_column(Text, nullable=False)
+    skip_new_fund: Mapped[bool] = mapped_column(Boolean, default=False)
+    skip_cross: Mapped[bool] = mapped_column(Boolean, default=False)
+    applicable_fund_types: Mapped[dict | None] = mapped_column(JSONB)
+    excluded_fund_types: Mapped[dict | None] = mapped_column(JSONB)
+    applicable_fund_codes: Mapped[dict | None] = mapped_column(JSONB)
+    excluded_fund_codes: Mapped[dict | None] = mapped_column(JSONB)
+    applicable_report_types: Mapped[dict | None] = mapped_column(JSONB)
+    remark: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+    def __repr__(self):
+        return f"<ReconCrossRule {self.rule_no}>"
+
+
+class ReconAuditReportRule(Base):
+    """审计报告勾稽规则 — 来源 Excel sheet '审计报告勾稽'。"""
+    __tablename__ = "recon_audit_report_rule"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    rule_no: Mapped[str] = mapped_column(String(20), nullable=False)
+    formula: Mapped[str] = mapped_column(Text, nullable=False)
+    skip_new_fund: Mapped[bool] = mapped_column(Boolean, default=False)
+    skip_cross: Mapped[bool] = mapped_column(Boolean, default=False)
+    applicable_fund_types: Mapped[dict | None] = mapped_column(JSONB)
+    excluded_fund_types: Mapped[dict | None] = mapped_column(JSONB)
+    applicable_fund_codes: Mapped[dict | None] = mapped_column(JSONB)
+    excluded_fund_codes: Mapped[dict | None] = mapped_column(JSONB)
+    applicable_report_types: Mapped[dict | None] = mapped_column(JSONB)
+    remark: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+    def __repr__(self):
+        return f"<ReconAuditReportRule {self.rule_no}>"
+
+
+class ReconAccountingDataRule(Base):
+    """账务数据勾稽规则 — 来源 Excel sheet '账务数据勾稽'。"""
+    __tablename__ = "recon_accounting_data_rule"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    rule_no: Mapped[str] = mapped_column(String(20), nullable=False)
+    formula: Mapped[str] = mapped_column(Text, nullable=False)
+    skip_new_fund: Mapped[bool] = mapped_column(Boolean, default=False)
+    skip_cross: Mapped[bool] = mapped_column(Boolean, default=False)
+    applicable_fund_types: Mapped[dict | None] = mapped_column(JSONB)
+    excluded_fund_types: Mapped[dict | None] = mapped_column(JSONB)
+    applicable_fund_codes: Mapped[dict | None] = mapped_column(JSONB)
+    excluded_fund_codes: Mapped[dict | None] = mapped_column(JSONB)
+    applicable_report_types: Mapped[dict | None] = mapped_column(JSONB)
+    remark: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+    def __repr__(self):
+        return f"<ReconAccountingDataRule {self.rule_no}>"

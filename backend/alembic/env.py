@@ -34,6 +34,16 @@ from app.models.models import (  # noqa: F401 — ensure all models are imported
     ModuleViewState,
     ModuleFormDraft,
     ConfigChangeLog,
+    Dictionary,
+    # 独立规则业务表（Excel → DB 迁移）
+    FundCategoryInfo,
+    FundTableInfo,
+    ExtElementRule,
+    ExtNamingRule,
+    ExtRule31,
+    ReconAuditDetail,
+    ReconCurrentRule,
+    ReconCrossRule,
 )
 
 config = context.config

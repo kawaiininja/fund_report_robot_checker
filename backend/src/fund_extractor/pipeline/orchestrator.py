@@ -34,17 +34,22 @@ class ExtractionResult:
 
 
 class ExtractPipeline:
-    def __init__(self, rules_dir: Path):
-        self.rules_dir = Path(rules_dir)
-        self.loader = ConfigLoader(self.rules_dir)
+    def __init__(self, rules_dir: Path | None = None, *, config_loader=None):
+        if config_loader is not None:
+            self.loader = config_loader
+            self.rules_dir = None
+        else:
+            self.rules_dir = Path(rules_dir) if rules_dir else None
+            self.loader = ConfigLoader(self.rules_dir)
         self._initialized = False
         self._parsers: dict[str, object] = {}
         self._extractors: dict[str, object] = {}
         self._sinks: dict[str, object] = {}
 
     def initialize(self) -> None:
-        self.loader.load_all()
-        self._initialized = True
+        if not self._initialized:
+            self.loader.load_all()
+            self._initialized = True
 
     def register_parser(self, name: str, parser) -> None:
         self._parsers[name] = parser

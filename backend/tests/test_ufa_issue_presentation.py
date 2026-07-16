@@ -44,8 +44,9 @@ def test_format_description_uses_message_for_skipped_rows():
     assert text.startswith("TEST-SCOPE-001；公式")
 
 
-def test_map_severity_marks_skipped_as_skip():
+def test_map_severity_marks_skipped_and_config_errors_as_skip():
     assert map_ufa_issue_severity(_row(status="skipped")) == "skip"
+    assert map_ufa_issue_severity(_row(status="formula_parse_failed")) == "skip"
 
 
 def test_title_includes_rule_code_and_prefixes_system_warning():

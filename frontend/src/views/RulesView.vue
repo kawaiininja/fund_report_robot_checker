@@ -661,11 +661,11 @@ const {
 const showFundInfoEditModal = ref(false)
 const fundInfoEditMode = ref<'add' | 'edit'>('add')
 const fundInfoEditingRow = ref<Record<string, string>>({})
-const fundInfoEditingIndex = ref(-1)
+const fundInfoEditingIndex = ref('')
 const fundInfoSubmitting = ref(false)
 
 const showFundInfoDeleteModal = ref(false)
-const fundInfoDeletingIndex = ref(-1)
+const fundInfoDeletingIndex = ref('')
 const fundInfoDeletingRow = ref<Record<string, string> | null>(null)
 const fundInfoDeleting = ref(false)
 
@@ -682,14 +682,14 @@ function openFundInfoAddModal() {
       fundInfoEditingRow.value[h] = ''
     }
   })
-  fundInfoEditingIndex.value = -1
+  fundInfoEditingIndex.value = ''
   showFundInfoEditModal.value = true
 }
 
-function openFundInfoEditModal(row: Record<string, string>, index: number) {
+function openFundInfoEditModal(row: Record<string, string>, recordId: string) {
   fundInfoEditMode.value = 'edit'
   fundInfoEditingRow.value = { ...row }
-  fundInfoEditingIndex.value = index
+  fundInfoEditingIndex.value = recordId
   showFundInfoEditModal.value = true
 }
 
@@ -713,9 +713,9 @@ async function handleFundInfoSubmit() {
   }
 }
 
-function openFundInfoDeleteModal(row: Record<string, string>, index: number) {
+function openFundInfoDeleteModal(row: Record<string, string>, recordId: string) {
   fundInfoDeletingRow.value = row
-  fundInfoDeletingIndex.value = index
+  fundInfoDeletingIndex.value = recordId
   showFundInfoDeleteModal.value = true
 }
 
@@ -855,11 +855,11 @@ const {
 const showExtEditModal = ref(false)
 const extEditMode = ref<'add' | 'edit'>('add')
 const extEditingRow = ref<Record<string, string>>({})
-const extEditingIndex = ref(-1)
+const extEditingIndex = ref('')
 const extSubmitting = ref(false)
 
 const showExtDeleteModal = ref(false)
-const extDeletingIndex = ref(-1)
+const extDeletingIndex = ref('')
 const extDeletingRow = ref<Record<string, string> | null>(null)
 const extDeleting = ref(false)
 
@@ -876,14 +876,14 @@ function openExtAddModal() {
       extEditingRow.value[h] = ''
     }
   })
-  extEditingIndex.value = -1
+  extEditingIndex.value = ''
   showExtEditModal.value = true
 }
 
-function openExtEditModal(row: Record<string, string>, index: number) {
+function openExtEditModal(row: Record<string, string>, recordId: string) {
   extEditMode.value = 'edit'
   extEditingRow.value = { ...row }
-  extEditingIndex.value = index
+  extEditingIndex.value = recordId
   showExtEditModal.value = true
 }
 
@@ -907,9 +907,9 @@ async function handleExtSubmit() {
   }
 }
 
-function openExtDeleteModal(row: Record<string, string>, index: number) {
+function openExtDeleteModal(row: Record<string, string>, recordId: string) {
   extDeletingRow.value = row
-  extDeletingIndex.value = index
+  extDeletingIndex.value = recordId
   showExtDeleteModal.value = true
 }
 
@@ -960,7 +960,14 @@ async function handleExtImport(event: Event) {
 }
 
 // ============ 钩稽公式模块（读取 docs/rule_engine/勾稽规则表.xlsx） ============
-const reconSheets = ref<ReconRuleSheet[]>([])
+// 固定四个子标签页，对应 DB 中四张勾稽规则表
+const RECON_FIXED_SHEETS: ReconRuleSheet[] = [
+  { name: '当期勾稽', rows: 0 },
+  { name: '跨期勾稽', rows: 0 },
+  { name: '审计报告勾稽', rows: 0 },
+  { name: '账务数据勾稽', rows: 0 },
+]
+const reconSheets = ref<ReconRuleSheet[]>(RECON_FIXED_SHEETS.map(s => ({ ...s })))
 const reconActiveSheet = ref('')
 const reconHeaders = ref<string[]>([])
 const reconRows = ref<Record<string, string>[]>([])
@@ -974,13 +981,18 @@ const reconSearch = ref('')
 async function loadReconSheets() {
   try {
     const data = await listReconRuleSheets()
-    reconSheets.value = data.sheets || []
-    if (reconSheets.value.length > 0 && !reconActiveSheet.value) {
-      reconActiveSheet.value = reconSheets.value[0].name
-    }
+    // 用后端返回的 rows 数更新固定标签页，保持四个标签页始终展示
+    const serverRows = new Map((data.sheets || []).map(s => [s.name, s.rows]))
+    reconSheets.value = RECON_FIXED_SHEETS.map(s => ({
+      name: s.name,
+      rows: serverRows.get(s.name) ?? 0,
+    }))
   } catch (e) {
     console.warn('加载勾稽规则 sheet 列表失败', e)
-    reconSheets.value = []
+    // 保留固定标签页（rows=0），不清空
+  }
+  if (!reconActiveSheet.value && reconSheets.value.length > 0) {
+    reconActiveSheet.value = reconSheets.value[0].name
   }
 }
 
@@ -1041,11 +1053,11 @@ const {
 const showReconEditModal = ref(false)
 const reconEditMode = ref<'add' | 'edit'>('add')
 const reconEditingRow = ref<Record<string, string>>({})
-const reconEditingIndex = ref(-1)
+const reconEditingIndex = ref('')
 const reconSubmitting = ref(false)
 
 const showReconDeleteModal = ref(false)
-const reconDeletingIndex = ref(-1)
+const reconDeletingIndex = ref('')
 const reconDeletingRow = ref<Record<string, string> | null>(null)
 const reconDeleting = ref(false)
 
@@ -1056,14 +1068,14 @@ function openReconAddModal() {
   reconEditMode.value = 'add'
   reconEditingRow.value = {}
   reconHeaders.value.forEach(h => { reconEditingRow.value[h] = '' })
-  reconEditingIndex.value = -1
+  reconEditingIndex.value = ''
   showReconEditModal.value = true
 }
 
-function openReconEditModal(row: Record<string, string>, index: number) {
+function openReconEditModal(row: Record<string, string>, recordId: string) {
   reconEditMode.value = 'edit'
   reconEditingRow.value = { ...row }
-  reconEditingIndex.value = index
+  reconEditingIndex.value = recordId
   showReconEditModal.value = true
 }
 
@@ -1087,9 +1099,9 @@ async function handleReconSubmit() {
   }
 }
 
-function openReconDeleteModal(row: Record<string, string>, index: number) {
+function openReconDeleteModal(row: Record<string, string>, recordId: string) {
   reconDeletingRow.value = row
-  reconDeletingIndex.value = index
+  reconDeletingIndex.value = recordId
   showReconDeleteModal.value = true
 }
 
@@ -1322,7 +1334,7 @@ async function handleImportFile(e: Event) {
             <button class="btn btn-sm" :disabled="importing" @click="triggerImport">{{ importing ? '导入中...' : '📥 导入' }}</button>
             <input ref="importFileRef" type="file" accept=".xlsx,.json,.csv" style="display: none;" @change="handleImportFile" />
             <button class="btn btn-sm" :disabled="exporting" @click="handleExportRules">{{ exporting ? '导出中...' : '📤 导出' }}</button>
-            <button class="btn btn-sm btn-primary" @click="showNewRuleModal = true">＋ 新增规则</button>
+            <button class="btn btn-sm btn-primary" @click="showNewRuleModal = true">＋ 新增</button>
           </div>
         </div>
       </div>
@@ -1345,7 +1357,7 @@ async function handleImportFile(e: Event) {
       <!-- 空数据态 -->
       <div v-else-if="rules.length === 0" style="text-align: center; padding: 40px; color: var(--text-sub);">
         <div style="font-size: 32px; margin-bottom: 8px;">📭</div>
-        <div>暂无{{ tabMeta[activeTab]?.label }}规则，点击「新增规则」创建</div>
+        <div>暂无{{ tabMeta[activeTab]?.label }}规则，点击「新增」创建</div>
       </div>
 
       <!-- 规则列表表格 -->
@@ -1468,8 +1480,8 @@ async function handleImportFile(e: Event) {
               </td>
               <td>
                 <div class="action-btns">
-                  <button class="btn btn-sm" @click="openFundInfoEditModal(row, (fundInfoPage - 1) * fundInfoPageSize + idx)">编辑</button>
-                  <button class="btn btn-sm btn-danger-text" @click="openFundInfoDeleteModal(row, (fundInfoPage - 1) * fundInfoPageSize + idx)">删除</button>
+                  <button class="btn btn-sm" @click="openFundInfoEditModal(row, row.id)">编辑</button>
+                  <button class="btn btn-sm btn-danger-text" @click="openFundInfoDeleteModal(row, row.id)">删除</button>
                 </div>
               </td>
             </tr>
@@ -1630,15 +1642,15 @@ async function handleImportFile(e: Event) {
             <tr v-for="(row, idx) in extRows" :key="idx">
               <td><span class="mono">{{ (extPage - 1) * extPageSize + idx + 1 }}</span></td>
               <td v-for="h in extHeaders" :key="h" :class="{ 'ext-cell-name': h === '表格名称' }">
-                <span v-if="h === '表格名称'" class="ext-name-cell" :title="row[h]">{{ row[h] || '—' }}</span>
+                <span v-if="h.startsWith('表格名称')" class="ext-name-cell" :title="row[h]">{{ row[h] || '—' }}</span>
                 <span v-else-if="h.includes('关键词')" class="ext-keyword-cell" :title="row[h]">{{ row[h] || '—' }}</span>
                 <span v-else-if="row[h]" class="mono">{{ row[h] }}</span>
                 <span v-else style="color: var(--text-sub);">—</span>
               </td>
               <td>
                 <div class="action-btns">
-                  <button class="btn btn-sm" @click="openExtEditModal(row, (extPage - 1) * extPageSize + idx)">编辑</button>
-                  <button class="btn btn-sm btn-danger-text" @click="openExtDeleteModal(row, (extPage - 1) * extPageSize + idx)">删除</button>
+                  <button class="btn btn-sm" @click="openExtEditModal(row, row.id)">编辑</button>
+                  <button class="btn btn-sm btn-danger-text" @click="openExtDeleteModal(row, row.id)">删除</button>
                 </div>
               </td>
             </tr>
@@ -1778,14 +1790,12 @@ async function handleImportFile(e: Event) {
         <table class="ext-table">
           <thead>
             <tr>
-              <th style="width: 50px;">序号</th>
-              <th v-for="h in reconHeaders" :key="h" :class="{ 'ext-col-name': h === '勾稽公式' }">{{ h }}</th>
+              <th v-for="h in reconHeaders" :key="h" :class="{ 'ext-col-name': h === '勾稽公式' }" :style="h === '序号' ? 'width: 50px;' : ''">{{ h }}</th>
               <th style="width: 120px;">操作</th>
             </tr>
           </thead>
           <tbody>
             <tr v-for="(row, idx) in reconRows" :key="idx">
-              <td><span class="mono">{{ (reconPage - 1) * reconPageSize + idx + 1 }}</span></td>
               <td v-for="h in reconHeaders" :key="h" :class="{ 'ext-cell-name': h === '勾稽公式' }">
                 <span v-if="h === '勾稽公式'" class="ext-name-cell" :title="row[h]">{{ row[h] || '—' }}</span>
                 <span v-else-if="h.includes('类型') || h.includes('代码')" class="ext-keyword-cell" :title="row[h]">{{ row[h] || '—' }}</span>
@@ -1794,8 +1804,8 @@ async function handleImportFile(e: Event) {
               </td>
               <td>
                 <div class="action-btns">
-                  <button class="btn btn-sm" @click="openReconEditModal(row, (reconPage - 1) * reconPageSize + idx)">编辑</button>
-                  <button class="btn btn-sm btn-danger-text" @click="openReconDeleteModal(row, (reconPage - 1) * reconPageSize + idx)">删除</button>
+                  <button class="btn btn-sm" @click="openReconEditModal(row, row.id)">编辑</button>
+                  <button class="btn btn-sm btn-danger-text" @click="openReconDeleteModal(row, row.id)">删除</button>
                 </div>
               </td>
             </tr>
@@ -2195,7 +2205,7 @@ async function handleImportFile(e: Event) {
 .rules-toolbar-right {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   flex-wrap: wrap;
   margin-left: auto;
 }

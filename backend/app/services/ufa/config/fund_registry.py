@@ -19,6 +19,11 @@ class FundRegistry:
         self._normalized_tables: dict[str, dict[ReportType, set[str]]] = defaultdict(dict)
 
     def load(self) -> None:
+        raise NotImplementedError(
+            "Excel loading removed — use DbConfigLoader from app.services.ufa.db_config_loader"
+        )
+
+    def _load_from_excel_deprecated(self) -> None:
         xlsx_path = self.config_dir / "基金信息表.xlsx"
         if not xlsx_path.exists():
             raise FileNotFoundError(f"基金信息表.xlsx 未找到: {xlsx_path}")

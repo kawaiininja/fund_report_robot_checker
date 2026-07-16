@@ -166,7 +166,6 @@ describe('isActionableStatus', () => {
       'failed',
       'evaluation_failed',
       'field_missing',
-      'formula_parse_failed',
       'fail',
       'invalid',
     ]) {
@@ -174,8 +173,8 @@ describe('isActionableStatus', () => {
     }
   })
 
-  it('known passing statuses are not actionable', () => {
-    for (const s of ['pass', 'passed', 'skipped', 'match', 'tolerance', 'success']) {
+  it('known passing / rule-config statuses are not actionable', () => {
+    for (const s of ['pass', 'passed', 'skipped', 'formula_parse_failed', 'match', 'tolerance', 'success']) {
       expect(isActionableStatus(s), s).toBe(false)
     }
   })

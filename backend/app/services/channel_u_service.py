@@ -185,10 +185,9 @@ def _extract_ufa_fields(
     report: Report,
     path: Path,
 ) -> tuple[list, ExtractionMeta, dict[str, Any]]:
-    """单通道提取：仅使用 fund_extractor ExtractPipeline。
+    """单通道提取：仅使用 fund_extractor ExtractPipeline（DB-backed 配置）。
 
     软失败策略：
-    - rules_dir 未配置 → 返回空字段 + error
     - fund_code 缺失 → 返回空字段 + error
     - 管道异常 → 返回空字段 + error
     - 管道返回空字段 → 正常返回（不降级）
@@ -199,20 +198,6 @@ def _extract_ufa_fields(
     report_type = _to_ufa_report_type(report.report_type or "")
     period = _period_for_report(report)
 
-    from app.core.config import settings
-    rules_dir = (
-        snapshot.rules_dir
-        if snapshot and snapshot.rules_dir
-        else settings.resolved_ufa_rules_dir()
-    )
-
-    if not rules_dir:
-        logger.warning("[Channel U] UFA_RULES_DIR 未配置，无法执行提取")
-        return [], ExtractionMeta(
-            file_path=str(path),
-            errors=["UFA_RULES_DIR 未配置，无法执行 fund_extractor 提取"],
-        ), {"engine": "extract_pipeline", "errors": ["UFA_RULES_DIR 未配置"]}
-
     if not fund_code:
         logger.warning("[Channel U] 基金代码缺失，无法执行提取")
         return [], ExtractionMeta(
@@ -220,13 +205,18 @@ def _extract_ufa_fields(
             errors=["基金代码缺失，无法执行 fund_extractor 提取"],
         ), {"engine": "extract_pipeline", "errors": ["基金代码缺失"]}
 
+    from app.services.ufa.db_config_loader import DbConfigLoader
+
+    config_loader = DbConfigLoader(db)
+    config_loader.load_all()
+
     try:
         pipeline_result = run_extract_pipeline(
             file_path=path,
             fund_code=fund_code,
             report_type=report_type,
             period=period,
-            rules_dir=rules_dir,
+            config_loader=config_loader,
         )
     except ValueError as e:
         logger.warning("[Channel U] 基金代码不在白名单中或管道拒绝: %s", e)
@@ -393,19 +383,15 @@ def _append_extraction_issue_rows(
 ) -> None:
     if meta.errors:
         joined = "；".join(meta.errors)
-        # Conflicting duplicate UFA keys are data-quality defects, not soft noise.
-        severity = (
-            "danger"
-            if any("duplicate UFA values ignored" in err for err in meta.errors)
-            else "warning"
-        )
+        # Keep a diagnostic recon row for ops, but do not surface as auditor findings
+        # (duplicate UFA keys / soft extract warnings → skipped, not issue list).
         db.add(UFAReconciliationResult(
             run_id=recon_run.id,
             rule_code="UFA-EXTRACT-001",
             rule_name="UFA 提取过程异常",
             formula="",
-            status="evaluation_failed",
-            severity=severity,
+            status="skipped",
+            severity="info",
             message=joined,
         ))
         recon_run.rules_total = (recon_run.rules_total or 0) + 1
@@ -428,7 +414,10 @@ def _append_extraction_issue_rows(
     db.flush()
 
 
-_RECON_SKIP_STATUSES = {"pass", "skipped"}
+# formula_parse_failed = rule-config block (semantic/parser); not an auditor finding.
+_RECON_SKIP_STATUSES = {"pass", "skipped", "formula_parse_failed"}
+# Extraction pipeline diagnostics — keep in recon results, not the audit issue list.
+_RECON_NON_AUDITOR_RULE_CODES = {"UFA-EXTRACT-001"}
 
 
 def _reconciliation_results_to_issues(
@@ -441,6 +430,8 @@ def _reconciliation_results_to_issues(
     issues: list[IssueCandidate] = []
     for row in rows:
         if row.status in _RECON_SKIP_STATUSES:
+            continue
+        if (row.rule_code or "") in _RECON_NON_AUDITOR_RULE_CODES:
             continue
         node_id = f"table_{row.source_table_index}" if row.source_table_index is not None else ""
         if not node_id and table_lookup:

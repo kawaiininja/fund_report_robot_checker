@@ -49,14 +49,14 @@ export async function addReconRuleRow(sheet: string, data: Record<string, string
 }
 
 /** 更新行 */
-export async function updateReconRuleRow(sheet: string, rowIndex: number, data: Record<string, string>): Promise<{ message: string; row: Record<string, string> }> {
-  const res = await client.put(`/recon-rules/rows/${rowIndex}`, { data }, { params: { sheet } })
+export async function updateReconRuleRow(sheet: string, recordId: string, data: Record<string, string>): Promise<{ success: boolean; id: string }> {
+  const res = await client.put(`/recon-rules/rows/${recordId}`, { data }, { params: { sheet } })
   return res.data
 }
 
 /** 删除行 */
-export async function deleteReconRuleRow(sheet: string, rowIndex: number): Promise<{ message: string; row_index: number }> {
-  const res = await client.delete(`/recon-rules/rows/${rowIndex}`, { params: { sheet } })
+export async function deleteReconRuleRow(sheet: string, recordId: string): Promise<{ success: boolean; id: string }> {
+  const res = await client.delete(`/recon-rules/rows/${recordId}`, { params: { sheet } })
   return res.data
 }
 

@@ -1,57 +1,91 @@
 """
 表格提取规则表管理路由
-- 读取 docs/rule_engine/表格提取规则表.xlsx
+- 数据源：DB（ext_element_rule / ext_naming_rule / ext_rule_31 表）
 - 支持 sheet 切换、分页、搜索、行级 CRUD、导入导出
-- 数据与底层 Excel 文件持久化同步
+- 对应设计文档：docs/superpowers/specs/2026-07-16-excel-to-db-migration-design.md §3
 """
 
 import logging
-from pathlib import Path
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
-from urllib.parse import quote
+from sqlalchemy.orm import Session
 
-import openpyxl
-
-from ..core.config import settings
-from ..core.security import get_current_user, require_role
-from ..core.excel_crud import (
-    read_sheet_data,
-    add_row_to_sheet,
-    update_row_in_sheet,
-    delete_row_from_sheet,
+from ..core.database import get_db
+from ..core.db_sheet_crud import (
+    SheetConfig,
+    list_sheet_data,
+    add_row,
+    update_row,
+    delete_row,
     export_sheet_to_bytes,
     import_rows_from_upload,
+    list_sheet_names,
 )
-from ..models.models import User
+from ..core.security import get_current_user, require_role
+from ..models.models import ExtElementRule, ExtNamingRule, ExtRule31, User
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
 
-_EXCEL_FILENAME = "表格提取规则表.xlsx"
+_FILENAME = "表格提取规则表.xlsx"
 
-
-def _excel_path() -> Path:
-    path = (settings.repo_root / "docs" / "rule_engine" / _EXCEL_FILENAME).resolve()
-    if not path.exists():
-        raise HTTPException(status_code=404, detail=f"文件不存在: {_EXCEL_FILENAME}")
-    return path
+SHEET_CONFIGS: dict[str, SheetConfig] = {
+    "表格要素提取规则": SheetConfig(
+        model=ExtElementRule,
+        column_map={
+            "report_type": "报告类型",
+            "table_name": "表格名称",
+            "total_cols": "表格总列数",
+            "item_col": "项目所在列",
+            "data_start_col": "数据起始列",
+            "item_start_row": "项目起始行",
+            "split_col": "分割列",
+            "split_keyword": "分割关键词",
+        },
+        expand_fields={"column_names": "列名"},
+        expand_max=18,
+        search_columns=["table_name"],
+        report_type_column="report_type",
+    ),
+    "表格命名规则（关键词）": SheetConfig(
+        model=ExtNamingRule,
+        # keywords / table_names 显式声明在 column_map 中以控制列顺序，
+        # 与 Excel 原始 sheet 一致：报告类型 → 表格内容关键词 → 表格名称1~6。
+        # 因二者同时在 join_fields / expand_fields 中，_row_to_dict 与
+        # _dict_to_model_data 会跳过 column_map 直填、改由展开/join 逻辑处理。
+        column_map={
+            "report_type": "报告类型",
+            "keywords": "表格内容关键词",
+            "table_names": "表格名称",
+        },
+        expand_fields={"table_names": "表格名称"},
+        expand_max=6,
+        join_fields={"keywords": "表格内容关键词"},
+        join_separator="&",
+        search_columns=[],
+        report_type_column="report_type",
+    ),
+    "3.1 主要会计数据和财务指标提取规则": SheetConfig(
+        model=ExtRule31,
+        column_map={
+            "share_count": "2.1 基金基本情况列数",
+        },
+        expand_fields={"column_names": "列名"},
+        expand_max=21,
+        search_columns=[],
+    ),
+}
 
 
 @router.get("/sheets")
-def list_sheets(current_user: User = Depends(get_current_user)):
+def list_sheets(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     """列出表格提取规则表所有 sheet 名称"""
-    path = _excel_path()
-    wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
-    sheets = []
-    for name in wb.sheetnames:
-        ws = wb[name]
-        row_count = ws.max_row - 1 if ws.max_row > 0 else 0
-        sheets.append({"name": name, "rows": row_count})
-    wb.close()
-    return {"sheets": sheets, "filename": _EXCEL_FILENAME}
+    return {"sheets": list_sheet_names(db, SHEET_CONFIGS), "filename": _FILENAME}
 
 
 @router.get("")
@@ -60,100 +94,92 @@ def list_extraction_rules(
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=500),
     search: str = Query("", description="搜索关键词"),
-    report_type: str = Query("", description='报告类型筛选（年报/中报/季报），仅对"表格命名规则（关键词）" sheet 生效'),
+    report_type: str = Query("", description="报告类型筛选"),
+    db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     """读取指定 sheet 的表格提取规则数据（分页 + 搜索 + 报告类型筛选）"""
-    path = _excel_path()
-    wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
-
     if not sheet:
-        sheet = wb.sheetnames[0]
-    if sheet not in wb.sheetnames:
-        wb.close()
+        sheet = next(iter(SHEET_CONFIGS))
+    config = SHEET_CONFIGS.get(sheet)
+    if config is None:
         raise HTTPException(status_code=400, detail=f"Sheet 不存在: {sheet}")
 
-    ws = wb[sheet]
-    sheet_data = read_sheet_data(ws)
-    wb.close()
-
-    all_rows = sheet_data["rows"]
-    headers = sheet_data["headers"]
-
-    # 报告类型筛选（对含"报告类型"列的 sheet 生效：表格命名规则（关键词）、表格要素提取规则）
-    if report_type.strip() and "报告类型" in headers:
-        rt = report_type.strip()
-        all_rows = [row for row in all_rows if row.get("报告类型", "") == rt]
-
-    if search.strip():
-        kw = search.strip().lower()
-        all_rows = [row for row in all_rows if any(kw in str(v).lower() for v in row.values())]
-
-    total = len(all_rows)
-    start = (page - 1) * page_size
-    page_rows = all_rows[start:start + page_size]
-
-    return {
-        "sheet": sheet,
-        "headers": headers,
-        "items": page_rows,
-        "total": total,
-        "page": page,
-        "page_size": page_size,
-        "total_pages": (total + page_size - 1) // page_size if total > 0 else 0,
-    }
-
-
-class RowData(BaseModel):
-    data: dict[str, str]
+    result = list_sheet_data(
+        db, config,
+        page=page,
+        page_size=page_size,
+        search=search,
+        report_type=report_type,
+    )
+    result["sheet"] = sheet
+    return result
 
 
 @router.post("/rows")
-def add_row(
+def add_row_endpoint(
     sheet: str = Query(..., description="Sheet 名称"),
-    payload: RowData = ...,
+    payload: dict = ...,
+    db: Session = Depends(get_db),
     current_user: User = Depends(require_role("admin", "rule_admin")),
 ):
     """新增一行数据"""
-    path = _excel_path()
-    result = add_row_to_sheet(path, sheet, payload.data)
+    config = SHEET_CONFIGS.get(sheet)
+    if config is None:
+        raise HTTPException(status_code=400, detail=f"Sheet 不存在: {sheet}")
+    result = add_row(db, config, payload.get("data", payload))
+    if not result.get("success"):
+        raise HTTPException(status_code=400, detail=result.get("error", "新增失败"))
     return result
 
 
-@router.put("/rows/{row_index}")
-def update_row(
+@router.put("/rows/{record_id}")
+def update_row_endpoint(
     sheet: str = Query(..., description="Sheet 名称"),
-    row_index: int = ...,
-    payload: RowData = ...,
+    record_id: str = ...,
+    payload: dict = ...,
+    db: Session = Depends(get_db),
     current_user: User = Depends(require_role("admin", "rule_admin")),
 ):
     """更新指定行数据"""
-    path = _excel_path()
-    result = update_row_in_sheet(path, sheet, row_index, payload.data)
+    config = SHEET_CONFIGS.get(sheet)
+    if config is None:
+        raise HTTPException(status_code=400, detail=f"Sheet 不存在: {sheet}")
+    result = update_row(db, config, record_id, payload.get("data", payload))
+    if not result.get("success"):
+        raise HTTPException(status_code=404, detail=result.get("error", "记录不存在"))
     return result
 
 
-@router.delete("/rows/{row_index}")
-def delete_row(
+@router.delete("/rows/{record_id}")
+def delete_row_endpoint(
     sheet: str = Query(..., description="Sheet 名称"),
-    row_index: int = ...,
+    record_id: str = ...,
+    db: Session = Depends(get_db),
     current_user: User = Depends(require_role("admin", "rule_admin")),
 ):
     """删除指定行数据"""
-    path = _excel_path()
-    result = delete_row_from_sheet(path, sheet, row_index)
+    config = SHEET_CONFIGS.get(sheet)
+    if config is None:
+        raise HTTPException(status_code=400, detail=f"Sheet 不存在: {sheet}")
+    result = delete_row(db, config, record_id)
+    if not result.get("success"):
+        raise HTTPException(status_code=404, detail=result.get("error", "记录不存在"))
     return result
 
 
 @router.get("/export")
 def export_sheet(
     sheet: str = Query(..., description="Sheet 名称"),
+    db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     """导出指定 sheet 为 Excel 文件"""
-    path = _excel_path()
-    content = export_sheet_to_bytes(path, sheet)
-    filename = f"{_EXCEL_FILENAME.replace('.xlsx', '')}_{sheet}.xlsx"
+    config = SHEET_CONFIGS.get(sheet)
+    if config is None:
+        raise HTTPException(status_code=400, detail=f"Sheet 不存在: {sheet}")
+    content = export_sheet_to_bytes(db, config)
+    filename = f"{_FILENAME.replace('.xlsx', '')}_{sheet}.xlsx"
     return StreamingResponse(
         iter([content]),
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -162,12 +188,16 @@ def export_sheet(
 
 
 @router.post("/import")
-def import_rows(
+async def import_rows(
     sheet: str = Query(..., description="Sheet 名称"),
     file: UploadFile = File(...),
+    db: Session = Depends(get_db),
     current_user: User = Depends(require_role("admin", "rule_admin")),
 ):
     """从上传的 Excel 文件导入数据到指定 sheet（追加模式）"""
-    path = _excel_path()
-    result = import_rows_from_upload(path, sheet, file)
+    config = SHEET_CONFIGS.get(sheet)
+    if config is None:
+        raise HTTPException(status_code=400, detail=f"Sheet 不存在: {sheet}")
+    file_content = await file.read()
+    result = import_rows_from_upload(db, config, file_content, file.filename or "")
     return result
