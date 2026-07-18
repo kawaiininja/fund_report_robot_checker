@@ -35,8 +35,8 @@ class TestBatchValidate:
     def test_mixed_results(self, client):
         resp = client.post("/api/formula-editor/batch-validate", json={
             "items": [
-                {"rule_no": "G-1", "sheet": "当期勾稽", "formula": "[A] == [B]"},
-                {"rule_no": "G-2", "sheet": "当期勾稽", "formula": "[A] == "},
+                {"rule_no": "G-1", "sheet": "当期勾稽", "formula": "资产总计_本期 = 负债合计_本期 + 所有者权益_本期"},
+                {"rule_no": "G-2", "sheet": "当期勾稽", "formula": "资产总计_本期 = "},
             ]
         })
         assert resp.status_code == 200
@@ -55,7 +55,7 @@ class TestDryRun:
         report = _seed_report_with_fields(db)
         resp = client.post("/api/formula-editor/dry-run", json={
             "report_id": str(report.id),
-            "formula": "[资产总计_本期] == [负债合计_本期] + [所有者权益_本期]",
+            "formula": "资产总计_本期 = 负债合计_本期 + 所有者权益_本期",
         })
         assert resp.status_code == 200
         body = resp.json()
@@ -67,13 +67,13 @@ class TestDryRun:
         report = _seed_report_with_fields(db)
         resp = client.post("/api/formula-editor/dry-run", json={
             "report_id": str(report.id),
-            "formula": "[资产总计_本期] == [负债合计_本期]",
+            "formula": "资产总计_本期 = 负债合计_本期",
         })
         assert resp.status_code == 200 and resp.json()["status"] == "failed"
 
     def test_dry_run_report_not_found(self, client, db):
         resp = client.post("/api/formula-editor/dry-run", json={
-            "report_id": str(uuid.uuid4()), "formula": "[A] == [B]",
+            "report_id": str(uuid.uuid4()), "formula": "A = B",
         })
         assert resp.status_code == 404
 
@@ -88,14 +88,14 @@ class TestDryRun:
         db.add(report)
         db.commit()
         resp = client.post("/api/formula-editor/dry-run", json={
-            "report_id": str(report.id), "formula": "[A] == [B]",
+            "report_id": str(report.id), "formula": "A = B",
         })
         assert resp.status_code == 409
 
     def test_dry_run_parse_error_returns_status(self, client, db):
         report = _seed_report_with_fields(db)
         resp = client.post("/api/formula-editor/dry-run", json={
-            "report_id": str(report.id), "formula": "[资产总计_本期] == ",
+            "report_id": str(report.id), "formula": "资产总计_本期 = ",
         })
         assert resp.status_code == 200
         assert resp.json()["status"] == "formula_parse_failed"

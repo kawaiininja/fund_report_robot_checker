@@ -43,8 +43,7 @@ def batch_validate(
     results = []
     invalid_count = 0
     for idx, item in enumerate(payload.items):
-        formula = _normalize_formula(item.formula)
-        check = validate_recon_formula(formula, rule_no=item.rule_no, rule_sheet=item.sheet)
+        check = validate_recon_formula(item.formula, rule_no=item.rule_no, rule_sheet=item.sheet)
         if not check["valid"]:
             invalid_count += 1
         results.append({"index": idx, "rule_no": item.rule_no, **check})
@@ -59,13 +58,6 @@ class DryRunRequest(BaseModel):
 
 def _jsonable(value):
     return float(value) if isinstance(value, Decimal) else value
-
-
-def _normalize_formula(formula: str) -> str:
-    """前端公式编辑器使用 `[字段]` 包裹并采用 `==` 等号，归一化为解析器支持的 `字段=字段`。"""
-    normalized = formula.replace("==", "=")
-    normalized = normalized.replace("[", "").replace("]", "")
-    return normalized
 
 
 @router.post("/dry-run")
@@ -87,8 +79,7 @@ def dry_run(
         raise HTTPException(status_code=409, detail={"code": "NO_EXTRACT_RUN", "message": "报告尚无提取运行，无法试算"})
 
     store = PostgresDataLoader(db).load_store(str(extract_run.id))
-    normalized_formula = _normalize_formula(payload.formula)
-    result = FormulaEvaluator().evaluate_formula(normalized_formula, store)
+    result = FormulaEvaluator().evaluate_formula(payload.formula, store)
     return {
         "report_id": str(report.id),
         "run_id": str(extract_run.id),
