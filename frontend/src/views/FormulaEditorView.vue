@@ -145,13 +145,8 @@ async function handleDryRun() {
     const result = await dryRunFormula(selectedReportId.value, formulaText.value.trim())
     dryRunResult.value = result
   } catch (e: any) {
-    const status = e?.response?.status
     const message = e?.response?.data?.message || e?.response?.data?.detail || '试算失败'
-    if (status === 409 || status === 404) {
-      toast?.error?.(message)
-    } else {
-      toast?.error?.(message)
-    }
+    toast?.error?.(message)
   } finally {
     dryRunLoading.value = false
   }
@@ -303,7 +298,7 @@ onMounted(() => {
             </div>
             <div v-if="validationResult && validationResult.warnings.length > 0" class="validation-warnings">
               <div v-for="(warning, idx) in validationResult.warnings" :key="idx" class="warning-item">
-                <span class="validation-icon">⚠</span> {{ warning }}
+                <span class="validation-icon">⚠</span> {{ warning.message ?? JSON.stringify(warning) }}
               </div>
             </div>
           </div>
@@ -747,22 +742,7 @@ onMounted(() => {
   font-size: 13px;
 }
 
-/* 复用全局 tag 样式 */
-.tag-success {
-  background: #DCFCE7;
-  color: #166534;
-}
-
-.tag-danger {
-  background: #FEE2E2;
-  color: #991B1B;
-}
-
-.tag-warning {
-  background: #FFEDD5;
-  color: #9A3412;
-}
-
+/* 仅保留与全局 components.css 定义不同的 tag-skip 覆盖 */
 .tag-skip {
   background: #F3F4F6;
   color: #4B5563;

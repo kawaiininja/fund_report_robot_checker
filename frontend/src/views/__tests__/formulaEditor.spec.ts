@@ -102,6 +102,32 @@ describe('FormulaEditorView.vue', () => {
     expect(wrapper.text()).toContain('缺少右操作数')
   })
 
+  it('输入公式触发防抖校验，warnings 列表渲染每条 message 文本', async () => {
+    ;(validateFormula as any).mockResolvedValue({
+      valid: true,
+      error: null,
+      warnings: [
+        { message: 'rule1 提示', rule_no: 'R1' },
+        { message: 'rule2 提示' },
+      ],
+    })
+
+    const wrapper = mountView()
+    await flushPromises()
+
+    const textarea = wrapper.find('.formula-textarea')
+    await textarea.setValue('A = B')
+
+    await vi.advanceTimersByTimeAsync(500)
+    await flushPromises()
+
+    expect(validateFormula).toHaveBeenCalledTimes(1)
+    expect(validateFormula).toHaveBeenCalledWith('A = B')
+    expect(wrapper.text()).toContain('rule1 提示')
+    expect(wrapper.text()).toContain('rule2 提示')
+    expect(wrapper.text()).not.toContain('[object Object]')
+  })
+
   it('点击试算按钮调用 dryRunFormula 并显示 status', async () => {
     ;(dryRunFormula as any).mockResolvedValue({
       report_id: 'r1',
