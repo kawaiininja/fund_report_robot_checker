@@ -114,6 +114,35 @@ def test_upload_without_extract_run_409(client, db):
     assert resp.status_code == 409
 
 
+def test_upload_without_extract_run_no_orphan_files(client, db, tmp_path, monkeypatch):
+    """无提取运行时 409 拒绝，且不应在 account 上传目录留下文件。"""
+    account_dir = tmp_path / "account"
+    account_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(
+        "app.services.ufa.account_service.ensure_upload_root", lambda: account_dir
+    )
+
+    fund = Fund(code="513900", name="测试基金", type="股票型")
+    db.add(fund)
+    db.flush()
+    report = Report(
+        fund_id=fund.id, report_type="annual", period_end=date(2025, 12, 31),
+        version="初稿", file_url="/uploads/x.docx", status="待审核",
+    )
+    db.add(report)
+    db.commit()
+    _seed_rule(db)
+
+    before = set(account_dir.iterdir())
+    resp = client.post(
+        f"/api/reports/{report.id}/account-files",
+        files=[("files", ("513900 测试基金_资产负债表.xlsx", _xlsx_bytes(),
+                          "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"))],
+    )
+    assert resp.status_code == 409
+    assert set(account_dir.iterdir()) == before
+
+
 def test_upload_skips_other_fund_codes(client, db):
     fund, report, run = _seed_report(db)
     _seed_rule(db)
@@ -139,7 +168,7 @@ def test_upload_report_not_found_404(client, db):
     assert resp.status_code == 404
 
 
-def test_upload_no_files_400(client, db):
+def test_upload_no_files_422(client, db):
     fund, report, run = _seed_report(db)
     _seed_rule(db)
     resp = client.post(
@@ -166,3 +195,29 @@ def test_account_fields_report_not_found_404(client, db):
     assert resp.status_code == 404
     resp = client.delete(f"/api/reports/{random_id}/account-fields")
     assert resp.status_code == 404
+
+
+def test_upload_recon_failure_still_persists(client, db, monkeypatch):
+    """账务勾稽异常时仍应返回 200 并持久化字段，同时暴露错误信息。"""
+    fund, report, run = _seed_report(db)
+    _seed_rule(db)
+
+    def _raise(*args, **kwargs):
+        raise RuntimeError("勾稽服务不可用")
+
+    monkeypatch.setattr(
+        "app.services.ufa.accounting_recon.run_accounting_reconciliation", _raise
+    )
+
+    resp = client.post(
+        f"/api/reports/{report.id}/account-files",
+        files=[("files", ("513900 测试基金_资产负债表.xlsx", _xlsx_bytes(),
+                          "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"))],
+    )
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    assert data["success"] is True
+    assert data["fields_persisted"] == 2
+    assert data["accounting_recon"] is None
+    assert "勾稽服务不可用" in data["accounting_recon_error"]
+    assert db.query(UFAFieldValue).filter_by(run_id=run.id, category="账务数据").count() == 2

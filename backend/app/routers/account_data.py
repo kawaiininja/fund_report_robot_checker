@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
 from sqlalchemy.orm import Session
 
 from ..core.database import get_db
-from ..core.security import get_current_user, require_role
+from ..core.security import require_role
 from ..models.models import Report, UFAExtractionRun, UFAFieldValue, User
 from ..services.ufa.account_service import (
     ACCOUNT_CATEGORY,
@@ -33,8 +33,9 @@ async def upload_account_files(
     report = db.query(Report).filter(Report.id == report_id).first()
     if report is None:
         raise HTTPException(status_code=404, detail="报告不存在")
-    if not files:
-        raise HTTPException(status_code=400, detail="未选择文件")
+
+    if latest_extract_run(db, report.id) is None:
+        raise HTTPException(status_code=409, detail="该报告尚未完成年报提取，请先执行提取")
 
     stored: list[str] = []
     for f in files:
@@ -43,9 +44,6 @@ async def upload_account_files(
         if ext not in _ALLOWED_EXT:
             raise HTTPException(status_code=400, detail=f"仅支持 .xls/.xlsx 文件: {name}")
         stored.append(store_account_upload(name, await f.read()))
-
-    if latest_extract_run(db, report.id) is None:
-        raise HTTPException(status_code=409, detail="该报告尚未完成年报提取，请先执行提取")
 
     result = extract_and_persist(db, report, stored)
     if not result.get("success"):
@@ -58,7 +56,7 @@ async def upload_account_files(
 def list_account_fields(
     report_id: str,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_role("admin", "auditor", "fund_accountant")),
 ):
     report = db.query(Report).filter(Report.id == report_id).first()
     if report is None:

@@ -7,7 +7,7 @@
 import { ref, onMounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { listReports, uploadReports, exportReports, downloadReport, triggerAudit, getTaskProgress, clearAllData, deleteReport } from '@/api/report'
-import { uploadAccountFiles, listAccountFields, clearAccountFields } from '../api/accountData'
+import { uploadAccountFiles, listAccountFields, clearAccountFields } from '@/api/accountData'
 import { useAuditStore } from '@/stores/audit'
 import { useQuickPagination } from '@/composables/useQuickPagination'
 import { inject } from 'vue'
@@ -20,6 +20,7 @@ const accountReport = ref<any>(null)
 const accountFiles = ref<File[]>([])
 const accountFields = ref<{ key: string; raw_value: string; numeric_value: number | null }[]>([])
 const accountUploading = ref(false)
+const accountFileInputRef = ref<HTMLInputElement | null>(null)
 
 const showUploadModal = ref(false)
 const currentPage = ref(1)
@@ -453,21 +454,35 @@ function onAccountFilesChange(e: Event) {
 async function doUploadAccount() {
   if (!accountReport.value || accountFiles.value.length === 0) return
   accountUploading.value = true
+  let result
   try {
-    const result = await uploadAccountFiles(accountReport.value.id, accountFiles.value)
-    const recon = result.accounting_recon
-    toast?.success?.(
-      `提取 ${result.fields_persisted} 个账务字段` +
-      (recon ? `；账务勾稽 ${recon.rules_passed}/${recon.rules_total} 通过` : '')
-    )
-    if (result.errors.length) toast?.error?.(result.errors.join('；'))
+    result = await uploadAccountFiles(accountReport.value.id, accountFiles.value)
+  } catch (err: any) {
+    toast?.error?.(err?.response?.data?.detail || '账务数据上传失败')
+    accountUploading.value = false
+    return
+  }
+  const recon = result.accounting_recon
+  toast?.success?.(
+    `提取 ${result.fields_persisted} 个账务字段` +
+    (recon ? `；账务勾稽 ${recon.rules_passed}/${recon.rules_total} 通过` : '')
+  )
+  if (result.accounting_recon_error) {
+    toast?.warning?.(`上传成功，但账务勾稽失败：${result.accounting_recon_error}`)
+  }
+  if (result.errors.length) toast?.error?.(result.errors.join('；'))
+
+  try {
     const data = await listAccountFields(accountReport.value.id)
     accountFields.value = data.fields
   } catch (err: any) {
-    toast?.error?.(err?.response?.data?.detail || '账务数据上传失败')
+    toast?.error?.(err?.response?.data?.detail || '账务字段刷新失败')
   } finally {
     accountUploading.value = false
   }
+
+  accountFiles.value = []
+  if (accountFileInputRef.value) accountFileInputRef.value.value = ''
 }
 
 async function doClearAccount() {
@@ -762,9 +777,9 @@ async function doClearAccount() {
     <!-- 账务数据弹窗 -->
     <div v-if="showAccountModal" class="modal-overlay" @click.self="showAccountModal = false">
       <div class="modal">
-        <div class="modal-header">📒 账务数据 — {{ accountReport?.fund_name || accountReport?.fundCode }}</div>
+        <div class="modal-header">📒 账务数据 — {{ accountReport?.fundCode }}</div>
         <div class="modal-body">
-          <input type="file" multiple accept=".xls,.xlsx" @change="onAccountFilesChange" />
+          <input ref="accountFileInputRef" type="file" multiple accept=".xls,.xlsx" @change="onAccountFilesChange" />
           <button class="btn btn-primary" :disabled="accountUploading || accountFiles.length === 0" @click="doUploadAccount">
             {{ accountUploading ? '上传中…' : '上传并提取' }}
           </button>

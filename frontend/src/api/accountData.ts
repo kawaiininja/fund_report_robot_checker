@@ -19,6 +19,7 @@ export interface AccountUploadResult {
     rules_failed: number
     rules_skipped: number
   } | null
+  accounting_recon_error: string | null
 }
 
 export interface AccountField {

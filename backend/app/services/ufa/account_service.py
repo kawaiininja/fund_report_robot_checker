@@ -145,7 +145,13 @@ def extract_and_persist(
 
     persisted = persist_account_fields(db, report, extract_run, fund_data)
 
-    recon = run_accounting_reconciliation(db, report, extract_run)
+    try:
+        recon = run_accounting_reconciliation(db, report, extract_run)
+        recon_error = None
+    except Exception as exc:
+        logger.exception("账务勾稽执行失败: report_id=%s", report.id)
+        recon = None
+        recon_error = str(exc)
 
     return {
         "success": True,
@@ -155,4 +161,5 @@ def extract_and_persist(
         "skipped_fund_codes": skipped,
         "errors": result.errors,
         "accounting_recon": recon,
+        "accounting_recon_error": recon_error,
     }

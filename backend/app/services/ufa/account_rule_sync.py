@@ -41,6 +41,7 @@ def sync_accounting_formulas(db: Session, old_row: dict, new_row: dict) -> int:
     for rule in rules:
         new_formula = rule.formula
         for old, new in mapping.items():
+            # 与源程序 api_save_acct_rule 行为一致：朴素子串替换，短名称可能误伤包含它的其他标识符（已知脆弱性，保持源语义）
             new_formula = new_formula.replace(old, new)
         if new_formula != rule.formula:
             rule.formula = new_formula
