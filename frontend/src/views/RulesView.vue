@@ -19,6 +19,8 @@ import { listExtractionRuleSheets, listExtractionRules, addExtractionRuleRow, up
 import type { ExtractionRuleSheet } from '@/api/extractionRules'
 import { listReconRuleSheets, listReconRules, addReconRuleRow, updateReconRuleRow, deleteReconRuleRow, exportReconRuleSheet, importReconRuleRows } from '@/api/reconRules'
 import type { ReconRuleSheet } from '@/api/reconRules'
+import { listAccountRuleSheets, listAccountRules, addAccountRuleRow, updateAccountRuleRow, deleteAccountRuleRow, exportAccountRuleSheet, importAccountRuleRows } from '@/api/accountExtractionRules'
+import type { AccountRuleSheet } from '@/api/accountExtractionRules'
 import { getDraft, upsertDraft, deleteDraft, extractConflictError } from '@/api/pageConfig'
 import { usePageConfig } from '@/composables/usePageConfig'
 import { useQuickPagination } from '@/composables/useQuickPagination'
@@ -36,14 +38,15 @@ const {
 } = usePageConfig('rules_engine')
 
 // ============ Tab 配置：报告分类 | 基金信息 | 数据提取 | 钩稽公式 ============
-type TabKey = 'classification' | 'fundInfo' | 'extraction' | 'reconciliation' | string
-type RuleTabKey = 'classification' | string
+type TabKey = 'classification' | 'fundInfo' | 'extraction' | 'reconciliation' | 'accountExtraction' | string
+type RuleTabKey = 'classification' | 'accountExtraction' | string
 
 const FALLBACK_TAB_META: Record<string, { label: string; icon: string; ruleKind?: string }> = {
   classification: { label: '报告分类', icon: '🏷️', ruleKind: 'classification' },
   fundInfo: { label: '基金信息', icon: '📊' },
   extraction: { label: '数据提取', icon: '📝' },
   reconciliation: { label: '钩稽公式', icon: '🔗', ruleKind: 'reconciliation' },
+  accountExtraction: { label: '账务提取', icon: '💰', ruleKind: 'accountExtraction' },
 }
 const activeTab = ref<string>('classification')
 
@@ -374,6 +377,11 @@ async function loadRules() {
   // 钩稽公式 tab 不走规则列表逻辑（改为展示勾稽规则表 Excel）
   if (activeTab.value === 'reconciliation') {
     loadReconRules()
+    return
+  }
+  // 账务提取 tab 不走规则列表逻辑（改为展示账务数据提取规则表）
+  if (activeTab.value === 'accountExtraction') {
+    loadAccountRules()
     return
   }
   loading.value = true
@@ -1129,6 +1137,186 @@ async function handleReconImport(event: Event) {
   }
 }
 
+// ============ 账务数据提取模块（读取 docs/rule_engine/账务数据提取规则表.xlsx） ============
+const accountSheets = ref<AccountRuleSheet[]>([])
+const accountActiveSheet = ref('')
+const accountHeaders = ref<string[]>([])
+const accountRows = ref<Record<string, string>[]>([])
+const accountTotal = ref(0)
+const accountPage = ref(1)
+const accountPageSize = 20
+const accountLoading = ref(false)
+const accountError = ref('')
+const accountSearch = ref('')
+
+async function loadAccountSheets() {
+  try {
+    const data = await listAccountRuleSheets()
+    accountSheets.value = data.sheets || []
+    if (accountSheets.value.length > 0 && !accountActiveSheet.value) {
+      accountActiveSheet.value = accountSheets.value[0].name
+    }
+  } catch (e) {
+    console.warn('加载账务数据提取规则 sheet 列表失败', e)
+    accountSheets.value = []
+  }
+}
+
+async function loadAccountRules() {
+  accountLoading.value = true
+  accountError.value = ''
+  try {
+    if (!accountActiveSheet.value && accountSheets.value.length === 0) {
+      await loadAccountSheets()
+    }
+    const data = await listAccountRules({
+      sheet: accountActiveSheet.value || undefined,
+      page: accountPage.value,
+      pageSize: accountPageSize,
+      search: accountSearch.value || undefined,
+    })
+    accountActiveSheet.value = data.sheet
+    accountHeaders.value = data.headers || []
+    accountRows.value = data.items || []
+    accountTotal.value = data.total || 0
+  } catch (e: any) {
+    accountError.value = e?.response?.data?.detail || '加载账务数据提取规则失败，请稍后重试'
+  } finally {
+    accountLoading.value = false
+  }
+}
+
+function handleAccountSheetChange() {
+  accountPage.value = 1
+  accountSearch.value = ''
+  loadAccountRules()
+}
+
+function handleAccountSheetChip(name: string) {
+  accountActiveSheet.value = name
+  handleAccountSheetChange()
+}
+
+function handleAccountSearch() {
+  accountPage.value = 1
+  loadAccountRules()
+}
+
+const {
+  totalPages: accountTotalPages,
+  pageNumbers: accountPageNumbers,
+  goToPage: goToAccountPage,
+  handleGap: handleAccountPageGap,
+} = useQuickPagination({
+  total: accountTotal,
+  currentPage: accountPage,
+  pageSize: accountPageSize,
+  loading: accountLoading,
+  onLoad: () => loadAccountRules(),
+})
+
+// 账务数据提取 CRUD
+const showAccountEditModal = ref(false)
+const accountEditMode = ref<'add' | 'edit'>('add')
+const accountEditingRow = ref<Record<string, string>>({})
+const accountEditingIndex = ref('')
+const accountSubmitting = ref(false)
+
+const showAccountDeleteModal = ref(false)
+const accountDeletingIndex = ref('')
+const accountDeletingRow = ref<Record<string, string> | null>(null)
+const accountDeleting = ref(false)
+
+const accountImporting = ref(false)
+const accountFileInput = ref<HTMLInputElement | null>(null)
+
+function openAccountAddModal() {
+  accountEditMode.value = 'add'
+  accountEditingRow.value = {}
+  accountHeaders.value.forEach(h => { accountEditingRow.value[h] = '' })
+  accountEditingIndex.value = ''
+  showAccountEditModal.value = true
+}
+
+function openAccountEditModal(row: Record<string, string>, recordId: string) {
+  accountEditMode.value = 'edit'
+  accountEditingRow.value = { ...row }
+  accountEditingIndex.value = recordId
+  showAccountEditModal.value = true
+}
+
+async function handleAccountSubmit() {
+  accountSubmitting.value = true
+  try {
+    if (accountEditMode.value === 'add') {
+      await addAccountRuleRow(accountActiveSheet.value, accountEditingRow.value)
+      toast?.success?.('新增成功')
+    } else {
+      await updateAccountRuleRow(accountActiveSheet.value, accountEditingIndex.value, accountEditingRow.value)
+      toast?.success?.('更新成功')
+    }
+    showAccountEditModal.value = false
+    loadAccountRules()
+    loadAccountSheets()
+  } catch (e: any) {
+    toast?.error?.(e?.response?.data?.detail || '操作失败')
+  } finally {
+    accountSubmitting.value = false
+  }
+}
+
+function openAccountDeleteModal(row: Record<string, string>, recordId: string) {
+  accountDeletingRow.value = row
+  accountDeletingIndex.value = recordId
+  showAccountDeleteModal.value = true
+}
+
+async function handleAccountDelete() {
+  accountDeleting.value = true
+  try {
+    await deleteAccountRuleRow(accountActiveSheet.value, accountDeletingIndex.value)
+    toast?.success?.('删除成功')
+    showAccountDeleteModal.value = false
+    loadAccountRules()
+    loadAccountSheets()
+  } catch (e: any) {
+    toast?.error?.(e?.response?.data?.detail || '删除失败')
+  } finally {
+    accountDeleting.value = false
+  }
+}
+
+async function handleAccountExport() {
+  try {
+    await exportAccountRuleSheet(accountActiveSheet.value)
+    toast?.success?.('导出已开始')
+  } catch (e: any) {
+    toast?.error?.(e?.message || '导出失败')
+  }
+}
+
+function handleAccountImportClick() {
+  accountFileInput.value?.click()
+}
+
+async function handleAccountImport(event: Event) {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  if (!file) return
+  accountImporting.value = true
+  try {
+    const result = await importAccountRuleRows(accountActiveSheet.value, file)
+    toast?.success?.(result.message || `导入 ${result.imported} 条`)
+    loadAccountRules()
+    loadAccountSheets()
+  } catch (e: any) {
+    toast?.error?.(e?.response?.data?.detail || '导入失败')
+  } finally {
+    accountImporting.value = false
+    input.value = ''
+  }
+}
+
 // ============ 页面视图状态同步 (View State) ============
 // 列可见性定义
 const classificationColumnVisibility = ref<Record<string, boolean>>({
@@ -1151,6 +1339,11 @@ const reconColumnVisibility = ref<Record<string, boolean>>({
   ruleNo: true,
   formula: true,
   severity: true
+})
+const accountColumnVisibility = ref<Record<string, boolean>>({
+  ruleNo: true,
+  fieldName: true,
+  formula: true
 })
 
 const saveGlobalState = bindStateToConfig('_global', { activeTab }, {
@@ -1192,6 +1385,14 @@ const saveReconState = bindStateToConfig('reconciliation', {
 }, {
   immediateKeys: ['activeSheet', 'page']
 })
+const saveAccountState = bindStateToConfig('accountExtraction', {
+  activeSheet: accountActiveSheet,
+  page: accountPage,
+  search: accountSearch,
+  columnVisibility: accountColumnVisibility
+}, {
+  immediateKeys: ['activeSheet', 'page']
+})
 
 onMounted(async () => {
   await loadPageModules(FALLBACK_TAB_META as any)
@@ -1204,14 +1405,16 @@ onMounted(async () => {
     'classification': saveClassificationState,
     'fundInfo': saveFundInfoState,
     'extraction': saveExtractionState,
-    'reconciliation': saveReconState
+    'reconciliation': saveReconState,
+    'accountExtraction': saveAccountState
   })
-  
+
   await loadCategoryTree()
   loadRules()
   loadFundInfoSheets()
   loadExtSheets()
   loadReconSheets()
+  loadAccountSheets()
 })
 
 watch(activeTab, () => {
@@ -1855,6 +2058,150 @@ async function handleImportFile(e: Event) {
         <div class="modal-footer">
           <button class="btn" @click="showReconDeleteModal = false">取消</button>
           <button class="btn btn-danger" :disabled="reconDeleting" @click="handleReconDelete">{{ reconDeleting ? '删除中...' : '确认删除' }}</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ============ 账务数据提取模块（读取 docs/rule_engine/账务数据提取规则表.xlsx） ============ -->
+    <div v-if="activeTab === 'accountExtraction'" class="card">
+      <div class="card-header rules-header">
+        <span class="card-title">账务数据提取规则表 ({{ accountTotal }} 条)</span>
+        <div class="rules-toolbar">
+          <div class="rules-toolbar-left">
+            <span
+              v-for="s in accountSheets"
+              :key="s.name"
+              class="sub-cat-chip"
+              :class="{ active: accountActiveSheet === s.name }"
+              @click="handleAccountSheetChip(s.name)"
+            >{{ s.name }} ({{ s.rows }})</span>
+          </div>
+          <div class="rules-toolbar-right">
+            <button class="btn btn-sm" :disabled="accountImporting" @click="handleAccountImportClick">{{ accountImporting ? '导入中...' : '📥 导入' }}</button>
+            <input ref="accountFileInput" type="file" accept=".xlsx,.xls" style="display: none;" @change="handleAccountImport" />
+            <button class="btn btn-sm" :disabled="accountLoading" @click="handleAccountExport">📤 导出</button>
+            <button class="btn btn-sm btn-primary" @click="openAccountAddModal">＋ 新增</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 搜索筛选栏 -->
+      <div class="filter-bar">
+        <input v-model="accountSearch" type="text" placeholder="搜索字段或科目..." @keydown.enter="handleAccountSearch" />
+        <button class="btn btn-sm" @click="handleAccountSearch">🔍 搜索</button>
+      </div>
+
+      <!-- 加载态 -->
+      <div v-if="accountLoading" style="text-align: center; padding: 40px; color: var(--text-sub);">
+        <div class="rules-spinner"></div>
+        <div style="margin-top: 12px;">加载中...</div>
+      </div>
+
+      <!-- 错误态 -->
+      <div v-else-if="accountError" style="text-align: center; padding: 40px; color: var(--text-sub);">
+        <div style="font-size: 32px; margin-bottom: 8px;">⚠️</div>
+        <div style="margin-bottom: 12px;">{{ accountError }}</div>
+        <button class="btn btn-sm btn-primary" @click="loadAccountRules">重新加载</button>
+      </div>
+
+      <!-- 空数据态 -->
+      <div v-else-if="accountRows.length === 0" style="text-align: center; padding: 40px; color: var(--text-sub);">
+        <div style="font-size: 32px; margin-bottom: 8px;">📭</div>
+        <div>{{ accountSearch ? '未找到匹配的记录' : '该 sheet 暂无数据，点击「新增」添加' }}</div>
+      </div>
+
+      <!-- 数据表格 -->
+      <div v-else class="table-container ext-table-container">
+        <table class="ext-table">
+          <thead>
+            <tr>
+              <th style="width: 50px;">序号</th>
+              <th v-for="h in accountHeaders" :key="h">{{ h }}</th>
+              <th style="width: 120px;">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="(row, idx) in accountRows" :key="idx">
+              <td><span class="mono">{{ (accountPage - 1) * accountPageSize + idx + 1 }}</span></td>
+              <td v-for="h in accountHeaders" :key="h">
+                <span v-if="row[h]" class="mono">{{ row[h] }}</span>
+                <span v-else style="color: var(--text-sub);">—</span>
+              </td>
+              <td>
+                <div class="action-btns">
+                  <button class="btn btn-sm" @click="openAccountEditModal(row, row.id)">编辑</button>
+                  <button class="btn btn-sm btn-danger-text" @click="openAccountDeleteModal(row, row.id)">删除</button>
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <!-- 分页 -->
+      <div v-if="!accountLoading && !accountError && accountTotalPages > 1" class="pagination fund-info-pagination">
+        <div class="pagination-info">共 {{ accountTotal }} 条 / {{ accountTotalPages }} 页，每页 {{ accountPageSize }} 条</div>
+        <div class="pagination-controls">
+          <button class="btn btn-sm" :disabled="accountPage <= 1 || accountLoading" @click="goToAccountPage(accountPage - 1)">上一页</button>
+          <template v-for="(p, idx) in accountPageNumbers" :key="idx">
+            <span
+              v-if="p === 'prev-gap' || p === 'next-gap'"
+              class="pagination-ellipsis pagination-ellipsis-clickable"
+              :title="p === 'prev-gap' ? '向前跳转' : '向后跳转'"
+              tabindex="0"
+              role="button"
+              :aria-label="p === 'prev-gap' ? '向前跳转' : '向后跳转'"
+              @click="handleAccountPageGap(p as 'prev-gap' | 'next-gap')"
+              @keydown.enter="handleAccountPageGap(p as 'prev-gap' | 'next-gap')"
+            >…</span>
+            <button
+              v-else
+              class="btn btn-sm pagination-page-btn"
+              :class="{ 'pagination-page-active': p === accountPage }"
+              :disabled="accountLoading"
+              @click="goToAccountPage(p as number)"
+            >{{ p }}</button>
+          </template>
+          <button class="btn btn-sm" :disabled="accountPage >= accountTotalPages || accountLoading" @click="goToAccountPage(accountPage + 1)">下一页</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 账务数据提取 编辑/新增弹窗 -->
+    <div v-if="showAccountEditModal" class="modal-overlay active" @click.self="showAccountEditModal = false">
+      <div class="modal" style="width: 700px;">
+        <div class="modal-header">{{ accountEditMode === 'add' ? '＋ 新增记录' : '✏️ 编辑记录' }} — {{ accountActiveSheet }}</div>
+        <div class="modal-body" style="max-height: 60vh; overflow-y: auto;">
+          <div v-for="h in accountHeaders" :key="h" class="form-row">
+            <label class="form-label">{{ h }}</label>
+            <textarea v-model="accountEditingRow[h]" class="form-textarea" rows="1" style="min-height: 32px; resize: vertical;"></textarea>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button class="btn" @click="showAccountEditModal = false">取消</button>
+          <button class="btn btn-primary" :disabled="accountSubmitting" @click="handleAccountSubmit">{{ accountSubmitting ? '提交中...' : '确认' }}</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 账务数据提取 删除确认弹窗 -->
+    <div v-if="showAccountDeleteModal" class="modal-overlay active" @click.self="showAccountDeleteModal = false">
+      <div class="modal" style="width: 400px;">
+        <div class="modal-header">⚠️ 确认删除</div>
+        <div class="modal-body">
+          <div style="text-align: center; padding: 12px 0;">
+            <div style="font-size: 14px; margin-bottom: 8px;">确定要删除该行记录吗？</div>
+            <div v-if="accountDeletingRow" style="font-size: 12px; color: var(--text-sub); max-height: 120px; overflow-y: auto; text-align: left; background: #F8FAFC; padding: 8px; border-radius: 6px;">
+              <div v-for="h in accountHeaders" :key="h" style="margin-bottom: 2px;">
+                <strong>{{ h }}:</strong> {{ accountDeletingRow[h] || '—' }}
+              </div>
+            </div>
+            <div style="font-size: 12px; color: var(--text-sub); margin-top: 8px;">此操作不可恢复</div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button class="btn" @click="showAccountDeleteModal = false">取消</button>
+          <button class="btn btn-danger" :disabled="accountDeleting" @click="handleAccountDelete">{{ accountDeleting ? '删除中...' : '确认删除' }}</button>
         </div>
       </div>
     </div>
