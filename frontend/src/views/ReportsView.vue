@@ -7,12 +7,19 @@
 import { ref, onMounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { listReports, uploadReports, exportReports, downloadReport, triggerAudit, getTaskProgress, clearAllData, deleteReport } from '@/api/report'
+import { uploadAccountFiles, listAccountFields, clearAccountFields } from '../api/accountData'
 import { useAuditStore } from '@/stores/audit'
 import { useQuickPagination } from '@/composables/useQuickPagination'
 import { inject } from 'vue'
 
 const router = useRouter()
 const toast: any = inject('toast')
+
+const showAccountModal = ref(false)
+const accountReport = ref<any>(null)
+const accountFiles = ref<File[]>([])
+const accountFields = ref<{ key: string; raw_value: string; numeric_value: number | null }[]>([])
+const accountUploading = ref(false)
 
 const showUploadModal = ref(false)
 const currentPage = ref(1)
@@ -425,6 +432,45 @@ async function handleClearAllConfirm() {
     showClearConfirm.value = false
   }
 }
+
+async function openAccountModal(row: any) {
+  accountReport.value = row
+  showAccountModal.value = true
+  const data = await listAccountFields(row.id)
+  accountFields.value = data.fields
+}
+
+function onAccountFilesChange(e: Event) {
+  const input = e.target as HTMLInputElement
+  accountFiles.value = input.files ? Array.from(input.files) : []
+}
+
+async function doUploadAccount() {
+  if (!accountReport.value || accountFiles.value.length === 0) return
+  accountUploading.value = true
+  try {
+    const result = await uploadAccountFiles(accountReport.value.id, accountFiles.value)
+    const recon = result.accounting_recon
+    toast?.success?.(
+      `提取 ${result.fields_persisted} 个账务字段` +
+      (recon ? `；账务勾稽 ${recon.rules_passed}/${recon.rules_total} 通过` : '')
+    )
+    if (result.errors.length) toast?.error?.(result.errors.join('；'))
+    const data = await listAccountFields(accountReport.value.id)
+    accountFields.value = data.fields
+  } catch (err: any) {
+    toast?.error?.(err?.response?.data?.detail || '账务数据上传失败')
+  } finally {
+    accountUploading.value = false
+  }
+}
+
+async function doClearAccount() {
+  if (!accountReport.value) return
+  await clearAccountFields(accountReport.value.id)
+  accountFields.value = []
+  toast?.success?.('已清空账务数据')
+}
 </script>
 
 <template>
@@ -550,6 +596,7 @@ async function handleClearAllConfirm() {
                   <button v-if="r.status === '审核中'" class="btn btn-sm btn-primary" :disabled="auditingIds.includes(r.id)" @click="handleTriggerAudit(r.id)">{{ auditingIds.includes(r.id) ? '启动中...' : '重新审核' }}</button>
                   <button class="btn btn-sm" @click="goToAudit(r.id)">{{ ['审核完成', '已完成', '已归档'].includes(r.status) ? '查看' : r.status === '待复核' ? '复核' : '进入审核' }}</button>
                   <button v-if="['审核完成', '已完成', '已归档', '待复核'].includes(r.status)" class="btn btn-sm" :disabled="downloadingId === r.id" @click="handleDownload(r.id, r.fundName)">{{ downloadingId === r.id ? '下载中...' : '下载' }}</button>
+                  <button class="btn btn-sm" @click="openAccountModal(r)">账务数据</button>
                   <button class="btn btn-sm action-btn-danger" @click="handleDeleteClick(r)">删除</button>
                 </div>
               </td>
@@ -699,6 +746,30 @@ async function handleClearAllConfirm() {
           >
             {{ clearing ? '清空中...' : '确认清空' }}
           </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 账务数据弹窗 -->
+    <div v-if="showAccountModal" class="modal-overlay" @click.self="showAccountModal = false">
+      <div class="modal">
+        <div class="modal-header">📒 账务数据 — {{ accountReport?.fund_name || accountReport?.fundCode }}</div>
+        <div class="modal-body">
+          <input type="file" multiple accept=".xls,.xlsx" @change="onAccountFilesChange" />
+          <button class="btn btn-primary" :disabled="accountUploading || accountFiles.length === 0" @click="doUploadAccount">
+            {{ accountUploading ? '上传中…' : '上传并提取' }}
+          </button>
+          <button class="btn" :disabled="accountFields.length === 0" @click="doClearAccount">清空</button>
+          <p class="account-field-count">已提取 {{ accountFields.length }} 个账务字段</p>
+          <table v-if="accountFields.length" class="data-table">
+            <thead><tr><th>字段</th><th>值</th></tr></thead>
+            <tbody>
+              <tr v-for="f in accountFields" :key="f.key">
+                <td>{{ f.key }}</td>
+                <td>{{ f.raw_value }}</td>
+              </tr>
+            </tbody>
+          </table>
         </div>
       </div>
     </div>
