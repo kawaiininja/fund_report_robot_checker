@@ -1,5 +1,6 @@
 """账务勾稽打通测试：账务字段 + 账务规则 -> 生成 scope=accounting 的核对运行。"""
 import io
+from contextlib import contextmanager
 from datetime import date
 
 import openpyxl
@@ -13,6 +14,7 @@ from app.models.models import (
 from app.services.ufa.rules_manager import get_ufa_rules_manager
 
 
+@contextmanager
 def _seed(db, formula):
     fund = Fund(code="513900", name="测试基金", type="股票型")
     db.add(fund)
@@ -46,11 +48,14 @@ def _seed(db, formula):
     original_session_local = database_module.SessionLocal
     test_session_local = sessionmaker(autocommit=False, autoflush=False, bind=db.bind)
     database_module.SessionLocal = test_session_local
+    manager = get_ufa_rules_manager()
+    old_snapshot = manager._snapshot
     try:
-        get_ufa_rules_manager().reload()
+        manager.reload()
+        yield fund, report, run
     finally:
         database_module.SessionLocal = original_session_local
-    return fund, report, run
+        manager._snapshot = old_snapshot
 
 
 def _xlsx_bytes():
@@ -65,44 +70,44 @@ def _xlsx_bytes():
 
 
 def test_accounting_recon_pass(client, db):
-    fund, report, run = _seed(db, "账务_资产负债表_资产总计_期末数 = 资产总计_期末数")
-    resp = client.post(
-        f"/api/reports/{report.id}/account-files",
-        files=[("files", ("513900 测试基金_资产负债表.xlsx", _xlsx_bytes(),
-                          "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"))],
-    )
-    assert resp.status_code == 200, resp.text
-    recon = resp.json()["accounting_recon"]
-    assert recon is not None
-    assert recon["rules_total"] == 1
-    assert recon["rules_passed"] == 1
-
-    runs = db.query(UFAReconciliationRun).filter_by(extract_run_id=run.id, scope="accounting").all()
-    assert len(runs) == 1
-
-
-def test_accounting_recon_fail_on_mismatch(client, db):
-    fund, report, run = _seed(db, "账务_资产负债表_资产总计_期末数 = 资产总计_期末数")
-    # 改年报字段值制造不一致
-    row = db.query(UFAFieldValue).filter_by(ufa_address="资产总计_期末数").one()
-    row.numeric_value = 999
-    db.commit()
-    resp = client.post(
-        f"/api/reports/{report.id}/account-files",
-        files=[("files", ("513900 测试基金_资产负债表.xlsx", _xlsx_bytes(),
-                          "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"))],
-    )
-    recon = resp.json()["accounting_recon"]
-    assert recon["rules_failed"] == 1
-
-
-def test_accounting_recon_rerun_replaces(client, db):
-    fund, report, run = _seed(db, "账务_资产负债表_资产总计_期末数 = 资产总计_期末数")
-    for _ in range(2):
-        client.post(
+    with _seed(db, "账务_资产负债表_资产总计_期末数 = 资产总计_期末数") as (fund, report, run):
+        resp = client.post(
             f"/api/reports/{report.id}/account-files",
             files=[("files", ("513900 测试基金_资产负债表.xlsx", _xlsx_bytes(),
                               "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"))],
         )
-    runs = db.query(UFAReconciliationRun).filter_by(extract_run_id=run.id, scope="accounting").all()
-    assert len(runs) == 1
+        assert resp.status_code == 200, resp.text
+        recon = resp.json()["accounting_recon"]
+        assert recon is not None
+        assert recon["rules_total"] == 1
+        assert recon["rules_passed"] == 1
+
+        runs = db.query(UFAReconciliationRun).filter_by(extract_run_id=run.id, scope="accounting").all()
+        assert len(runs) == 1
+
+
+def test_accounting_recon_fail_on_mismatch(client, db):
+    with _seed(db, "账务_资产负债表_资产总计_期末数 = 资产总计_期末数") as (fund, report, run):
+        # 改年报字段值制造不一致
+        row = db.query(UFAFieldValue).filter_by(ufa_address="资产总计_期末数").one()
+        row.numeric_value = 999
+        db.commit()
+        resp = client.post(
+            f"/api/reports/{report.id}/account-files",
+            files=[("files", ("513900 测试基金_资产负债表.xlsx", _xlsx_bytes(),
+                              "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"))],
+        )
+        recon = resp.json()["accounting_recon"]
+        assert recon["rules_failed"] == 1
+
+
+def test_accounting_recon_rerun_replaces(client, db):
+    with _seed(db, "账务_资产负债表_资产总计_期末数 = 资产总计_期末数") as (fund, report, run):
+        for _ in range(2):
+            client.post(
+                f"/api/reports/{report.id}/account-files",
+                files=[("files", ("513900 测试基金_资产负债表.xlsx", _xlsx_bytes(),
+                                  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"))],
+            )
+        runs = db.query(UFAReconciliationRun).filter_by(extract_run_id=run.id, scope="accounting").all()
+        assert len(runs) == 1
