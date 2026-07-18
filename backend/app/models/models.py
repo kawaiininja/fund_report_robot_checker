@@ -1173,6 +1173,35 @@ class ExtRule31(Base):
         return f"<ExtRule31 share_count={self.share_count}>"
 
 
+class ExtAccountRule(Base):
+    """账务数据提取规则 — 来源 Excel《账务数据提取规则表.xlsx》单 sheet。"""
+    __tablename__ = "ext_account_rule"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    file_keyword: Mapped[str] = mapped_column(String(200), nullable=False, comment="文件名关键词，;分隔 AND")
+    sheet_keyword: Mapped[str] = mapped_column(String(200), default="", server_default="")
+    table_name: Mapped[str] = mapped_column(String(100), default="", server_default="")
+    header_rows: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+    project_col: Mapped[str] = mapped_column(String(5), default="A", server_default="A")
+    data_start_col: Mapped[str] = mapped_column(String(5), default="B", server_default="B")
+    col_count: Mapped[str] = mapped_column(String(10), default="X", server_default="X", comment="列数，X=动态")
+    col_names: Mapped[dict | None] = mapped_column(JSONB, comment="列名数组 1~8")
+    share_handling: Mapped[str] = mapped_column(String(20), default="无", server_default="无")
+    fund_code_source: Mapped[str] = mapped_column(String(20), default="文件名", server_default="文件名")
+    fund_code_regex: Mapped[str] = mapped_column(String(100), default=r"(\d{6})", server_default=r"(\d{6})")
+    annual_table: Mapped[str] = mapped_column(String(100), default="", server_default="")
+    mid_table: Mapped[str] = mapped_column(String(100), default="", server_default="")
+    quarter_table: Mapped[str] = mapped_column(String(100), default="", server_default="")
+    extract_mode: Mapped[str] = mapped_column(String(20), default="逐行", server_default="逐行", comment="逐行/汇总/汇总/N")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+    def __repr__(self):
+        return f"<ExtAccountRule {self.file_keyword} -> {self.table_name}>"
+
+
 class ReconAuditDetail(Base):
     """钩稽规则审计明细 — 来源 Excel sheet '审计明细'（标准化公式，权威源）。"""
     __tablename__ = "recon_audit_detail"
