@@ -101,7 +101,7 @@ def add_row_endpoint(
     if not result.get("success"):
         raise HTTPException(status_code=400, detail=result.get("error", "新增失败"))
     result["rules_changed"] = notify_rules_changed(db, current_user.id, f"{sheet} 新增行")
-    return {"row": result}
+    return result
 
 
 @router.put("/rows/{record_id}")

@@ -30,7 +30,7 @@ def test_crud_roundtrip(client):
     }
     resp = client.post("/api/account-extraction-rules/rows", params={"sheet": _SHEET}, json={"data": row})
     assert resp.status_code == 200, resp.text
-    record_id = resp.json()["row"]["id"]
+    record_id = resp.json()["id"]
 
     resp = client.get("/api/account-extraction-rules", params={"sheet": _SHEET})
     assert resp.status_code == 200
