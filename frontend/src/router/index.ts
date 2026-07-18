@@ -70,6 +70,11 @@ const router = createRouter({
       meta: { title: '规则引擎', icon: '📐' },
     },
     {
+      path: '/formula-editor',
+      name: 'FormulaEditor',
+      component: () => import('@/views/FormulaEditorView.vue'),
+    },
+    {
       path: '/knowledge-base',
       name: 'KnowledgeBase',
       component: () => import('@/views/KnowledgeBaseView.vue'),
