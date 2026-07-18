@@ -164,9 +164,14 @@ class UFARulesManager:
             extraction_rules = config_loader.get_extraction_rules()
             recon_rules = config_loader.get_reconciliation_rules()
 
-            # Build reconciliation_by_scope from the loaded rules
+            # Build reconciliation_by_scope from the loaded rules（四张 sheet）
             reconciliation_by_scope: dict[str, list[ReconciliationRule]] = {}
-            for sheet in ("当期勾稽", "跨期勾稽"):
+            for sheet in (
+                "当期勾稽",
+                "跨期勾稽",
+                "审计报告勾稽",
+                "账务数据勾稽",
+            ):
                 rules = recon_rules.rules.get(sheet, [])
                 reconciliation_by_scope[sheet] = list(rules)
 
@@ -226,6 +231,8 @@ class UFARulesManager:
     def status_dict(self, snapshot: UFARulesSnapshot) -> dict[str, Any]:
         current_rules = snapshot.get_reconciliation_rules("current")
         cross_rules = snapshot.reconciliation_by_scope.get("跨期勾稽", [])
+        audit_report_rules = snapshot.reconciliation_by_scope.get("审计报告勾稽", [])
+        accounting_rules = snapshot.reconciliation_by_scope.get("账务数据勾稽", [])
         compiled = snapshot.ast_cache.size if snapshot.ast_cache else 0
         return {
             "loaded": True,
@@ -233,6 +240,8 @@ class UFARulesManager:
             "rules_dir": None,
             "reconciliation_current": len(current_rules),
             "reconciliation_cross": len(cross_rules),
+            "reconciliation_audit_report": len(audit_report_rules),
+            "reconciliation_accounting": len(accounting_rules),
             "extraction_tables": sum(len(v) for v in snapshot.extraction_rules.rule_map.values()) if snapshot.extraction_rules else 0,
             "fund_count": len(snapshot.fund_registry.funds) if snapshot.fund_registry else 0,
             "formulas_cached": compiled,

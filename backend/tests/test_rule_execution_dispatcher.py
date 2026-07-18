@@ -26,7 +26,7 @@ def _make_rule(
     code="EXEC-001",
     engine_type="regex",
     engine_ref="净值",
-    rule_kind="reconciliation",
+    rule_kind="classification",
     status="active",
     enabled=True,
     priority=0,

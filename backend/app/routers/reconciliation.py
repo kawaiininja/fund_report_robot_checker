@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import uuid
 from typing import Any, Literal
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
@@ -353,3 +357,114 @@ def get_ufa_reconciliations(
             for r in results
         ]
     )
+
+
+# ==================== G5: 结果导出 ====================
+
+def _export_response(filename: str, headers: list[str], rows: list[list], fmt: str) -> StreamingResponse:
+    """把表格行导出为 CSV（utf-8-sig，Excel 友好）或 xlsx 下载响应。"""
+    if fmt == "xlsx":
+        import openpyxl
+
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.append(headers)
+        for row in rows:
+            ws.append(row)
+        buf = io.BytesIO()
+        wb.save(buf)
+        buf.seek(0)
+        media_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        full_name = f"{filename}.xlsx"
+        content: Any = buf
+    else:
+        buf = io.StringIO()
+        buf.write("﻿")
+        writer = csv.writer(buf)
+        writer.writerow(headers)
+        writer.writerows(rows)
+        media_type = "text/csv; charset=utf-8"
+        full_name = f"{filename}.csv"
+        content = io.BytesIO(buf.getvalue().encode("utf-8"))
+
+    return StreamingResponse(
+        content,
+        media_type=media_type,
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(full_name)}"},
+    )
+
+
+@router.get("/reports/{report_id}/ufa-fields/export")
+def export_ufa_fields(
+    report_id: uuid.UUID,
+    format: Literal["csv", "xlsx"] = Query("xlsx"),
+    db: Session = Depends(get_db),
+    _user=Depends(get_current_user),
+):
+    """导出指定报告的 UFA 提取结果（最新一次提取运行）。"""
+    report = db.query(Report).filter(Report.id == report_id).first()
+    if not report:
+        raise HTTPException(404, "报告不存在")
+
+    extract_run = (
+        db.query(UFAExtractionRun)
+        .filter(UFAExtractionRun.report_id == report_id)
+        .order_by(UFAExtractionRun.created_at.desc())
+        .first()
+    )
+    if not extract_run:
+        raise HTTPException(404, "该报告暂无提取结果")
+
+    fields = (
+        db.query(UFAFieldValue)
+        .filter(UFAFieldValue.run_id == extract_run.id)
+        .order_by(UFAFieldValue.category, UFAFieldValue.ufa_address)
+        .all()
+    )
+    headers = ["类别", "UFA地址", "项目名称", "原始值", "数值", "来源表序号", "来源行", "来源列"]
+    rows = [
+        [f.category, f.ufa_address, f.label, f.raw_value,
+         float(f.numeric_value) if f.numeric_value is not None else None,
+         f.source_table_index, f.source_row, f.source_col]
+        for f in fields
+    ]
+    filename = f"提取结果_{report.report_type}_{report.period_end}"
+    return _export_response(filename, headers, rows, format)
+
+
+@router.get("/reports/{report_id}/ufa-reconciliations/export")
+def export_ufa_reconciliations(
+    report_id: uuid.UUID,
+    scope: Literal["current", "cross"] = Query("current"),
+    format: Literal["csv", "xlsx"] = Query("xlsx"),
+    db: Session = Depends(get_db),
+    _user=Depends(get_current_user),
+):
+    """导出指定报告的钩稽核对结果（最新一次核对运行）。"""
+    report = db.query(Report).filter(Report.id == report_id).first()
+    if not report:
+        raise HTTPException(404, "报告不存在")
+
+    recon_run = (
+        db.query(UFAReconciliationRun)
+        .filter(UFAReconciliationRun.report_id == report_id, UFAReconciliationRun.scope == scope)
+        .order_by(UFAReconciliationRun.created_at.desc())
+        .first()
+    )
+    if not recon_run:
+        raise HTTPException(404, "该报告暂无核对结果")
+
+    results = (
+        db.query(UFAReconciliationResult)
+        .filter(UFAReconciliationResult.run_id == recon_run.id)
+        .order_by(UFAReconciliationResult.rule_code)
+        .all()
+    )
+    headers = ["规则编号", "规则名称", "勾稽公式", "状态", "级别", "左值", "右值", "差值", "说明"]
+    rows = [
+        [r.rule_code, r.rule_name, r.formula, r.status, r.severity,
+         r.left_value, r.right_value, r.diff_value, r.message]
+        for r in results
+    ]
+    filename = f"核对结果_{scope}_{report.report_type}_{report.period_end}"
+    return _export_response(filename, headers, rows, format)

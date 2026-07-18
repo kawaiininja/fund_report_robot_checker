@@ -1,4 +1,10 @@
-"""Ensure UFA unified rules are migrated and imported from repo docs/."""
+"""Ensure classification unified rules + standalone extraction/recon tables are loaded.
+
+硬切后：
+- classification → unified_rule + classification_rule（004）
+- extraction / reconciliation → 独立业务表（migrate_to_standalone_tables）
+- 不再调用 003/005 灌影子子表
+"""
 
 from __future__ import annotations
 
@@ -11,15 +17,6 @@ if str(BACKEND) not in sys.path:
 
 
 def main() -> int:
-    from app.core.config import settings
-
-    rules_dir = settings.resolved_ufa_rules_dir()
-    if rules_dir is None:
-        print("ERROR: 未找到 UFA 规则目录（需含 基金信息表.xlsx）")
-        return 1
-    excel_path = rules_dir / "表格提取规则表.xlsx"
-    print(f"UFA rules dir: {rules_dir}")
-
     from alembic.config import Config
     from alembic import command
 
@@ -30,9 +27,7 @@ def main() -> int:
     from app.core.database import SessionLocal
     from scripts.rule_migration.category_seed import seed_categories
     from scripts.rule_migration.python_rule_migration import migrate_python_rules
-    from app.services.rule_migration.extraction_rule_importer import import_extraction_rules_from_excel
     from app.services.rule_migration.classification_rule_importer import import_classification_rules
-    from app.services.rule_migration.reconciliation_rule_importer import import_reconciliation_rules_from_excel
 
     db = SessionLocal()
     try:
@@ -41,29 +36,10 @@ def main() -> int:
         db.commit()
         print(f"  categories: {n} nodes")
 
-        print("Importing extraction rules ...")
-        ext = import_extraction_rules_from_excel(db, excel_path)
-        db.commit()
-        print(f"  extraction: imported={ext.imported} updated={ext.updated} skipped={ext.skipped}")
-
         print("Importing classification rules ...")
         cls = import_classification_rules(db)
         db.commit()
         print(f"  classification: imported={cls.imported} updated={cls.updated} skipped={cls.skipped}")
-
-        print("Importing reconciliation rules ...")
-        recon = import_reconciliation_rules_from_excel(db, rules_dir)
-        db.commit()
-        print(f"  reconciliation: imported={recon.imported} updated={recon.updated} skipped={recon.skipped}")
-
-        from app.models.models import UnifiedRule
-        activated = db.query(UnifiedRule).filter(
-            UnifiedRule.rule_kind == "reconciliation",
-            UnifiedRule.status == "draft",
-        ).update({"status": "active", "enabled": True}, synchronize_session=False)
-        if activated:
-            db.commit()
-            print(f"  reconciliation: activated {activated} draft rules")
 
         print("Migrating python decorator rules ...")
         try:
@@ -76,9 +52,20 @@ def main() -> int:
     finally:
         db.close()
 
+    print("Importing standalone fund/extraction/recon tables ...")
+    from scripts.migrate_to_standalone_tables import main as migrate_standalone
+
+    # migrate script uses argparse; invoke as function with no --verify
+    old_argv = sys.argv
+    try:
+        sys.argv = ["migrate_to_standalone_tables.py"]
+        migrate_standalone()
+    finally:
+        sys.argv = old_argv
+
     from app.services.ufa.rules_manager import get_ufa_rules_manager
 
-    snapshot = get_ufa_rules_manager().reload(rules_dir)
+    snapshot = get_ufa_rules_manager().reload()
     print("Reload UFA snapshot:", snapshot)
     return 0
 

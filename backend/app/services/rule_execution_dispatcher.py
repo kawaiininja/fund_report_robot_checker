@@ -102,6 +102,17 @@ class RuleExecutionDispatcher:
             self._write_log(db, result, mode, request_id, ctx.report_id)
             return result
 
+        # 硬切：extraction/reconciliation 统一行不再走 dispatcher（comparison 仍可走旧引擎测试路径）
+        if rule.rule_kind in ("extraction", "reconciliation"):
+            result.status = "error"
+            result.error_code = "RULE_KIND_MOVED"
+            result.error_message = (
+                f"rule_kind={rule.rule_kind} 已迁出统一执行栈；"
+                "提取/勾稽请走 Channel U（独立业务表），勿对 unified 影子行做 test/dry-run"
+            )
+            self._write_log(db, result, mode, request_id, ctx.report_id)
+            return result
+
         try:
             engine_type = rule.engine_type
             if engine_type == "dsl":

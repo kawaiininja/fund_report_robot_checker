@@ -174,9 +174,13 @@ python scripts/run_channel_u_diagnostic.py  # 通道 U 诊断
 
 > 依据 `docs/规则统一治理实施方案-策略A.md`，四类规则（分类/抽取/比对/一致性校验）从"代码+DB+Excel 三处孤立"收敛为"DB 单一真相源 + Excel 作为导入源 + 统一执行调度"。
 
-### 统一表族（迁移 `011_create_unified_rule_tables`）
+### 统一表族（迁移 `011_create_unified_rule_tables`，影子子表已 DROP）
 
-12 张表：`rule_category`（分类树）/ `unified_rule`（统一主表）/ 4 个子表（`classification_rule`/`extraction_rule`/`comparison_rule`/`reconciliation_rule`）/ `rule_version`（版本快照）/ `rule_execution_log`（执行日志）/ `rule_test_case`（测试用例）/ `rule_approval`（审批记录）/ `ruleset_revision`（全局修订号）/ `rule_worker_heartbeat`（worker 心跳）。`audit_issue` 新增 `unified_rule_id`/`rule_version_id` 兼容字段。
+统一栈（Rules 页「报告分类」）：`rule_category` / `unified_rule` / **`classification_rule` 唯一子表** / `rule_version` / `rule_execution_log` / `rule_test_case` / `rule_approval` / `ruleset_revision` / `rule_worker_heartbeat`。`audit_issue` 含 `unified_rule_id`/`rule_version_id`。
+
+独立业务表（Rules 页「基金信息 / 数据提取 / 钩稽公式」+ Channel U 运行时）：`fund_category_info` / `fund_table_info` / `ext_element_rule` / `ext_naming_rule` / `ext_rule_31` / `recon_current_rule` / `recon_cross_rule` / `recon_audit_report_rule` / `recon_accounting_data_rule` / `recon_audit_detail`。
+
+已 DROP（迁移 `d4e5f6a7b8c9`）：`extraction_rule` / `reconciliation_rule` / `comparison_rule`。勿再写入；导入请用 `scripts/migrate_to_standalone_tables.py`（`003`/`005` 已 deprecated）。
 
 ### 规则来源与引擎类型
 
@@ -204,18 +208,19 @@ python scripts/run_channel_u_diagnostic.py  # 通道 U 诊断
 
 ### 迁移脚本（`backend/scripts/rule_migration/`）
 
-> 另有 `backend/app/services/rule_migration/` 存放规则导入器服务（`classification_rule_importer.py` / `extraction_rule_importer.py` / `reconciliation_rule_importer.py`），供上述脚本调用，勿混淆。
+> 另有 `backend/app/services/rule_migration/`：`classification_rule_importer.py` 仍写入统一栈；`extraction_rule_importer.py` / `reconciliation_rule_importer.py` 已 deprecated（抛错）。独立表导入见 `scripts/migrate_to_standalone_tables.py`。
 
 | 脚本 | 作用 |
 |------|------|
 | `002_seed_categories.py` | 初始化分类树 21 节点 |
-| `003_import_extraction_rules.py` | Excel 提取规则 → DB |
-| `004_import_classification_rules.py` | `filename_parser` 分类逻辑 → DB |
-| `005_import_reconciliation_rules.py` | Excel 勾稽规则 → DB + 版本快照 |
+| `003_import_extraction_rules.py` | **DEPRECATED**（exit 2）→ 改用 `migrate_to_standalone_tables.py` |
+| `004_import_classification_rules.py` | `filename_parser` 分类逻辑 → `unified_rule` + `classification_rule` |
+| `005_import_reconciliation_rules.py` | **DEPRECATED**（exit 2）→ 改用 `migrate_to_standalone_tables.py` |
+| `migrate_to_standalone_tables.py` | Excel → `fund_*` / `ext_*` / `recon_*` |
 | `006_migrate_python_rules.py` | `@register_rule` 元数据 → DB |
 | `007_backfill_issue_rule_refs.py` | 回填历史 issue `unified_rule_id` |
-| `validate_consistency.py` | 各阶段一致性校验 |
-| `validate_excel_vs_db.py` | Excel vs DB 差异校验（R1 P0 红线） |
+| `validate_consistency.py` | 分类 + 独立表一致性校验 |
+| `validate_excel_vs_db.py` | Excel vs 独立勾稽表差异校验 |
 
 ### API 端点
 
@@ -740,7 +745,7 @@ errors.py               ← UFA 专用异常类型
 
 > **架构变更**：原 `ufa/reconciliation/` 子目录（9 个文件：engine/evaluator/formula_ast/formula_cache/formula_parser/models/postgres_data_loader/postgres_sink）已删除，勾稽执行引擎迁移至 `fund_extractor/reconciliation/`（通过 `pg_data_loader.py` 的 `from fund_extractor.reconciliation.data_loader import ExtractionRunMeta` 桥接）。`channel_u_service.py`（位于 `services/` 根目录，非 `ufa/` 下）编排整个通道U流程：提取 → 加载 → 勾稽 → 落库。
 
-修改勾稽规则/字段映射时，先查 `docs/字段映射与勾稽校验对应方案.md`，再定位到上述对应文件。`RULE_SOURCE=db` 时规则从 `unified_rule`/`reconciliation_rule` 表读取；`excel` 时从 `UFA_RULES_DIR` 读 Excel；`legacy` 时用内置硬编码。
+修改勾稽规则/字段映射时，先查 `docs/字段映射与勾稽校验对应方案.md`，再定位到上述对应文件。Channel U / `DbConfigLoader` **只读独立业务表**（`recon_*` + `recon_audit_detail` + `ext_*` + `fund_*`），不再读 unified 影子子表。
 
 ### 前端审核工作台（audit-workbench）composable 架构
 

@@ -15,6 +15,7 @@ Create Date: 2026-07-04 14:00:00.000000
 from alembic import op
 import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql
+import uuid
 
 
 revision = "013_add_page_config_tables"
@@ -123,22 +124,100 @@ def upgrade() -> None:
     op.create_index("ix_ccl_created_at", "config_change_log", ["created_at"])
 
     # 5. 种子数据：规则引擎页面 4 个默认模块
-    op.execute("""
-        INSERT INTO page_module_registry (id, page_key, module_key, display_name, icon, rule_kind, sort_order, config_schema, meta)
-        VALUES
-            (gen_random_uuid(), 'rules_engine', 'classification', '报告分类', '🏷️', 'classification', 1,
-                '{"type":"object","properties":{"activeSubCategory":{"type":"string"},"filters":{"type":"object"},"page":{"type":"integer","minimum":1},"pageSize":{"type":"integer","minimum":1,"maximum":200},"selectAll":{"type":"boolean"}}}',
-                '{"defaultPageSize":50}'),
-            (gen_random_uuid(), 'rules_engine', 'fundInfo', '基金信息', '📊', NULL, 2,
-                '{"type":"object","properties":{"activeSheet":{"type":"string"},"page":{"type":"integer","minimum":1},"pageSize":{"type":"integer","minimum":1,"maximum":200},"search":{"type":"string"}}}',
-                '{"defaultPageSize":20}'),
-            (gen_random_uuid(), 'rules_engine', 'extraction', '数据提取', '📝', 'extraction', 3,
-                '{"type":"object","properties":{"activeSheet":{"type":"string"},"page":{"type":"integer","minimum":1},"pageSize":{"type":"integer","minimum":1,"maximum":200},"search":{"type":"string"}}}',
-                '{"defaultPageSize":50}'),
-            (gen_random_uuid(), 'rules_engine', 'reconciliation', '钩稽公式', '🔗', 'reconciliation', 4,
-                '{"type":"object","properties":{"activeSheet":{"type":"string"},"page":{"type":"integer","minimum":1},"pageSize":{"type":"integer","minimum":1,"maximum":200},"search":{"type":"string"}}}',
-                '{"defaultPageSize":50}')
-    """)
+    page_module_registry = sa.table(
+        "page_module_registry",
+        sa.column("id", postgresql.UUID(as_uuid=True)),
+        sa.column("page_key", sa.String(length=64)),
+        sa.column("module_key", sa.String(length=64)),
+        sa.column("display_name", sa.String(length=128)),
+        sa.column("icon", sa.String(length=32)),
+        sa.column("rule_kind", sa.String(length=32)),
+        sa.column("sort_order", sa.Integer()),
+        sa.column("config_schema", postgresql.JSONB(astext_type=sa.Text())),
+        sa.column("meta", postgresql.JSONB(astext_type=sa.Text())),
+    )
+    op.bulk_insert(
+        page_module_registry,
+        [
+            {
+                "id": uuid.uuid4(),
+                "page_key": "rules_engine",
+                "module_key": "classification",
+                "display_name": "报告分类",
+                "icon": "🏷️",
+                "rule_kind": "classification",
+                "sort_order": 1,
+                "config_schema": {
+                    "type": "object",
+                    "properties": {
+                        "activeSubCategory": {"type": "string"},
+                        "filters": {"type": "object"},
+                        "page": {"type": "integer", "minimum": 1},
+                        "pageSize": {"type": "integer", "minimum": 1, "maximum": 200},
+                        "selectAll": {"type": "boolean"},
+                    },
+                },
+                "meta": {"defaultPageSize": 50},
+            },
+            {
+                "id": uuid.uuid4(),
+                "page_key": "rules_engine",
+                "module_key": "fundInfo",
+                "display_name": "基金信息",
+                "icon": "📊",
+                "rule_kind": None,
+                "sort_order": 2,
+                "config_schema": {
+                    "type": "object",
+                    "properties": {
+                        "activeSheet": {"type": "string"},
+                        "page": {"type": "integer", "minimum": 1},
+                        "pageSize": {"type": "integer", "minimum": 1, "maximum": 200},
+                        "search": {"type": "string"},
+                    },
+                },
+                "meta": {"defaultPageSize": 20},
+            },
+            {
+                "id": uuid.uuid4(),
+                "page_key": "rules_engine",
+                "module_key": "extraction",
+                "display_name": "数据提取",
+                "icon": "📝",
+                "rule_kind": "extraction",
+                "sort_order": 3,
+                "config_schema": {
+                    "type": "object",
+                    "properties": {
+                        "activeSheet": {"type": "string"},
+                        "page": {"type": "integer", "minimum": 1},
+                        "pageSize": {"type": "integer", "minimum": 1, "maximum": 200},
+                        "search": {"type": "string"},
+                    },
+                },
+                "meta": {"defaultPageSize": 50},
+            },
+            {
+                "id": uuid.uuid4(),
+                "page_key": "rules_engine",
+                "module_key": "reconciliation",
+                "display_name": "钩稽公式",
+                "icon": "🔗",
+                "rule_kind": "reconciliation",
+                "sort_order": 4,
+                "config_schema": {
+                    "type": "object",
+                    "properties": {
+                        "activeSheet": {"type": "string"},
+                        "page": {"type": "integer", "minimum": 1},
+                        "pageSize": {"type": "integer", "minimum": 1, "maximum": 200},
+                        "search": {"type": "string"},
+                    },
+                },
+                "meta": {"defaultPageSize": 50},
+            },
+        ],
+    )
 
 
 def downgrade() -> None:

@@ -9,6 +9,16 @@ import { useRouter } from 'vue-router'
 import { listReports, uploadReports, batchExportDocs } from '@/api/report'
 import { useQuickPagination } from '@/composables/useQuickPagination'
 import { inject } from 'vue'
+import {
+  PERIODIC_NODES,
+  LEGAL_NODES,
+  LEGAL_LINKS,
+  RECON_RULES,
+  RULE_NUMERALS,
+  computeReconLayout,
+  type LayoutConfig,
+  type ReconNode,
+} from './reconGraph'
 
 const router = useRouter()
 const toast: any = inject('toast')
@@ -51,62 +61,122 @@ const docTypeOptions = ['基金合同', '托管协议', '招募说明书', '产�
 const fundOptions = ['华安策略优选混合', '华安创新证券', '华安安心收益债券', '华安现金富利货币', '华安沪深300ETF联接']
 const timeRangeOptions = ['近1周', '近1月', '近3月', '近6月', '近1年', '全部']
 
-// 文档关联关系图数据
-const relationGraph = ref({
-  fundName: '华安策略优选混合',
-  fundCode: '005123',
-  nodes: [
-    { id: 'contract', label: '基金合同', type: '法律文件', status: 'active', desc: '基础法律文件' },
-    { id: 'prospectus', label: '招募说明书', type: '法律文件', status: 'active', desc: '衍生自合同' },
-    { id: 'summary', label: '产品资料概要', type: '法律文件', status: 'active', desc: '摘要文件' },
-    { id: 'q4', label: '2025Q4 四季报', type: '定期报告', status: 'completed', desc: '审核完成' },
-    { id: 'q3', label: '2025Q3 三季报', type: '定期报告', status: 'completed', desc: '审核完成' },
-    { id: 'mid', label: '2025年中 半年报', type: '定期报告', status: 'completed', desc: '审核完成' },
-    { id: 'annual', label: '2025年年报', type: '定期报告', status: 'auditing', desc: '审核中' },
-  ],
-  links: [
-    { from: 'contract', to: 'prospectus', label: '衍生' },
-    { from: 'prospectus', to: 'summary', label: '摘要' },
-    { from: 'summary', to: 'q4', label: '披露' },
-    { from: 'q4', to: 'q3', label: '跨期' },
-    { from: 'q3', to: 'mid', label: '跨期' },
-    { from: 'mid', to: 'annual', label: '跨期' },
-  ],
+// ---- 文档关联关系图（定期报告钩稽关系） ----
+const LAYOUT_CONFIG: LayoutConfig = { nodeW: 110, nodeH: 46, gapX: 36, gapY: 56, startX: 20 }
+
+// 基金选择器：纯示意标签，8 条规则对所有基金通用（方案 A 纯可视化）
+const selectedFundName = ref('华安策略优选混合')
+
+const reconLayout = computed(() =>
+  computeReconLayout(PERIODIC_NODES, RECON_RULES, LAYOUT_CONFIG, LEGAL_NODES),
+)
+
+const allNodes = computed<ReconNode[]>(() => [
+  ...reconLayout.value.legalNodes,
+  ...reconLayout.value.currentNodes,
+  ...reconLayout.value.prevNodes,
+])
+
+interface RenderedEdge {
+  key: string
+  d: string
+  labelX: number
+  labelY: number
+  label: string
+  stroke: string
+  dashed: boolean
+  marker: string
+}
+
+const renderedEdges = computed<RenderedEdge[]>(() => {
+  const { positions, nodeW, nodeH } = reconLayout.value
+  const edges: RenderedEdge[] = []
+
+  // 法律文件泛化连线（灰色虚线）
+  for (const link of LEGAL_LINKS) {
+    const f = positions[link.from]
+    const t = positions[link.to]
+    if (!f || !t) continue
+    const sameRow = Math.abs(f.y - t.y) < 1
+    const d = sameRow
+      ? `M ${f.x + nodeW} ${f.y + nodeH / 2} L ${t.x} ${t.y + nodeH / 2}`
+      : `M ${f.x + nodeW / 2} ${f.y + nodeH} L ${t.x + nodeW / 2} ${t.y}`
+    edges.push({
+      key: `legal-${link.from}-${link.to}`,
+      d,
+      labelX: sameRow ? (f.x + nodeW + t.x) / 2 : f.x + nodeW / 2 + 10,
+      labelY: sameRow ? f.y + nodeH / 2 - 6 : (f.y + nodeH + t.y) / 2,
+      label: link.label,
+      stroke: '#94A3B8',
+      dashed: true,
+      marker: 'arrowhead-gray',
+    })
+  }
+
+  // 8 条钩稽规则
+  for (const rule of RECON_RULES) {
+    const f = positions[rule.from]
+    const t = positions[rule.to]
+    if (!f || !t) continue
+    if (rule.type === 'same-year') {
+      // 同年：本年行上方弧线，from 左边缘 → to 右边缘
+      const sx = f.x
+      const sy = f.y + nodeH / 2
+      const ex = t.x + nodeW
+      const ey = t.y + nodeH / 2
+      const midX = (sx + ex) / 2
+      const span = Math.abs(sx - ex)
+      const arcH = 24 + span * 0.28
+      const ctrlY = Math.min(sy, ey) - arcH
+      edges.push({
+        key: `rule-${rule.id}`,
+        d: `M ${sx} ${sy} Q ${midX} ${ctrlY} ${ex} ${ey}`,
+        labelX: midX,
+        labelY: ctrlY + 4,
+        label: RULE_NUMERALS[rule.id] ?? String(rule.id),
+        stroke: '#16A34A',
+        dashed: false,
+        marker: 'arrowhead-green',
+      })
+    } else {
+      // 跨年：from 底边 → to 顶边
+      const sx = f.x + nodeW / 2
+      const sy = f.y + nodeH
+      const ex = t.x + nodeW / 2
+      const ey = t.y
+      edges.push({
+        key: `rule-${rule.id}`,
+        d: `M ${sx} ${sy} L ${ex} ${ey}`,
+        labelX: (sx + ex) / 2 + 8,
+        labelY: (sy + ey) / 2,
+        label: RULE_NUMERALS[rule.id] ?? String(rule.id),
+        stroke: '#EA580C',
+        dashed: true,
+        marker: 'arrowhead-orange',
+      })
+    }
+  }
+
+  return edges
 })
 
-// 预计算节点位置（双行布局）
-const graphLayout = computed(() => {
-  const nodeW = 130
-  const nodeH = 52
-  const gapX = 20
-  const gapY = 60
-  const startX = 20
-  const legalNodes = relationGraph.value.nodes.filter(n => n.type === '法律文件')
-  const reportNodes = relationGraph.value.nodes.filter(n => n.type === '定期报告')
+function nodeFill(node: ReconNode): string {
+  if (node.yearBand === 'legal') return '#EEF2FF'
+  if (node.yearBand === 'previous') return '#FEF3C7'
+  return '#F0FDF4'
+}
 
-  const positions: Record<string, { x: number; y: number }> = {}
+function nodeStroke(node: ReconNode): string {
+  if (node.yearBand === 'legal') return '#C7D2FE'
+  if (node.yearBand === 'previous') return '#FCD34D'
+  return '#BBF7D0'
+}
 
-  // 上行：法律文件居中
-  const legalTotalW = legalNodes.length * nodeW + (legalNodes.length - 1) * gapX
-  const reportTotalW = reportNodes.length * nodeW + (reportNodes.length - 1) * gapX
-  const maxRowW = Math.max(legalTotalW, reportTotalW)
-
-  const legalStartX = startX + (maxRowW - legalTotalW) / 2
-  legalNodes.forEach((n, i) => {
-    positions[n.id] = { x: legalStartX + i * (nodeW + gapX), y: 16 }
-  })
-
-  // 下行：定期报告
-  const reportStartX = startX + (maxRowW - reportTotalW) / 2
-  reportNodes.forEach((n, i) => {
-    positions[n.id] = { x: reportStartX + i * (nodeW + gapX), y: 16 + nodeH + gapY }
-  })
-
-  const svgW = maxRowW + startX * 2
-  const svgH = 16 + (nodeH + gapY) * 2
-
-  return { positions, nodeW, nodeH, svgW, svgH, legalNodes, reportNodes }
-})
+function nodeTextColor(node: ReconNode): string {
+  if (node.yearBand === 'legal') return '#4338CA'
+  if (node.yearBand === 'previous') return '#92400E'
+  return '#166534'
+}
 
 // 各Tab Mock数据
 const legalDocs = [
@@ -464,76 +534,85 @@ async function handleDocDownload(doc: any) {
       <div class="card-header">
         <span class="card-title">🔗 文档关联关系</span>
         <div class="action-btns">
-          <select v-model="relationGraph.fundName" style="padding: 4px 8px; border: 1px solid var(--border); border-radius: 4px; font-size: 12px;">
+          <select v-model="selectedFundName" style="padding: 4px 8px; border: 1px solid var(--border); border-radius: 4px; font-size: 12px;">
             <option v-for="f in fundOptions" :key="f">{{ f }}</option>
           </select>
+          <span style="font-size: 11px; color: var(--text-sub);">示意图，非实时数据</span>
         </div>
       </div>
       <div class="relation-graph">
         <!-- 行标签 -->
         <div class="relation-row-labels">
           <div class="row-label legal-label">法律文件</div>
-          <div class="row-label report-label">定期报告</div>
+          <div class="row-label report-label">本年</div>
+          <div class="row-label prev-label">上一年</div>
         </div>
         <!-- SVG 图 -->
         <div class="relation-svg-wrap">
-          <svg :viewBox="`0 0 ${graphLayout.svgW} ${graphLayout.svgH}`" width="100%" :style="{ maxHeight: graphLayout.svgH + 'px' }">
+          <svg :viewBox="`0 0 ${reconLayout.svgW} ${reconLayout.svgH}`">
             <defs>
-              <marker id="arrowhead" markerWidth="8" markerHeight="6" refX="8" refY="3" orient="auto">
+              <marker id="arrowhead-gray" markerWidth="8" markerHeight="6" refX="8" refY="3" orient="auto">
                 <polygon points="0 0, 8 3, 0 6" fill="#94A3B8" />
               </marker>
-              <marker id="arrowhead-highlight" markerWidth="8" markerHeight="6" refX="8" refY="3" orient="auto">
-                <polygon points="0 0, 8 3, 0 6" fill="#6366F1" />
+              <marker id="arrowhead-green" markerWidth="8" markerHeight="6" refX="8" refY="3" orient="auto">
+                <polygon points="0 0, 8 3, 0 6" fill="#16A34A" />
+              </marker>
+              <marker id="arrowhead-orange" markerWidth="8" markerHeight="6" refX="8" refY="3" orient="auto">
+                <polygon points="0 0, 8 3, 0 6" fill="#EA580C" />
               </marker>
             </defs>
-            <!-- 连线 -->
-            <g v-for="(link, i) in relationGraph.links" :key="'l'+i">
-              <line
-                :x1="graphLayout.positions[link.from].x + graphLayout.nodeW"
-                :y1="graphLayout.positions[link.from].y + graphLayout.nodeH / 2"
-                :x2="graphLayout.positions[link.to].x"
-                :y2="graphLayout.positions[link.to].y + graphLayout.nodeH / 2"
-                stroke="#CBD5E1" stroke-width="1.5" stroke-dasharray="4 2"
-                marker-end="url(#arrowhead)"
+            <!-- 连线（法律灰色虚线 / 同年绿色实线弧 / 跨年橙色虚线） -->
+            <g v-for="edge in renderedEdges" :key="edge.key">
+              <path
+                :d="edge.d"
+                :stroke="edge.stroke"
+                stroke-width="1.8"
+                :stroke-dasharray="edge.dashed ? '5 3' : 'none'"
+                fill="none"
+                :marker-end="`url(#${edge.marker})`"
               />
               <text
-                :x="(graphLayout.positions[link.from].x + graphLayout.nodeW + graphLayout.positions[link.to].x) / 2"
-                :y="Math.min(graphLayout.positions[link.from].y, graphLayout.positions[link.to].y) + graphLayout.nodeH / 2 - 8"
-                text-anchor="middle" font-size="10" fill="#94A3B8"
-              >{{ link.label }}</text>
+                :x="edge.labelX"
+                :y="edge.labelY"
+                text-anchor="middle"
+                font-size="10"
+                :fill="edge.stroke"
+              >{{ edge.label }}</text>
             </g>
             <!-- 节点 -->
-            <g v-for="node in relationGraph.nodes" :key="node.id" class="graph-node">
+            <g v-for="node in allNodes" :key="node.id" class="graph-node">
               <rect
-                :x="graphLayout.positions[node.id].x"
-                :y="graphLayout.positions[node.id].y"
-                :width="graphLayout.nodeW"
-                :height="graphLayout.nodeH"
+                :x="reconLayout.positions[node.id].x"
+                :y="reconLayout.positions[node.id].y"
+                :width="reconLayout.nodeW"
+                :height="reconLayout.nodeH"
                 rx="8"
-                :fill="node.type === '法律文件' ? '#EEF2FF' : node.status === 'auditing' ? '#FEF3C7' : '#F0FDF4'"
-                :stroke="node.type === '法律文件' ? '#C7D2FE' : node.status === 'auditing' ? '#FCD34D' : '#BBF7D0'"
+                :fill="nodeFill(node)"
+                :stroke="nodeStroke(node)"
                 stroke-width="1.5"
               />
               <text
-                :x="graphLayout.positions[node.id].x + graphLayout.nodeW / 2"
-                :y="graphLayout.positions[node.id].y + 22"
+                :x="reconLayout.positions[node.id].x + reconLayout.nodeW / 2"
+                :y="reconLayout.positions[node.id].y + 22"
                 text-anchor="middle" font-size="12" font-weight="600"
-                :fill="node.type === '法律文件' ? '#4338CA' : node.status === 'auditing' ? '#92400E' : '#166534'"
-              >{{ node.label.split(/[\s\n]/)[0] }}</text>
+                :fill="nodeTextColor(node)"
+              >{{ node.subLabel || node.label }}</text>
               <text
-                :x="graphLayout.positions[node.id].x + graphLayout.nodeW / 2"
-                :y="graphLayout.positions[node.id].y + 38"
-                text-anchor="middle" font-size="10" fill="#64748B"
-              >{{ node.label.split(/[\s\n]/).slice(1).join(' ') || node.desc }}</text>
+                v-if="node.subLabel"
+                :x="reconLayout.positions[node.id].x + reconLayout.nodeW / 2"
+                :y="reconLayout.positions[node.id].y + 38"
+                text-anchor="middle" font-size="11"
+                :fill="nodeTextColor(node)"
+              >{{ node.label }}</text>
             </g>
           </svg>
         </div>
         <!-- 图例 -->
         <div class="relation-legend">
+          <span class="rl-item"><span class="rl-dot" style="background: #16A34A;"></span>同年核对（②③⑤⑥⑦）</span>
+          <span class="rl-item"><span class="rl-dot" style="background: #EA580C;"></span>跨年核对（①④⑧）</span>
           <span class="rl-item"><span class="rl-dot" style="background: #C7D2FE;"></span>法律文件</span>
-          <span class="rl-item"><span class="rl-dot" style="background: #BBF7D0;"></span>已完成报告</span>
-          <span class="rl-item"><span class="rl-dot" style="background: #FCD34D;"></span>审核中</span>
-          <span class="rl-item" style="margin-left: auto; font-size: 11px; color: var(--text-sub);">虚线箭头表示文档间关联</span>
+          <span class="rl-item" style="margin-left: auto; font-size: 11px; color: var(--text-sub);">①~⑧ 为钩稽规则编号</span>
         </div>
       </div>
     </div>
@@ -782,11 +861,13 @@ async function handleDocDownload(doc: any) {
 
 .legal-label { color: #4338CA; }
 .report-label { color: #166534; }
+.prev-label { color: #92400E; }
 
 .relation-svg-wrap {
   flex: 1;
   overflow-x: auto;
   padding: 0 12px;
+  min-width: 0;
 }
 
 .relation-svg-wrap svg {

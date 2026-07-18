@@ -31,6 +31,9 @@ from ..models.models import (
     ReconAccountingDataRule,
     User,
 )
+from ..services.ufa.rule_change import notify_rules_changed, validate_recon_formula
+
+_FORMULA_HEADER = "勾稽公式"
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -148,6 +151,19 @@ def list_reconciliation_rules(
     return result
 
 
+@router.post("/validate")
+def validate_formula_endpoint(
+    payload: dict,
+    current_user: User = Depends(get_current_user),
+):
+    """在线校验勾稽公式：语法错误返回 valid=false，语义问题作为 warnings 返回。"""
+    return validate_recon_formula(
+        payload.get("formula", ""),
+        rule_no=payload.get("rule_no", ""),
+        rule_sheet=payload.get("sheet", ""),
+    )
+
+
 @router.post("/rows")
 def add_row_endpoint(
     sheet: str = Query(..., description="Sheet 名称"),
@@ -159,9 +175,15 @@ def add_row_endpoint(
     config = SHEET_CONFIGS.get(sheet)
     if config is None:
         raise HTTPException(status_code=400, detail=f"Sheet 不存在: {sheet}")
-    result = add_row(db, config, payload.get("data", payload))
+    data = payload.get("data", payload)
+    check = _validate_formula_in_payload(data, sheet)
+    result = add_row(db, config, data)
     if not result.get("success"):
         raise HTTPException(status_code=400, detail=result.get("error", "新增失败"))
+    result["warnings"] = check["warnings"]
+    result["rules_changed"] = notify_rules_changed(
+        db, current_user.id, f"{sheet} 新增规则"
+    )
     return result
 
 
@@ -177,9 +199,15 @@ def update_row_endpoint(
     config = SHEET_CONFIGS.get(sheet)
     if config is None:
         raise HTTPException(status_code=400, detail=f"Sheet 不存在: {sheet}")
-    result = update_row(db, config, record_id, payload.get("data", payload))
+    data = payload.get("data", payload)
+    check = _validate_formula_in_payload(data, sheet)
+    result = update_row(db, config, record_id, data)
     if not result.get("success"):
         raise HTTPException(status_code=404, detail=result.get("error", "记录不存在"))
+    result["warnings"] = check["warnings"]
+    result["rules_changed"] = notify_rules_changed(
+        db, current_user.id, f"{sheet} 更新规则 {record_id}"
+    )
     return result
 
 
@@ -197,7 +225,27 @@ def delete_row_endpoint(
     result = delete_row(db, config, record_id)
     if not result.get("success"):
         raise HTTPException(status_code=404, detail=result.get("error", "记录不存在"))
+    result["rules_changed"] = notify_rules_changed(
+        db, current_user.id, f"{sheet} 删除规则 {record_id}"
+    )
     return result
+
+
+def _validate_formula_in_payload(data: dict, sheet: str) -> dict:
+    """payload 中含勾稽公式字段时做语法校验，语法错误直接 400。"""
+    if _FORMULA_HEADER not in data:
+        return {"warnings": []}
+    check = validate_recon_formula(
+        data.get(_FORMULA_HEADER, ""),
+        rule_no=data.get("序号", ""),
+        rule_sheet=sheet,
+    )
+    if not check["valid"]:
+        raise HTTPException(
+            status_code=400,
+            detail=f"勾稽公式语法错误: {check['error']}",
+        )
+    return check
 
 
 @router.get("/export")
@@ -232,4 +280,5 @@ async def import_rows(
         raise HTTPException(status_code=400, detail=f"Sheet 不存在: {sheet}")
     file_content = await file.read()
     result = import_rows_from_upload(db, config, file_content, file.filename or "")
+    result["rules_changed"] = notify_rules_changed(db, current_user.id, f"{sheet} 导入 Excel")
     return result

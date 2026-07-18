@@ -18,9 +18,6 @@ from app.models.models import (
     RuleCategory,
     UnifiedRule,
     ClassificationRule,
-    ExtractionRule,
-    ComparisonRule,
-    ReconciliationRule,
     RuleVersion,
     RuleExecutionLog,
     RuleTestCase,
@@ -38,7 +35,6 @@ class TestUnifiedRuleSchemaCreation:
         from app.core.database import Base
         expected = {
             "rule_category", "unified_rule", "classification_rule",
-            "extraction_rule", "comparison_rule", "reconciliation_rule",
             "rule_version", "rule_execution_log", "rule_test_case",
             "rule_approval", "ruleset_revision", "rule_worker_heartbeat",
         }
@@ -187,69 +183,13 @@ class TestSubTypeTables:
         assert sub.production_enabled is False
         assert sub.keywords == {"all": ["货币", "现金"]}
 
-    def test_extraction_rule(self, db):
-        rule = self._create_unified_rule(db, "extraction", "EXT-001")
-        sub = ExtractionRule(
-            rule_id=rule.id,
-            report_type="年报",
-            table_name="资产负债表",
-            total_cols="6",
-            item_col="A",
-            data_start_col="B",
-            item_start_row=3,
-            column_names={"B": "期末数", "C": "上年度"},
-            split_col="C",
-            split_keyword="上年度",
-        )
-        db.add(sub)
-        db.commit()
-        db.refresh(sub)
-
-        assert sub.table_name == "资产负债表"
-        assert sub.column_names["B"] == "期末数"
-
-    def test_comparison_rule(self, db):
-        rule = self._create_unified_rule(db, "comparison", "CMP-001")
-        sub = ComparisonRule(
-            rule_id=rule.id,
-            left_ufa="报表.资产负债表.资产总计.期末",
-            right_ufa="报表.资产负债表.负债及所有者权益总计.期末",
-            operator="eq",
-            tolerance_abs=0.01,
-            mapping_direction="report→standard",
-        )
-        db.add(sub)
-        db.commit()
-        db.refresh(sub)
-
-        assert sub.operator == "eq"
-        assert float(sub.tolerance_abs) == 0.01
-
-    def test_reconciliation_rule(self, db):
-        rule = self._create_unified_rule(db, "reconciliation", "RECON-001")
-        sub = ReconciliationRule(
-            rule_id=rule.id,
-            recon_scope="current",
-            formula="[资产总计] == [负债合计] + [所有者权益合计]",
-            raw_formula="资产总计=负债合计+所有者权益合计",
-            rule_sheet="当期勾稽",
-            rule_no="G-001",
-        )
-        db.add(sub)
-        db.commit()
-        db.refresh(sub)
-
-        assert sub.recon_scope == "current"
-        assert sub.rule_no == "G-001"
-
-
 class TestRuleVersionAndCircularFK:
     """版本快照与循环外键。"""
 
     def test_create_version_and_link_current(self, db):
         rule = UnifiedRule(
             id=uuid.uuid4(),
-            rule_kind="reconciliation",
+            rule_kind="classification",
             code="VER-001",
             name="版本测试",
         )

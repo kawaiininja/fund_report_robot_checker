@@ -59,15 +59,6 @@ const FALLBACK_CATEGORIES: RuleCategoryNode[] = [
     { id: '报告分类规则.基金类型识别', code: '报告分类规则.基金类型识别', name: '基金类型识别', icon: null, ruleKind: 'classification', sortOrder: 1, count: 0, children: [] },
     { id: '报告分类规则.报告类型识别', code: '报告分类规则.报告类型识别', name: '报告类型识别', icon: null, ruleKind: 'classification', sortOrder: 2, count: 0, children: [] },
   ]},
-  { id: '字段抽取规则', code: '字段抽取规则', name: '字段抽取规则', icon: '📝', ruleKind: 'extraction', sortOrder: 2, count: 0, children: [
-    { id: '字段抽取规则.表格数据', code: '字段抽取规则.表格数据', name: '表格数据', icon: null, ruleKind: 'extraction', sortOrder: 1, count: 0, children: [] },
-    { id: '字段抽取规则.文本段落', code: '字段抽取规则.文本段落', name: '文本段落', icon: null, ruleKind: 'extraction', sortOrder: 2, count: 0, children: [] },
-  ]},
-  { id: '一致性校验规则', code: '一致性校验规则', name: '一致性校验规则', icon: '🔗', ruleKind: 'reconciliation', sortOrder: 3, count: 0, children: [
-    { id: '一致性校验规则.文档内', code: '一致性校验规则.文档内', name: '文档内', icon: null, ruleKind: 'reconciliation', sortOrder: 1, count: 0, children: [] },
-    { id: '一致性校验规则.跨文档', code: '一致性校验规则.跨文档', name: '跨文档', icon: null, ruleKind: 'reconciliation', sortOrder: 2, count: 0, children: [] },
-    { id: '一致性校验规则.跨期', code: '一致性校验规则.跨期', name: '跨期', icon: null, ruleKind: 'reconciliation', sortOrder: 3, count: 0, children: [] },
-  ]},
 ]
 
 const ruleCategories = ref<RuleCategoryNode[]>(FALLBACK_CATEGORIES)
@@ -175,18 +166,6 @@ async function openEditModal(rule: any) {
   try {
     const detail = await getUnifiedRuleDetail(rule.id)
     editingDetail.value = detail
-    if (detail.extractionDetail) {
-      const ext = detail.extractionDetail
-      editRule.value.reportType = ext.reportType || ''
-      editRule.value.tableName = ext.tableName || ''
-      editRule.value.totalCols = ext.totalCols || ''
-      editRule.value.itemCol = ext.itemCol || 'A'
-      editRule.value.dataStartCol = ext.dataStartCol || 'B'
-      editRule.value.itemStartRow = ext.itemStartRow || 1
-      editRule.value.columnNames = ext.columnNames.join(', ')
-      editRule.value.splitCol = ext.splitCol || ''
-      editRule.value.splitKeyword = ext.splitKeyword || ''
-    }
     if (detail.classificationDetail) {
       const cls = detail.classificationDetail
       editRule.value.classifyTarget = cls.classifyTarget || ''
@@ -440,9 +419,8 @@ async function loadCategoryTree() {
       id: 'all', code: 'all', name: '全部规则', icon: '📋',
       ruleKind: null, sortOrder: 0, count: tree.total, children: [],
     }
-    // 仅保留三个核心分类
-    const coreKinds = ['classification', 'extraction', 'reconciliation']
-    const filteredNodes = tree.nodes.filter(n => n.ruleKind && coreKinds.includes(n.ruleKind))
+    // 硬切：统一分类树仅 classification（提取/勾稽走独立 Tab）
+    const filteredNodes = (tree.nodes || []).filter(n => n.ruleKind === 'classification')
     ruleCategories.value = [allNode, ...filteredNodes]
   } catch (e) {
     console.warn('分类树加载失败，使用本地 fallback', e)
@@ -1967,53 +1945,6 @@ async function handleImportFile(e: Event) {
             <label class="form-label">匹配模式 / 引擎引用</label>
             <input v-model="editRule.pattern" class="form-input" style="font-family: 'SF Mono', monospace;" />
           </div>
-
-          <!-- 抽取规则子表字段 -->
-          <template v-if="editingRule?.ruleKind === 'extraction' && !loadingDetail">
-            <div class="form-row">
-              <label class="form-label">报告类型</label>
-              <select v-model="editRule.reportType" class="form-select">
-                <option value="">请选择</option>
-                <option>年报</option><option>中报</option><option>季报</option>
-              </select>
-            </div>
-            <div class="form-row">
-              <label class="form-label">标准表名</label>
-              <input v-model="editRule.tableName" class="form-input" />
-            </div>
-            <div class="form-row" style="display: flex; gap: 12px;">
-              <div style="flex: 1;">
-                <label class="form-label">总列数</label>
-                <input v-model="editRule.totalCols" class="form-input" placeholder="X=动态" />
-              </div>
-              <div style="flex: 1;">
-                <label class="form-label">项目列</label>
-                <input v-model="editRule.itemCol" class="form-input" placeholder="A/B/C" />
-              </div>
-              <div style="flex: 1;">
-                <label class="form-label">数据起始列</label>
-                <input v-model="editRule.dataStartCol" class="form-input" />
-              </div>
-              <div style="flex: 1;">
-                <label class="form-label">项目起始行</label>
-                <input v-model.number="editRule.itemStartRow" type="number" class="form-input" />
-              </div>
-            </div>
-            <div class="form-row">
-              <label class="form-label">标准列名（逗号分隔）</label>
-              <input v-model="editRule.columnNames" class="form-input" placeholder="期末数, 上年度" />
-            </div>
-            <div class="form-row" style="display: flex; gap: 12px;">
-              <div style="flex: 1;">
-                <label class="form-label">分割列</label>
-                <input v-model="editRule.splitCol" class="form-input" placeholder="无则留空" />
-              </div>
-              <div style="flex: 1;">
-                <label class="form-label">分割关键词</label>
-                <input v-model="editRule.splitKeyword" class="form-input" placeholder="如：上年度" />
-              </div>
-            </div>
-          </template>
 
           <!-- 分类规则子表字段 -->
           <template v-if="editingRule?.ruleKind === 'classification' && !loadingDetail">

@@ -20,9 +20,6 @@ from app.models.models import (  # noqa: F401 — ensure all models are imported
     RuleCategory,
     UnifiedRule,
     ClassificationRule,
-    ExtractionRule,
-    ComparisonRule,
-    ReconciliationRule,
     RuleVersion,
     RuleExecutionLog,
     RuleTestCase,
@@ -44,6 +41,8 @@ from app.models.models import (  # noqa: F401 — ensure all models are imported
     ReconAuditDetail,
     ReconCurrentRule,
     ReconCrossRule,
+    ReconAuditReportRule,
+    ReconAccountingDataRule,
 )
 
 config = context.config

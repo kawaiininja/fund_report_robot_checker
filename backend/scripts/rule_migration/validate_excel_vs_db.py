@@ -23,7 +23,13 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from app.core.database import SessionLocal
-from app.models.models import UnifiedRule, ReconciliationRule as ReconRuleModel
+from app.models.models import (
+    ReconAuditDetail,
+    ReconCurrentRule,
+    ReconCrossRule,
+    ReconAuditReportRule,
+    ReconAccountingDataRule,
+)
 
 
 @dataclass
@@ -95,36 +101,58 @@ def load_excel_rules(rules_dir: str | None) -> dict[tuple[str, str], dict[str, A
 
 
 def load_db_rules(db: Session, include_draft: bool = False) -> dict[tuple[str, str], dict[str, Any]]:
-    """从 DB 加载勾稽规则，返回 {(rule_sheet, rule_no): {formula, ...}}。
+    """从独立业务表加载勾稽规则，返回 {(rule_sheet, rule_no): {formula, ...}}。
 
-    include_draft=True 时包含 draft 规则（用于导入后数据一致性校验）。
-    默认仅 active 规则（用于执行一致性校验）。
+    优先 recon_audit_detail（标准化公式）；当期/跨期无明细时回退 raw 表。
+    同时加载审计报告勾稽 / 账务数据勾稽。include_draft 保留签名兼容，独立表无 draft 概念。
     """
+    _ = include_draft  # 独立表无 status/draft
     result: dict[tuple[str, str], dict[str, Any]] = {}
-    query = db.query(UnifiedRule).filter(
-        UnifiedRule.rule_kind == "reconciliation",
-        UnifiedRule.enabled == True,  # noqa: E712
-    )
-    if not include_draft:
-        query = query.filter(UnifiedRule.status == "active")
-    rules = query.all()
 
-    for ur in rules:
-        sub = db.query(ReconRuleModel).filter(
-            ReconRuleModel.rule_id == ur.id
-        ).first()
-        if sub is None or not sub.formula:
-            continue
-        key = (sub.rule_sheet or "当期勾稽", sub.rule_no or ur.code)
-        result[key] = {
-            "formula": sub.formula,
-            "raw_formula": sub.raw_formula or sub.formula,
-            "rule_sheet": sub.rule_sheet or "当期勾稽",
-            "rule_no": sub.rule_no or ur.code,
-            "problem_type": sub.problem_type or "",
-            "severity": ur.severity or "warning",
-            "unified_rule_id": str(ur.id),
-        }
+    audit_rows = db.query(ReconAuditDetail).all()
+    if audit_rows:
+        for row in audit_rows:
+            sheet = (row.rule_sheet or "当期勾稽").strip()
+            key = (sheet, row.rule_no)
+            result[key] = {
+                "formula": row.standardized_formula,
+                "raw_formula": row.raw_formula or row.standardized_formula,
+                "rule_sheet": sheet,
+                "rule_no": row.rule_no,
+                "problem_type": row.problem_type or "",
+                "severity": row.severity or "warning",
+            }
+    else:
+        for model, sheet in (
+            (ReconCurrentRule, "当期勾稽"),
+            (ReconCrossRule, "跨期勾稽"),
+        ):
+            for row in db.query(model).all():
+                key = (sheet, row.rule_no)
+                result[key] = {
+                    "formula": row.formula,
+                    "raw_formula": row.formula,
+                    "rule_sheet": sheet,
+                    "rule_no": row.rule_no,
+                    "problem_type": "",
+                    "severity": "warning",
+                }
+
+    for model, sheet in (
+        (ReconAuditReportRule, "审计报告勾稽"),
+        (ReconAccountingDataRule, "账务数据勾稽"),
+    ):
+        for row in db.query(model).all():
+            key = (sheet, row.rule_no)
+            result[key] = {
+                "formula": row.formula,
+                "raw_formula": row.formula,
+                "rule_sheet": sheet,
+                "rule_no": row.rule_no,
+                "problem_type": "",
+                "severity": "warning",
+            }
+
     return result
 
 

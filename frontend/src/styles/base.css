@@ -65,4 +65,5 @@ a:hover {
   flex: 1;
   overflow: auto;
   padding: 20px 24px;
+  min-height: 0;
 }

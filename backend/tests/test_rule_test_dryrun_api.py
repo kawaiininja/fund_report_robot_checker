@@ -19,7 +19,7 @@ from tests.conftest import seed_fund, seed_report, seed_rule
 
 def _seed_regex_rule(db, code="TEST-API-001"):
     rule = UnifiedRule(
-        id=uuid.uuid4(), rule_kind="reconciliation", code=code,
+        id=uuid.uuid4(), rule_kind="classification", code=code,
         name=f"测试API_{code}", status="active", enabled=True,
         source="db", engine_type="regex", engine_ref=r"\d+\.\d+",
         severity="warning",

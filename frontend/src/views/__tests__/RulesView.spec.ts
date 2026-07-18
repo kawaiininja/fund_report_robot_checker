@@ -149,6 +149,16 @@ describe('RulesView.vue', () => {
       version: 1,
       draftData: { name: 'Draft Rule', category: 'draft-cat' }
     })
+    // 报告分类 Tab 才有「新增规则」按钮
+    ;(listStates as any).mockResolvedValue({
+      states: [
+        {
+          moduleKey: '_global',
+          version: 1,
+          stateData: { activeTab: 'classification' },
+        },
+      ],
+    })
 
     const wrapper = mount(RulesView, {
       global: {
@@ -158,17 +168,18 @@ describe('RulesView.vue', () => {
       }
     })
 
+    await new Promise(resolve => setTimeout(resolve, 150))
+
     // Trigger open modal
     const buttons = wrapper.findAll('.btn')
-    const addBtn = buttons.find(b => b.text().includes('新增规则'))
+    const addBtn = buttons.find(b => b.text().includes('新增'))
     expect(addBtn).toBeDefined()
-    
+
     await addBtn!.trigger('click')
     await new Promise(resolve => setTimeout(resolve, 10))
 
     expect(getDraft).toHaveBeenCalledWith('rule_forms', { draftType: 'new_rule' })
-    
-    // Check if modal has populated the input
+
     const nameInput = wrapper.find('.modal-body input')
     expect((nameInput.element as HTMLInputElement).value).toBe('Draft Rule')
   })

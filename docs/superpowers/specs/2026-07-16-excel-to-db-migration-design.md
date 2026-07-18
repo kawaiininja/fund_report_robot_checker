@@ -464,9 +464,19 @@ JOIN unified_rule ON rule_id → 获取公共字段
 
 | 对象 | 处理 | 理由 |
 |------|------|------|
-| `extraction_rule` 子表 | 保留不删 | unified_rule 体系仍服务于报告分类模块；变为孤立但不影响运行 |
-| `reconciliation_rule` 子表 | 保留不删 | 同上；数据已迁移到新表 |
-| `unified_rule` 中 extraction/reconciliation 记录 | 保留不删 | 避免影响分类树计数和统一规则列表查询 |
+| `extraction_rule` 子表 | **DROP**（解耦完成后） | 运行时/UI 已迁至 `ext_*`；统一 API 硬切为仅 classification |
+| `reconciliation_rule` 子表 | **DROP**（解耦完成后） | 运行时/UI 已迁至 `recon_*` + `recon_audit_detail` |
+| `comparison_rule` 子表 | **DROP**（无数据且无代码路径时） | 从未接入 Rules 页与运行时 |
+| `unified_rule` 中 extraction/reconciliation 记录 | 归档后 DELETE | 避免分类树/统一列表双源；报告分类仍用 `unified_rule` + `classification_rule` |
+
+#### 5.2.1 解耦验收（硬切）
+
+1. **运行时零读影子子表**：`DbConfigLoader` / `rules_manager` 不 import `ExtractionRule` / `ReconciliationRule` / `ComparisonRule`。
+2. **统一列表默认不含 extraction/reconciliation**：`GET /api/rules/unified` 聚合结果不含这两种 `rule_kind`（来自 `unified_rule` 的影子行亦不返回）。
+3. **统一详情拒绝影子 kind**：`GET /api/rules/unified/{id}` 对 `extraction` / `reconciliation` / `comparison` 返回 `410 Gone`，提示改用 `/api/extraction-rules` 或 `/api/recon-rules`。
+4. **分类树仅 classification**：`GET /api/rule-categories` 工作台节点仅含 `rule_kind=classification`。
+5. **写入路径唯一**：提取/勾稽批量导入写入独立业务表；`003`/`005` 脚本 deprecated，不再写影子子表。
+6. **护栏测试**：`backend/tests/test_dual_track_decouple_guards.py`。
 
 ### 5.3 代码清理
 

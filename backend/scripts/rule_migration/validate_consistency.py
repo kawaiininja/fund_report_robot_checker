@@ -32,7 +32,9 @@ from sqlalchemy.orm import Session
 
 from app.core.database import SessionLocal
 from app.models.models import (
-    RuleCategory, UnifiedRule, ExtractionRule, ClassificationRule, AuditIssue,
+    RuleCategory, UnifiedRule, ClassificationRule, AuditIssue,
+    ExtElementRule, ExtNamingRule, ExtRule31,
+    ReconCurrentRule, ReconCrossRule, ReconAuditDetail,
 )
 
 
@@ -107,36 +109,39 @@ def check_phase1(db: Session) -> ScopeReport:
 
 
 def check_phase2(db: Session) -> ScopeReport:
-    """阶段二：提取规则 + 分类规则落库一致性。"""
+    """阶段二：独立提取/勾稽表 + 分类规则落库一致性。"""
     report = ScopeReport(scope="phase2")
 
-    # 1. 提取规则落库检查
-    ext_rules = db.query(ExtractionRule).all()
+    # 1. 独立提取表有数据
+    ext_count = (
+        db.query(ExtElementRule).count()
+        + db.query(ExtNamingRule).count()
+        + db.query(ExtRule31).count()
+    )
     report.checks.append(CheckResult(
-        name="extraction_rule 子表有数据",
-        passed=len(ext_rules) > 0,
-        detail=f"实际 {len(ext_rules)} 条（需先运行 003_import_extraction_rules.py）",
+        name="独立提取表(ext_*)有数据",
+        passed=ext_count > 0,
+        detail=f"实际 {ext_count} 条（需先运行 migrate_to_standalone_tables.py）",
     ))
 
-    # 2. 提取规则 fingerprint 完整性
-    ext_without_fp = db.query(UnifiedRule).filter(
-        UnifiedRule.rule_kind == "extraction",
-        UnifiedRule.source_fingerprint.is_(None),
-    ).count()
+    # 2. 独立勾稽表有数据
+    recon_count = (
+        db.query(ReconCurrentRule).count()
+        + db.query(ReconCrossRule).count()
+        + db.query(ReconAuditDetail).count()
+    )
     report.checks.append(CheckResult(
-        name="提取规则 source_fingerprint 完整",
-        passed=ext_without_fp == 0,
-        detail=f"{ext_without_fp} 条缺失 fingerprint",
+        name="独立勾稽表(recon_*)有数据",
+        passed=recon_count > 0,
+        detail=f"实际 {recon_count} 条",
     ))
 
-    # 3. 提取规则每条都有子表
-    ext_unified = db.query(UnifiedRule).filter(UnifiedRule.rule_kind == "extraction").all()
-    ext_sub_ids = {s.rule_id for s in db.query(ExtractionRule).all()}
-    missing_sub = [r.code for r in ext_unified if r.id not in ext_sub_ids]
+    # 3. 影子 unified extraction 行应为 0（硬切后）
+    shadow_ext = db.query(UnifiedRule).filter(UnifiedRule.rule_kind == "extraction").count()
     report.checks.append(CheckResult(
-        name="提取规则子表 1:1 完整",
-        passed=len(missing_sub) == 0,
-        detail=f"{len(missing_sub)} 条缺子表: {missing_sub[:5]}" if missing_sub else "完整",
+        name="unified extraction 影子行已清空",
+        passed=shadow_ext == 0,
+        detail=f"残留 {shadow_ext} 条（应归档删除）",
     ))
 
     # 4. 分类规则落库检查

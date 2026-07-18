@@ -39,9 +39,6 @@ def main():
         ExtElementRule, ExtNamingRule, ExtRule31,
         ReconAuditDetail, ReconCurrentRule, ReconCrossRule,
         ReconAuditReportRule, ReconAccountingDataRule,
-        ExtractionRule as OldExtractionRule,
-        ReconciliationRule as OldReconRule,
-        UnifiedRule,
     )
 
     db = SessionLocal()
@@ -59,19 +56,17 @@ def main():
             db.query(model).delete()
         db.commit()
 
-        # 1. 从 Excel 导入（无 DB 存量的表）
+        # 全部从 Excel 导入（硬切后不再依赖 unified 影子子表）
         import_fund_category_info(db)
         import_fund_table_info(db)
+        import_ext_element_rules(db)
         import_ext_naming_rules(db)
         import_ext_rule_31(db)
         import_recon_current_rules(db)
         import_recon_cross_rules(db)
         import_recon_audit_report_rules(db)
         import_recon_accounting_data_rules(db)
-
-        # 2. 从 DB 子表迁移（有存量的表）
-        migrate_ext_element_rules(db, OldExtractionRule, UnifiedRule, ExtElementRule, ExtRule31)
-        migrate_recon_audit_detail(db, OldReconRule, UnifiedRule, ReconAuditDetail)
+        seed_recon_audit_detail_from_raw(db)
 
         db.commit()
         logger.info("\n✅ 迁移完成！\n")
@@ -129,6 +124,73 @@ def import_fund_table_info(db):
             ))
             count += 1
     logger.info(f"  fund_table_info: {count} 条（从 Excel 导入）")
+
+
+def import_ext_element_rules(db):
+    """从 Excel「表格要素提取规则」导入 ext_element_rule。"""
+    from app.models.models import ExtElementRule
+    xlsx = EXCEL_DIR / "表格提取规则表.xlsx"
+    if not xlsx.exists():
+        logger.warning(f"文件不存在: {xlsx}")
+        return
+    try:
+        df = pd.read_excel(xlsx, sheet_name="表格要素提取规则", dtype=str)
+    except Exception as exc:
+        logger.warning(f"读取表格要素提取规则失败: {exc}")
+        return
+    count = 0
+    for _, row in df.iterrows():
+        rt = str(row.get("报告类型", "")).strip()
+        table_name = str(row.get("表格名称", "")).strip()
+        if not rt or rt == "nan" or not table_name or table_name == "nan":
+            continue
+        column_names = []
+        for i in range(1, 19):
+            val = str(row.get(f"列名{i}", "")).strip()
+            if val and val != "nan":
+                column_names.append(val)
+        item_start_raw = str(row.get("项目起始行", "")).strip()
+        try:
+            item_start_row = int(item_start_raw) if item_start_raw and item_start_raw != "nan" else None
+        except ValueError:
+            item_start_row = None
+        split_col = str(row.get("分割列", "")).strip()
+        split_kw = str(row.get("分割关键词", "")).strip()
+        db.add(ExtElementRule(
+            report_type=rt,
+            table_name=table_name,
+            total_cols=str(row.get("表格总列数", "")).strip() or None,
+            item_col=str(row.get("项目所在列", "")).strip() or None,
+            data_start_col=str(row.get("数据起始列", "")).strip() or None,
+            item_start_row=item_start_row,
+            column_names=column_names or None,
+            split_col=split_col if split_col and split_col != "nan" else None,
+            split_keyword=split_kw if split_kw and split_kw != "nan" else None,
+        ))
+        count += 1
+    logger.info(f"  ext_element_rule: {count} 条（从 Excel 导入）")
+
+
+def seed_recon_audit_detail_from_raw(db):
+    """用当期/跨期原始规则种子化 recon_audit_detail（标准化公式=原始公式）。"""
+    from app.models.models import ReconAuditDetail, ReconCurrentRule, ReconCrossRule
+
+    count = 0
+    for model, sheet in ((ReconCurrentRule, "当期勾稽"), (ReconCrossRule, "跨期勾稽")):
+        for row in db.query(model).all():
+            db.add(ReconAuditDetail(
+                rule_sheet=sheet,
+                rule_no=row.rule_no,
+                standardized_formula=row.formula,
+                raw_formula=row.formula,
+                problem_type=None,
+                severity="warning",
+                applicable_fund_types=row.applicable_fund_types,
+                excluded_fund_types=row.excluded_fund_types,
+                applicable_report_types=row.applicable_report_types,
+            ))
+            count += 1
+    logger.info(f"  recon_audit_detail: {count} 条（由 raw recon 表种子化）")
 
 
 def import_ext_naming_rules(db):
@@ -257,77 +319,6 @@ def _import_recon_raw_rules(db, sheet_name, model_holder):
         ))
         count += 1
     logger.info(f"  {model_holder.model.__tablename__}: {count} 条（从 Excel '{sheet_name}' 导入）")
-
-
-# ---- DB 子表迁移函数 ----
-
-def migrate_ext_element_rules(db, OldExtractionRule, UnifiedRule, ExtElementRule, ExtRule31):
-    """从 extraction_rule 子表迁移到 ext_element_rule / ext_rule_31。"""
-    old_rules = db.query(OldExtractionRule).all()
-    elem_count = 0
-    rule31_count = 0
-
-    for sub in old_rules:
-        ur = db.query(UnifiedRule).filter(UnifiedRule.id == sub.rule_id).first()
-        if ur is None:
-            continue
-
-        column_names = sub.column_names if isinstance(sub.column_names, dict) else {}
-        col_list = column_names.get("columns", []) if column_names else []
-
-        if sub.share_count is not None and sub.share_count >= 2:
-            # → ext_rule_31
-            db.add(ExtRule31(
-                share_count=sub.share_count,
-                column_names=col_list,
-            ))
-            rule31_count += 1
-        else:
-            # → ext_element_rule
-            db.add(ExtElementRule(
-                report_type=sub.report_type,
-                table_name=sub.table_name,
-                total_cols=sub.total_cols,
-                item_col=sub.item_col,
-                data_start_col=sub.data_start_col,
-                item_start_row=sub.item_start_row,
-                column_names=col_list,
-                split_col=sub.split_col,
-                split_keyword=sub.split_keyword,
-            ))
-            elem_count += 1
-
-    logger.info(f"  ext_element_rule: {elem_count} 条（从 DB extraction_rule 子表迁移）")
-    logger.info(f"  ext_rule_31: {rule31_count} 条（从 DB extraction_rule 子表迁移）")
-
-
-def migrate_recon_audit_detail(db, OldReconRule, UnifiedRule, ReconAuditDetail):
-    """从 reconciliation_rule 子表迁移到 recon_audit_detail。"""
-    old_rules = db.query(OldReconRule).all()
-    count = 0
-
-    for sub in old_rules:
-        ur = db.query(UnifiedRule).filter(UnifiedRule.id == sub.rule_id).first()
-        if ur is None:
-            continue
-
-        applicable_types = ur.applicable_fund_types if isinstance(ur.applicable_fund_types, list) else []
-        excluded_types = ur.excluded_fund_types if isinstance(ur.excluded_fund_types, list) else []
-
-        db.add(ReconAuditDetail(
-            rule_sheet=sub.rule_sheet or "当期勾稽",
-            rule_no=sub.rule_no or "",
-            standardized_formula=sub.formula,
-            raw_formula=sub.raw_formula,
-            problem_type=sub.problem_type,
-            severity=ur.severity,
-            applicable_fund_types=applicable_types,
-            excluded_fund_types=excluded_types,
-            applicable_report_types=None,
-        ))
-        count += 1
-
-    logger.info(f"  recon_audit_detail: {count} 条（从 DB reconciliation_rule 子表迁移）")
 
 
 # ---- 验证函数 ----

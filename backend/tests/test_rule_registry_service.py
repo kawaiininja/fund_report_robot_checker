@@ -3,7 +3,7 @@
 验证目标：
 1. list_aggregated_rules 聚合四来源（旧 Rule + RuleConfig + Python + UFA）
 2. 按分类树节点 code / rule_kind / source / enabled 过滤
-3. get_category_tree 返回 6 大分类 + 真实计数（非估算）
+3. get_category_tree 仅返回 classification 一级节点 + 真实计数
 4. GET /api/rules/unified 端点返回统一视图
 5. GET /api/rule-categories 端点返回动态分类树
 6. 旧 GET /api/rules 仍可用（兼容）
@@ -125,33 +125,44 @@ class TestGetCategoryTree:
         seed_categories(db)
         tree = get_category_tree(db)
         assert tree["total"] >= 0
-        assert len(tree["nodes"]) == 6  # 6 大一级分类
-
         codes = [n["code"] for n in tree["nodes"]]
-        assert codes == ["报告分类规则", "字段抽取规则", "数据比对规则", "一致性校验规则", "文字表述规则", "特殊基金规则"]
+        assert "报告分类规则" in codes
+        # 硬切：不再暴露 extraction/reconciliation 一级节点
+        assert "字段抽取规则" not in codes
+        assert "一致性校验规则" not in codes
 
-    def test_real_counts_not_estimated(self, db):
-        """计数与实际规则条数一致（非估算）。"""
+    def test_real_counts_classification_only(self, db):
+        """分类树只统计 classification unified 行。"""
+        import uuid
+        from app.models.models import UnifiedRule
+
         seed_categories(db)
-        from tests.conftest import seed_rule
-        seed_rule(db, code="CNT-001", name="计数1", category="净值校验")
-        seed_rule(db, code="CNT-002", name="计数2", category="净值校验")
+        cat = db.query(RuleCategory).filter(RuleCategory.code == "报告分类规则").first()
+        db.add(
+            UnifiedRule(
+                id=uuid.uuid4(),
+                category_id=cat.id if cat else None,
+                rule_kind="classification",
+                code="CNT-CLS-001",
+                name="分类计数",
+                severity="warning",
+                enabled=True,
+                status="active",
+                source="manual",
+                engine_type="regex",
+            )
+        )
+        db.commit()
 
         tree = get_category_tree(db)
-        # 数据比对规则节点应包含这 2 条（净值校验 → 数据比对规则.数值容差）
-        compare_node = next(n for n in tree["nodes"] if n["code"] == "数据比对规则")
-        assert compare_node["count"] >= 2
+        cls_node = next(n for n in tree["nodes"] if n["code"] == "报告分类规则")
+        assert cls_node["count"] >= 1
 
-        # 子节点计数
-        sub = next(c for c in compare_node["children"] if c["code"] == "数据比对规则.数值容差")
-        assert sub["count"] >= 2
-
-    def test_total_equals_sum_of_tops(self, db):
-        """total 等于各一级分类 count 之和。"""
+    def test_total_equals_classification_count(self, db):
+        """total 等于 classification 聚合条数。"""
         seed_categories(db)
         tree = get_category_tree(db)
-        sum_tops = sum(n["count"] for n in tree["nodes"])
-        assert tree["total"] == sum_tops
+        assert tree["total"] == sum(n["count"] for n in tree["nodes"])
 
     def test_icon_preserved(self, db):
         """一级分类 icon 保留。"""
@@ -159,7 +170,6 @@ class TestGetCategoryTree:
         tree = get_category_tree(db)
         icons = {n["code"]: n["icon"] for n in tree["nodes"]}
         assert icons["报告分类规则"] == "🏷️"
-        assert icons["一致性校验规则"] == "🔗"
 
 
 class TestRuleCategoriesAPI:
@@ -178,19 +188,17 @@ class TestRuleCategoriesAPI:
         data = resp.json()
         assert "total" in data
         assert "nodes" in data
-        assert len(data["nodes"]) == 6
+        assert any(n["code"] == "报告分类规则" for n in data["nodes"])
 
     def test_categories_with_real_counts(self, client, db):
-        """端点返回真实计数。"""
+        """端点仅返回 classification 节点。"""
         seed_categories(db)
-        from tests.conftest import seed_rule
-        seed_rule(db, code="API-001", name="API计数", category="净值校验")
-
         resp = client.get("/api/rule-categories")
         assert resp.status_code == 200
         data = resp.json()
-        compare_node = next(n for n in data["nodes"] if n["code"] == "数据比对规则")
-        assert compare_node["count"] >= 1
+        codes = {n["code"] for n in data["nodes"]}
+        assert "报告分类规则" in codes
+        assert "字段抽取规则" not in codes
 
 
 class TestUnifiedRulesAPI:

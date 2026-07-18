@@ -1,52 +1,23 @@
-"""提取规则导入 CLI 入口 —— 从 Excel 导入 extraction_rule 表。
+"""DEPRECATED — 不再向 unified extraction_rule 影子表写入。
 
-核心逻辑在 app/services/rule_migration/extraction_rule_importer.py。
+请改用：
+    cd backend && PYTHONPATH=. python scripts/migrate_to_standalone_tables.py
 
-用法：
-    cd backend && python scripts/rule_migration/003_import_extraction_rules.py <excel_path>
-    cd backend && python scripts/rule_migration/003_import_extraction_rules.py  # 使用 UFA_RULES_DIR
+该脚本将提取规则写入 ext_element_rule / ext_naming_rule / ext_rule_31。
 """
+from __future__ import annotations
+
 import sys
-from pathlib import Path
-
-from app.core.config import settings
-from app.core.database import SessionLocal
-from app.services.rule_migration.extraction_rule_importer import (
-    import_extraction_rules_from_excel,
-)
 
 
-def main():
-    if len(sys.argv) > 1:
-        excel_path = Path(sys.argv[1])
-    else:
-        rules_dir = settings.UFA_RULES_DIR
-        if not rules_dir:
-            print("错误：未指定 Excel 路径，且 UFA_RULES_DIR 未配置")
-            sys.exit(1)
-        excel_path = Path(rules_dir) / "表格提取规则表.xlsx"
-
-    if not excel_path.exists():
-        print(f"错误：Excel 文件不存在: {excel_path}")
-        sys.exit(1)
-
-    db = SessionLocal()
-    try:
-        result = import_extraction_rules_from_excel(db, excel_path)
-        print(f"提取规则导入完成：")
-        print(f"  总行数: {result.total_rows}")
-        print(f"  新建: {result.imported}")
-        print(f"  更新: {result.updated}")
-        print(f"  跳过(幂等): {result.skipped}")
-        print(f"  错误: {len(result.errors)}")
-        print(f"  批次ID: {result.import_batch_id}")
-        if result.errors:
-            print("  错误明细:")
-            for err in result.errors[:10]:
-                print(f"    - {err['report_type']}/{err['table_name']}: {err['error']}")
-    finally:
-        db.close()
+def main() -> int:
+    print(
+        "DEPRECATED: 003_import_extraction_rules.py 已停用，"
+        "不再写入 unified extraction_rule。\n"
+        "请改用: PYTHONPATH=. python scripts/migrate_to_standalone_tables.py"
+    )
+    return 2
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

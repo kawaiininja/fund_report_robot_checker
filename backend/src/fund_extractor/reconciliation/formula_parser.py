@@ -153,12 +153,42 @@ class _ExpressionParser:
             if self._check("LPAREN"):
                 name = value.upper()
                 if name not in _FUNCTIONS:
-                    raise FormulaParseError(f"unsupported function: {value}")
+                    return FieldRef(self._parse_field_suffix(value))
                 return self._parse_function(name)
             return FieldRef(value)
 
         token = self._peek()
         raise FormulaParseError(f"expected expression, got: {token.value}")
+
+    def _parse_field_suffix(self, value: str) -> str:
+        """Merge trailing parenthesized segments into the field name.
+
+        Field names may carry parenthesized segments like `公允价值(元)`,
+        `本期利润(净亏损以“-”号填列)`, or mid-name segments such as
+        `期末所有者权益(基金净值)_未分配利润`. The parenthesized content must
+        be a single identifier, and identifier text may resume after a
+        closing paren. Anything else means a real function-call-shaped
+        construct, which stays an error.
+        """
+        while True:
+            if self._check("LPAREN"):
+                inner = self.tokens[self.pos + 1] if self.pos + 1 < len(self.tokens) else None
+                closing = self.tokens[self.pos + 2] if self.pos + 2 < len(self.tokens) else None
+                if (
+                    inner is None
+                    or inner.kind != "IDENT"
+                    or not inner.value.strip()
+                    or closing is None
+                    or closing.kind != "RPAREN"
+                ):
+                    raise FormulaParseError(f"unsupported function: {value}")
+                self.pos += 3
+                value = f"{value}({inner.value.strip()})"
+            elif self._check("IDENT"):
+                value += self.tokens[self.pos].value
+                self.pos += 1
+            else:
+                return value
 
     def _parse_function(self, name: str) -> FunctionCall:
         self._consume("LPAREN", "expected '(' after function name")

@@ -24,6 +24,7 @@ from ..core.db_sheet_crud import (
     list_sheet_names,
 )
 from ..core.security import get_current_user, require_role
+from ..services.ufa.rule_change import notify_rules_changed
 from ..models.models import ExtElementRule, ExtNamingRule, ExtRule31, User
 
 router = APIRouter()
@@ -130,6 +131,7 @@ def add_row_endpoint(
     result = add_row(db, config, payload.get("data", payload))
     if not result.get("success"):
         raise HTTPException(status_code=400, detail=result.get("error", "新增失败"))
+    result["rules_changed"] = notify_rules_changed(db, current_user.id, f"{sheet} 新增行")
     return result
 
 
@@ -148,6 +150,7 @@ def update_row_endpoint(
     result = update_row(db, config, record_id, payload.get("data", payload))
     if not result.get("success"):
         raise HTTPException(status_code=404, detail=result.get("error", "记录不存在"))
+    result["rules_changed"] = notify_rules_changed(db, current_user.id, f"{sheet} 更新行 {record_id}")
     return result
 
 
@@ -165,6 +168,7 @@ def delete_row_endpoint(
     result = delete_row(db, config, record_id)
     if not result.get("success"):
         raise HTTPException(status_code=404, detail=result.get("error", "记录不存在"))
+    result["rules_changed"] = notify_rules_changed(db, current_user.id, f"{sheet} 删除行 {record_id}")
     return result
 
 
@@ -200,4 +204,5 @@ async def import_rows(
         raise HTTPException(status_code=400, detail=f"Sheet 不存在: {sheet}")
     file_content = await file.read()
     result = import_rows_from_upload(db, config, file_content, file.filename or "")
+    result["rules_changed"] = notify_rules_changed(db, current_user.id, f"{sheet} 导入 Excel")
     return result

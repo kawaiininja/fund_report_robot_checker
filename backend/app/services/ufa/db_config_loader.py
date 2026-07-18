@@ -196,7 +196,13 @@ class DbConfigLoader:
     # ---- 勾稽规则 ----
 
     def _load_reconciliation_rules(self):
-        from app.models.models import ReconAuditDetail, ReconCurrentRule, ReconCrossRule
+        from app.models.models import (
+            ReconAuditDetail,
+            ReconCurrentRule,
+            ReconCrossRule,
+            ReconAuditReportRule,
+            ReconAccountingDataRule,
+        )
         from fund_extractor.config.reconciliation_rules import ReconciliationRules
         from fund_extractor.reconciliation.models import ReconciliationRule
 
@@ -204,40 +210,56 @@ class DbConfigLoader:
         recon.config_dir = None
         recon.rules = {}
 
+        # 与 UI 钩稽公式四子标签对齐
+        sheet_models = [
+            ("当期勾稽", ReconCurrentRule),
+            ("跨期勾稽", ReconCrossRule),
+            ("审计报告勾稽", ReconAuditReportRule),
+            ("账务数据勾稽", ReconAccountingDataRule),
+        ]
         rules_by_sheet: dict[str, list[ReconciliationRule]] = {
-            "当期勾稽": [],
-            "跨期勾稽": [],
+            name: [] for name, _ in sheet_models
         }
 
-        # 优先从审计明细加载（标准化公式，权威源）
+        def _meta_from_row(row) -> dict:
+            return {
+                "skip_new_fund": bool(getattr(row, "skip_new_fund", False)),
+                "skip_cross": bool(getattr(row, "skip_cross", False)),
+                "applicable_fund_codes": getattr(row, "applicable_fund_codes", None) or [],
+                "excluded_fund_codes": getattr(row, "excluded_fund_codes", None) or [],
+                "applicable_fund_types": getattr(row, "applicable_fund_types", None) or [],
+                "excluded_fund_types": getattr(row, "excluded_fund_types", None) or [],
+                "remark": getattr(row, "remark", None) or "",
+            }
+
+        def _rule_from_raw(sheet: str, row) -> ReconciliationRule:
+            meta = _meta_from_row(row)
+            return ReconciliationRule(
+                formula=row.formula,
+                rule_sheet=sheet,
+                rule_no=row.rule_no,
+                raw_formula=row.formula,
+                skip_new_fund=meta["skip_new_fund"],
+                skip_cross=meta["skip_cross"],
+                applicable_fund_types=meta["applicable_fund_types"],
+                excluded_fund_types=meta["excluded_fund_types"],
+                applicable_fund_codes=meta["applicable_fund_codes"],
+                excluded_fund_codes=meta["excluded_fund_codes"],
+                remark=meta["remark"],
+            )
+
+        # 优先从审计明细加载当期/跨期（标准化公式，权威源）
         audit_rows = self._db.query(ReconAuditDetail).all()
         if audit_rows:
-            # 合并当期勾稽/跨期勾稽元数据
             meta_by_sheet_no: dict[tuple[str, str], dict] = {}
-            for meta_row in self._db.query(ReconCurrentRule).all():
-                key = ("当期勾稽", meta_row.rule_no)
-                meta_by_sheet_no[key] = {
-                    "skip_new_fund": meta_row.skip_new_fund,
-                    "skip_cross": meta_row.skip_cross,
-                    "applicable_fund_codes": meta_row.applicable_fund_codes or [],
-                    "excluded_fund_codes": meta_row.excluded_fund_codes or [],
-                    "remark": meta_row.remark or "",
-                }
-            for meta_row in self._db.query(ReconCrossRule).all():
-                key = ("跨期勾稽", meta_row.rule_no)
-                meta_by_sheet_no[key] = {
-                    "skip_new_fund": meta_row.skip_new_fund,
-                    "skip_cross": meta_row.skip_cross,
-                    "applicable_fund_codes": meta_row.applicable_fund_codes or [],
-                    "excluded_fund_codes": meta_row.excluded_fund_codes or [],
-                    "remark": meta_row.remark or "",
-                }
+            for sheet_name, model in sheet_models[:2]:
+                for meta_row in self._db.query(model).all():
+                    meta_by_sheet_no[(sheet_name, meta_row.rule_no)] = _meta_from_row(meta_row)
 
             for row in audit_rows:
                 sheet = row.rule_sheet.strip()
-                if sheet not in rules_by_sheet:
+                if sheet not in ("当期勾稽", "跨期勾稽"):
                     continue
-
                 meta = meta_by_sheet_no.get((sheet, row.rule_no), {})
                 rule = ReconciliationRule(
                     formula=row.standardized_formula,
@@ -252,27 +274,20 @@ class DbConfigLoader:
                     excluded_fund_types=row.excluded_fund_types or [],
                     applicable_fund_codes=meta.get("applicable_fund_codes", []),
                     excluded_fund_codes=meta.get("excluded_fund_codes", []),
-                    remark=meta.get("remark", "") or (row.applicable_report_types and "; ".join(row.applicable_report_types)) or "",
+                    remark=meta.get("remark", "")
+                    or (row.applicable_report_types and "; ".join(row.applicable_report_types))
+                    or "",
                 )
                 rules_by_sheet[sheet].append(rule)
         else:
-            # 审计明细为空时，从原始规则表加载
-            for model, sheet in [(ReconCurrentRule, "当期勾稽"), (ReconCrossRule, "跨期勾稽")]:
+            for sheet_name, model in sheet_models[:2]:
                 for row in self._db.query(model).all():
-                    rule = ReconciliationRule(
-                        formula=row.formula,
-                        rule_sheet=sheet,
-                        rule_no=row.rule_no,
-                        raw_formula=row.formula,
-                        skip_new_fund=row.skip_new_fund,
-                        skip_cross=row.skip_cross,
-                        applicable_fund_types=row.applicable_fund_types or [],
-                        excluded_fund_types=row.excluded_fund_types or [],
-                        applicable_fund_codes=row.applicable_fund_codes or [],
-                        excluded_fund_codes=row.excluded_fund_codes or [],
-                        remark=row.remark or "",
-                    )
-                    rules_by_sheet[sheet].append(rule)
+                    rules_by_sheet[sheet_name].append(_rule_from_raw(sheet_name, row))
+
+        # 审计报告 / 账务数据：始终从独立表加载（无 audit_detail 权威源）
+        for sheet_name, model in sheet_models[2:]:
+            for row in self._db.query(model).all():
+                rules_by_sheet[sheet_name].append(_rule_from_raw(sheet_name, row))
 
         recon.rules = rules_by_sheet
         return recon

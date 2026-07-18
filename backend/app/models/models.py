@@ -770,69 +770,8 @@ class ClassificationRule(Base):
         return f"<ClassificationRule {self.rule_id} target={self.classify_target}>"
 
 
-class ExtractionRule(Base):
-    """抽取规则子表（1:1）—— 表格结构定义。"""
-    __tablename__ = "extraction_rule"
-
-    rule_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("unified_rule.id"), primary_key=True
-    )
-    report_type: Mapped[str] = mapped_column(String(20))
-    table_name: Mapped[str] = mapped_column(String(100))
-    total_cols: Mapped[str] = mapped_column(String(10), comment="总列数，X表示动态")
-    item_col: Mapped[str | None] = mapped_column(String(5), comment="项目名称列 A/B/C")
-    data_start_col: Mapped[str | None] = mapped_column(String(5))
-    item_start_row: Mapped[int | None] = mapped_column(Integer)
-    column_names: Mapped[dict | None] = mapped_column(JSONB, comment="各数据列标准列名")
-    split_col: Mapped[str | None] = mapped_column(String(5), comment="期间分割列")
-    split_keyword: Mapped[str | None] = mapped_column(String(50), comment="分割关键词如上年度")
-    share_count: Mapped[int | None] = mapped_column(Integer, comment="3.1专用：份额列数")
-
-    rule = relationship("UnifiedRule")
-
-    def __repr__(self):
-        return f"<ExtractionRule {self.rule_id} table={self.table_name}>"
-
-
-class ComparisonRule(Base):
-    """数据比对规则子表（1:1）—— UFA 地址间数值/字段映射比对。"""
-    __tablename__ = "comparison_rule"
-
-    rule_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("unified_rule.id"), primary_key=True
-    )
-    left_ufa: Mapped[str] = mapped_column(Text, comment="左操作数 UFA 地址")
-    right_ufa: Mapped[str] = mapped_column(Text, comment="右操作数 UFA 地址")
-    operator: Mapped[str] = mapped_column(String(10), comment="eq/ne/gt/lt/ge/le/approx")
-    tolerance_abs: Mapped[float | None] = mapped_column(Numeric(18, 4))
-    tolerance_pct: Mapped[float | None] = mapped_column(Numeric(5, 4))
-    mapping_direction: Mapped[str | None] = mapped_column(String(20), comment="字段映射方向如 report→standard")
-
-    rule = relationship("UnifiedRule")
-
-    def __repr__(self):
-        return f"<ComparisonRule {self.rule_id} op={self.operator}>"
-
-
-class ReconciliationRule(Base):
-    """一致性校验规则子表（1:1）—— 含当期/跨期钩稽。"""
-    __tablename__ = "reconciliation_rule"
-
-    rule_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("unified_rule.id"), primary_key=True
-    )
-    recon_scope: Mapped[str] = mapped_column(String(10), comment="current当期/cross跨期")
-    formula: Mapped[str] = mapped_column(Text, comment="标准化勾稽公式")
-    raw_formula: Mapped[str | None] = mapped_column(Text, comment="原始公式Excel原文")
-    problem_type: Mapped[str | None] = mapped_column(String(50))
-    rule_sheet: Mapped[str | None] = mapped_column(String(50), comment="来源Sheet当期勾稽/跨期勾稽")
-    rule_no: Mapped[str | None] = mapped_column(String(20), comment="Excel原始序号")
-    remark: Mapped[str | None] = mapped_column(Text)
-
-    rule = relationship("UnifiedRule")
-
-    def __repr__(self):
-        return f"<ReconciliationRule {self.rule_id} scope={self.recon_scope}>"
+# ExtractionRule / ComparisonRule / ReconciliationRule 影子子表已 DROP（迁移 d4e5f6a7b8c9）。
+# 提取/勾稽真相源：ext_* / recon_* / recon_audit_detail；统一栈仅保留 classification_rule。
 
 
 class RuleVersion(Base):

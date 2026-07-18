@@ -158,19 +158,25 @@ async def list_workers(
     }
 
 
+_SHADOW_KINDS_GONE = frozenset({"extraction", "reconciliation", "comparison"})
+_SHADOW_KIND_ALTERNATIVES = {
+    "extraction": "/api/extraction-rules",
+    "reconciliation": "/api/recon-rules",
+    "comparison": "旧 Rule/RuleConfig 或独立比对配置",
+}
+
+
 @router.get("/rules/unified/{rule_id}", response_model=UnifiedRuleDetailOut)
 async def get_unified_rule_detail(
     rule_id: str,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """获取统一规则详情（含子表扩展字段 extraction/classification）。
-
-    支持 DB UnifiedRule 表的规则。旧 Rule 表规则返回基础字段无子表扩展。
-    """
+    """获取统一规则详情（仅 classification；extraction/recon 已硬切至独立 API）。"""
     from ..models.models import (
-        UnifiedRule, ExtractionRule as ExtractionRuleModel,
-        ClassificationRule as ClassificationRuleModel, RuleCategory,
+        UnifiedRule,
+        ClassificationRule as ClassificationRuleModel,
+        RuleCategory,
     )
 
     ur = db.query(UnifiedRule).filter(UnifiedRule.id == rule_id).first()
@@ -180,33 +186,29 @@ async def get_unified_rule_detail(
     if ur is None:
         raise HTTPException(status_code=404, detail={"code": "RULE_NOT_FOUND", "message": "规则不存在"})
 
+    if ur.rule_kind in _SHADOW_KINDS_GONE:
+        alt = _SHADOW_KIND_ALTERNATIVES.get(ur.rule_kind, "")
+        raise HTTPException(
+            status_code=410,
+            detail={
+                "code": "RULE_KIND_MOVED",
+                "message": (
+                    f"rule_kind={ur.rule_kind} 已迁出统一规则 API，"
+                    f"请改用 {alt}"
+                ),
+                "rule_kind": ur.rule_kind,
+                "alternative_api": alt,
+            },
+        )
+
     cat_code = None
     if ur.category_id:
         cat = db.query(RuleCategory).filter(RuleCategory.id == ur.category_id).first()
         if cat:
             cat_code = cat.code
 
-    extraction_detail = None
     classification_detail = None
-    reconciliation_detail = None
-
-    if ur.rule_kind == "extraction":
-        sub = db.query(ExtractionRuleModel).filter(ExtractionRuleModel.rule_id == ur.id).first()
-        if sub:
-            cols = sub.column_names.get("columns", []) if sub.column_names else []
-            extraction_detail = ExtractionRuleDetail(
-                report_type=sub.report_type,
-                table_name=sub.table_name,
-                total_cols=sub.total_cols,
-                item_col=sub.item_col,
-                data_start_col=sub.data_start_col,
-                item_start_row=sub.item_start_row,
-                column_names=cols,
-                split_col=sub.split_col,
-                split_keyword=sub.split_keyword,
-                share_count=sub.share_count,
-            )
-    elif ur.rule_kind == "classification":
+    if ur.rule_kind == "classification":
         sub = db.query(ClassificationRuleModel).filter(ClassificationRuleModel.rule_id == ur.id).first()
         if sub:
             kws = sub.keywords.get("all", []) if sub.keywords else []
@@ -216,19 +218,6 @@ async def get_unified_rule_detail(
                 output_value=sub.output_value,
                 priority=sub.priority,
                 production_enabled=sub.production_enabled,
-            )
-    elif ur.rule_kind == "reconciliation":
-        from ..models.models import ReconciliationRule as ReconRuleModel
-        sub = db.query(ReconRuleModel).filter(ReconRuleModel.rule_id == ur.id).first()
-        if sub:
-            reconciliation_detail = ReconciliationRuleDetail(
-                recon_scope=sub.recon_scope,
-                formula=sub.formula,
-                raw_formula=sub.raw_formula,
-                problem_type=sub.problem_type,
-                rule_sheet=sub.rule_sheet,
-                rule_no=sub.rule_no,
-                remark=sub.remark,
             )
 
     return UnifiedRuleDetailOut(
@@ -249,9 +238,9 @@ async def get_unified_rule_detail(
         source_fingerprint=ur.source_fingerprint,
         current_version_id=str(ur.current_version_id) if ur.current_version_id else None,
         created_at=ur.created_at.isoformat() if ur.created_at else None,
-        extraction_detail=extraction_detail,
+        extraction_detail=None,
         classification_detail=classification_detail,
-        reconciliation_detail=reconciliation_detail,
+        reconciliation_detail=None,
     )
 
 
@@ -272,6 +261,17 @@ async def test_rule(
         rule = db.query(UnifiedRule).filter(UnifiedRule.code == rule_id).first()
     if rule is None:
         raise HTTPException(status_code=404, detail={"code": "RULE_NOT_FOUND", "message": "规则不存在"})
+
+    if rule.rule_kind in _SHADOW_KINDS_GONE:
+        alt = _SHADOW_KIND_ALTERNATIVES.get(rule.rule_kind, "")
+        raise HTTPException(
+            status_code=410,
+            detail={
+                "code": "RULE_KIND_MOVED",
+                "message": f"rule_kind={rule.rule_kind} 已迁出统一执行栈，请改用 {alt} / Channel U",
+                "alternative_api": alt,
+            },
+        )
 
     sample_input = body.get("sample_input", {})
     sections = sample_input.get("sections", [])
@@ -324,6 +324,17 @@ async def dry_run_rule(
         rule = db.query(UnifiedRule).filter(UnifiedRule.code == rule_id).first()
     if rule is None:
         raise HTTPException(status_code=404, detail={"code": "RULE_NOT_FOUND", "message": "规则不存在"})
+
+    if rule.rule_kind in _SHADOW_KINDS_GONE:
+        alt = _SHADOW_KIND_ALTERNATIVES.get(rule.rule_kind, "")
+        raise HTTPException(
+            status_code=410,
+            detail={
+                "code": "RULE_KIND_MOVED",
+                "message": f"rule_kind={rule.rule_kind} 已迁出统一执行栈，请改用 {alt} / Channel U",
+                "alternative_api": alt,
+            },
+        )
 
     report_id = body.get("report_id", "")
     if not report_id:

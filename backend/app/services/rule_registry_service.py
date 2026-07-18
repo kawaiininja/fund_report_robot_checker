@@ -81,10 +81,16 @@ def _fingerprint(content: str) -> str:
     return hashlib.md5(content.encode("utf-8")).hexdigest()[:32]
 
 
+# 统一规则栈硬切：仅对外暴露 classification（extraction/recon 走独立业务表）
+_UNIFIED_PUBLIC_KINDS = frozenset({"classification"})
+
+
 def _aggregate_unified_rules(db: Session) -> list[AggregatedRule]:
-    """聚合 DB UnifiedRule 表（阶段一通常为空，但接口就绪）。"""
+    """聚合 DB UnifiedRule 表 —— 仅 classification（硬切，影子 kind 不进入统一列表）。"""
     result: list[AggregatedRule] = []
-    for ur in db.query(UnifiedRule).all():
+    for ur in db.query(UnifiedRule).filter(
+        UnifiedRule.rule_kind.in_(tuple(_UNIFIED_PUBLIC_KINDS))
+    ).all():
         cat_code = None
         if ur.category_id:
             cat = db.query(RuleCategory).filter(RuleCategory.id == ur.category_id).first()
@@ -165,75 +171,11 @@ def _aggregate_rule_configs(db: Session) -> list[AggregatedRule]:
 
 
 def _aggregate_ufa_rules(db: Session | None = None) -> list[AggregatedRule]:
-    """聚合 UFA Excel 规则（source=excel_import, engine_type=ufa_ast）。
+    """已停用：勾稽规则不再合成进统一列表（避免与独立表双源）。
 
-    若 DB UnifiedRule 表已存在 source=excel_import 的落库规则，则直接跳过内存快照，
-    避免同一规则被双重计算（DB 为单一真相源，内存快照仅作 fallback）。
+    保留空实现以兼容旧测试 import；始终返回 []。
     """
-    from app.services.ufa.rules_manager import get_ufa_rules_manager
-
-    # DB 已有 UFA 落库规则时，不再从内存快照重复返回
-    if db is not None:
-        from app.models.models import UnifiedRule
-        db_ufa_count = db.query(UnifiedRule).filter(
-            UnifiedRule.source == "excel_import"
-        ).count()
-        if db_ufa_count > 0:
-            return []
-
-    manager = get_ufa_rules_manager()
-    result: list[AggregatedRule] = []
-    try:
-        snapshot = manager._snapshot  # noqa: SLF001 —— 阶段一计数需读取快照
-        if snapshot is None:
-            return result
-        # 当期勾稽规则
-        for rule in snapshot.get_reconciliation_rules("current"):
-            result.append(AggregatedRule(
-                id=f"ufa:current:{rule.rule_sheet}:{rule.rule_no}",
-                category_id=None,
-                category_code="一致性校验规则.文档内",
-                rule_kind="reconciliation",
-                code=f"UFA-C-{rule.rule_no}",
-                name=rule.rule_name if hasattr(rule, "rule_name") else f"当期勾稽{rule.rule_no}",
-                description=rule.formula,
-                severity="warning",
-                enabled=True,
-                status="active",
-                source="excel_import",
-                engine_type="ufa_ast",
-                engine_ref=rule.formula,
-                priority=0,
-                source_fingerprint=_fingerprint(f"current:{rule.rule_no}:{rule.formula}"),
-                current_version_id=None,
-                created_at=None,
-            ))
-        # 跨期勾稽规则
-        cross_rules = snapshot.reconciliation_by_scope.get("跨期勾稽", [])
-        for rule in cross_rules:
-            result.append(AggregatedRule(
-                id=f"ufa:cross:{rule.rule_sheet}:{rule.rule_no}",
-                category_id=None,
-                category_code="一致性校验规则.跨期",
-                rule_kind="reconciliation",
-                code=f"UFA-X-{rule.rule_no}",
-                name=rule.rule_name if hasattr(rule, "rule_name") else f"跨期勾稽{rule.rule_no}",
-                description=rule.formula,
-                severity="warning",
-                enabled=True,
-                status="active",
-                source="excel_import",
-                engine_type="ufa_ast",
-                engine_ref=rule.formula,
-                priority=0,
-                source_fingerprint=_fingerprint(f"cross:{rule.rule_no}:{rule.formula}"),
-                current_version_id=None,
-                created_at=None,
-            ))
-    except Exception:
-        # UFA 未加载或异常时不影响聚合查询，返回空列表
-        pass
-    return result
+    return []
 
 
 def list_aggregated_rules(
@@ -247,13 +189,16 @@ def list_aggregated_rules(
     page: int = 1,
     page_size: int = 50,
 ) -> tuple[list[AggregatedRule], int]:
-    """聚合查询四来源规则，返回 (分页列表, 总数)。"""
-    all_rules: list[AggregatedRule] = []
-    all_rules.extend(_aggregate_unified_rules(db))
-    all_rules.extend(_aggregate_legacy_rules(db))
-    all_rules.extend(_aggregate_rule_configs(db))
+    """聚合查询规则，返回 (分页列表, 总数)。
 
-    all_rules.extend(_aggregate_ufa_rules(db))
+    统一表仅暴露 classification；旧 Rule / RuleConfig 仍可按 kind 过滤查看。
+    请求 extraction/reconciliation 时不再从 unified/UFA 快照灌入（应走独立 API）。
+    """
+    all_rules: list[AggregatedRule] = []
+    all_rules.extend(_aggregate_unified_rules(db))  # 仅 classification
+    all_rules.extend(_aggregate_legacy_rules(db))   # 旧 Rule（含 comparison/reconciliation 映射）
+    all_rules.extend(_aggregate_rule_configs(db))   # DSL comparison
+    # 不再合成 UFA snapshot 的 reconciliation 列表项（避免与独立表双源）
 
     # 过滤
     filtered = []
@@ -283,24 +228,19 @@ def list_aggregated_rules(
 
 
 def get_category_tree(db: Session) -> dict[str, Any]:
-    """返回分类树 + 各节点真实规则计数。
+    """返回分类树 + 各节点真实规则计数（仅 classification 节点，硬切）。
 
     返回格式：
     {
-        "total": 22,  # 全部规则总数
+        "total": 22,  # classification 规则总数
         "nodes": [
             {"id": ..., "code": "报告分类规则", "name": ..., "count": 5, "children": [...]},
             ...
         ]
     }
     """
-    # 聚合全部规则用于计数
     all_rules: list[AggregatedRule] = []
     all_rules.extend(_aggregate_unified_rules(db))
-    all_rules.extend(_aggregate_legacy_rules(db))
-    all_rules.extend(_aggregate_rule_configs(db))
-
-    all_rules.extend(_aggregate_ufa_rules(db))
 
     # 按 category_code 统计
     count_by_code: dict[str, int] = {}
@@ -308,19 +248,35 @@ def get_category_tree(db: Session) -> dict[str, Any]:
         if r.category_code:
             count_by_code[r.category_code] = count_by_code.get(r.category_code, 0) + 1
 
-    # 查询分类树
+    # 查询分类树 —— 仅 classification（及无 rule_kind 的「全部」根若存在）
     categories = db.query(RuleCategory).order_by(RuleCategory.sort_order).all()
-    cat_by_id = {c.id: c for c in categories}
+    class_categories = [
+        c for c in categories
+        if c.rule_kind == "classification" or c.code == "all"
+    ]
+    # 若无 code=all，只用 classification 一级及其子节点
+    class_ids = {c.id for c in class_categories}
+    # 补全 classification 子节点（parent 在树内）
+    changed = True
+    while changed:
+        changed = False
+        for c in categories:
+            if c.id in class_ids:
+                continue
+            if c.parent_id in class_ids and c.rule_kind in (None, "classification"):
+                class_ids.add(c.id)
+                class_categories.append(c)
+                changed = True
 
-    # 构建树
     tops: list[dict[str, Any]] = []
-    for cat in categories:
+    for cat in class_categories:
         if cat.parent_id is not None:
-            continue  # 只处理一级节点
-        node = _build_category_node(cat, categories, count_by_code)
+            continue
+        if cat.rule_kind not in (None, "classification") and cat.code != "all":
+            continue
+        node = _build_category_node(cat, class_categories, count_by_code)
         tops.append(node)
 
-    # total 与 list_aggregated_rules 保持同一口径（全部规则数，含未挂分类的）
     total = len(all_rules)
     return {"total": total, "nodes": tops}
 

@@ -17,8 +17,11 @@ from sqlalchemy.orm import Session
 
 from app.models.models import (
     UnifiedRule, RuleVersion, RuleApproval, RulesetRevision, RuleCategory,
-    ClassificationRule, ExtractionRule, ComparisonRule, ReconciliationRule,
+    ClassificationRule,
 )
+
+# 已迁出统一栈的 kind：不再新建子表快照，也不允许回滚写回
+_DEPRECATED_UNIFIED_KINDS = frozenset({"extraction", "reconciliation", "comparison"})
 
 
 # ---- 状态机校验 ----
@@ -48,8 +51,14 @@ def create_version_snapshot(
 ) -> RuleVersion:
     """为规则创建新版本快照（行级锁 R12 预防并发）。
 
-    快照包含规则主表 + 子表完整数据。
+    快照包含规则主表 + 子表完整数据。仅支持 classification。
     """
+    if rule.rule_kind in _DEPRECATED_UNIFIED_KINDS:
+        raise ValueError(
+            f"rule_kind={rule.rule_kind} 已迁出统一规则栈，"
+            "请使用 /api/extraction-rules 或 /api/recon-rules 管理"
+        )
+
     # 行级锁（SELECT ... FOR UPDATE），同一规则同时只有一个版本变更事务
     locked = db.query(UnifiedRule).filter(
         UnifiedRule.id == rule.id
@@ -98,7 +107,7 @@ def _build_full_snapshot(db: Session, rule: UnifiedRule) -> dict[str, Any]:
         "skip_new_fund": rule.skip_new_fund,
     }
 
-    # 子表
+    # 子表（仅 classification；历史 extraction/recon JSONB 快照只读归档）
     if rule.rule_kind == "classification":
         sub = db.query(ClassificationRule).filter(
             ClassificationRule.rule_id == rule.id
@@ -110,37 +119,6 @@ def _build_full_snapshot(db: Session, rule: UnifiedRule) -> dict[str, Any]:
                 "output_value": sub.output_value,
                 "priority": sub.priority,
                 "production_enabled": sub.production_enabled,
-            }
-    elif rule.rule_kind == "extraction":
-        sub = db.query(ExtractionRule).filter(
-            ExtractionRule.rule_id == rule.id
-        ).first()
-        if sub:
-            snap["extraction_detail"] = {
-                "report_type": sub.report_type,
-                "table_name": sub.table_name,
-                "total_cols": sub.total_cols,
-                "item_col": sub.item_col,
-                "data_start_col": sub.data_start_col,
-                "item_start_row": sub.item_start_row,
-                "column_names": sub.column_names,
-                "split_col": sub.split_col,
-                "split_keyword": sub.split_keyword,
-                "share_count": sub.share_count,
-            }
-    elif rule.rule_kind == "reconciliation":
-        sub = db.query(ReconciliationRule).filter(
-            ReconciliationRule.rule_id == rule.id
-        ).first()
-        if sub:
-            snap["reconciliation_detail"] = {
-                "recon_scope": sub.recon_scope,
-                "formula": sub.formula,
-                "raw_formula": sub.raw_formula,
-                "problem_type": sub.problem_type,
-                "rule_sheet": sub.rule_sheet,
-                "rule_no": sub.rule_no,
-                "remark": sub.remark,
             }
 
     return snap
@@ -201,6 +179,12 @@ def rollback_to_version(
     rule = db.query(UnifiedRule).filter(UnifiedRule.id == rule_id).first()
     if rule is None:
         raise ValueError(f"规则不存在: {rule_id}")
+
+    if rule.rule_kind in _DEPRECATED_UNIFIED_KINDS:
+        raise ValueError(
+            f"rule_kind={rule.rule_kind} 已迁出统一规则栈，禁止回滚；"
+            "请使用独立业务表 API"
+        )
 
     target = db.query(RuleVersion).filter(
         RuleVersion.id == target_version_id,
