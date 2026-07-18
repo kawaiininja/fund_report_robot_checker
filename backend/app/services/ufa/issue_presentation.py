@@ -21,6 +21,7 @@ RECON_SCOPE_SHEETS = {
     "current": "当期勾稽",
     "cross": "跨期勾稽",
     "accounting": "账务数据勾稽",
+    "audit": "审计报告勾稽",
 }
 
 
