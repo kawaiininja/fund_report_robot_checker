@@ -162,6 +162,47 @@ describe('FormulaEditorView.vue', () => {
     expect(wrapper.text()).toContain('通过')
   })
 
+  it('试算失败时从 detail.message 提取并 toast 错误信息', async () => {
+    const toastError = vi.fn()
+    ;(dryRunFormula as any).mockRejectedValue({
+      response: {
+        data: {
+          detail: { code: 'NO_EXTRACT_RUN', message: '该报告尚无提取运行' },
+        },
+      },
+    })
+
+    const wrapper = mount(FormulaEditorView, {
+      global: {
+        plugins: [router],
+        provide: {
+          toast: {
+            success: vi.fn(),
+            error: toastError,
+          },
+        },
+      },
+    })
+    await flushPromises()
+
+    const select = wrapper.find('.report-select')
+    await select.setValue('r1')
+    await flushPromises()
+
+    const textarea = wrapper.find('.formula-textarea')
+    await textarea.setValue('资产总计 = 负债合计 + 净利润')
+    await flushPromises()
+
+    const dryRunBtn = wrapper.findAll('button').find(b => b.text() === '试算')
+    expect(dryRunBtn).toBeDefined()
+    await dryRunBtn!.trigger('click')
+    await flushPromises()
+
+    expect(dryRunFormula).toHaveBeenCalledTimes(1)
+    expect(toastError).toHaveBeenCalledWith('该报告尚无提取运行')
+    expect(toastError).not.toHaveBeenCalledWith('[object Object]')
+  })
+
   it('批量校验结果显示汇总计数', async () => {
     ;(batchValidate as any).mockResolvedValue({
       total: 2,

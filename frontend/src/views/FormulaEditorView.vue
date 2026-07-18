@@ -3,7 +3,7 @@
  * 公式编辑器独立页面
  * 三栏布局：左栏 key 树 / 中栏编辑器 / 右栏试算+批量校验
  */
-import { ref, computed, onMounted, watch, nextTick } from 'vue'
+import { ref, computed, onMounted, watch, nextTick, onUnmounted } from 'vue'
 import { RouterLink } from 'vue-router'
 import { listReports, type Report } from '@/api/report'
 import {
@@ -21,6 +21,15 @@ import { inject } from 'vue'
 const toast: any = inject('toast')
 
 const BATCH_SHEETS = ['当期勾稽', '跨期勾稽', '审计报告勾稽', '账务数据勾稽']
+
+const REPORT_TYPE_LABEL: Record<string, string> = {
+  annual: '年报',
+  semi: '中报',
+  q1: '季报',
+  q2: '季报',
+  q3: '季报',
+  q4: '季报',
+}
 
 // ========== 报告列表 ==========
 const reports = ref<Report[]>([])
@@ -41,7 +50,7 @@ async function loadReports() {
 
 function reportLabel(report: Report) {
   const fundCode = report.fund?.code || '—'
-  return `${fundCode} ${report.reportType} ${report.periodEnd}`
+  return `${fundCode} ${REPORT_TYPE_LABEL[report.reportType] ?? report.reportType} ${report.periodEnd}`
 }
 
 // ========== 左栏 key 树 ==========
@@ -145,7 +154,11 @@ async function handleDryRun() {
     const result = await dryRunFormula(selectedReportId.value, formulaText.value.trim())
     dryRunResult.value = result
   } catch (e: any) {
-    const message = e?.response?.data?.message || e?.response?.data?.detail || '试算失败'
+    const detail = e?.response?.data?.detail
+    const message =
+      (typeof detail === 'string' ? detail : detail?.message) ||
+      e?.response?.data?.message ||
+      '试算失败'
     toast?.error?.(message)
   } finally {
     dryRunLoading.value = false
@@ -188,9 +201,9 @@ function exportBatchCsv() {
     const formula = batchInputLines.value[r.index] ?? ''
     return [
       r.index,
-      `"${String(formula).replace(/"/g, '""')}"`,
+      `"${String(formula).replace(/\r\n|\n|\r/g, ' ').replace(/"/g, '""')}"`,
       r.valid ? 'true' : 'false',
-      `"${String(r.error ?? '').replace(/"/g, '""')}"`,
+      `"${String(r.error ?? '').replace(/\r\n|\n|\r/g, ' ').replace(/"/g, '""')}"`,
     ]
   })
   const csv = ['index,formula,valid,error', ...rows.map(row => row.join(','))].join('\n')
@@ -228,6 +241,10 @@ function dryRunStatusLabel(status: string) {
 
 onMounted(() => {
   loadReports()
+})
+
+onUnmounted(() => {
+  debouncedValidate.cancel()
 })
 </script>
 
