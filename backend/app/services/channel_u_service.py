@@ -124,6 +124,9 @@ def run_channel_u(
         )
     engine.close()
 
+    from app.services.ufa.accounting_recon import run_accounting_reconciliation
+    run_accounting_reconciliation(db, report, extract_run)
+
     recon_run = db.query(UFAReconciliationRun).filter(
         UFAReconciliationRun.id == summary.recon_run_id
     ).first()

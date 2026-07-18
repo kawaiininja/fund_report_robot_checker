@@ -20,6 +20,7 @@ class UfaIssueRow(Protocol):
 RECON_SCOPE_SHEETS = {
     "current": "当期勾稽",
     "cross": "跨期勾稽",
+    "accounting": "账务数据勾稽",
 }
 
 
