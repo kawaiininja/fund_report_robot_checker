@@ -126,3 +126,43 @@ def test_upload_skips_other_fund_codes(client, db):
     data = resp.json()
     assert data["fields_persisted"] == 0
     assert "110022" in data["skipped_fund_codes"]
+
+
+def test_upload_report_not_found_404(client, db):
+    _seed_report(db)
+    _seed_rule(db)
+    resp = client.post(
+        f"/api/reports/{str(uuid.uuid4())}/account-files",
+        files=[("files", ("513900 测试基金_资产负债表.xlsx", _xlsx_bytes(),
+                          "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"))],
+    )
+    assert resp.status_code == 404
+
+
+def test_upload_no_files_400(client, db):
+    fund, report, run = _seed_report(db)
+    _seed_rule(db)
+    resp = client.post(
+        f"/api/reports/{report.id}/account-files",
+        files=[],
+    )
+    # FastAPI list[UploadFile] = File(...) with no file parts yields 422 validation error.
+    assert resp.status_code == 422
+
+
+def test_upload_bad_extension_400(client, db):
+    fund, report, run = _seed_report(db)
+    _seed_rule(db)
+    resp = client.post(
+        f"/api/reports/{report.id}/account-files",
+        files=[("files", ("x.txt", b"hello", "text/plain"))],
+    )
+    assert resp.status_code == 400
+
+
+def test_account_fields_report_not_found_404(client, db):
+    random_id = str(uuid.uuid4())
+    resp = client.get(f"/api/reports/{random_id}/account-fields")
+    assert resp.status_code == 404
+    resp = client.delete(f"/api/reports/{random_id}/account-fields")
+    assert resp.status_code == 404

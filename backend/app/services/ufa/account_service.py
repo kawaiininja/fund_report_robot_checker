@@ -86,6 +86,7 @@ def persist_account_fields(
             UFAFieldValue.run_id.in_(run_ids),
             UFAFieldValue.category == ACCOUNT_CATEGORY,
         ).delete(synchronize_session=False)
+        db.flush()
 
     count = 0
     for key, value in fund_data.items():
