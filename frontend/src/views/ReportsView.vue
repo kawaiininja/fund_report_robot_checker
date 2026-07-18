@@ -436,8 +436,13 @@ async function handleClearAllConfirm() {
 async function openAccountModal(row: any) {
   accountReport.value = row
   showAccountModal.value = true
-  const data = await listAccountFields(row.id)
-  accountFields.value = data.fields
+  try {
+    const data = await listAccountFields(row.id)
+    accountFields.value = data.fields
+  } catch (err: any) {
+    showAccountModal.value = false
+    toast?.error?.(err?.response?.data?.detail || '获取账务字段失败')
+  }
 }
 
 function onAccountFilesChange(e: Event) {
@@ -467,9 +472,13 @@ async function doUploadAccount() {
 
 async function doClearAccount() {
   if (!accountReport.value) return
-  await clearAccountFields(accountReport.value.id)
-  accountFields.value = []
-  toast?.success?.('已清空账务数据')
+  try {
+    await clearAccountFields(accountReport.value.id)
+    accountFields.value = []
+    toast?.success?.('已清空账务数据')
+  } catch (err: any) {
+    toast?.error?.(err?.response?.data?.detail || '清空账务数据失败')
+  }
 }
 </script>
 
