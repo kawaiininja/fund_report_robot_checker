@@ -118,7 +118,7 @@ describe('RulesView.vue', () => {
 
     // Fallback tabs should be present
     const tabItems = wrapper.findAll('.tab-item')
-    expect(tabItems.length).toBe(4) // classification, fundInfo, extraction, reconciliation
+    expect(tabItems.length).toBe(5) // classification, fundInfo, extraction, reconciliation, accountExtraction
     expect(tabItems[0].text()).toContain('报告分类')
   })
 

@@ -5,6 +5,7 @@ export interface IssuePresentationInput {
   elementType?: string | null
   title?: string
   ruleId?: string | null
+  description?: string
 }
 
 const SOURCE_LABELS: Record<string, string> = {
