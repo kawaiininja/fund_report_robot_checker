@@ -17,6 +17,7 @@ from .routers import fund_info
 from .routers import extraction_rules
 from .routers import account_extraction_rules
 from .routers import account_data
+from .routers import audit_data
 from .routers import formula_editor
 from .routers import reconciliation_rules_excel
 from .routers import page_config
@@ -171,6 +172,7 @@ app.include_router(fund_info.router, prefix="/api/fund-info", tags=["基金信�
 app.include_router(extraction_rules.router, prefix="/api/extraction-rules", tags=["表格提取规则表"])
 app.include_router(account_extraction_rules.router, prefix="/api/account-extraction-rules", tags=["账务数据提取规则表"])
 app.include_router(account_data.router, prefix="/api", tags=["账务数据"])
+app.include_router(audit_data.router, prefix="/api", tags=["审计报告数据"])
 app.include_router(formula_editor.router, prefix="/api/formula-editor", tags=["公式编辑器"])
 app.include_router(reconciliation_rules_excel.router, prefix="/api/recon-rules", tags=["勾稽规则表"])
 app.include_router(page_config.router, prefix="/api/page-config", tags=["页面配置持久化"])
