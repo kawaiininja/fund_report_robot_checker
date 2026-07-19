@@ -95,12 +95,58 @@ class TestReconCompare:
         assert d["source_result"] == "核对不一致" and d["target_result"] == "pass"
 
     def test_orphan_rules_partitioned(self):
-        src = _side("source", recon=[_recon(rule_no="G-001"), _recon(rule_no="G-009")])
-        tgt = _side("target", recon=[_recon(rule_no="G-001"), _recon(rule_no="G-010")])
+        src = _side("source", recon=[_recon(rule_no="G-001", formula="A = B"),
+                                     _recon(rule_no="G-009", formula="C = D")])
+        tgt = _side("target", recon=[_recon(rule_no="G-001", formula="A = B"),
+                                     _recon(rule_no="G-010", formula="E = F")])
         report = compare_reports(src, tgt)
         assert [r["rule_no"] for r in report["recon"]["only_in_source"]] == ["G-009"]
         assert [r["rule_no"] for r in report["recon"]["only_in_target"]] == ["G-010"]
         assert report["verdict"] == "待确认"
+
+    def test_alignment_by_formula_not_rule_no(self):
+        """rule_no 编号体系不同（源序号 vs 目标 UFA-n），按归一化公式对齐。"""
+        src = _side("source", recon=[_recon(rule_no="118", formula="A = B", result="核对一致")])
+        tgt = _side("target", recon=[_recon(rule_no="UFA-118", formula="A=B", result="pass")])
+        report = compare_reports(src, tgt)
+        assert report["recon"]["aligned"] == 1
+        assert report["verdict"] == "一致"
+
+    def test_formula_whitespace_normalized(self):
+        src = _side("source", recon=[_recon(rule_no="1", formula="A =\nB", result="核对一致")])
+        tgt = _side("target", recon=[_recon(rule_no="UFA-1", formula="A = B", result="pass")])
+        report = compare_reports(src, tgt)
+        assert report["recon"]["aligned"] == 1
+
+    def test_duplicate_formula_pairs_and_orphans_extra(self):
+        """同一公式多次出现时按序配对，多出的一侧进孤儿。"""
+        src = _side("source", recon=[_recon(rule_no="1", formula="A = B"),
+                                     _recon(rule_no="2", formula="A = B")])
+        tgt = _side("target", recon=[_recon(rule_no="UFA-1", formula="A = B")])
+        report = compare_reports(src, tgt)
+        assert report["recon"]["aligned"] == 1
+        assert [r["rule_no"] for r in report["recon"]["only_in_source"]] == ["2"]
+
+    def test_cross_skipped_equivalent_when_source_has_no_cross(self):
+        """源无历史文件不跑 cross，目标 cross 全 skipped → 等价，不计孤儿。"""
+        src = _side("source", recon=[_recon(scope="current", rule_no="1", formula="A = B")])
+        tgt = _side("target", recon=[_recon(scope="current", rule_no="UFA-1", formula="A = B"),
+                                     _recon(scope="cross", rule_no="UFA-2", formula="C = D",
+                                            result="skipped")])
+        report = compare_reports(src, tgt)
+        assert report["recon"]["equivalent_skipped"] == 1
+        assert not report["recon"]["only_in_target"]
+        assert report["verdict"] == "一致"
+
+    def test_cross_failed_not_equivalent(self):
+        """目标 cross 非 skipped（真实跑了且失败）→ 仍是孤儿。"""
+        src = _side("source", recon=[_recon(scope="current", rule_no="1", formula="A = B")])
+        tgt = _side("target", recon=[_recon(scope="current", rule_no="UFA-1", formula="A = B"),
+                                     _recon(scope="cross", rule_no="UFA-2", formula="C = D",
+                                            result="failed")])
+        report = compare_reports(src, tgt)
+        assert report["recon"]["equivalent_skipped"] == 0
+        assert len(report["recon"]["only_in_target"]) == 1
 
 
 class TestRenderAndLog:

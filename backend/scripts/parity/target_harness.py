@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
 from datetime import datetime, timezone
@@ -41,6 +42,28 @@ def _check(stage: str, resp: requests.Response, ok=(200, 201)) -> requests.Respo
     if resp.status_code not in ok:
         raise StageError(stage, resp)
     return resp
+
+
+def _parse_numeric_source(raw: str):
+    """逐字复刻源 app_web_v4.parse_numeric 语义（规格 §3：两侧同一 parse_numeric 语义）。
+
+    '-'/空串→0；去千分位与百分号（%→/100）；去尾部 份/元/万元；可解析→round(4)；否则原文返回。
+    """
+    text = (raw or "").strip()
+    if not text or text == "-":
+        return 0.0
+    text_clean = text.replace(",", "").replace("，", "")
+    is_percent = text_clean.endswith("%")
+    if is_percent:
+        text_clean = text_clean[:-1]
+    text_clean = re.sub(r"[份元万元]+$", "", text_clean)
+    try:
+        num = float(text_clean)
+        if is_percent:
+            num /= 100.0
+        return round(num, 4)
+    except (ValueError, TypeError):
+        return text
 
 
 class Client:
@@ -98,15 +121,19 @@ class Client:
             raise StageError("audit", resp)
 
     def export_fields(self, report_id: str) -> dict:
+        # value 一律从 raw 按源 parse_numeric 语义推导（规格 §3 同一 parse_numeric 语义）；
+        # API 的 numeric_value 对比例列预除了 100，与源语义不同，仅作 raw 为空时的兜底。
         extraction = {}
         resp = _check("export-fields", self.s.get(f"{BASE}/api/reports/{report_id}/ufa-fields"))
         for f in resp.json().get("fields", []):
-            extraction[f["ufa_address"]] = {"raw": f.get("raw_value") or "",
-                                            "value": f.get("numeric_value")}
+            raw = f.get("raw_value") or ""
+            value = _parse_numeric_source(raw) if raw.strip() else f.get("numeric_value")
+            extraction[f["ufa_address"]] = {"raw": raw, "value": value}
         resp = _check("export-audit-fields", self.s.get(f"{BASE}/api/reports/{report_id}/audit-fields"))
         for f in resp.json().get("fields", []):
-            extraction[f["key"]] = {"raw": f.get("raw_value") or "",
-                                    "value": f.get("numeric_value")}
+            raw = f.get("raw_value") or ""
+            value = _parse_numeric_source(raw) if raw.strip() else f.get("numeric_value")
+            extraction[f["key"]] = {"raw": raw, "value": value}
         return extraction
 
     def export_recon(self, report_id: str) -> list[dict]:

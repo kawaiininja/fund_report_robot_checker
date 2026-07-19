@@ -33,7 +33,9 @@ def _norm_source_result(result: str) -> str:
 def _nums_equal(a, b) -> bool:
     if a is None or b is None:
         return a is None and b is None
-    return abs(a - b) <= TOL
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return abs(a - b) <= TOL
+    return a == b
 
 
 def _compare_extraction(src: dict, tgt: dict) -> dict:
@@ -58,33 +60,56 @@ def _compare_extraction(src: dict, tgt: dict) -> dict:
     return out
 
 
+def _norm_formula(formula: str) -> str:
+    """公式归一：去除全部空白（含换行）。rule_no 两侧编号体系不同（源序号 vs 目标 UFA-n），
+    对齐键只能是 (scope, 归一化公式)。"""
+    return "".join((formula or "").split())
+
+
 def _index_recon(rows: list[dict], is_source: bool) -> dict:
-    indexed = {}
+    """按 (scope, 归一化公式) 分组；同一公式可能出现多次（源重复序号/目标多 scope 编号），保留全部。"""
+    indexed: dict[tuple[str, str], list[dict]] = {}
     for r in rows:
         result = _norm_source_result(r["result"]) if is_source else r["result"]
-        indexed[(r["scope"], r["rule_no"])] = {
+        key = (r["scope"], _norm_formula(r.get("formula", "")))
+        indexed.setdefault(key, []).append({
             "formula": r.get("formula", ""), "result": result,
             "raw_result": r["result"], "detail": r.get("detail", ""),
-        }
+            "rule_no": r["rule_no"],
+        })
     return indexed
 
 
 def _compare_recon(src_rows: list[dict], tgt_rows: list[dict]) -> dict:
     src, tgt = _index_recon(src_rows, True), _index_recon(tgt_rows, False)
-    out = {"aligned": 0, "conclusion_diff": [], "only_in_source": [], "only_in_target": []}
+    out = {"aligned": 0, "equivalent_skipped": 0, "conclusion_diff": [],
+           "only_in_source": [], "only_in_target": []}
     for key in sorted(src.keys() & tgt.keys()):
-        out["aligned"] += 1
-        if src[key]["result"] != tgt[key]["result"]:
-            out["conclusion_diff"].append({
-                "scope": key[0], "rule_no": key[1],
-                "source_result": src[key]["raw_result"],
-                "target_result": tgt[key]["raw_result"],
-                "formula": src[key]["formula"],
-            })
+        pairs = zip(src[key], tgt[key])
+        for s, t in pairs:
+            out["aligned"] += 1
+            if s["result"] != t["result"]:
+                out["conclusion_diff"].append({
+                    "scope": key[0], "rule_no": f"{s['rule_no']}↔{t['rule_no']}",
+                    "source_result": s["raw_result"],
+                    "target_result": t["raw_result"],
+                    "formula": s["formula"],
+                })
+        for s in src[key][len(tgt[key]):]:
+            out["only_in_source"].append({"scope": key[0], "rule_no": s["rule_no"], "formula": s["formula"]})
+        for t in tgt[key][len(src[key]):]:
+            out["only_in_target"].append({"scope": key[0], "rule_no": t["rule_no"], "formula": t["formula"]})
     for key in sorted(src.keys() - tgt.keys()):
-        out["only_in_source"].append({"scope": key[0], "rule_no": key[1], "formula": src[key]["formula"]})
+        out["only_in_source"] += [{"scope": key[0], "rule_no": s["rule_no"], "formula": s["formula"]}
+                                  for s in src[key]]
     for key in sorted(tgt.keys() - src.keys()):
-        out["only_in_target"].append({"scope": key[0], "rule_no": key[1], "formula": tgt[key]["formula"]})
+        for t in tgt[key]:
+            # cross 等价：源无历史文件不跑 cross，目标全部 skipped —— 语义等价，不计孤儿
+            if key[0] == "cross" and t["result"] == "skipped" and not any(
+                    r["scope"] == "cross" for r in src_rows):
+                out["equivalent_skipped"] += 1
+            else:
+                out["only_in_target"].append({"scope": key[0], "rule_no": t["rule_no"], "formula": t["formula"]})
     return out
 
 
@@ -124,6 +149,8 @@ def render_markdown(report: dict) -> str:
               f"- 对齐规则 {r['aligned']} 条，结论不一致 {len(r['conclusion_diff'])} 条："]
     lines += [f"  - [{d['scope']}] `{d['rule_no']}`：源「{d['source_result']}」↔ 目标「{d['target_result']}」（{d['formula']}）"
               for d in r["conclusion_diff"]]
+    if r["equivalent_skipped"]:
+        lines.append(f"- 等价跳过 {r['equivalent_skipped']} 条（源无历史文件不跑 cross，目标全部 skipped，语义等价）")
     lines.append(f"- 单侧独有规则：仅源 {len(r['only_in_source'])} 条 / 仅目标 {len(r['only_in_target'])} 条（待人工确认）：")
     lines += [f"  - 仅源: [{d['scope']}] `{d['rule_no']}` {d['formula']}" for d in r["only_in_source"]]
     lines += [f"  - 仅目标: [{d['scope']}] `{d['rule_no']}` {d['formula']}" for d in r["only_in_target"]]
@@ -142,6 +169,7 @@ def append_log(log_path: Path, report: dict, label: str) -> None:
         f"数值差异 {len(e['numeric_diff'])}，待确认 {len(e['text_pending'])}，"
         f"孤儿 {len(e['only_in_source'])}+{len(e['only_in_target'])}\n"
         f"- 勾稽：对齐 {r['aligned']}，结论差异 {len(r['conclusion_diff'])}，"
+        f"等价跳过 {r['equivalent_skipped']}，"
         f"孤儿 {len(r['only_in_source'])}+{len(r['only_in_target'])}\n"
     )
     if log_path.is_file():
