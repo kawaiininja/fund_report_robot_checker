@@ -8,6 +8,7 @@ import { ref, onMounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { listReports, uploadReports, exportReports, downloadReport, triggerAudit, getTaskProgress, clearAllData, deleteReport } from '@/api/report'
 import { uploadAccountFiles, listAccountFields, clearAccountFields } from '@/api/accountData'
+import { uploadAuditFiles, listAuditFields, clearAuditFields, downloadAuditExport } from '@/api/auditData'
 import { useAuditStore } from '@/stores/audit'
 import { useQuickPagination } from '@/composables/useQuickPagination'
 import { inject } from 'vue'
@@ -21,6 +22,14 @@ const accountFiles = ref<File[]>([])
 const accountFields = ref<{ key: string; raw_value: string; numeric_value: number | null }[]>([])
 const accountUploading = ref(false)
 const accountFileInputRef = ref<HTMLInputElement | null>(null)
+
+const showAuditModal = ref(false)
+const auditReport = ref<any>(null)
+const auditFiles = ref<File[]>([])
+const auditFileResults = ref<{ filename: string; fund_code: string; fund_matched: boolean | null; ambiguous_alerts: string[]; unmatched_sheets: string[] }[]>([])
+const auditFields = ref<{ key: string; raw_value: string; numeric_value: number | null }[]>([])
+const auditUploading = ref(false)
+const auditFileInputRef = ref<HTMLInputElement | null>(null)
 
 const showUploadModal = ref(false)
 const currentPage = ref(1)
@@ -495,6 +504,91 @@ async function doClearAccount() {
     toast?.error?.(err?.response?.data?.detail || '清空账务数据失败')
   }
 }
+
+async function openAuditModal(row: any) {
+  auditReport.value = row
+  showAuditModal.value = true
+  auditFileResults.value = []
+  try {
+    const data = await listAuditFields(row.id)
+    auditFields.value = data.fields
+  } catch (err: any) {
+    const detail = err?.response?.data?.detail
+    const msg = detail?.message || detail || err?.response?.data?.message || '获取审计字段失败'
+    toast?.error?.(msg)
+  }
+}
+
+function onAuditFilesChange(e: Event) {
+  const input = e.target as HTMLInputElement
+  auditFiles.value = input.files ? Array.from(input.files) : []
+}
+
+async function doUploadAudit() {
+  if (!auditReport.value || auditFiles.value.length === 0) return
+  auditUploading.value = true
+  let result
+  try {
+    result = await uploadAuditFiles(auditReport.value.id, auditFiles.value)
+  } catch (err: any) {
+    const detail = err?.response?.data?.detail
+    const msg = detail?.message || detail || err?.response?.data?.message || '审计报告上传失败'
+    toast?.error?.(msg)
+    auditUploading.value = false
+    return
+  }
+  const recon = result.audit_recon
+  toast?.success?.(
+    `提取 ${result.fields_persisted} 个审计字段` +
+    (recon ? `；审计勾稽 ${recon.rules_passed}/${recon.rules_total} 通过` : '')
+  )
+  if (result.audit_recon_error) {
+    toast?.warning?.(`上传成功，但审计勾稽失败：${result.audit_recon_error}`)
+  }
+  auditFileResults.value = result.files || []
+
+  try {
+    const data = await listAuditFields(auditReport.value.id)
+    auditFields.value = data.fields
+  } catch (err: any) {
+    const detail = err?.response?.data?.detail
+    const msg = detail?.message || detail || err?.response?.data?.message || '审计字段刷新失败'
+    toast?.error?.(msg)
+  } finally {
+    auditUploading.value = false
+  }
+
+  auditFiles.value = []
+  if (auditFileInputRef.value) auditFileInputRef.value.value = ''
+}
+
+async function doClearAudit() {
+  if (!auditReport.value) return
+  try {
+    await clearAuditFields(auditReport.value.id)
+    auditFields.value = []
+    auditFileResults.value = []
+    toast?.success?.('已清空审计数据')
+  } catch (err: any) {
+    const detail = err?.response?.data?.detail
+    const msg = detail?.message || detail || err?.response?.data?.message || '清空审计数据失败'
+    toast?.error?.(msg)
+  }
+}
+
+async function doDownloadAudit(kind: 'fields' | 'raw' | 'selective' | 'compress') {
+  if (!auditReport.value) return
+  try {
+    await downloadAuditExport(auditReport.value.id, kind)
+  } catch (err: any) {
+    const status = err?.response?.status
+    const detail = err?.response?.data?.detail
+    const msg = status === 404
+      ? '尚未上传'
+      : detail?.message || detail || err?.response?.data?.message || '导出失败'
+    toast?.error?.(msg)
+  }
+}
 </script>
 
 <template>
@@ -621,6 +715,7 @@ async function doClearAccount() {
                   <button class="btn btn-sm" @click="goToAudit(r.id)">{{ ['审核完成', '已完成', '已归档'].includes(r.status) ? '查看' : r.status === '待复核' ? '复核' : '进入审核' }}</button>
                   <button v-if="['审核完成', '已完成', '已归档', '待复核'].includes(r.status)" class="btn btn-sm" :disabled="downloadingId === r.id" @click="handleDownload(r.id, r.fundName)">{{ downloadingId === r.id ? '下载中...' : '下载' }}</button>
                   <button class="btn btn-sm" @click="openAccountModal(r)">账务数据</button>
+                  <button class="btn btn-sm" @click="openAuditModal(r)">审计报告</button>
                   <button class="btn btn-sm action-btn-danger" @click="handleDeleteClick(r)">删除</button>
                 </div>
               </td>
@@ -789,6 +884,41 @@ async function doClearAccount() {
             <thead><tr><th>字段</th><th>值</th></tr></thead>
             <tbody>
               <tr v-for="f in accountFields" :key="f.key">
+                <td>{{ f.key }}</td>
+                <td>{{ f.raw_value }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <!-- 审计报告弹窗 -->
+    <div v-if="showAuditModal" class="modal-overlay" @click.self="showAuditModal = false">
+      <div class="modal">
+        <div class="modal-header">🧾 审计报告 — {{ auditReport?.fund_name || auditReport?.fundCode }}</div>
+        <div class="modal-body">
+          <input ref="auditFileInputRef" type="file" multiple accept=".docx" @change="onAuditFilesChange" />
+          <button class="btn btn-primary" :disabled="auditUploading || auditFiles.length === 0" @click="doUploadAudit">
+            {{ auditUploading ? '上传中…' : '上传并提取' }}
+          </button>
+          <button class="btn" :disabled="auditFields.length === 0" @click="doClearAudit">清空</button>
+          <div class="audit-export-row">
+            <button class="btn btn-sm" @click="doDownloadAudit('fields')">导出字段</button>
+            <button class="btn btn-sm" @click="doDownloadAudit('raw')">原始表格</button>
+            <button class="btn btn-sm" @click="doDownloadAudit('selective')">选择性提取</button>
+            <button class="btn btn-sm" @click="doDownloadAudit('compress')">压缩汇总</button>
+          </div>
+          <div v-for="f in auditFileResults" :key="f.filename" class="audit-file-result">
+            <p v-if="f.fund_matched === false" class="audit-warn">⚠️ {{ f.filename }}：基金代码 {{ f.fund_code }} 与报告不一致</p>
+            <p v-for="a in f.ambiguous_alerts" :key="a" class="audit-warn">⚠️ {{ a }}</p>
+            <p v-for="u in f.unmatched_sheets" :key="u" class="audit-warn">未匹配表格：{{ u }}</p>
+          </div>
+          <p class="audit-field-count">已提取 {{ auditFields.length }} 个审计字段</p>
+          <table v-if="auditFields.length" class="data-table">
+            <thead><tr><th>字段</th><th>值</th></tr></thead>
+            <tbody>
+              <tr v-for="f in auditFields" :key="f.key">
                 <td>{{ f.key }}</td>
                 <td>{{ f.raw_value }}</td>
               </tr>
@@ -1097,6 +1227,25 @@ async function doClearAccount() {
 
 @keyframes spin {
   to { transform: rotate(360deg); }
+}
+
+.account-field-count,
+.audit-field-count {
+  font-size: 12px;
+  color: var(--text-sub);
+  margin-top: 8px;
+}
+
+.audit-export-row {
+  display: flex;
+  gap: 8px;
+  margin: 8px 0;
+}
+
+.audit-warn {
+  color: #9A3412;
+  font-size: 12px;
+  margin: 4px 0;
 }
 
 /* ===== 全局横向文字强制规则 ===== */
