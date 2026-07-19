@@ -93,15 +93,23 @@ class FieldExtractor:
         if not segments:
             segments = [(0, len(grid), "本年度")]
 
+        # For split tables whose physical width exceeds the rule's total_cols,
+        # treat the leading extra columns as item hierarchy (e.g. 7.4.7.2 where
+        # columns A and B together form the item label). This mirrors the source
+        # merge_ab_columns behaviour but is driven by the column-count mismatch.
+        extra_item_cols = self._extra_item_columns(grid, rule, item_col, data_start)
+        effective_data_start = data_start + extra_item_cols
+
         fields: list[ExtractedField] = []
         for seg_start, seg_end, period in segments:
             fields.extend(
                 self._extract_segment(
                     grid, seg_start, seg_end,
-                    item_col, data_start, item_start,
+                    item_col, effective_data_start, item_start,
                     table_name, share, sub_table, period,
                     rule.column_names, table_index,
                     include_segment_period=bool(rule.split_col and rule.split_keyword),
+                    extra_item_cols=extra_item_cols,
                 )
             )
 
@@ -182,6 +190,7 @@ class FieldExtractor:
         table_name, share, sub_table, period,
         column_names, table_index,
         include_segment_period=False,
+        extra_item_cols=0,
     ) -> list[ExtractedField]:
         fields = []
         col_name_set = {c for c in column_names if c}
@@ -189,7 +198,7 @@ class FieldExtractor:
             if row_idx < item_start:
                 continue
             row = grid[row_idx] if row_idx < len(grid) else []
-            item = self._resolve_item(row, item_col, data_start)
+            item = self._resolve_item(row, item_col, data_start, extra_item_cols=extra_item_cols)
             if not item:
                 continue
             # Skip repeated column-header rows inside later period segments
@@ -245,16 +254,32 @@ class FieldExtractor:
         row: list[str | None],
         item_col: int,
         data_start: int,
+        extra_item_cols: int = 0,
     ) -> str:
         """Resolve hierarchical note rows (e.g. 债券 / 合计 → 债券合计).
 
         When 数据起始列 leaves an intermediate column between the item column
         and numeric data, that cell is a subcategory label used by formulas
         such as ``债券合计_公允价值本年度``.
+
+        For split tables whose physical width exceeds the rule's total_cols,
+        ``extra_item_cols`` leading columns after ``item_col`` are concatenated
+        directly (no underscore) to match the source merge_ab_columns semantics
+        for tables like 7.4.7.2.
         """
         item = (row[item_col] or "").strip() if item_col < len(row) else ""
         if not item:
             return ""
+        if extra_item_cols > 0:
+            parts = [item]
+            for i in range(1, extra_item_cols + 1):
+                sub_col = item_col + i
+                if sub_col >= len(row):
+                    break
+                sub = (row[sub_col] or "").strip()
+                if sub and sub not in parts:
+                    parts.append(sub)
+            return "".join(parts)
         if data_start <= item_col + 1:
             return item
         sub_col = item_col + 1
@@ -266,6 +291,34 @@ class FieldExtractor:
         if sub in {"合计", "小计"}:
             return f"{item}{sub}"
         return f"{item}_{sub}"
+
+    def _extra_item_columns(
+        self,
+        grid: list[list[str | None]],
+        rule,
+        item_col: int,
+        data_start: int,
+    ) -> int:
+        """Return how many columns immediately after item_col should be merged into the item.
+
+        Only applied to split tables (rule.split_col + rule.split_keyword) where
+        the parsed table is wider than the rule's total_cols. The difference is
+        treated as leading item-hierarchy columns, which shifts the effective
+        data_start rightwards without changing source_col reporting.
+        """
+        if not (rule.split_col and rule.split_keyword):
+            return 0
+        total_cols = rule.total_cols
+        if not isinstance(total_cols, int):
+            return 0
+        actual_cols = max((len(row) for row in grid), default=0)
+        if actual_cols <= total_cols:
+            return 0
+        extra = actual_cols - total_cols
+        # Ensure at least one data column remains after shifting data_start.
+        if data_start + extra >= actual_cols:
+            return 0
+        return extra
 
     def _col_index(self, col_letter: str) -> int:
         return self.COL_LETTERS.get(col_letter.upper(), 0)
@@ -281,11 +334,11 @@ class FieldExtractor:
         """Choose the UFA period segment from rule columns, not loop state.
 
         Most rule sheets encode the formula-address suffix in 列名N. For split
-        tables, the segment label is retained to prevent current/prior sections
-        with identical row and column labels from collapsing into one key.
+        tables, the segment label is appended to the column name to match the
+        source key convention (e.g. ``成本本年度`` / ``公允价值上年度``).
         """
         if column_name and include_segment_period:
-            return f"{segment_period}_{column_name}"
+            return f"{column_name}{segment_period}"
         if column_name:
             return column_name
         if has_multiple_data_cols:
