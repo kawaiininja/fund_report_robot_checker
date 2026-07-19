@@ -179,6 +179,10 @@ def main() -> int:
     parser.add_argument("--fund-name", required=True)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
+    for stage_path in [args.annual, *args.audit]:
+        if not Path(stage_path).is_file():
+            print(f"文件不存在: {stage_path}", file=sys.stderr)
+            return 2
     try:
         payload = run(args.annual, args.audit, args.period_end,
                       args.fund_code, args.fund_name, args.out)
