@@ -513,6 +513,7 @@ async function openAuditModal(row: any) {
     const data = await listAuditFields(row.id)
     auditFields.value = data.fields
   } catch (err: any) {
+    showAuditModal.value = false
     const detail = err?.response?.data?.detail
     const msg = detail?.message || detail || err?.response?.data?.message || '获取审计字段失败'
     toast?.error?.(msg)
@@ -896,7 +897,7 @@ async function doDownloadAudit(kind: 'fields' | 'raw' | 'selective' | 'compress'
     <!-- 审计报告弹窗 -->
     <div v-if="showAuditModal" class="modal-overlay" @click.self="showAuditModal = false">
       <div class="modal">
-        <div class="modal-header">🧾 审计报告 — {{ auditReport?.fund_name || auditReport?.fundCode }}</div>
+        <div class="modal-header">🧾 审计报告 — {{ auditReport?.fundName || auditReport?.fundCode }}</div>
         <div class="modal-body">
           <input ref="auditFileInputRef" type="file" multiple accept=".docx" @change="onAuditFilesChange" />
           <button class="btn btn-primary" :disabled="auditUploading || auditFiles.length === 0" @click="doUploadAudit">

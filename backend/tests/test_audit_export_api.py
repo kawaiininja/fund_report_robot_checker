@@ -8,13 +8,37 @@ from docx import Document
 from app.models.models import ExtElementRule, ExtNamingRule
 from tests.test_audit_service import _make_report_with_run
 
-# _docx_bytes / _seed_rules 从 test_audit_data_api 复用导入：
-from tests.test_audit_data_api import _docx_bytes, _seed_rules
-
 
 @pytest.fixture
 def auth_headers():
     return {}
+
+
+def _docx_bytes():
+    doc = Document()
+    doc.add_paragraph("进取一号私募证券投资基金")
+    t = doc.add_table(rows=4, cols=3)
+    rows = [
+        ["项目", "本年度", "上年度"],
+        ["基金主代码", "513900", "513900"],
+        ["货币资金", "1,000", "900"],
+        ["银行存款", "2,000", "1,800"],
+    ]
+    for r, row in enumerate(rows):
+        for c, val in enumerate(row):
+            t.cell(r, c).text = val
+    buf = io.BytesIO()
+    doc.save(buf)
+    buf.seek(0)
+    return buf.read()
+
+
+def _seed_rules(db):
+    db.add(ExtNamingRule(report_type="审计报告", keywords=["货币资金"], table_names=["7.1 资产负债表"]))
+    db.add(ExtElementRule(report_type="审计报告", table_name="7.1 资产负债表", total_cols="3",
+                          item_col="A", data_start_col="B", item_start_row=2,
+                          column_names=["本年度", "上年度"], split_col=None, split_keyword=None))
+    db.commit()
 
 
 def _upload(client, db, headers):

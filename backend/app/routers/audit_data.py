@@ -1,7 +1,6 @@
 """审计报告数据上传 / 查询 / 清空路由。"""
 
 import logging
-import uuid as _uuid
 from typing import Literal
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
