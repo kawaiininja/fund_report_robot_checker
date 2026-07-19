@@ -97,7 +97,16 @@ class FieldExtractor:
         # treat the leading extra columns as item hierarchy (e.g. 7.4.7.2 where
         # columns A and B together form the item label). This mirrors the source
         # merge_ab_columns behaviour but is driven by the column-count mismatch.
-        extra_item_cols = self._extra_item_columns(grid, rule, item_col, data_start)
+        #
+        # HEURISTIC: the difference between actual_cols and total_cols is only
+        # interpreted as item-hierarchy columns when the swallowed columns are
+        # mostly populated with text labels in data rows. This protects against
+        # false positives caused by trailing empty cells or data-column
+        # expansion. A future rules-schema improvement would be an explicit
+        # ``item_end_col`` configuration, removing the need for this heuristic.
+        extra_item_cols = self._extra_item_columns(
+            grid, rule, item_col, data_start, item_start
+        )
         effective_data_start = data_start + extra_item_cols
 
         fields: list[ExtractedField] = []
@@ -198,12 +207,15 @@ class FieldExtractor:
             if row_idx < item_start:
                 continue
             row = grid[row_idx] if row_idx < len(grid) else []
+            raw_item = (row[item_col] or "").strip() if item_col < len(row) else ""
             item = self._resolve_item(row, item_col, data_start, extra_item_cols=extra_item_cols)
             if not item:
                 continue
             # Skip repeated column-header rows inside later period segments
             # (e.g. 7.4.7.2 上年度 block starts with 项目/成本/…).
-            if item in self._HEADER_ITEMS or item in col_name_set:
+            # Use the raw item-column cell so merged hierarchy labels such as
+            # "项目成本" do not bypass the header filter.
+            if raw_item in self._HEADER_ITEMS or item in col_name_set:
                 continue
 
             max_data_cols = len(row) - data_start
@@ -298,6 +310,7 @@ class FieldExtractor:
         rule,
         item_col: int,
         data_start: int,
+        item_start: int,
     ) -> int:
         """Return how many columns immediately after item_col should be merged into the item.
 
@@ -305,6 +318,13 @@ class FieldExtractor:
         the parsed table is wider than the rule's total_cols. The difference is
         treated as leading item-hierarchy columns, which shifts the effective
         data_start rightwards without changing source_col reporting.
+
+        HEURISTIC GUARDRAIL: the extra columns are only accepted when the cells
+        between ``item_col`` and the shifted ``data_start`` are predominantly
+        non-empty text in data rows (rows >= item_start). This avoids false
+        positives from trailing empty cells or expanded numeric data columns.
+        In the future the rules schema should expose an explicit ``item_end_col``
+        so this inference becomes unnecessary.
         """
         if not (rule.split_col and rule.split_keyword):
             return 0
@@ -318,7 +338,52 @@ class FieldExtractor:
         # Ensure at least one data column remains after shifting data_start.
         if data_start + extra >= actual_cols:
             return 0
+
+        # Validate that the candidate hierarchy columns are text labels in data
+        # rows, not empty padding or numeric data columns.
+        data_rows = grid[item_start:] if item_start < len(grid) else []
+        if not data_rows:
+            return 0
+        total_data_rows = len(data_rows)
+        # Threshold: more than half of the data rows must have text in every
+        # candidate hierarchy column, and the majority of those populated cells
+        # must be non-numeric (i.e. textual labels, not data values).
+        min_populated_rows = (total_data_rows // 2) + 1
+        for candidate_col in range(item_col + 1, data_start + extra):
+            populated = 0
+            numeric = 0
+            for row in data_rows:
+                if candidate_col >= len(row):
+                    continue
+                cell = (row[candidate_col] or "").strip()
+                if not cell:
+                    continue
+                populated += 1
+                if self._is_numeric_text(cell):
+                    numeric += 1
+            if populated < min_populated_rows:
+                return 0
+            if populated and numeric / populated > 0.5:
+                return 0
         return extra
+
+    @staticmethod
+    def _is_numeric_text(text: str) -> bool:
+        """Return True when *text* looks like a numeric data value.
+
+        Used by the item-hierarchy heuristic to distinguish textual labels
+        (e.g. 交易所市场) from numeric data columns. Percent signs, commas and
+        decimals are accepted so values like ``1,234.56`` or ``10%`` are still
+        recognised as numeric.
+        """
+        cleaned = text.replace(",", "").replace("%", "").replace(" ", "").strip()
+        if not cleaned:
+            return False
+        try:
+            float(cleaned)
+            return True
+        except ValueError:
+            return False
 
     def _col_index(self, col_letter: str) -> int:
         return self.COL_LETTERS.get(col_letter.upper(), 0)
@@ -342,5 +407,5 @@ class FieldExtractor:
         if column_name:
             return column_name
         if has_multiple_data_cols:
-            return f"{segment_period}_列{col_idx + 1}"
+            return f"列{col_idx + 1}{segment_period}"
         return segment_period
