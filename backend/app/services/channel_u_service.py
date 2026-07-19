@@ -260,7 +260,7 @@ def _validate_table_names_with_naming_rules(
     """
     if not snapshot or not snapshot.extraction_rules:
         return
-    naming = snapshot.extraction_rules.naming_rules
+    naming = getattr(snapshot.extraction_rules, "naming_rules", None)
     if naming is None or naming.total_rules == 0:
         return
 

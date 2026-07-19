@@ -93,7 +93,7 @@ class UFAReconciliationResultOut(BaseModel):
 class UFAReconciliationsOut(BaseModel):
     report_id: str
     run_id: str | None = None
-    scope: Literal["current", "cross"]
+    scope: Literal["current", "cross", "audit"]
     results: list[UFAReconciliationResultOut]
 
 
@@ -313,7 +313,7 @@ def get_ufa_fields(
 @router.get("/reports/{report_id}/ufa-reconciliations", response_model=UFAReconciliationsOut)
 def get_ufa_reconciliations(
     report_id: uuid.UUID,
-    scope: Literal["current", "cross"] = Query("current"),
+    scope: Literal["current", "cross", "audit"] = Query("current"),
     db: Session = Depends(get_db),
     _user=Depends(get_current_user),
 ):
@@ -435,7 +435,7 @@ def export_ufa_fields(
 @router.get("/reports/{report_id}/ufa-reconciliations/export")
 def export_ufa_reconciliations(
     report_id: uuid.UUID,
-    scope: Literal["current", "cross"] = Query("current"),
+    scope: Literal["current", "cross", "audit"] = Query("current"),
     format: Literal["csv", "xlsx"] = Query("xlsx"),
     db: Session = Depends(get_db),
     _user=Depends(get_current_user),
