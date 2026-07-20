@@ -150,19 +150,27 @@
 
 ## 五、评审结论
 
-**不通过（有条件整改后可复验）。**
+**有条件通过** — Wave A/B 已通过自动化回归复验（2026-07-20 Task 8）；Wave C 严重项仍为遗留，需书面确认或后续迭代清零后方可「完全通过」。
 
-### 交付前必须清零的阻断项
+### 已清零（Wave A/B，见 §八 销号栏）
 
-1. 报告/下载/issue/机器人会话的**对象级授权（防 IDOR）**
+- 阻断 IDOR：基金范围校验 + report/issue/robot 对象级授权
+- 重审幂等：diff/replace 模式接入主管道，默认 diff 不翻倍、保留已处理状态
+- 状态回滚：失败打日志，不再静默 `pass`
+- JWT-in-URL：预览改 Header/短时 blob，前端单测覆盖
+- 后端依赖锁定：`requirements-lock.txt` + CI 引用
+- 交付包/License：`NOTICE.md`、交付物索引、乐观报告弃用说明
 
-### 建议同步清零（否则难以「有条件通过」）
+### Wave C 遗留严重项（未纳入本次代码变更）
 
-- 审核重审幂等 + 接入差异合并（或明确产品策略并改文档）
-- 状态回滚禁止吞异常
-- 后端依赖锁定 + 至少一次依赖漏洞扫描
-- JWT 移出 query string
-- `deliverables/` 补齐交付物与 License 清单，并对 07-16 问题清单销号
+1. **Session/事件循环** — 同步 Session 进入 `asyncio.to_thread`，并发下线程安全与吞吐风险
+2. **LLM 连接池** — 每次新建 AsyncClient，无连接复用
+3. **TraceId** — 无统一 HTTP Request-Id/TraceId 中间件
+4. **熔断** — Redis 限流有，无依赖熔断
+5. **监控告警** — 仅 `/api/health`，无指标/告警通道
+6. **TLS 终结** — prod compose 无 TLS；Redis 无密码；**SCA 扫描无证据**
+
+> 以上六项需运维/架构书面确认接受遗留，或排期 Wave C 迭代后再做全表复验。
 
 ---
 
@@ -193,17 +201,28 @@
 
 ---
 
-## 八、复验销号栏（留空待整改）
+## 八、复验销号栏
 
-> **2026-07-20 进度**：Wave A（Task 1–5：IDOR、幂等、回滚日志、JWT-in-URL）与 Wave B 部分（Task 6–7：`requirements-lock.txt`、NOTICE、交付物索引）代码已合入 `feature/delivery-checklist-remediation`。**正式销号与复验命令留待 Task 8**；Wave C（Session/TraceId/熔断/监控/TLS）仍为待修。
+> **2026-07-20 Task 8 复验**：分支 `feature/delivery-checklist-remediation`；自动化 23/23 pytest + 2/2 vitest + `npm run build` 全绿。Wave C 见 §五。
+
+### 手动 IDOR 冒烟（脚本化等价 / 待环境复验）
+
+| 步骤 | 预期 | 自动化证据 | 手工复验 |
+|---|---|---|---|
+| 1. 建 auditor，`allowed_fund_codes=["000072"]` | 用户创建成功 | `test_data_access.py::test_auditor_allowlist_*` | 待环境复验 |
+| 2. 另建基金 `999999` 报告 | 报告存在 | fixture in `test_report_data_access_api.py` | 待环境复验 |
+| 3. auditor `GET /api/reports/{foreign_id}` | 403 | `test_auditor_cannot_get_foreign_report` | 待环境复验 |
+| 4. 二次触发审核 `force_rerun=false` | issue 不翻倍；已处理保留 | `test_diff_mode_does_not_duplicate` / `test_diff_mode_preserves_handled_status` | 待环境复验 |
+
+### 销号表
 
 | 问题编号 | 级别 | 状态 | 复验人 | 复验日期 | 备注 |
 |---|---|---|---|---|---|
-| 1 IDOR | 阻断 | 待修 | | | Wave A 代码已合入，Task 8 复验 |
-| 2 重审幂等 | 严重 | 待修 | | | Wave A 代码已合入，Task 8 复验 |
-| 3 状态回滚吞异常 | 严重 | 待修 | | | Wave A 代码已合入，Task 8 复验 |
+| 1 IDOR | 阻断 | **已修复** | Task 8 自动化 | 2026-07-20 | commits `473a46a`–`ef707fe`；pytest 23/23 |
+| 2 重审幂等 | 严重 | **已修复** | Task 8 自动化 | 2026-07-20 | `f3c6930`；`test_persist_pipeline_issues.py` 3/3 |
+| 3 状态回滚吞异常 | 严重 | **已修复** | Task 8 自动化 | 2026-07-20 | `f405ae6` |
 | 4 Session/事件循环 | 严重 | 待修 | | | Wave C 遗留 |
-| 5 JWT-in-URL | 严重 | 待修 | | | Wave A 代码已合入，Task 8 复验 |
-| 6 依赖锁定/SCA/TLS | 严重 | 待修 | | | lock 已合入；SCA/TLS 待 Wave C/运维 |
+| 5 JWT-in-URL | 严重 | **已修复** | Task 8 自动化 | 2026-07-20 | `8129068`/`8f355ae`；`previewUrl.spec.ts` 2/2 |
+| 6 依赖锁定/SCA/TLS | 严重 | **部分修复** | Task 8 自动化 | 2026-07-20 | lock `d2aabf0`；SCA/TLS 仍 Wave C |
 | 7 TraceId/熔断/监控 | 严重 | 待修 | | | Wave C 遗留 |
-| 8 交付包/License/销号 | 严重 | 待修 | | | NOTICE/README 已合入；Task 8 销号 |
+| 8 交付包/License/销号 | 严重 | **已修复** | Task 8 自动化 | 2026-07-20 | `6223a11` NOTICE + 交付物索引 |
