@@ -101,7 +101,7 @@ def list_templates(current_user: User = Depends(get_current_user)):
 @router.get("/{filename}/preview")
 def preview_template(
     filename: str,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_role("admin", "rule_admin", "auditor", "reviewer")),
 ):
     """在线预览模板（inline 方式，浏览器内嵌显示）"""
     path = _safe_resolve(filename)

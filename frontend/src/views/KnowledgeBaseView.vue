@@ -250,26 +250,39 @@ function revokeBlobUrl(url: string) {
   }
 }
 
+let tplPreviewGen = 0
+let issuePreviewGen = 0
+
 function closeTplPreviewModal() {
+  tplPreviewGen += 1
   revokeBlobUrl(previewUrl.value)
   previewUrl.value = ''
   showTplPreviewModal.value = false
 }
 
 function closeIssuePreviewModal() {
+  issuePreviewGen += 1
   revokeBlobUrl(issuePreviewUrl.value)
   issuePreviewUrl.value = ''
   showIssuePreviewModal.value = false
 }
 
 async function openTplPreview(tpl: ReportTemplate) {
+  tplPreviewGen += 1
+  const gen = tplPreviewGen
   previewingTpl.value = tpl
   revokeBlobUrl(previewUrl.value)
   previewUrl.value = ''
   showTplPreviewModal.value = true
   try {
-    previewUrl.value = await getReportTemplatePreviewBlobUrl(tpl.filename)
+    const url = await getReportTemplatePreviewBlobUrl(tpl.filename)
+    if (gen !== tplPreviewGen) {
+      revokeBlobUrl(url)
+      return
+    }
+    previewUrl.value = url
   } catch (e: any) {
+    if (gen !== tplPreviewGen) return
     toast?.error?.(e?.message || '预览失败')
     closeTplPreviewModal()
   }
@@ -393,13 +406,21 @@ function handleIssueRetry() {
 }
 
 async function openIssuePreview(doc: IssueDocument) {
+  issuePreviewGen += 1
+  const gen = issuePreviewGen
   previewingIssue.value = doc
   revokeBlobUrl(issuePreviewUrl.value)
   issuePreviewUrl.value = ''
   showIssuePreviewModal.value = true
   try {
-    issuePreviewUrl.value = await getIssuePreviewBlobUrl(doc.filename)
+    const url = await getIssuePreviewBlobUrl(doc.filename)
+    if (gen !== issuePreviewGen) {
+      revokeBlobUrl(url)
+      return
+    }
+    issuePreviewUrl.value = url
   } catch (e: any) {
+    if (gen !== issuePreviewGen) return
     toast?.error?.(e?.message || '预览失败')
     closeIssuePreviewModal()
   }
@@ -467,6 +488,8 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  tplPreviewGen += 1
+  issuePreviewGen += 1
   revokeBlobUrl(previewUrl.value)
   revokeBlobUrl(issuePreviewUrl.value)
 })
