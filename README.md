@@ -31,7 +31,7 @@ docker-compose up -d postgres redis
 cd backend
 
 # 安装依赖
-pip install -r requirements.txt
+pip install -r requirements-lock.txt
 
 # 配置环境变量
 cp .env.example .env

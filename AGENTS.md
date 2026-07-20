@@ -44,7 +44,7 @@ docker-compose up -d postgres redis
 
 # 2. 启动后端（.env 已存在则直接读取使用，禁止覆盖）
 cd backend
-pip install -r requirements.txt              # 首次运行
+pip install -r requirements-lock.txt         # 首次运行（可复现；改依赖后见 requirements.txt）
 alembic upgrade head                          # 首次运行
 python -m app.seed                            # 首次运行
 uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
