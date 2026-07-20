@@ -105,6 +105,7 @@ async def robot_chat(
 ):
     """审文对话 — SSE 流式响应"""
     session_id = body.session_id or str(uuid.uuid4())
+    user_id = current_user.id
 
     # 获取报告上下文（在 DI session 关闭前完成，结果传入闭包）
     report_context = ""
@@ -137,6 +138,7 @@ async def robot_chat(
                     session_id=session_id,
                     role="user",
                     content=body.message,
+                    user_id=user_id,
                 )
                 stream_db.add(user_msg)
                 stream_db.commit()
@@ -160,6 +162,7 @@ async def robot_chat(
                         session_id=session_id,
                         role="assistant",
                         content=full_reply,
+                        user_id=user_id,
                     )
                     stream_db.add(assistant_msg)
                     stream_db.commit()
@@ -170,6 +173,7 @@ async def robot_chat(
                         session_id=session_id,
                         role="assistant",
                         content=error_msg,
+                        user_id=user_id,
                     )
                     stream_db.add(assistant_msg)
                     stream_db.commit()
@@ -182,6 +186,7 @@ async def robot_chat(
                     session_id=session_id,
                     role="assistant",
                     content=mock_reply,
+                    user_id=user_id,
                 )
                 stream_db.add(assistant_msg)
                 stream_db.commit()
@@ -203,7 +208,10 @@ async def get_chat_history(
     """获取对话历史"""
     messages = (
         db.query(RobotChatMessage)
-        .filter(RobotChatMessage.session_id == session_id)
+        .filter(
+            RobotChatMessage.session_id == session_id,
+            RobotChatMessage.user_id == current_user.id,
+        )
         .order_by(RobotChatMessage.created_at.desc())
         .limit(limit)
         .all()
