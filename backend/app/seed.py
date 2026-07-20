@@ -12,20 +12,29 @@ from app.core.security import get_password_hash
 def seed():
     db = SessionLocal()
     try:
+        # 基金（先定义 code 列表，供非特权用户 allowlist 使用）
+        fund_specs = [
+            (uuid.UUID("10000000-0000-0000-0000-000000000001"), "000001", "华夏成长混合", "混合型"),
+            (uuid.UUID("10000000-0000-0000-0000-000000000002"), "000002", "南方稳健债券", "债券型"),
+            (uuid.UUID("10000000-0000-0000-0000-000000000003"), "040008", "华安策略优选混合", "混合型"),
+            (uuid.UUID("10000000-0000-0000-0000-000000000004"), "512120", "华安中证细分医药ETF", "ETF指数型"),
+            (uuid.UUID("10000000-0000-0000-0000-000000000005"), "040003", "华安现金富利", "货币型"),
+        ]
+        seed_fund_codes = [spec[1] for spec in fund_specs]
+
         # 用户
         users = [
             User(id=uuid.UUID("00000000-0000-0000-0000-000000000001"), username="admin", display_name="系统管理员", role="admin", password_hash=get_password_hash("admin123"), is_active=True),
             User(id=uuid.UUID("00000000-0000-0000-0000-000000000002"), username="reviewer1", display_name="张审核", role="reviewer", password_hash=get_password_hash("pass123")),
+            User(id=uuid.UUID("00000000-0000-0000-0000-000000000003"), username="auditor1", display_name="李审计", role="auditor", password_hash=get_password_hash("pass123"), allowed_fund_codes=seed_fund_codes),
+            User(id=uuid.UUID("00000000-0000-0000-0000-000000000004"), username="acct1", display_name="王会计", role="fund_accountant", password_hash=get_password_hash("pass123"), allowed_fund_codes=seed_fund_codes),
         ]
         db.add_all(users)
 
         # 基金
         funds = [
-            Fund(id=uuid.UUID("10000000-0000-0000-0000-000000000001"), code="000001", name="华夏成长混合", type="混合型"),
-            Fund(id=uuid.UUID("10000000-0000-0000-0000-000000000002"), code="000002", name="南方稳健债券", type="债券型"),
-            Fund(id=uuid.UUID("10000000-0000-0000-0000-000000000003"), code="040008", name="华安策略优选混合", type="混合型"),
-            Fund(id=uuid.UUID("10000000-0000-0000-0000-000000000004"), code="512120", name="华安中证细分医药ETF", type="ETF指数型"),
-            Fund(id=uuid.UUID("10000000-0000-0000-0000-000000000005"), code="040003", name="华安现金富利", type="货币型"),
+            Fund(id=fid, code=code, name=name, type=fund_type)
+            for fid, code, name, fund_type in fund_specs
         ]
         db.add_all(funds)
 

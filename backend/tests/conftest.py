@@ -139,6 +139,7 @@ def client(db: Session):
         display_name=real_user.display_name,
         role=real_user.role,
         is_active=True,
+        allowed_fund_codes=getattr(real_user, "allowed_fund_codes", None),
     )
     app.dependency_overrides[get_db] = _override_get_db
     app.dependency_overrides[get_current_user] = lambda: mock_user
@@ -164,6 +165,7 @@ def reviewer_client(db: Session):
         display_name=real_user.display_name,
         role=real_user.role,
         is_active=True,
+        allowed_fund_codes=getattr(real_user, "allowed_fund_codes", None),
     )
     app.dependency_overrides[get_db] = _override_get_db
     app.dependency_overrides[get_current_user] = lambda: mock_user
@@ -190,7 +192,12 @@ def unauthenticated_client(db: Session):
 
 # ---- Seed Helpers ----
 
-def seed_user(db: Session, username: str = "auditor1", role: str = "auditor") -> User:
+def seed_user(
+    db: Session,
+    username: str = "auditor1",
+    role: str = "auditor",
+    allowed_fund_codes=None,
+) -> User:
     from app.core.security import get_password_hash
     user = User(
         id=uuid.uuid4(),
@@ -199,6 +206,7 @@ def seed_user(db: Session, username: str = "auditor1", role: str = "auditor") ->
         role=role,
         password_hash=get_password_hash("Test1234!"),
         is_active=True,
+        allowed_fund_codes=allowed_fund_codes,
     )
     db.add(user)
     db.commit()
