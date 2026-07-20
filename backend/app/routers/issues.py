@@ -9,7 +9,7 @@ from pydantic import BaseModel as _PydBaseModel
 from sqlalchemy.orm import Session, joinedload
 
 from ..core.database import get_db
-from ..core.data_access import require_report_access
+from ..core.data_access import filter_issues_query, require_report_access
 from ..core.security import get_current_user, require_role
 from ..models.models import AuditIssue, Report, Fund, User
 from ..schemas.issue import IssueOut, IssueListOut, IssueStatusUpdate, IssueStatusResult
@@ -62,11 +62,13 @@ async def list_issues(
     """获取问题列表（支持筛选和分页）"""
     query = db.query(AuditIssue)
     if report_id:
+        require_report_access(db, current_user, report_id)
         query = query.filter(AuditIssue.report_id == report_id)
     if severity:
         query = query.filter(AuditIssue.severity == severity)
     if status:
         query = query.filter(AuditIssue.status == status)
+    query = filter_issues_query(query, current_user)
 
     total = query.count()
     items = query.order_by(AuditIssue.created_at.desc()).offset((page - 1) * page_size).limit(page_size).all()
@@ -181,11 +183,13 @@ async def export_issues(
     """导出问题列表（CSV，支持分页参数）"""
     query = db.query(AuditIssue)
     if report_id:
+        require_report_access(db, current_user, report_id)
         query = query.filter(AuditIssue.report_id == report_id)
     if severity:
         query = query.filter(AuditIssue.severity == severity)
     if status:
         query = query.filter(AuditIssue.status == status)
+    query = filter_issues_query(query, current_user)
 
     query = query.order_by(AuditIssue.created_at.desc()).offset(offset).limit(limit)
 
@@ -235,6 +239,7 @@ async def batch_export_issues(
     query = db.query(AuditIssue)
     if body.ids:
         query = query.filter(AuditIssue.id.in_([_UUID(i) for i in body.ids]))
+    query = filter_issues_query(query, current_user)
 
     query = query.order_by(AuditIssue.created_at.desc()).offset(offset).limit(limit)
 

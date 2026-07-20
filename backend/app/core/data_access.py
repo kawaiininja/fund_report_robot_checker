@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 from fastapi import HTTPException, status
 from sqlalchemy.orm import Session, joinedload
 
-from ..models.models import Fund, Report, User
+from ..models.models import AuditIssue, Fund, Report, User
 
 if TYPE_CHECKING:
     from sqlalchemy.orm import Query
@@ -34,6 +34,17 @@ def filter_reports_query(query: "Query", user: User):
     codes = allowed_fund_codes_for(user)
     if codes is None:
         return query
+    if not codes:
+        return query.filter(False)
+    return query.join(Fund, Report.fund_id == Fund.id).filter(Fund.code.in_(codes))
+
+
+def filter_issues_query(query: "Query", user: User):
+    """按基金白名单过滤 AuditIssue（join Report→Fund，语义同 filter_reports_query）。"""
+    codes = allowed_fund_codes_for(user)
+    if codes is None:
+        return query
+    query = query.join(Report, AuditIssue.report_id == Report.id)
     if not codes:
         return query.filter(False)
     return query.join(Fund, Report.fund_id == Fund.id).filter(Fund.code.in_(codes))

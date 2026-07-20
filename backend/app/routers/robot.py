@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session, joinedload
 from starlette.responses import StreamingResponse
 
 from ..core.config import settings
+from ..core.data_access import require_report_access
 from ..core.database import get_db, SessionLocal
 from ..core.llm_client import get_chat_client, LLMClientError
 from ..core.security import get_current_user
@@ -110,8 +111,8 @@ async def robot_chat(
     # 获取报告上下文（在 DI session 关闭前完成，结果传入闭包）
     report_context = ""
     if body.report_id:
-        report = db.query(Report).filter(Report.id == body.report_id).first()
-        if report and report.parsed_structure:
+        report = require_report_access(db, current_user, body.report_id)
+        if report.parsed_structure:
             sections = report.parsed_structure.get("document_tree", [])
             section_titles = [s.get("title", "") for s in sections]
             report_context = f"报告类型: {report.report_type}\n报告期间: {report.period_end}\n章节: {', '.join(section_titles)}"

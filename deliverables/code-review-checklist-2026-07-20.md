@@ -62,7 +62,7 @@
 |---|---|---|---|---|
 | 1 | SQL 注入防护 | √ | — | ORM/参数化为主 |
 | 2 | XSS 与输出转义 | √ | — | DOMPurify + `sanitizeReportHtml`/`sanitizeChatHtml` |
-| 3 | 越权访问防护 | × | 阻断 | 垂直 RBAC 有；**水平 IDOR**：按 ID 可读任意报告/下载/issue；`GET /robot/history/{session_id}` 不绑定 user |
+| 3 | 越权访问防护 | △ | 阻断 | 垂直 RBAC + 对象级基金白名单已覆盖 report/issue 单条、列表、导出、上传、current-auditing、robot chat；07-16 其余下载路径待 Wave C 复验 |
 | 4 | 硬编码密钥 | △ | 严重 | 生产会拒绝默认 JWT；seed 弱口令 `admin123`；需部署强制轮换 |
 | 5 | 敏感数据加密 | △ | 一般 | 密码 bcrypt；报告/抽取/聊天无字段级加密 |
 | 6 | 日志敏感信息 | × | 严重 | JWT 放 query `?t=`（`issueLibrary.ts` / `reportTemplate.ts`）易进日志/Referer |
@@ -212,13 +212,15 @@
 | 1. 建 auditor，`allowed_fund_codes=["000072"]` | 用户创建成功 | `test_data_access.py::test_auditor_allowlist_*` | 待环境复验 |
 | 2. 另建基金 `999999` 报告 | 报告存在 | fixture in `test_report_data_access_api.py` | 待环境复验 |
 | 3. auditor `GET /api/reports/{foreign_id}` | 403 | `test_auditor_cannot_get_foreign_report` | 待环境复验 |
-| 4. 二次触发审核 `force_rerun=false` | issue 不翻倍；已处理保留 | `test_diff_mode_does_not_duplicate` / `test_diff_mode_preserves_handled_status` | 待环境复验 |
+| 4. auditor `GET /api/issues` | 仅白名单基金 issue | `test_issues_data_access_api.py::test_auditor_list_issues_excludes_foreign_fund` | 待环境复验 |
+| 5. auditor `POST /api/reports/upload` 外基金 | 403 | `test_issues_data_access_api.py::test_auditor_cannot_upload_foreign_fund` | 待环境复验 |
+| 6. 二次触发审核 `force_rerun=false` | issue 不翻倍；已处理保留 | `test_diff_mode_does_not_duplicate` / `test_diff_mode_preserves_handled_status` | 待环境复验 |
 
 ### 销号表
 
 | 问题编号 | 级别 | 状态 | 复验人 | 复验日期 | 备注 |
 |---|---|---|---|---|---|
-| 1 IDOR | 阻断 | **已修复** | Task 8 自动化 | 2026-07-20 | commits `473a46a`–`ef707fe`；pytest 23/23 |
+| 1 IDOR | 阻断 | **已修复** | Task 8 自动化 | 2026-07-20 | commits `473a46a`–`ef707fe` + residual fix（issues list/export/upload/current-auditing/robot chat）；pytest 含 `test_issues_data_access_api.py` |
 | 2 重审幂等 | 严重 | **已修复** | Task 8 自动化 | 2026-07-20 | `f3c6930`；`test_persist_pipeline_issues.py` 3/3 |
 | 3 状态回滚吞异常 | 严重 | **已修复** | Task 8 自动化 | 2026-07-20 | `f405ae6` |
 | 4 Session/事件循环 | 严重 | 待修 | | | Wave C 遗留 |

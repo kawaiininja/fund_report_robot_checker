@@ -15,7 +15,12 @@ from sqlalchemy.orm import Session, joinedload, defer
 from pydantic import BaseModel as _PydBaseModel
 
 from ..core.config import settings
-from ..core.data_access import allowed_fund_codes_for, filter_reports_query, require_report_access
+from ..core.data_access import (
+    allowed_fund_codes_for,
+    filter_reports_query,
+    require_fund_code_access,
+    require_report_access,
+)
 from ..core.database import get_db
 from ..core.security import get_current_user, require_role
 from ..models.models import (
@@ -203,19 +208,15 @@ async def get_current_auditing_report(
     current_user: User = Depends(get_current_user),
 ):
     """获取当前应进入工作台的报告（优先审核中，其次待复核）"""
-    r = (
-        db.query(Report)
-        .filter(Report.status == "审核中")
-        .order_by(Report.created_at.desc())
-        .first()
+    query = filter_reports_query(
+        db.query(Report).filter(Report.status == "审核中"), current_user
     )
+    r = query.order_by(Report.created_at.desc()).first()
     if not r:
-        r = (
-            db.query(Report)
-            .filter(Report.status == "待复核")
-            .order_by(Report.created_at.desc())
-            .first()
+        query = filter_reports_query(
+            db.query(Report).filter(Report.status == "待复核"), current_user
         )
+        r = query.order_by(Report.created_at.desc()).first()
     return {"report_id": str(r.id) if r else None}
 
 
@@ -377,6 +378,7 @@ async def upload_report(
             status_code=422,
             detail={"code": "FUND_REQUIRED", "message": "缺少有效的 fund_id/fund_code，且无法从文件名推断"},
         )
+    require_fund_code_access(current_user, fund.code)
     if not report_type:
         raise HTTPException(
             status_code=422,
