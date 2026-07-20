@@ -305,6 +305,7 @@ python scripts/run_channel_u_diagnostic.py  # 通道 U 诊断
 | 路径 | 说明 |
 |------|------|
 | `backend/requirements.txt` | Python 依赖（最低版本约束） |
+| `backend/requirements-lock.txt` | 可复现安装锁（本地/CI 推荐 `pip install -r requirements-lock.txt`） |
 | `backend/pytest.ini` | pytest 配置：`testpaths = tests`、`asyncio_mode = auto` |
 | `backend/alembic.ini` | Alembic 配置；真实 `sqlalchemy.url` 在 `alembic/env.py` 中动态注入 |
 | `backend/.env.example` | 后端环境变量模板 |
@@ -424,14 +425,14 @@ frontend/src/
 
 - **Lint/格式化**：项目未配置 ruff、black、flake8、ESLint、Prettier 等工具，也无相关脚本；代码风格靠人工约束。
 - **类型检查**：前端通过 `vue-tsc -b` 在 `npm run build` 时强制执行。
-- **后端依赖无锁定文件**：`requirements.txt` 仅最低版本约束，无 `poetry.lock` / `requirements-lock.txt`。
+- **后端依赖锁定**：`requirements-lock.txt` 提供可复现安装；`requirements.txt` 为最低版本约束，改依赖后需重新生成 lock。
 
 ### CI/CD
 
 `.github/workflows/ci.yml`：
 
 - 触发条件：`main` 与 `master` 分支的 `push` 与 `pull_request`（当前默认分支为 `main`）
-- `backend` job：Python 3.12，`pip install -r requirements.txt`，运行 `pytest --tb=short -q`
+- `backend` job：Python 3.12，`pip install -r requirements-lock.txt`，运行 `pytest --tb=short -q`
 - `frontend` job：Node 20，`npm ci` → `npm run build` → `npm test`
 
 ---
@@ -850,10 +851,9 @@ frontend/src/api/dictionary.ts   # 前端 API 层 + mapDictionary()
 | 2 | P0 | 自动化测试覆盖不足 | 全局 | 核心服务（audit_pipeline、extraction_pipeline、db_validator、text_auditor 等）直接测试有限；前端组件级测试集中在 `views/__tests__/`（AdminView/RulesView）与 `views/audit-workbench/__tests__/`，其他视图缺测 |
 | 3 | P2 | 没有前端 Dockerfile / 生产编排 | `docker-compose*.yml` | 前端未容器化，生产需单独构建并部署 `frontend/dist` |
 | 4 | P2 | 没有统一的 Lint / 格式化配置 | 根目录 / `backend` / `frontend` | 无 ruff/black/ESLint/Prettier，代码风格靠人工约束 |
-| 5 | P1 | 后端依赖无锁定文件 | `backend/requirements.txt` | 仅最低版本约束，无 `poetry.lock` / `requirements-lock.txt` |
-| 6 | P2 | 前端版本号未对齐 | `frontend/package.json:4` | 版本为 `0.0.0`，与后端 API `v1.1.0` 未联动；建议对齐为 `1.1.0` 并接入 CI 版本一致性检查 |
+| 5 | P2 | 前端版本号未对齐 | `frontend/package.json:4` | 版本为 `0.0.0`，与后端 API `v1.1.0` 未联动；建议对齐为 `1.1.0` 并接入 CI 版本一致性检查 |
 
-> 历史已解决问题（Issue 状态机校验、Redis 限流降级、上传路径安全、UFA 中间层、7.3 净资产变动表修复、`legacy_engine.py` 拆分、`APP_DEBUG` 字段统一）详见 git log，此处不再罗列。
+> 历史已解决问题（Issue 状态机校验、Redis 限流降级、上传路径安全、UFA 中间层、7.3 净资产变动表修复、`legacy_engine.py` 拆分、`APP_DEBUG` 字段统一、后端 `requirements-lock.txt`）详见 git log，此处不再罗列。
 
 ---
 
