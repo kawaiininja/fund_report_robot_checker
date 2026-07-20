@@ -11,13 +11,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Query
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
 from fastapi.responses import StreamingResponse
-from sqlalchemy.orm import Session
 
 from ..core.config import settings
-from ..core.database import get_db
-from ..core.security import get_current_user, require_role, decode_token
+from ..core.security import get_current_user, require_role
 from ..models.models import User
 
 router = APIRouter()
@@ -25,33 +23,6 @@ logger = logging.getLogger(__name__)
 
 # 模板目录：优先 repo_root/docs/knowledge_base/report_template
 _TEMPLATE_SUBDIR = Path("docs/knowledge_base/report_template")
-
-
-async def _get_user_from_query_or_header(
-    token: str = Query("", alias="t"),
-    db: Session = Depends(get_db),
-) -> User:
-    """预览端点专用鉴权：支持 ?t=<JWT> 查询参数或 Authorization 头部。
-
-    用于 iframe/embed 场景（浏览器无法注入自定义 header）。
-    """
-    # 先从查询参数取
-    jwt_token = token
-    if not jwt_token:
-        raise HTTPException(status_code=401, detail="缺少访问令牌")
-    try:
-        payload = decode_token(jwt_token)
-        user_id = payload.get("sub")
-        token_type = payload.get("type")
-        if user_id is None or token_type != "access":
-            raise HTTPException(status_code=401, detail="无效的访问令牌")
-    except Exception:
-        raise HTTPException(status_code=401, detail="令牌解析失败")
-
-    user = db.query(User).filter(User.id == user_id).first()
-    if user is None or not user.is_active:
-        raise HTTPException(status_code=401, detail="用户不存在或已停用")
-    return user
 
 
 def _template_dir() -> Path:
@@ -130,7 +101,7 @@ def list_templates(current_user: User = Depends(get_current_user)):
 @router.get("/{filename}/preview")
 def preview_template(
     filename: str,
-    current_user: User = Depends(_get_user_from_query_or_header),
+    current_user: User = Depends(get_current_user),
 ):
     """在线预览模板（inline 方式，浏览器内嵌显示）"""
     path = _safe_resolve(filename)

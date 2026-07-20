@@ -11,13 +11,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Query
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
 from fastapi.responses import StreamingResponse
-from sqlalchemy.orm import Session
 
 from ..core.config import settings
-from ..core.database import get_db
-from ..core.security import require_role, decode_token
+from ..core.security import require_role
 from ..models.models import User
 
 router = APIRouter()
@@ -82,27 +80,6 @@ def _file_meta(path: Path) -> dict:
     }
 
 
-async def _get_user_from_query_or_header(
-    token: str = Query("", alias="t"),
-    db: Session = Depends(get_db),
-) -> User:
-    """预览端点专用鉴权：支持 ?t=<JWT> 查询参数（用于 iframe 场景）"""
-    if not token:
-        raise HTTPException(status_code=401, detail="缺少访问令牌")
-    try:
-        payload = decode_token(token)
-        user_id = payload.get("sub")
-        token_type = payload.get("type")
-        if user_id is None or token_type != "access":
-            raise HTTPException(status_code=401, detail="无效的访问令牌")
-    except Exception:
-        raise HTTPException(status_code=401, detail="令牌解析失败")
-    user = db.query(User).filter(User.id == user_id).first()
-    if user is None or not user.is_active:
-        raise HTTPException(status_code=401, detail="用户不存在或已停用")
-    return user
-
-
 def _validate_ext(filename: str) -> str:
     if not filename or "." not in filename:
         raise HTTPException(status_code=400, detail="文件缺少有效的扩展名")
@@ -131,7 +108,7 @@ def list_issues(current_user: User = Depends(require_role("admin", "rule_admin",
 @router.get("/{filename}/preview")
 def preview_issue(
     filename: str,
-    current_user: User = Depends(_get_user_from_query_or_header),
+    current_user: User = Depends(require_role("admin", "rule_admin", "auditor", "reviewer")),
 ):
     """在线预览问题库文档（inline 方式）"""
     path = _safe_resolve(filename)

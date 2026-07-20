@@ -25,10 +25,21 @@ export async function listIssues(): Promise<IssueListResult> {
   return res.data
 }
 
-/** 生成预览 URL（浏览器内嵌显示，带 token 查询参数） */
-export function getIssuePreviewUrl(filename: string): string {
+/** @deprecated 使用 getIssuePreviewBlobUrl；query token 已移除 */
+export function getIssuePreviewUrl(_filename: string): string {
+  throw new Error('getIssuePreviewUrl 已废弃，请使用 getIssuePreviewBlobUrl')
+}
+
+/** 通过 Authorization 拉取预览并返回 blob object URL */
+export async function getIssuePreviewBlobUrl(filename: string): Promise<string> {
   const token = localStorage.getItem('access_token') || ''
-  return `/api/issue-library/${encodeURIComponent(filename)}/preview?t=${encodeURIComponent(token)}`
+  const res = await fetch(
+    `/api/issue-library/${encodeURIComponent(filename)}/preview`,
+    { headers: { Authorization: `Bearer ${token}` } },
+  )
+  if (!res.ok) throw new Error('预览失败')
+  const blob = await res.blob()
+  return URL.createObjectURL(blob)
 }
 
 /** 下载问题库文档（带 JWT，触发浏览器下载） */

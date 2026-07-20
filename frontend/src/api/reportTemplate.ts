@@ -26,10 +26,21 @@ export async function listReportTemplates(): Promise<TemplateListResult> {
   return res.data
 }
 
-/** 生成预览 URL（浏览器内嵌 PDF 预览，带 token 查询参数） */
-export function getPreviewUrl(filename: string): string {
+/** @deprecated 使用 getReportTemplatePreviewBlobUrl；query token 已移除 */
+export function getPreviewUrl(_filename: string): string {
+  throw new Error('getPreviewUrl 已废弃，请使用 getReportTemplatePreviewBlobUrl')
+}
+
+/** 通过 Authorization 拉取预览并返回 blob object URL */
+export async function getReportTemplatePreviewBlobUrl(filename: string): Promise<string> {
   const token = localStorage.getItem('access_token') || ''
-  return `/api/report-templates/${encodeURIComponent(filename)}/preview?t=${encodeURIComponent(token)}`
+  const res = await fetch(
+    `/api/report-templates/${encodeURIComponent(filename)}/preview`,
+    { headers: { Authorization: `Bearer ${token}` } },
+  )
+  if (!res.ok) throw new Error('预览失败')
+  const blob = await res.blob()
+  return URL.createObjectURL(blob)
 }
 
 /** 生成下载 URL */

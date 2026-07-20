@@ -5,7 +5,7 @@
  * Tab1 产品管理：从原左侧菜单独立页面迁入，基金产品列表/搜索/筛选/分页/新增/编辑/删除/Excel导入。
  * Tab2 模板管理：从系统管理页完整迁移，UI 样式/交互逻辑/功能数据与原页面一致。
  */
-import { ref, onMounted, inject } from 'vue'
+import { ref, onMounted, onBeforeUnmount, inject } from 'vue'
 import { listFunds, createFund, updateFund, deleteFund, getFundFilters, importFunds } from '@/api/fund'
 import type { FundItem, FundFilters as FundFiltersType } from '@/api/fund'
 import { useQuickPagination } from '@/composables/useQuickPagination'
@@ -15,7 +15,7 @@ import {
   uploadReportTemplate,
   replaceReportTemplate,
   deleteReportTemplate,
-  getPreviewUrl,
+  getReportTemplatePreviewBlobUrl,
 } from '@/api/reportTemplate'
 import type { ReportTemplate } from '@/api/reportTemplate'
 import {
@@ -23,7 +23,7 @@ import {
   downloadIssue,
   uploadIssue,
   deleteIssue,
-  getIssuePreviewUrl,
+  getIssuePreviewBlobUrl,
 } from '@/api/issueLibrary'
 import type { IssueDocument } from '@/api/issueLibrary'
 
@@ -244,10 +244,35 @@ function handleTplRetry() {
   loadTemplates()
 }
 
-function openTplPreview(tpl: ReportTemplate) {
+function revokeBlobUrl(url: string) {
+  if (url.startsWith('blob:')) {
+    URL.revokeObjectURL(url)
+  }
+}
+
+function closeTplPreviewModal() {
+  revokeBlobUrl(previewUrl.value)
+  previewUrl.value = ''
+  showTplPreviewModal.value = false
+}
+
+function closeIssuePreviewModal() {
+  revokeBlobUrl(issuePreviewUrl.value)
+  issuePreviewUrl.value = ''
+  showIssuePreviewModal.value = false
+}
+
+async function openTplPreview(tpl: ReportTemplate) {
   previewingTpl.value = tpl
-  previewUrl.value = getPreviewUrl(tpl.filename)
+  revokeBlobUrl(previewUrl.value)
+  previewUrl.value = ''
   showTplPreviewModal.value = true
+  try {
+    previewUrl.value = await getReportTemplatePreviewBlobUrl(tpl.filename)
+  } catch (e: any) {
+    toast?.error?.(e?.message || '预览失败')
+    closeTplPreviewModal()
+  }
 }
 
 async function handleTplDownload(tpl: ReportTemplate) {
@@ -367,10 +392,17 @@ function handleIssueRetry() {
   loadIssues()
 }
 
-function openIssuePreview(doc: IssueDocument) {
+async function openIssuePreview(doc: IssueDocument) {
   previewingIssue.value = doc
-  issuePreviewUrl.value = getIssuePreviewUrl(doc.filename)
+  revokeBlobUrl(issuePreviewUrl.value)
+  issuePreviewUrl.value = ''
   showIssuePreviewModal.value = true
+  try {
+    issuePreviewUrl.value = await getIssuePreviewBlobUrl(doc.filename)
+  } catch (e: any) {
+    toast?.error?.(e?.message || '预览失败')
+    closeIssuePreviewModal()
+  }
 }
 
 async function handleIssueDownload(doc: IssueDocument) {
@@ -432,6 +464,11 @@ onMounted(() => {
   loadFundFilters()
   loadTemplates()
   loadIssues()
+})
+
+onBeforeUnmount(() => {
+  revokeBlobUrl(previewUrl.value)
+  revokeBlobUrl(issuePreviewUrl.value)
 })
 </script>
 
@@ -693,7 +730,7 @@ onMounted(() => {
     </div>
 
     <!-- ============ 模板预览弹窗（PDF 内嵌预览） ============ -->
-    <div v-if="showTplPreviewModal" class="modal-overlay active" @click.self="showTplPreviewModal = false">
+    <div v-if="showTplPreviewModal" class="modal-overlay active" @click.self="closeTplPreviewModal">
       <div class="modal tpl-preview-modal">
         <div class="modal-header">👁️ 模板预览 — {{ previewingTpl?.filename }}</div>
         <div class="modal-body tpl-preview-body" v-if="previewingTpl">
@@ -708,7 +745,7 @@ onMounted(() => {
           </div>
         </div>
         <div class="modal-footer">
-          <button class="btn" @click="showTplPreviewModal = false">关闭</button>
+          <button class="btn" @click="closeTplPreviewModal">关闭</button>
           <button class="btn btn-primary" @click="previewingTpl && handleTplDownload(previewingTpl)">📥 下载</button>
         </div>
       </div>
@@ -829,7 +866,7 @@ onMounted(() => {
     </div>
 
     <!-- ============ 问题库预览弹窗 ============ -->
-    <div v-if="showIssuePreviewModal" class="modal-overlay active" @click.self="showIssuePreviewModal = false">
+    <div v-if="showIssuePreviewModal" class="modal-overlay active" @click.self="closeIssuePreviewModal">
       <div class="modal tpl-preview-modal">
         <div class="modal-header">👁️ 文档预览 — {{ previewingIssue?.filename }}</div>
         <div class="modal-body tpl-preview-body" v-if="previewingIssue">
@@ -843,7 +880,7 @@ onMounted(() => {
           </div>
         </div>
         <div class="modal-footer">
-          <button class="btn" @click="showIssuePreviewModal = false">关闭</button>
+          <button class="btn" @click="closeIssuePreviewModal">关闭</button>
           <button class="btn btn-primary" @click="previewingIssue && handleIssueDownload(previewingIssue)">📥 下载</button>
         </div>
       </div>
