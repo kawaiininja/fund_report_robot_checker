@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session, joinedload, defer
 from pydantic import BaseModel as _PydBaseModel
 
 from ..core.config import settings
+from ..core.data_access import allowed_fund_codes_for, filter_reports_query, require_report_access
 from ..core.database import get_db
 from ..core.security import get_current_user, require_role
 from ..models.models import (
@@ -107,6 +108,14 @@ async def list_reports(
         query = query.join(Fund, Report.fund_id == Fund.id).filter(
             or_(Fund.code.ilike(like), Fund.name.ilike(like))
         )
+        codes = allowed_fund_codes_for(current_user)
+        if codes is not None:
+            if not codes:
+                query = query.filter(False)
+            else:
+                query = query.filter(Fund.code.in_(codes))
+    else:
+        query = filter_reports_query(query, current_user)
 
     total = query.count()
     items = query.order_by(Report.created_at.desc()).offset((page - 1) * page_size).limit(page_size).all()
@@ -136,6 +145,14 @@ async def export_reports(
         query = query.join(Fund, Report.fund_id == Fund.id).filter(
             or_(Fund.code.ilike(like), Fund.name.ilike(like))
         )
+        codes = allowed_fund_codes_for(current_user)
+        if codes is not None:
+            if not codes:
+                query = query.filter(False)
+            else:
+                query = query.filter(Fund.code.in_(codes))
+    else:
+        query = filter_reports_query(query, current_user)
     query = query.order_by(Report.created_at.desc()).limit(10000)
     fname = f"reports_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
     return StreamingResponse(
@@ -170,6 +187,7 @@ async def batch_export(
     query = db.query(Report).options(joinedload(Report.fund), defer(Report.parsed_structure), defer(Report.raw_text), defer(Report.content_html))
     if body.ids:
         query = query.filter(Report.id.in_(body.ids))
+    query = filter_reports_query(query, current_user)
     query = query.order_by(Report.created_at.desc()).limit(10000)
     fname = f"docs_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
     return StreamingResponse(
@@ -208,14 +226,7 @@ async def get_report(
     current_user: User = Depends(get_current_user),
 ):
     """获取报告元数据 + 文档树"""
-    try:
-        uuid.UUID(report_id)
-    except (ValueError, AttributeError):
-        raise HTTPException(status_code=404, detail={"code": "REPORT_NOT_FOUND", "message": "报告不存在"})
-
-    r = db.query(Report).options(joinedload(Report.fund)).filter(Report.id == report_id).first()
-    if not r:
-        raise HTTPException(status_code=404, detail={"code": "REPORT_NOT_FOUND", "message": "报告不存在"})
+    r = require_report_access(db, current_user, report_id)
 
     issue_counts = _count_issues(r.id, db)
     return _report_to_out(r, issue_counts)
@@ -230,9 +241,7 @@ async def get_report_content(
     current_user: User = Depends(get_current_user),
 ):
     """获取报告正文 HTML（含高亮标记）"""
-    r = db.query(Report).filter(Report.id == report_id).first()
-    if not r:
-        raise HTTPException(status_code=404, detail={"code": "REPORT_NOT_FOUND", "message": "报告不存在"})
+    r = require_report_access(db, current_user, report_id)
     if not r.parsed_structure:
         raise HTTPException(status_code=409, detail={"code": "REPORT_NOT_PARSED", "message": "报告尚未完成解析"})
 
@@ -266,6 +275,7 @@ async def get_report_issues(
     current_user: User = Depends(get_current_user),
 ):
     """获取报告的审核问题列表"""
+    require_report_access(db, current_user, report_id)
     query = db.query(AuditIssue).filter(AuditIssue.report_id == report_id)
     if severity:
         query = query.filter(AuditIssue.severity == severity)
@@ -292,9 +302,7 @@ async def get_report_ufa_summary(
     current_user: User = Depends(get_current_user),
 ):
     """Channel U 数据稽核摘要（提取字段数 + 勾稽通过/失败/跳过）。"""
-    report = db.query(Report).filter(Report.id == report_id).first()
-    if not report:
-        raise HTTPException(status_code=404, detail="报告不存在")
+    report = require_report_access(db, current_user, report_id)
 
     extract_run = (
         db.query(UFAExtractionRun)
@@ -448,9 +456,7 @@ async def trigger_audit(
     current_user: User = Depends(require_role("admin", "reviewer")),
 ):
     """触发审核任务（异步执行）"""
-    r = db.query(Report).filter(Report.id == report_id).first()
-    if not r:
-        raise HTTPException(status_code=404, detail={"code": "REPORT_NOT_FOUND", "message": "报告不存在"})
+    r = require_report_access(db, current_user, report_id)
 
     if r.status == "审核中" and not (body and body.force_rerun):
         raise HTTPException(status_code=409, detail={"code": "AUDIT_IN_PROGRESS", "message": "审核正在进行中"})
@@ -496,9 +502,7 @@ async def extract_report_data(
     current_user: User = Depends(get_current_user),
 ):
     """单独触发/重新提取报告的结构化数据"""
-    r = db.query(Report).filter(Report.id == report_id).first()
-    if not r:
-        raise HTTPException(status_code=404, detail={"code": "REPORT_NOT_FOUND", "message": "报告不存在"})
+    r = require_report_access(db, current_user, report_id)
 
     if not settings.LLM_API_KEY:
         raise HTTPException(status_code=503, detail={"code": "LLM_NOT_CONFIGURED", "message": "LLM API Key 未配置"})
@@ -606,9 +610,7 @@ async def get_extracted_data(
     current_user: User = Depends(get_current_user),
 ):
     """获取报告的已提取结构化数据"""
-    r = db.query(Report).filter(Report.id == report_id).first()
-    if not r:
-        raise HTTPException(status_code=404, detail={"code": "REPORT_NOT_FOUND", "message": "报告不存在"})
+    r = require_report_access(db, current_user, report_id)
 
     if not r.parsed_structure:
         return {"report_id": str(r.id), "extracted_data": None, "warnings": []}
@@ -637,9 +639,7 @@ async def submit_review(
     current_user: User = Depends(require_role("admin", "auditor", "reviewer")),
 ):
     """提交报告复核"""
-    r = db.query(Report).filter(Report.id == report_id).first()
-    if not r:
-        raise HTTPException(status_code=404, detail={"code": "REPORT_NOT_FOUND", "message": "报告不存在"})
+    r = require_report_access(db, current_user, report_id)
 
     if r.status != "待复核":
         raise HTTPException(
@@ -691,9 +691,7 @@ async def download_report_file(
     current_user: User = Depends(get_current_user),
 ):
     """下载报告原始文件（PDF 或 Word）"""
-    r = db.query(Report).options(joinedload(Report.fund)).filter(Report.id == report_id).first()
-    if not r:
-        raise HTTPException(status_code=404, detail={"code": "REPORT_NOT_FOUND", "message": "报告不存在"})
+    r = require_report_access(db, current_user, report_id)
     if not r.file_url:
         raise HTTPException(status_code=404, detail={"code": "FILE_NOT_FOUND", "message": "报告未关联文件"})
 

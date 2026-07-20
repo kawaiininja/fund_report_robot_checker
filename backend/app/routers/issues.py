@@ -9,6 +9,7 @@ from pydantic import BaseModel as _PydBaseModel
 from sqlalchemy.orm import Session, joinedload
 
 from ..core.database import get_db
+from ..core.data_access import require_report_access
 from ..core.security import get_current_user, require_role
 from ..models.models import AuditIssue, Report, Fund, User
 from ..schemas.issue import IssueOut, IssueListOut, IssueStatusUpdate, IssueStatusResult
@@ -88,6 +89,7 @@ async def get_issue(
     item = db.query(AuditIssue).filter(AuditIssue.id == issue_id).first()
     if not item:
         raise HTTPException(status_code=404, detail={"code": "ISSUE_NOT_FOUND", "message": "问题不存在"})
+    require_report_access(db, current_user, item.report_id)
     return _issue_to_out(item)
 
 
@@ -103,6 +105,7 @@ async def update_issue_status(
     item = db.query(AuditIssue).filter(AuditIssue.id == issue_id).first()
     if not item:
         raise HTTPException(status_code=404, detail={"code": "ISSUE_NOT_FOUND", "message": "问题不存在"})
+    require_report_access(db, current_user, item.report_id)
 
     # 状态机校验：from → to 转换合法性
     error = validate_status_transition(item.status, body.status)
