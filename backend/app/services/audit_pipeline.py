@@ -904,16 +904,6 @@ async def run_audit_pipeline(
         logger.error(f"[Pipeline] 审核管道异常: {e}", exc_info=True)
         db.rollback()
         fail_task(task_id, str(e))
-        # 回滚报告状态
-        recovery_db = SessionLocal()
-        try:
-            report = recovery_db.query(Report).filter(Report.id == report_id).first()
-            if report and report.status == "审核中":
-                report.status = "待审核"
-                recovery_db.commit()
-        except Exception:
-            pass
-        finally:
-            recovery_db.close()
+        _rollback_report_status()
     finally:
         db.close()
