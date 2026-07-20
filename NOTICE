@@ -1,0 +1,18 @@
+定期报告数字员工 — Third-Party Notices
+
+This product includes software from third parties under OSI-approved licenses.
+Primary direct dependencies (see backend/requirements-lock.txt and frontend/package-lock.json):
+
+- FastAPI, Starlette, Uvicorn — MIT
+- SQLAlchemy, Alembic — MIT
+- Pydantic — MIT
+- python-jose — MIT
+- passlib / bcrypt — BSD / Apache-2.0
+- httpx — BSD-3-Clause
+- Redis-py — MIT
+- Vue, Vite, Pinia, Axios, Vitest — MIT
+- ECharts — Apache-2.0
+- DOMPurify — Apache-2.0 / MPL-2.0
+
+No known GPL/AGPL runtime dependencies are intentionally included in the application deliverable.
+Full transitive license review should be re-run on each release using the locked dependency files.
