@@ -81,54 +81,7 @@ async def list_issues(
     )
 
 
-@router.get("/issues/{issue_id}", response_model=IssueOut)
-async def get_issue(
-    issue_id: str,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-):
-    """获取问题详情"""
-    item = db.query(AuditIssue).filter(AuditIssue.id == issue_id).first()
-    if not item:
-        raise HTTPException(status_code=404, detail={"code": "ISSUE_NOT_FOUND", "message": "问题不存在"})
-    require_report_access(db, current_user, item.report_id)
-    return _issue_to_out(item)
-
-
-@router.patch("/issues/{issue_id}/status", response_model=IssueStatusResult)
-async def update_issue_status(
-    issue_id: str,
-    body: IssueStatusUpdate,
-    request: Request,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(require_role("admin", "reviewer")),
-):
-    """更新问题状态（确认/驳回/忽略/修订/关闭）"""
-    item = db.query(AuditIssue).filter(AuditIssue.id == issue_id).first()
-    if not item:
-        raise HTTPException(status_code=404, detail={"code": "ISSUE_NOT_FOUND", "message": "问题不存在"})
-    require_report_access(db, current_user, item.report_id)
-
-    # 状态机校验：from → to 转换合法性
-    error = validate_status_transition(item.status, body.status)
-    if error:
-        raise HTTPException(status_code=422, detail={"code": "INVALID_TRANSITION", "message": error})
-
-    old_status = item.status
-    item.status = body.status
-    item.handler = current_user.id
-    item.handled_at = datetime.now(timezone.utc)
-
-    log_action(db, user_id=current_user.id, action="update_issue_status", target_type="issue",
-               target_id=str(item.id), old_value={"status": old_status}, new_value={"status": body.status},
-               ip_address=request.client.host if request.client else None)
-
-    db.commit()
-    db.refresh(item)
-    return IssueStatusResult(success=True, id=str(item.id), status=item.status)
-
-
-# ---- Issues 导出 ----
+# ---- Issues 导出（须在 /issues/{issue_id} 之前注册，避免 "export" 被当作 issue_id） ----
 
 def _issues_csv_stream(query, report_map: dict | None = None):
     """生成问题列表 CSV 流（UTF-8 with BOM，Excel 可直接打开）"""
@@ -263,3 +216,50 @@ async def batch_export_issues(
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": f"attachment; filename={fname}"},
     )
+
+
+@router.get("/issues/{issue_id}", response_model=IssueOut)
+async def get_issue(
+    issue_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """获取问题详情"""
+    item = db.query(AuditIssue).filter(AuditIssue.id == issue_id).first()
+    if not item:
+        raise HTTPException(status_code=404, detail={"code": "ISSUE_NOT_FOUND", "message": "问题不存在"})
+    require_report_access(db, current_user, item.report_id)
+    return _issue_to_out(item)
+
+
+@router.patch("/issues/{issue_id}/status", response_model=IssueStatusResult)
+async def update_issue_status(
+    issue_id: str,
+    body: IssueStatusUpdate,
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_role("admin", "reviewer")),
+):
+    """更新问题状态（确认/驳回/忽略/修订/关闭）"""
+    item = db.query(AuditIssue).filter(AuditIssue.id == issue_id).first()
+    if not item:
+        raise HTTPException(status_code=404, detail={"code": "ISSUE_NOT_FOUND", "message": "问题不存在"})
+    require_report_access(db, current_user, item.report_id)
+
+    # 状态机校验：from → to 转换合法性
+    error = validate_status_transition(item.status, body.status)
+    if error:
+        raise HTTPException(status_code=422, detail={"code": "INVALID_TRANSITION", "message": error})
+
+    old_status = item.status
+    item.status = body.status
+    item.handler = current_user.id
+    item.handled_at = datetime.now(timezone.utc)
+
+    log_action(db, user_id=current_user.id, action="update_issue_status", target_type="issue",
+               target_id=str(item.id), old_value={"status": old_status}, new_value={"status": body.status},
+               ip_address=request.client.host if request.client else None)
+
+    db.commit()
+    db.refresh(item)
+    return IssueStatusResult(success=True, id=str(item.id), status=item.status)

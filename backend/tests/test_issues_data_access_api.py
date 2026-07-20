@@ -1,4 +1,5 @@
 """Issue / upload / workbench entry-point fund-scope API tests."""
+import csv
 import io
 import uuid
 from datetime import date
@@ -69,6 +70,13 @@ def _minimal_docx_bytes() -> bytes:
     doc.save(buf)
     buf.seek(0)
     return buf.read()
+
+
+def _csv_issue_ids(content: bytes) -> set[str]:
+    rows = list(csv.reader(content.decode("utf-8-sig").splitlines()))
+    if len(rows) <= 1:
+        return set()
+    return {row[0] for row in rows[1:]}
 
 
 def test_auditor_list_issues_excludes_foreign_fund(db):
@@ -145,3 +153,47 @@ def test_robot_chat_foreign_report_id_403(db):
         )
     app.dependency_overrides.clear()
     assert res.status_code == 403
+
+
+def test_auditor_export_excludes_foreign_fund(db):
+    _, _, _, _, issue_ok, issue_no = _seed_two_fund_reports(db)
+    with _restricted_client(db, ["100001"]) as c:
+        res = c.get("/api/issues/export")
+    app.dependency_overrides.clear()
+    assert res.status_code == 200
+    ids = _csv_issue_ids(res.content)
+    assert str(issue_ok.id) in ids
+    assert str(issue_no.id) not in ids
+
+
+def test_auditor_export_foreign_report_id_403(db):
+    _, _, _, r_no, _, _ = _seed_two_fund_reports(db)
+    with _restricted_client(db, ["100001"]) as c:
+        res = c.get(f"/api/issues/export?report_id={r_no.id}")
+    app.dependency_overrides.clear()
+    assert res.status_code == 403
+
+
+def test_auditor_batch_export_strips_foreign_ids(db):
+    _, _, _, _, issue_ok, issue_no = _seed_two_fund_reports(db)
+    with _restricted_client(db, ["100001"]) as c:
+        res = c.post(
+            "/api/issues/batch-export",
+            json={"ids": [str(issue_ok.id), str(issue_no.id)]},
+        )
+    app.dependency_overrides.clear()
+    assert res.status_code == 200
+    ids = _csv_issue_ids(res.content)
+    assert ids == {str(issue_ok.id)}
+
+
+def test_auditor_batch_export_foreign_ids_only_empty(db):
+    _, _, _, _, _, issue_no = _seed_two_fund_reports(db)
+    with _restricted_client(db, ["100001"]) as c:
+        res = c.post(
+            "/api/issues/batch-export",
+            json={"ids": [str(issue_no.id)]},
+        )
+    app.dependency_overrides.clear()
+    assert res.status_code == 200
+    assert _csv_issue_ids(res.content) == set()

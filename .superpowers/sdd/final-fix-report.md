@@ -34,3 +34,20 @@ Result: **28 passed**
 ## Excluded from commit
 
 Parity / migration docs and scripts (unrelated dirty workspace files).
+
+---
+
+## Export IDOR tests (2026-07-20)
+
+| Change | Detail |
+|--------|--------|
+| `issues.py` | Moved `/issues/export` and `/issues/batch-export` before `/issues/{issue_id}` so `export` is not captured as an issue id |
+| Tests | +4 cases in `test_issues_data_access_api.py`: GET export fund-scope, GET export foreign `report_id` → 403, batch-export strips foreign ids, batch-export foreign-only → empty |
+
+```bash
+cd backend && pytest tests/test_issues_data_access_api.py -v
+```
+
+Result: **9 passed**
+
+Commit: `test(security): cover issues export IDOR for fund scope`
