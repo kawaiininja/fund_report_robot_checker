@@ -152,7 +152,9 @@ async def robot_chat(
             if settings.LLM_API_KEY or settings.LLM_CHAT_API_KEY:
                 try:
                     full_reply = ""
-                    async for chunk_text in _call_llm_stream(body.message, body.report_id, stream_db, session_id, report_context):
+                    async for chunk_text in _call_llm_stream(
+                        body.message, body.report_id, stream_db, session_id, report_context, user_id,
+                    ):
                         if chunk_text:
                             full_reply += chunk_text
                             yield f"event: chunk\ndata: {json.dumps({'content': chunk_text})}\n\n"
@@ -236,12 +238,17 @@ async def _call_llm_stream(
     db: Session,
     session_id: str,
     report_context: str = "",
+    user_id: str | None = None,
 ):
     """调用对话模型，异步生成器逐块返回（真流式）"""
     # 构建上下文
+    history_query = db.query(RobotChatMessage).filter(
+        RobotChatMessage.session_id == session_id,
+    )
+    if user_id is not None:
+        history_query = history_query.filter(RobotChatMessage.user_id == user_id)
     history = (
-        db.query(RobotChatMessage)
-        .filter(RobotChatMessage.session_id == session_id)
+        history_query
         .order_by(RobotChatMessage.created_at.desc())
         .limit(10)
         .all()
