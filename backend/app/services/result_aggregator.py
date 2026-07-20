@@ -4,7 +4,8 @@
 """
 
 import logging
-from typing import Dict, Any, List
+import uuid
+from typing import Any, Dict, List, Literal
 from uuid import UUID
 
 from sqlalchemy.orm import Session
@@ -13,6 +14,89 @@ from sqlalchemy.exc import OperationalError
 from ..models.models import AuditIssue, AuditTask
 
 logger = logging.getLogger(__name__)
+
+
+def _issue_merge_key(issue: Dict[str, Any]) -> tuple:
+    return (
+        issue.get("section") or "",
+        issue.get("title", ""),
+        issue.get("severity", "warning"),
+        issue.get("description") or "",
+    )
+
+
+def _audit_issue_from_dict(report_id: UUID, issue: Dict[str, Any]) -> AuditIssue:
+    return AuditIssue(
+        report_id=report_id,
+        severity=issue.get("severity", "warning"),
+        section=issue.get("section", ""),
+        section_title=issue.get("section_title"),
+        title=issue.get("title", ""),
+        description=issue.get("description", ""),
+        rule_id=issue.get("rule_id"),
+        highlight_pos=issue.get("highlight_pos"),
+        diff_value=issue.get("diff_value") or "",
+        ai_suggestion=issue.get("ai_suggestion"),
+        status="待处理",
+        issue_source=issue.get("issue_source"),
+        element_type=issue.get("element_type"),
+    )
+
+
+def _apply_issue_updates(existing: AuditIssue, issue: Dict[str, Any]) -> None:
+    existing.severity = issue.get("severity", existing.severity)
+    existing.section = issue.get("section", existing.section)
+    existing.section_title = issue.get("section_title", existing.section_title)
+    existing.title = issue.get("title", existing.title)
+    existing.description = issue.get("description", existing.description)
+    existing.rule_id = issue.get("rule_id", existing.rule_id)
+    existing.highlight_pos = issue.get("highlight_pos", existing.highlight_pos)
+    existing.diff_value = issue.get("diff_value") or existing.diff_value or ""
+    existing.ai_suggestion = issue.get("ai_suggestion", existing.ai_suggestion)
+    existing.issue_source = issue.get("issue_source", existing.issue_source)
+    existing.element_type = issue.get("element_type", existing.element_type)
+
+
+def persist_pipeline_issues(
+    db: Session,
+    report_id: str | uuid.UUID,
+    issues: List[Dict[str, Any]],
+    *,
+    mode: Literal["diff", "replace"] = "diff",
+) -> int:
+    """将 pipeline 检出问题写入 AuditIssue；flush 但不 commit。"""
+    rid = report_id if isinstance(report_id, UUID) else UUID(str(report_id))
+
+    if mode == "replace":
+        db.query(AuditIssue).filter(AuditIssue.report_id == rid).delete()
+        for issue in issues:
+            db.add(_audit_issue_from_dict(rid, issue))
+        db.flush()
+        return len(issues)
+
+    existing_issues = db.query(AuditIssue).filter(AuditIssue.report_id == rid).all()
+    existing_map = {_issue_merge_key({
+        "section": i.section,
+        "title": i.title,
+        "severity": i.severity,
+        "description": i.description,
+    }): i for i in existing_issues}
+    new_keys: set[tuple] = set()
+
+    for issue in issues:
+        key = _issue_merge_key(issue)
+        new_keys.add(key)
+        if key in existing_map:
+            _apply_issue_updates(existing_map[key], issue)
+        else:
+            db.add(_audit_issue_from_dict(rid, issue))
+
+    for key, existing in existing_map.items():
+        if key not in new_keys and existing.status == "待处理":
+            existing.status = "已消除"
+
+    db.flush()
+    return len(issues)
 
 
 def merge_issues_to_task(

@@ -18,7 +18,7 @@ from types import SimpleNamespace
 from datetime import datetime, timezone
 
 from ..core.config import settings
-from ..models.models import AuditIssue, AuditSession, Report, Rule, Fund
+from ..models.models import AuditSession, Report, Rule, Fund
 from .scanner import update_scan_log_stage
 
 logger = logging.getLogger(__name__)
@@ -320,7 +320,9 @@ async def run_audit_pipeline(
                 recovery_db.commit()
                 logger.info(f"[Pipeline] 已回滚报告状态: report_id={report_id}")
         except Exception:
-            pass
+            logger.exception(
+                "[Pipeline] 回滚报告状态失败 report_id=%s", report_id
+            )
         finally:
             recovery_db.close()
 
@@ -679,9 +681,6 @@ async def run_audit_pipeline(
         update_task_progress(task_id, "parallel_audit", 0.5)
         update_scan_log_stage(task_id, sub_stage="parallel_audit")
 
-        if force_rerun:
-            db.query(AuditIssue).filter(AuditIssue.report_id == report_id).delete()
-
         extracted_data = None
         if report.parsed_structure:
             extracted_data = report.parsed_structure.get("extracted_data")
@@ -847,7 +846,9 @@ async def run_audit_pipeline(
             issue_candidates, structured, rule_map, call_llm_for_review, llm_review,
         )
 
-        saved_count = 0
+        from ..services.result_aggregator import persist_pipeline_issues
+
+        issue_dicts: list[dict] = []
         for idx, candidate in enumerate(issue_candidates):
             review_result = review_results[idx]
 
@@ -865,28 +866,25 @@ async def run_audit_pipeline(
                     break
 
             ai_suggestion = review_result.get("ai_suggestion")
-
             highlight_pos = _build_highlight_pos(candidate)
-
             issue_source, element_type = _resolve_issue_origin(candidate)
 
-            issue = AuditIssue(
-                report_id=uuid.UUID(report_id),
-                severity=candidate.severity,
-                section=candidate.section_id,
-                section_title=section_title,
-                title=candidate.title,
-                description=candidate.description,
-                rule_id=rule_id,
-                highlight_pos=highlight_pos,
-                diff_value=candidate.diff_value or "",
-                ai_suggestion=ai_suggestion,
-                status="待处理",
-                issue_source=issue_source,
-                element_type=element_type,
-            )
-            db.add(issue)
-            saved_count += 1
+            issue_dicts.append({
+                "severity": candidate.severity,
+                "section": candidate.section_id,
+                "section_title": section_title,
+                "title": candidate.title,
+                "description": candidate.description,
+                "rule_id": rule_id,
+                "highlight_pos": highlight_pos,
+                "diff_value": candidate.diff_value or "",
+                "ai_suggestion": ai_suggestion,
+                "issue_source": issue_source,
+                "element_type": element_type,
+            })
+
+        mode = "replace" if force_rerun else "diff"
+        saved_count = persist_pipeline_issues(db, report_id, issue_dicts, mode=mode)
 
         # ---- Stage 5: 完成 ----
         report.status = "待复核"

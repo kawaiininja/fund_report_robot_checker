@@ -706,8 +706,8 @@ const { issues, selectedIssue, handleSelectIssue } = useAuditWorkbench()
         通道U channel_u_service.run_channel_u — UFA 底稿提取与确定性稽核（仅 DOCX，单通道模式：仅使用 fund_extractor 纯规则提取，不再降级到 fund_extraction；配置缺失时软失败返回空字段+warning issue）
       子任务T（文字，依赖LLM）:
         通道C text_auditor.run_text_audit — LLM 逐章节审核
-  → result_aggregator.merge_issues_to_task（差异合并策略：保留已处理问题状态，仅更新/新增/标记消除）
   → LLM 批量并发复核 _batch_llm_review（Semaphore=5, timeout=300s；confirmed=False 则跳过不入库）
+  → result_aggregator.persist_pipeline_issues（diff 模式保留已处理问题状态；force_rerun 时用 replace 全量替换）
   → audit_issue 落库
   → update_task_progress / update_scan_log_stage 记录各阶段进度
 ```
