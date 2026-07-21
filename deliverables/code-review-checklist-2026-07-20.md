@@ -150,7 +150,7 @@
 
 ## 五、评审结论
 
-**有条件通过** — Wave A/B 已通过自动化回归复验（2026-07-20 Task 8）；Wave C 严重项仍为遗留，需书面确认或后续迭代清零后方可「完全通过」。
+**完全通过（TLS 运维确认项除外）** — Wave A/B 已通过自动化回归复验（2026-07-20 Task 8）；Wave C 六项中五项已在代码层关闭（2026-07-21 Task 1–7），TLS 证书部署需运维按 `docs/deploy-tls.md` 落证书后书面确认。
 
 ### 已清零（Wave A/B，见 §八 销号栏）
 
@@ -161,16 +161,16 @@
 - 后端依赖锁定：`requirements-lock.txt` + CI 引用
 - 交付包/License：`NOTICE.md`、交付物索引、乐观报告弃用说明
 
-### Wave C 遗留严重项（未纳入本次代码变更）
+### Wave C 已关闭项（2026-07-21 Task 1–7）
 
-1. **Session/事件循环** — 同步 Session 进入 `asyncio.to_thread`，并发下线程安全与吞吐风险
-2. **LLM 连接池** — 每次新建 AsyncClient，无连接复用
-3. **TraceId** — 无统一 HTTP Request-Id/TraceId 中间件
-4. **熔断** — Redis 限流有，无依赖熔断
-5. **监控告警** — 仅 `/api/health`，无指标/告警通道
-6. **TLS 终结** — prod compose 无 TLS；Redis 无密码；**SCA 扫描无证据**
+1. **Session/事件循环** — `run_with_thread_db` 线程内独立 Session（`56d9f63`）
+2. **LLM 连接池** — 共享 `httpx.AsyncClient`（`6a6a1c5`）
+3. **TraceId** — `X-Request-ID` 中间件 + contextvar（`671cb7d`）
+4. **熔断** — LLM 出站 CircuitBreaker（`e57095a`/`66ee259`）
+5. **监控告警** — Prometheus text `/api/metrics`（`1d634c6`）
+6. **TLS / Redis / SCA** — **部分修复**：`docs/deploy-tls.md` + prod Redis `--requirepass` + CI `pip-audit`（`efede42`）；应用内仍 HTTP，证书由 Nginx/Caddy 终结，**需运维部署后确认**
 
-> 以上六项需运维/架构书面确认接受遗留，或排期 Wave C 迭代后再做全表复验。
+> TLS 证书落盘后，运维在 §八 销号表备注「TLS 已部署」即可升级为全项完全通过。
 
 ---
 
@@ -203,7 +203,7 @@
 
 ## 八、复验销号栏
 
-> **2026-07-20 Task 8 复验**：分支 `feature/delivery-checklist-remediation`；自动化 23/23 pytest + 2/2 vitest + `npm run build` 全绿。Wave C 见 §五。
+> **2026-07-21 Task 7 复验**：分支 `feature/delivery-wave-c-observability`；Wave C 回归 20/20 pytest 全绿（含 `test_pipeline_thread_session.py`）。Wave A/B 见 2026-07-20 Task 8。
 
 ### 手动 IDOR 冒烟（脚本化等价 / 待环境复验）
 
@@ -223,8 +223,8 @@
 | 1 IDOR | 阻断 | **已修复** | Task 8 自动化 | 2026-07-20 | commits `473a46a`–`ef707fe` + residual fix（issues list/export/upload/current-auditing/robot chat）；pytest 含 `test_issues_data_access_api.py` |
 | 2 重审幂等 | 严重 | **已修复** | Task 8 自动化 | 2026-07-20 | `f3c6930`；`test_persist_pipeline_issues.py` 3/3 |
 | 3 状态回滚吞异常 | 严重 | **已修复** | Task 8 自动化 | 2026-07-20 | `f405ae6` |
-| 4 Session/事件循环 | 严重 | 待修 | | | Wave C 遗留 |
+| 4 Session/事件循环 | 严重 | **已修复** | Task 7 自动化 | 2026-07-21 | `56d9f63`；`run_with_thread_db` + `test_pipeline_thread_session.py` 2/2 |
 | 5 JWT-in-URL | 严重 | **已修复** | Task 8 自动化 | 2026-07-20 | `8129068`/`8f355ae`；`previewUrl.spec.ts` 2/2 |
-| 6 依赖锁定/SCA/TLS | 严重 | **部分修复** | Task 8 自动化 | 2026-07-20 | lock `d2aabf0`；SCA/TLS 仍 Wave C |
-| 7 TraceId/熔断/监控 | 严重 | 待修 | | | Wave C 遗留 |
+| 6 依赖锁定/SCA/TLS | 严重 | **部分修复** | Task 6/7 | 2026-07-21 | lock `d2aabf0`；CI `pip-audit` + Redis auth + `docs/deploy-tls.md` `efede42`；TLS 证书运维待确认 |
+| 7 TraceId/熔断/监控 | 严重 | **已修复** | Task 7 自动化 | 2026-07-21 | TraceId `671cb7d`；熔断 `e57095a`/`66ee259`；metrics `1d634c6`；LLM pool `6a6a1c5` |
 | 8 交付包/License/销号 | 严重 | **已修复** | Task 8 自动化 | 2026-07-20 | `6223a11` NOTICE + 交付物索引 |
