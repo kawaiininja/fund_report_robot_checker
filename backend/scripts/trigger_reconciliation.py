@@ -104,11 +104,10 @@ def run_recon_for_report(db, report: Report, extract_run: UFAExtractionRun):
         log.info(f"  Recon Run: {run.id} | scope={run.scope} | total={run.rules_total} | passed={run.rules_passed} | failed={run.rules_failed}")
 
 def main():
-    from app.core.config import settings
-    # Initialize rules manager
+    # Initialize rules manager (DB-only)
     rm = get_ufa_rules_manager()
     log.info("Loading UFA rules...")
-    rm.load_at_startup(settings.UFA_RULES_DIR)
+    rm.load_at_startup()
     
     db = SessionLocal()
     try:

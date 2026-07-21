@@ -50,17 +50,20 @@ def main() -> int:
     parser.add_argument("--path", type=Path, default=None, help="Explicit DOCX path")
     args = parser.parse_args()
 
-    from app.core.config import settings
     from app.core.database import SessionLocal
     from app.models.models import Fund, UFAExtractionRun, UFAFieldValue, UFAReconciliationResult, UFAReconciliationRun
     from app.services.channel_u_service import run_channel_u
     from app.services.ufa.fund_extractor_bridge import fund_extractor_status
-    from app.services.ufa.rules_manager import get_ufa_rules_manager
     from tests.conftest import seed_fund, seed_report
-    from tests.ufa_e2e_helpers import discover_sample_report, load_ufa_rules_for_e2e, report_center_dir
+    from tests.ufa_e2e_helpers import (
+        discover_sample_report,
+        load_ufa_rules_for_e2e,
+        report_center_dir,
+        rules_dir,
+    )
 
     load_ufa_rules_for_e2e()
-    rules_dir = settings.resolved_ufa_rules_dir()
+    rules_dir_path = rules_dir()
     fx = fund_extractor_status()
 
     sample_path = args.path
@@ -110,7 +113,7 @@ def main() -> int:
         report_json = {
             "sample": str(sample_path),
             "report_id": str(report.id),
-            "rules_dir": str(rules_dir),
+            "rules_dir": str(rules_dir_path),
             "extract_pipeline": fx,
             "extraction": {
                 "engine": extract_run.summary.get("extraction_engine", extract_run.summary.get("engine")),

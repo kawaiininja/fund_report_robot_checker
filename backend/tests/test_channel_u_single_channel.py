@@ -61,18 +61,14 @@ def _make_pipeline_result(fields: list[ExtractedField]) -> PipelineExtractionRes
 
 
 @pytest.fixture()
-def _rules_dir(monkeypatch):
-    """设置临时 UFA_RULES_DIR 使主路径条件满足。"""
-    from app.core.config import settings
-    monkeypatch.setattr(settings, "UFA_RULES_DIR", str(Path(__file__).resolve().parents[2] / "docs" / "rule_engine"))
+def _rules_dir():
+    """历史兼容占位：UFA_RULES_DIR 已从 Settings 移除，主路径不再依赖该配置。"""
     yield
 
 
 @pytest.fixture()
-def _no_rules_dir(monkeypatch):
-    """清空 UFA_RULES_DIR。"""
-    from app.core.config import settings
-    monkeypatch.setattr(settings, "UFA_RULES_DIR", "")
+def _no_rules_dir():
+    """历史兼容占位：运行时勾稽规则来自 DB，不再依赖 Excel rules_dir。"""
     yield
 
 

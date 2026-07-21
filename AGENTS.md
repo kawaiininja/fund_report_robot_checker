@@ -1,6 +1,8 @@
 <!-- AGENTS.md — 定期报告数字员工 -->
 # AGENTS.md — This file provides guidance to CodeBuddy when working with code in this repository.
 
+> **定期报告数字员工**：面向公募基金定期报告（季报/半年报/年报）的智能审核与辅助修订系统。前后端分离（FastAPI + Vue 3），核心管线为 DOCX/PDF 解析 → 结构化数据抽取 → 规则引擎（A/B/U 通道）+ LLM 文本审核（C 通道）→ 问题生成与修复建议。
+
 > 本文档面向 AI 编程助手（CodeBuddy / Cursor / Copilot 等均适用）。如果你刚接触本项目，请通读全文后再动手改代码。
 
 **首次上手顺序**：Quick Reference（启动）→ 常见陷阱（避坑）→ §12 核心架构说明（理解数据流）→ 任务→必改文件矩阵（动手前查）。
@@ -247,7 +249,7 @@ python scripts/run_channel_u_diagnostic.py  # 通道 U 诊断
 - **目标用户**：审计员、基金会计、复核员、规则管理员、系统管理员。
 - **核心能力**：PDF/DOCX 报告上传 → 结构化数据抽取 → 规则引擎 + AI 文本审核 → 问题生成与修复建议。
 - **架构模式**：前后端分离，FastAPI（后端）+ Vue 3（前端）。
-- **当前版本**：后端 API `v1.1.0`（`backend/app/main.py`），前端 `package.json` 版本为 `0.0.0`。
+- **当前版本**：前端 `package.json` 版本为 `0.0.0`（与后端未联动，见 §13 技术债 #5）；后端无显式版本常量，以 git tag 为准。
 
 ### 设计文档参考（`docs/`）
 
@@ -259,6 +261,7 @@ python scripts/run_channel_u_diagnostic.py  # 通道 U 诊断
 - `docs/data_extract_rules.md` / `docs/data_check_rules.md` — 抽取规则与校验规则的业务定义（规则引擎实现的依据）。
 - `docs/report_scanner_plan.md` — 文件扫描器设计计划。
 - `backend/config/reconciliation_rules.yaml` — 钩稽比对规则配置（`reconciliation` 路由消费）。
+- `.cursor/agents/delivery-code-reviewer.md` — 交付验收代码评审 agent（48 项检查清单 + 本仓库专项高危链路指引：`audit_pipeline.py` / `channel_u_service.py` / `rbac.py` / `sanitize.ts` / `llm_client.py`），`/code-review` 时使用。
 
 ---
 
@@ -395,8 +398,13 @@ frontend/src/
 - `/api/extraction-rules`
 - `/api/recon-rules` — 勾稽规则表（Excel 导入源），由 `reconciliation_rules_excel.py` 路由提供（注意：与 `/api/reconciliation` 钩稽比对路由不同模块）
 - `/api/page-config` — 页面配置持久化（Tab 注册 / 视图状态 / 草稿 / 变更日志，迁移 `013_add_page_config_tables`）
+- `/api/account-extraction-rules` — 账务数据提取规则表（Excel 导入源）
+- `/api/account-data` — 账务数据（内嵌于 `/api` 前缀，路由内部以 `/account-data/...` 起头）
+- `/api/audit-data` — 审计报告数据（内嵌于 `/api` 前缀，路由内部以 `/audit-data/...` 起头）
+- `/api/formula-editor` — 公式编辑器（勾稽公式在线编辑/校验）
 - `/api/dictionary` — 字典管理（角色/数据权限范围等下拉选项元数据 CRUD，迁移 `014_add_dictionary_table`）
-- `/api/health`
+- `/api/metrics` — 可观测性指标（Prometheus text 格式，需 admin 角色；由 `core/metrics.py` 提供）
+- `/api/health` — 公开健康检查（返回 `worker_id` / `ruleset_revision` / UFA 规则来源与计数 / extract pipeline 状态 / `parse_errors` 数量）
 
 > **约定**：路由前缀存在两种模式——多数派为 `app.include_router(x.router, prefix="/api")`（路由内部以 `/<resource>` 起头）；少数嵌套写法 `prefix="/api/<x>"`。**新增路由统一采用多数派写法**；仅当与已有嵌套前缀同领域时才跟随嵌套写法。路由清单见 `main.py` 的 `include_router` 调用。
 
@@ -648,6 +656,7 @@ const { issues, selectedIssue, handleSelectIssue } = useAuditWorkbench()
 - **HTML 消毒**：前端使用 DOMPurify 处理报告内容和聊天消息，禁止未授权脚本注入。
 - **速率限制**：Redis 滑动窗口限流；Redis 不可用时降级放行并记录警告日志。
 - **审计日志**：`audit_logs` 表记录关键数据变更，old/new value 以 JSONB 快照形式存储，不可修改。
+- **可观测性**（`core/` 下新增模块）：`trace_middleware.py` 注入 `X-Request-ID` 全链路追踪；`circuit_breaker.py` 对 LLM 调用做进程内熔断（过载时快速失败）；`metrics.py` 暴露 Prometheus text 指标于 `/api/metrics`（需 admin）。修改 LLM 调用或中间件链时注意这三者的协作。
 
 ---
 
@@ -853,7 +862,7 @@ frontend/src/api/dictionary.ts   # 前端 API 层 + mapDictionary()
 | 2 | P0 | 自动化测试覆盖不足 | 全局 | 核心服务（audit_pipeline、extraction_pipeline、db_validator、text_auditor 等）直接测试有限；前端组件级测试集中在 `views/__tests__/`（AdminView/RulesView）与 `views/audit-workbench/__tests__/`，其他视图缺测 |
 | 3 | P2 | 没有前端 Dockerfile / 生产编排 | `docker-compose*.yml` | 前端未容器化，生产需单独构建并部署 `frontend/dist` |
 | 4 | P2 | 没有统一的 Lint / 格式化配置 | 根目录 / `backend` / `frontend` | 无 ruff/black/ESLint/Prettier，代码风格靠人工约束 |
-| 5 | P2 | 前端版本号未对齐 | `frontend/package.json:4` | 版本为 `0.0.0`，与后端 API `v1.1.0` 未联动；建议对齐为 `1.1.0` 并接入 CI 版本一致性检查 |
+| 5 | P2 | 前端版本号未对齐 | `frontend/package.json:4` | 版本为 `0.0.0`，后端无显式版本常量；建议前后端统一版本号并接入 CI 版本一致性检查 |
 
 > 历史已解决问题（Issue 状态机校验、Redis 限流降级、上传路径安全、UFA 中间层、7.3 净资产变动表修复、`legacy_engine.py` 拆分、`APP_DEBUG` 字段统一、后端 `requirements-lock.txt`）详见 git log，此处不再罗列。
 

@@ -312,8 +312,9 @@ def main():
     parser.add_argument("--include-draft", action="store_true", help="包含 draft 规则（导入后数据一致性校验）")
     args = parser.parse_args()
 
-    from app.core.config import settings
-    rules_dir = args.rules_dir or settings.UFA_RULES_DIR or None
+    import os
+
+    rules_dir = args.rules_dir or os.environ.get("UFA_RULES_DIR") or None
 
     db = SessionLocal()
     try:

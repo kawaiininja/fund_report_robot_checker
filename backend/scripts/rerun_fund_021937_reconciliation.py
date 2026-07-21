@@ -44,12 +44,11 @@ def main() -> int:
 
     # ---- 1. 加载 UFA 规则 ----
     print("=" * 80)
-    print(f"[1] 加载 UFA 规则 (RULE_SOURCE={getattr(settings, 'RULE_SOURCE', 'db')})")
-    rules_dir = settings.resolved_ufa_rules_dir()
-    print(f"    rules_dir: {rules_dir}")
+    print("[1] 加载 UFA 规则 (source=db)")
     mgr = get_ufa_rules_manager()
-    mgr.load_at_startup(rules_dir)
+    mgr.load_at_startup()
     snapshot = mgr.snapshot
+    print(f"    rules_dir: {snapshot.rules_dir if snapshot else None}")
     if snapshot:
         current_rules = snapshot.get_reconciliation_rules("current")
         cross_rules = snapshot.get_reconciliation_rules("cross")

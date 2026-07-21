@@ -6,6 +6,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from scripts.parity.compare_parity import (
     SOURCE_STATUS_MAP,
+    _norm_extraction_key,
     append_log,
     compare_reports,
     render_markdown,
@@ -68,6 +69,64 @@ class TestExtractionCompare:
         report = compare_reports(src, tgt)
         assert report["verdict"] == "不一致"
         assert report["extraction"]["numeric_diff"][0]["source"] is None
+
+    def test_e1_31_share_order_alias(self):
+        sk = "3.1 主要会计数据和财务指标_本期利润_本年度（份额一）"
+        tk = "3.1 主要会计数据和财务指标_（份额一）_本期利润_本年度"
+        assert _norm_extraction_key(sk) == _norm_extraction_key(tk)
+        src = _side("source", {sk: {"raw": "1", "value": 1.0}})
+        tgt = _side("target", {tk: {"raw": "1", "value": 1.0}})
+        report = compare_reports(src, tgt)
+        assert report["extraction"]["alias_matched"] == 1
+        assert report["extraction"]["numeric_equal"] == 1
+        assert not report["extraction"]["only_in_source"]
+        assert not report["extraction"]["only_in_target"]
+        assert report["verdict"] == "一致"
+
+    def test_e2_effective_date_stripped(self):
+        sk = "10 开放式基金份额变动_基金合同生效日基金份额总额_（份额一）"
+        tk = "10 开放式基金份额变动_基金合同生效日（2019年6月28日）基金份额总额_（份额一）"
+        assert _norm_extraction_key(sk) == _norm_extraction_key(tk)
+        src = _side("source", {sk: {"raw": "100", "value": 100.0}})
+        tgt = _side("target", {tk: {"raw": "100", "value": 100.0}})
+        report = compare_reports(src, tgt)
+        assert report["extraction"]["alias_matched"] == 1
+        assert report["verdict"] == "一致"
+
+    def test_e3_audit_prefix_on_footnote(self):
+        sk = "7.1 资产负债表_货币资金_附注号"
+        tk = "审计报告_7.1 资产负债表_货币资金_附注号"
+        assert _norm_extraction_key(sk) == _norm_extraction_key(tk)
+        # 两侧另有已精确对齐的审计键时，别名只消化剩余孤儿，不拆散精确对
+        src = _side("source", {
+            tk: {"raw": "7.4.7.1", "value": None},
+            sk: {"raw": "7.4.7.1", "value": None},
+        })
+        tgt = _side("target", {tk: {"raw": "7.4.7.1", "value": None}})
+        report = compare_reports(src, tgt)
+        assert report["extraction"]["alias_matched"] == 1
+        assert not report["extraction"]["only_in_source"]
+        assert report["verdict"] == "一致"
+
+    def test_e4_321_share_underscore(self):
+        sk = "3.2.1 基金份额净值增长率及同期业绩比较基准（份额一）_过去一年_份额净值增长率"
+        tk = "3.2.1 基金份额净值增长率及同期业绩比较基准_（份额一）_过去一年_份额净值增长率"
+        assert _norm_extraction_key(sk) == _norm_extraction_key(tk)
+        src = _side("source", {sk: {"raw": "3.18%", "value": 0.0318}})
+        tgt = _side("target", {tk: {"raw": "3.18%", "value": 0.0318}})
+        report = compare_reports(src, tgt)
+        assert report["extraction"]["alias_matched"] == 1
+        assert report["extraction"]["numeric_equal"] == 1
+        assert report["verdict"] == "一致"
+
+    def test_alias_numeric_diff_still_inconsistent(self):
+        sk = "3.1 主要会计数据和财务指标_本期利润_本年度（份额一）"
+        tk = "3.1 主要会计数据和财务指标_（份额一）_本期利润_本年度"
+        src = _side("source", {sk: {"raw": "1", "value": 1.0}})
+        tgt = _side("target", {tk: {"raw": "2", "value": 2.0}})
+        report = compare_reports(src, tgt)
+        assert report["extraction"]["alias_matched"] == 1
+        assert report["verdict"] == "不一致"
 
 
 class TestReconCompare:

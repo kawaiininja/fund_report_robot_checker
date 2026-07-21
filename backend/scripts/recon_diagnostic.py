@@ -185,11 +185,13 @@ class FormulaAuditor:
 
     def audit_all_formulas(self) -> dict:
         """审查全部勾稽公式"""
+        import os
+
         from app.services.ufa.config.reconciliation_rules import ReconciliationRules
-        from app.core.config import settings
         from fund_extractor.reconciliation.formula_parser import FormulaParser, FormulaParseError
 
-        rules_dir = Path(settings.UFA_RULES_DIR) if settings.UFA_RULES_DIR else None
+        env_raw = os.environ.get("UFA_RULES_DIR", "").strip()
+        rules_dir = Path(env_raw).expanduser() if env_raw else None
         if not rules_dir or not rules_dir.exists():
             return {"error": "UFA_RULES_DIR 未配置或不存在"}
 
@@ -470,12 +472,14 @@ class ReconciliationDiagnostician:
 
     def _compute_coverage_gap(self, diags: list[ExtractionDiagnostic]) -> dict:
         """计算公式引用表 vs 实际提取表的覆盖缺口"""
+        import os
+
         from app.services.ufa.config.reconciliation_rules import ReconciliationRules
-        from app.core.config import settings
 
         # 收集所有公式引用的表名
         formula_tables: set[str] = set()
-        rules_dir = Path(settings.UFA_RULES_DIR) if settings.UFA_RULES_DIR else None
+        env_raw = os.environ.get("UFA_RULES_DIR", "").strip()
+        rules_dir = Path(env_raw).expanduser() if env_raw else None
         if rules_dir and rules_dir.exists():
             loader = ReconciliationRules(rules_dir)
             loader.load()

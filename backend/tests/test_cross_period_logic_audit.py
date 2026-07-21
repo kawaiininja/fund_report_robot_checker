@@ -17,16 +17,24 @@ from fund_extractor.reconciliation.formula_ast import FieldRef, BinaryOp, Functi
 
 @pytest.fixture(scope="module")
 def all_rules():
-    from app.core.config import settings
-    rules_dir = settings.resolved_ufa_rules_dir()
-    if rules_dir:
-        rules_dir = rules_dir / "rule_engine"
-    if not rules_dir or not (rules_dir / "勾稽规则表.xlsx").exists():
-        rules_dir = Path('/Users/amonmiao/Documents/virtual_env/数据治理/数据提取/rule_engine')
-    if not rules_dir or not (rules_dir / "勾稽规则表.xlsx").exists():
-        rules_dir = Path('/Users/amonmiao/Documents/virtual_env/数据治理/数据提取')
-    if not rules_dir.exists():
-        pytest.skip("生产规则目录不存在")
+    import os
+
+    from tests.ufa_e2e_helpers import workspace_data_root
+
+    candidates: list[Path] = []
+    env_raw = os.environ.get("UFA_RULES_DIR", "").strip()
+    if env_raw:
+        env_path = Path(env_raw).expanduser()
+        candidates.extend([env_path / "rule_engine", env_path])
+    root = workspace_data_root()
+    candidates.extend([root / "rule_engine", root])
+
+    rules_dir = next(
+        (p for p in candidates if (p / "勾稽规则表.xlsx").exists()),
+        None,
+    )
+    if rules_dir is None:
+        pytest.skip("勾稽规则表.xlsx 不存在（可设置 UFA_RULES_DIR）")
     loader = ReconciliationRules(rules_dir)
     loader.load()
     return loader.get_rules("all")

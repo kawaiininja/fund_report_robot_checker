@@ -45,14 +45,10 @@ def report_center_dir() -> Path:
 
 
 def rules_dir() -> Path:
+    """Excel 规则根目录（仅供发现样例/本地文件加载；运行时勾稽规则走 DB）。"""
     override = _env_path(RULES_DIR_ENV)
     if override is not None:
         return override
-    from app.core.config import settings
-
-    resolved = settings.resolved_ufa_rules_dir()
-    if resolved is not None:
-        return resolved
     return workspace_data_root()
 
 
@@ -67,7 +63,8 @@ def rules_dir_available() -> bool:
 
 
 def load_ufa_rules_for_e2e() -> None:
-    get_ufa_rules_manager().load_at_startup(rules_dir())
+    """从 DB 加载 UFA 勾稽规则（与生产路径一致）。"""
+    get_ufa_rules_manager().load_at_startup()
 
 
 def discover_sample_report(*, report_type: str, period: str | None = None) -> dict | None:

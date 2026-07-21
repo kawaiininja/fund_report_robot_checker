@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -25,6 +26,17 @@ SOURCE_STATUS_MAP = {
     "文件未导入": "skipped",
 }
 
+# E1: 3.1 表_指标_期间（份额X） → 表_（份额X）_指标_期间
+_RE_E1_31 = re.compile(
+    r"^(3\.1 主要会计数据和财务指标)_(.+?)_(本年度|上年度|前年度)（(份额[一二三四五])）$"
+)
+# E4: 3.2.1 表名（份额X）_ → 表名_（份额X）_
+_RE_E4_321 = re.compile(
+    r"^(3\.2\.1 基金份额净值增长率及同期业绩比较基准)（(份额[一二三四五])）_"
+)
+# E2: 基金合同生效日（YYYY年M月D日） → 基金合同生效日
+_RE_E2_DATE = re.compile(r"(基金合同生效日)（[^）]+）")
+
 
 def _norm_source_result(result: str) -> str:
     return SOURCE_STATUS_MAP.get(result, result)
@@ -38,25 +50,105 @@ def _nums_equal(a, b) -> bool:
     return a == b
 
 
+def _norm_extraction_key(key: str) -> str:
+    """提取字段命名归一（E1/E2/E3/E4），把两侧同义键收成同一规范键。
+
+    - E3：附注号键忽略 ``审计报告_`` 前缀
+    - E2：去掉「基金合同生效日」后嵌入的日期
+    - E4：``表名（份额X）_`` → ``表名_（份额X）_``
+    - E1：``表_指标_期间（份额X）`` → ``表_（份额X）_指标_期间``
+    """
+    k = key
+    if k.startswith("审计报告_") and "附注号" in k:
+        k = k[len("审计报告_"):]
+    k = _RE_E2_DATE.sub(r"\1", k)
+    k = _RE_E4_321.sub(r"\1_（\2）_", k)
+    m = _RE_E1_31.match(k)
+    if m:
+        prefix, metric, period, share = m.groups()
+        k = f"{prefix}_（{share}）_{metric}_{period}"
+    return k
+
+
+def _compare_field_pair(out: dict, display_key: str, s: dict, t: dict) -> None:
+    """比较一对已对齐字段，结果写入 out（numeric_equal / numeric_diff / text_pending）。"""
+    sv, tv = s.get("value"), t.get("value")
+    if sv is not None or tv is not None:
+        if _nums_equal(sv, tv):
+            out["numeric_equal"] += 1
+        else:
+            out["numeric_diff"].append({"key": display_key, "source": sv, "target": tv})
+    else:
+        if (s.get("raw") or "") != (t.get("raw") or ""):
+            out["text_pending"].append({
+                "key": display_key,
+                "source": s.get("raw") or "",
+                "target": t.get("raw") or "",
+            })
+
+
 def _compare_extraction(src: dict, tgt: dict) -> dict:
+    """先按原始键精确对齐，再对剩余孤儿按命名归一（E1–E4）做别名配对。"""
     out = {
         "total_source": len(src), "total_target": len(tgt),
         "numeric_equal": 0, "numeric_diff": [], "text_pending": [],
-        "only_in_source": sorted(k for k in src if k not in tgt),
-        "only_in_target": sorted(k for k in tgt if k not in src),
+        "alias_matched": 0,
+        "only_in_source": [],
+        "only_in_target": [],
     }
-    for key in sorted(src.keys() & tgt.keys()):
-        s, t = src[key], tgt[key]
-        sv, tv = s.get("value"), t.get("value")
-        if sv is not None or tv is not None:
-            if _nums_equal(sv, tv):
-                out["numeric_equal"] += 1
-            else:
-                out["numeric_diff"].append({"key": key, "source": sv, "target": tv})
-        else:
-            if (s.get("raw") or "") != (t.get("raw") or ""):
-                out["text_pending"].append(
-                    {"key": key, "source": s.get("raw") or "", "target": t.get("raw") or ""})
+
+    exact = sorted(src.keys() & tgt.keys())
+    for key in exact:
+        _compare_field_pair(out, key, src[key], tgt[key])
+
+    rem_s = {k: src[k] for k in src.keys() - tgt.keys()}
+    rem_t = {k: tgt[k] for k in tgt.keys() - src.keys()}
+
+    # 别名索引：规范键 → [(raw_key, entry), ...]
+    def _alias_index(d: dict) -> dict[str, list[tuple[str, dict]]]:
+        idx: dict[str, list[tuple[str, dict]]] = {}
+        for raw, entry in d.items():
+            idx.setdefault(_norm_extraction_key(raw), []).append((raw, entry))
+        for lst in idx.values():
+            lst.sort(key=lambda x: x[0])
+        return idx
+
+    si, ti = _alias_index(rem_s), _alias_index(rem_t)
+    alias_pairs: list[tuple[str, str]] = []
+    for nk in sorted(si.keys() & ti.keys()):
+        for (sk, s), (tk, t) in zip(si[nk], ti[nk]):
+            display = sk if sk == tk else f"{sk} ↔ {tk}"
+            _compare_field_pair(out, display, s, t)
+            out["alias_matched"] += 1
+            alias_pairs.append((sk, tk))
+            rem_s.pop(sk, None)
+            rem_t.pop(tk, None)
+        # 同规范键多出的一侧仍留在 rem_*（下面进孤儿）
+
+    # E3 残余：源仅有无前缀附注号，目标同义键（常带 审计报告_）已在精确对齐中计过 —
+    # 值一致则吸收源孤儿，不再重复计入 numeric_equal。
+    tgt_by_norm: dict[str, list[tuple[str, dict]]] = {}
+    for tk, tentry in tgt.items():
+        tgt_by_norm.setdefault(_norm_extraction_key(tk), []).append((tk, tentry))
+    for sk in list(rem_s):
+        if "附注号" not in sk:
+            continue
+        nk = _norm_extraction_key(sk)
+        sentry = rem_s[sk]
+        for tk, tentry in tgt_by_norm.get(nk, []):
+            sv, tv = sentry.get("value"), tentry.get("value")
+            same_num = _nums_equal(sv, tv)
+            same_raw = (sentry.get("raw") or "") == (tentry.get("raw") or "")
+            if (sv is not None or tv is not None) and same_num or (
+                    sv is None and tv is None and same_raw):
+                out["alias_matched"] += 1
+                alias_pairs.append((sk, tk))
+                rem_s.pop(sk, None)
+                break
+
+    out["only_in_source"] = sorted(rem_s)
+    out["only_in_target"] = sorted(rem_t)
+    out["alias_pairs"] = alias_pairs
     return out
 
 
@@ -137,6 +229,7 @@ def render_markdown(report: dict) -> str:
         f"**总结论：{report['verdict']}**", "",
         "## 提取字段比对", "",
         f"- 源字段数 {e['total_source']}，目标字段数 {e['total_target']}，数值一致 {e['numeric_equal']}",
+        f"- 命名归一配对 {e.get('alias_matched', 0)} 对（E1/E2/E3/E4，已计入上方数值一致/差异）",
         f"- 数值不一致 {len(e['numeric_diff'])} 项：",
     ]
     lines += [f"  - `{d['key']}`：源={d['source']}，目标={d['target']}" for d in e["numeric_diff"]]
@@ -156,6 +249,7 @@ def render_markdown(report: dict) -> str:
     lines += [f"  - 仅目标: [{d['scope']}] `{d['rule_no']}` {d['formula']}" for d in r["only_in_target"]]
     lines += ["", "## 说明", "",
               "- 账务链路无真实文件，未进本次比对（由 G2 L3 golden 兑底）。",
+              "- 提取命名归一：3.1/3.2.1 份额位序、生效日去日期、附注号忽略 `审计报告_` 前缀。",
               "- 待人工确认项经人工标注确认后闭环；数值不一致项按 §5.3 回退触发条件处理。"]
     return "\n".join(lines) + "\n"
 
@@ -166,6 +260,7 @@ def append_log(log_path: Path, report: dict, label: str) -> None:
         f"\n## {label}（{datetime.now(timezone.utc).astimezone().isoformat(timespec='seconds')}）\n\n"
         f"- 结论：**{report['verdict']}**\n"
         f"- 提取：源 {e['total_source']} / 目标 {e['total_target']}，数值一致 {e['numeric_equal']}，"
+        f"命名归一 {e.get('alias_matched', 0)}，"
         f"数值差异 {len(e['numeric_diff'])}，待确认 {len(e['text_pending'])}，"
         f"孤儿 {len(e['only_in_source'])}+{len(e['only_in_target'])}\n"
         f"- 勾稽：对齐 {r['aligned']}，结论差异 {len(r['conclusion_diff'])}，"
