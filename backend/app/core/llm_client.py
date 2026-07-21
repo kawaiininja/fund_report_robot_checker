@@ -215,6 +215,10 @@ class LLMClient:
         timeout: float | None = None,
     ) -> AsyncIterator[str]:
         """流式聊天接口，逐 chunk 返回文本"""
+        if not get_llm_breaker().allow():
+            inc("llm_calls_total", {"result": "circuit_open"})
+            raise LLMClientError("circuit_open", status_code=503)
+
         use_model = model or self.model
         body = {
             "model": use_model,
@@ -224,33 +228,40 @@ class LLMClient:
             "stream": True,
         }
 
-        client = self._get_http()
-        async with client.stream(
-            "POST",
-            "/chat/completions",
-            headers={"Content-Type": "application/json"},
-            json=body,
-            timeout=timeout or self.default_timeout,
-        ) as response:
-            if response.status_code != 200:
-                error_body = await response.aread()
-                raise LLMClientError(
-                    f"LLM API 返回 {response.status_code}: {error_body.decode()}",
-                    status_code=response.status_code,
-                )
-            async for line in response.aiter_lines():
-                if not line.startswith("data: "):
-                    continue
-                data = line[6:].strip()
-                if data == "[DONE]":
-                    break
-                try:
-                    chunk = json.loads(data)
-                    delta = chunk["choices"][0].get("delta", {})
-                    if "content" in delta:
-                        yield delta["content"]
-                except (json.JSONDecodeError, KeyError, IndexError):
-                    continue
+        try:
+            client = self._get_http()
+            async with client.stream(
+                "POST",
+                "/chat/completions",
+                headers={"Content-Type": "application/json"},
+                json=body,
+                timeout=timeout or self.default_timeout,
+            ) as response:
+                if response.status_code != 200:
+                    error_body = await response.aread()
+                    raise LLMClientError(
+                        f"LLM API 返回 {response.status_code}: {error_body.decode()}",
+                        status_code=response.status_code,
+                    )
+                async for line in response.aiter_lines():
+                    if not line.startswith("data: "):
+                        continue
+                    data = line[6:].strip()
+                    if data == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(data)
+                        delta = chunk["choices"][0].get("delta", {})
+                        if "content" in delta:
+                            yield delta["content"]
+                    except (json.JSONDecodeError, KeyError, IndexError):
+                        continue
+            get_llm_breaker().record_success()
+            inc("llm_calls_total", {"result": "success"})
+        except Exception:
+            get_llm_breaker().record_failure()
+            inc("llm_calls_total", {"result": "error"})
+            raise
 
     # ---- 内部方法 ----
 

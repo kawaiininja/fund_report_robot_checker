@@ -57,3 +57,104 @@ async def test_chat_json_fallback_succeeds_in_half_open(monkeypatch):
     assert result["data"] == {"ok": True}
     assert breaker.state == "closed"
     assert call_count[0] == 2
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_respects_circuit_breaker(monkeypatch):
+    import app.core.circuit_breaker as cb_module
+    from app.core.llm_client import LLMClient, LLMClientError
+    from app.core.metrics import render_prometheus
+
+    breaker = CircuitBreaker(failure_threshold=1, recovery_timeout_sec=60)
+    breaker.record_failure()
+    assert breaker.allow() is False
+    cb_module._llm_breaker = breaker
+
+    client = LLMClient(api_key="k", api_base="http://x/v1", model="m", max_retries=1)
+    with pytest.raises(LLMClientError, match="circuit_open") as exc:
+        async for _ in client.chat_stream([{"role": "user", "content": "hi"}]):
+            pass
+    assert exc.value.status_code == 503
+    assert 'llm_calls_total{result="circuit_open"}' in render_prometheus()
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_records_success_and_failure(monkeypatch):
+    import app.core.circuit_breaker as cb_module
+    import httpx
+    from app.core.llm_client import LLMClient, LLMClientError
+    from app.core.metrics import render_prometheus
+
+    breaker = CircuitBreaker(failure_threshold=5, recovery_timeout_sec=60)
+    cb_module._llm_breaker = breaker
+
+    class FakeStreamResponse:
+        status_code = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def aread(self):
+            return b""
+
+        async def aiter_lines(self):
+            yield 'data: {"choices":[{"delta":{"content":"hi"}}]}'
+            yield "data: [DONE]"
+
+    class FakeAsyncClient:
+        def __init__(self, *a, **k):
+            self.is_closed = False
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def aclose(self):
+            self.is_closed = True
+
+        def stream(self, *a, **k):
+            return FakeStreamResponse()
+
+        async def post(self, *a, **k):
+            req = httpx.Request("POST", "http://x/v1/chat/completions")
+            return httpx.Response(200, json={}, request=req)
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
+    client = LLMClient(api_key="k", api_base="http://x/v1", model="m", max_retries=1)
+    chunks = [c async for c in client.chat_stream([{"role": "user", "content": "hi"}])]
+    assert chunks == ["hi"]
+    assert breaker.state == "closed"
+    assert 'llm_calls_total{result="success"}' in render_prometheus()
+
+    class FailStreamResponse:
+        status_code = 500
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def aread(self):
+            return b"server error"
+
+        async def aiter_lines(self):
+            return
+            yield  # pragma: no cover
+
+    class FailAsyncClient(FakeAsyncClient):
+        def stream(self, *a, **k):
+            return FailStreamResponse()
+
+    monkeypatch.setattr(httpx, "AsyncClient", FailAsyncClient)
+    client2 = LLMClient(api_key="k", api_base="http://x/v1", model="m", max_retries=1)
+    with pytest.raises(LLMClientError):
+        async for _ in client2.chat_stream([{"role": "user", "content": "hi"}]):
+            pass
+    assert breaker._failure_count == 1
+    assert 'llm_calls_total{result="error"}' in render_prometheus()
