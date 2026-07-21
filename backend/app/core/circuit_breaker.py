@@ -8,6 +8,8 @@ from typing import Callable
 
 Clock = Callable[[], float]
 
+_STATE_GAUGE = {"closed": 0, "half_open": 1, "open": 2}
+
 
 @dataclass
 class CircuitBreaker:
@@ -19,9 +21,17 @@ class CircuitBreaker:
     _state: str = field(default="closed", init=False, repr=False)
     _opened_at: float | None = field(default=None, init=False, repr=False)
 
+    def __post_init__(self) -> None:
+        self._sync_gauge()
+
     @property
     def state(self) -> str:
         return self._state
+
+    def _sync_gauge(self) -> None:
+        from .metrics import set_gauge
+
+        set_gauge("llm_circuit_state", float(_STATE_GAUGE[self._state]))
 
     def allow(self) -> bool:
         if self._state == "closed":
@@ -32,6 +42,7 @@ class CircuitBreaker:
                 and self.clock() - self._opened_at >= self.recovery_timeout_sec
             ):
                 self._state = "half_open"
+                self._sync_gauge()
                 return True
             return False
         return True
@@ -40,17 +51,20 @@ class CircuitBreaker:
         self._failure_count = 0
         self._state = "closed"
         self._opened_at = None
+        self._sync_gauge()
 
     def record_failure(self) -> None:
         if self._state == "half_open":
             self._state = "open"
             self._opened_at = self.clock()
+            self._sync_gauge()
             return
 
         self._failure_count += 1
         if self._failure_count >= self.failure_threshold:
             self._state = "open"
             self._opened_at = self.clock()
+            self._sync_gauge()
 
 
 _llm_breaker: CircuitBreaker | None = None

@@ -13,6 +13,7 @@ import httpx
 
 from .circuit_breaker import get_llm_breaker
 from .config import settings
+from .metrics import inc
 
 logger = logging.getLogger(__name__)
 
@@ -102,6 +103,7 @@ class LLMClient:
             body["response_format"] = response_format
 
         if not get_llm_breaker().allow():
+            inc("llm_calls_total", {"result": "circuit_open"})
             raise LLMClientError("circuit_open", status_code=503)
 
         last_error = None
@@ -112,6 +114,7 @@ class LLMClient:
                     choice = result["choices"][0]
                     if record_breaker:
                         get_llm_breaker().record_success()
+                    inc("llm_calls_total", {"result": "success"})
                     return {
                         "content": choice["message"]["content"],
                         "model": result.get("model", use_model),
@@ -140,6 +143,7 @@ class LLMClient:
         except Exception:
             if record_breaker:
                 get_llm_breaker().record_failure()
+            inc("llm_calls_total", {"result": "error"})
             raise
 
     async def chat_json(

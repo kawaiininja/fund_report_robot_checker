@@ -22,6 +22,7 @@ from .routers import formula_editor
 from .routers import reconciliation_rules_excel
 from .routers import page_config
 from .routers import dictionary
+from .routers import metrics
 
 
 @asynccontextmanager
@@ -187,6 +188,7 @@ app.include_router(formula_editor.router, prefix="/api/formula-editor", tags=["�
 app.include_router(reconciliation_rules_excel.router, prefix="/api/recon-rules", tags=["勾稽规则表"])
 app.include_router(page_config.router, prefix="/api/page-config", tags=["页面配置持久化"])
 app.include_router(dictionary.router, prefix="/api", tags=["字典管理"])
+app.include_router(metrics.router, prefix="/api", tags=["可观测性"])
 
 
 @app.get("/api/health")
