@@ -18,6 +18,7 @@ from types import SimpleNamespace
 from datetime import datetime, timezone
 
 from ..core.config import settings
+from ..core.db_thread import run_with_thread_db
 from ..models.models import AuditSession, Report, Rule, Fund
 from .scanner import update_scan_log_stage
 
@@ -736,8 +737,8 @@ async def run_audit_pipeline(
                     if fund_rec and fund_rec.type:
                         fund_type_from_db = fund_rec.type
                 std_data = await asyncio.to_thread(
+                    run_with_thread_db,
                     load_standardized_data,
-                    db,
                     report_id,
                     extracted_data=extracted_data,
                     sections=sections_dict_for_audit,
