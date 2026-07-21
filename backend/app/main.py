@@ -122,6 +122,13 @@ async def lifespan(app: FastAPI):
     except Exception:
         pass
 
+    try:
+        from .core.llm_client import close_llm_clients
+        await close_llm_clients()
+        print("[shutdown] LLM clients closed")
+    except Exception as e:
+        print(f"[shutdown] LLM clients close FAILED: {e}")
+
     engine.dispose()
     print("[shutdown] Database engine disposed")
 

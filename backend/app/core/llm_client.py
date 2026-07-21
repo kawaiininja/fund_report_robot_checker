@@ -48,6 +48,21 @@ class LLMClient:
         self.model = model or settings.LLM_MODEL
         self.max_retries = max_retries
         self.default_timeout = default_timeout
+        self._http: httpx.AsyncClient | None = None
+
+    def _get_http(self) -> httpx.AsyncClient:
+        if self._http is None or self._http.is_closed:
+            self._http = httpx.AsyncClient(
+                base_url=self.api_base,
+                timeout=self.default_timeout,
+                headers={"Authorization": f"Bearer {self.api_key}"},
+            )
+        return self._http
+
+    async def aclose(self) -> None:
+        if self._http is not None and not self._http.is_closed:
+            await self._http.aclose()
+        self._http = None
 
     async def chat(
         self,
@@ -189,43 +204,45 @@ class LLMClient:
             "stream": True,
         }
 
-        async with httpx.AsyncClient(timeout=timeout or self.default_timeout) as client:
-            async with client.stream(
-                "POST",
-                f"{self.api_base}/chat/completions",
-                headers=self._headers(),
-                json=body,
-            ) as response:
-                if response.status_code != 200:
-                    error_body = await response.aread()
-                    raise LLMClientError(
-                        f"LLM API 返回 {response.status_code}: {error_body.decode()}",
-                        status_code=response.status_code,
-                    )
-                async for line in response.aiter_lines():
-                    if not line.startswith("data: "):
-                        continue
-                    data = line[6:].strip()
-                    if data == "[DONE]":
-                        break
-                    try:
-                        chunk = json.loads(data)
-                        delta = chunk["choices"][0].get("delta", {})
-                        if "content" in delta:
-                            yield delta["content"]
-                    except (json.JSONDecodeError, KeyError, IndexError):
-                        continue
+        client = self._get_http()
+        async with client.stream(
+            "POST",
+            "/chat/completions",
+            headers={"Content-Type": "application/json"},
+            json=body,
+            timeout=timeout or self.default_timeout,
+        ) as response:
+            if response.status_code != 200:
+                error_body = await response.aread()
+                raise LLMClientError(
+                    f"LLM API 返回 {response.status_code}: {error_body.decode()}",
+                    status_code=response.status_code,
+                )
+            async for line in response.aiter_lines():
+                if not line.startswith("data: "):
+                    continue
+                data = line[6:].strip()
+                if data == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(data)
+                    delta = chunk["choices"][0].get("delta", {})
+                    if "content" in delta:
+                        yield delta["content"]
+                except (json.JSONDecodeError, KeyError, IndexError):
+                    continue
 
     # ---- 内部方法 ----
 
     async def _request(self, path: str, body: dict, timeout: float) -> dict:
         """发送 HTTP 请求"""
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            response = await client.post(
-                f"{self.api_base}{path}",
-                headers=self._headers(),
-                json=body,
-            )
+        client = self._get_http()
+        response = await client.post(
+            path,
+            headers={"Content-Type": "application/json"},
+            json=body,
+            timeout=timeout,
+        )
 
         if response.status_code != 200:
             retry_after = None
@@ -363,3 +380,13 @@ def get_chat_client() -> LLMClient:
 def get_llm_client() -> LLMClient:
     """获取 LLM 客户端（向后兼容，等同于 get_audit_client）"""
     return get_audit_client()
+
+
+async def close_llm_clients() -> None:
+    """关闭全局 LLM 客户端及其底层 HTTP 连接池"""
+    global _audit_client, _chat_client
+    for c in (_audit_client, _chat_client):
+        if c is not None:
+            await c.aclose()
+    _audit_client = None
+    _chat_client = None
