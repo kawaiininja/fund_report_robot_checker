@@ -149,6 +149,9 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+from .core.trace_middleware import RequestIdMiddleware
+app.add_middleware(RequestIdMiddleware)
+
 # 上传文件鉴权中间件（吸收自 Kimi）
 from .core.uploads_auth import AuthorizedUploadsMiddleware
 app.add_middleware(AuthorizedUploadsMiddleware)
