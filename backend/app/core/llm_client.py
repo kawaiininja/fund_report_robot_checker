@@ -74,6 +74,7 @@ class LLMClient:
         max_tokens: int = 4096,
         response_format: dict | None = None,
         timeout: float | None = None,
+        record_breaker: bool = True,
     ) -> dict:
         """
         非流式聊天接口
@@ -109,7 +110,8 @@ class LLMClient:
                 try:
                     result = await self._request("/chat/completions", body, timeout=timeout or self.default_timeout)
                     choice = result["choices"][0]
-                    get_llm_breaker().record_success()
+                    if record_breaker:
+                        get_llm_breaker().record_success()
                     return {
                         "content": choice["message"]["content"],
                         "model": result.get("model", use_model),
@@ -136,7 +138,8 @@ class LLMClient:
 
             raise last_error or LLMClientError("LLM 调用失败，已达最大重试次数")
         except Exception:
-            get_llm_breaker().record_failure()
+            if record_breaker:
+                get_llm_breaker().record_failure()
             raise
 
     async def chat_json(
@@ -164,7 +167,7 @@ class LLMClient:
                 "model": str,             # 使用的模型
             }
         """
-        # 尝试使用 response_format: json_object
+        # 尝试使用 response_format: json_object（不记录 breaker，由最终 outcome 决定）
         try:
             result = await self.chat(
                 messages,
@@ -173,9 +176,13 @@ class LLMClient:
                 max_tokens=max_tokens,
                 response_format={"type": "json_object"},
                 timeout=timeout,
+                record_breaker=False,
             )
-        except LLMClientError:
-            # 如果不支持 json_object，回退到普通调用
+            get_llm_breaker().record_success()
+        except LLMClientError as e:
+            if e.status_code == 503:
+                raise
+            # 如果不支持 json_object，回退到普通调用（terminal outcome 记录 breaker）
             result = await self.chat(
                 messages,
                 model=model,
