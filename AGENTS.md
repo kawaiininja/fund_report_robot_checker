@@ -57,6 +57,8 @@ npm run dev                                   # 端口 5173，自动代理 /api 
 
 访问 http://localhost:5173 即可使用。
 
+生产 TLS 终结与 Redis 密码见 [`docs/deploy-tls.md`](../docs/deploy-tls.md)。
+
 **关闭**：后端/前端各自 `Ctrl+C`；容器侧 `docker stop audit-postgres audit-redis`（独立容器）或 `docker-compose stop`（compose 容器，保留数据卷），`docker-compose down -v` 清空数据库。
 
 ### 构建与测试

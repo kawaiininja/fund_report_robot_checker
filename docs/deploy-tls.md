@@ -1,0 +1,85 @@
+# 生产环境 TLS 终结指南
+
+应用（FastAPI/Uvicorn）**不内置 HTTPS**，生产环境应在反向代理层终结 TLS，将明文 HTTP 转发到容器内 `127.0.0.1:8000`（或 Docker 网络 `api:8000`）。
+
+> **证书不进 git**：Let's Encrypt / 云厂商证书仅部署在服务器或密钥管理系统，勿提交仓库。
+
+## 推荐架构
+
+```
+客户端 ──HTTPS──► Nginx/Caddy ──HTTP──► api:8000 (uvicorn)
+                      │
+                 TLS 证书（/etc/letsencrypt 等）
+```
+
+## Caddy 示例（自动 HTTPS）
+
+```caddyfile
+your-domain.example.com {
+    reverse_proxy 127.0.0.1:8000
+}
+```
+
+Caddy 默认自动申请与续期 Let's Encrypt 证书。HTTP→HTTPS 重定向由 Caddy 自动处理。
+
+## Nginx 示例
+
+```nginx
+server {
+    listen 80;
+    server_name your-domain.example.com;
+    return 301 https://$host$request_uri;
+}
+
+server {
+    listen 443 ssl http2;
+    server_name your-domain.example.com;
+
+    ssl_certificate     /etc/letsencrypt/live/your-domain.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/your-domain.example.com/privkey.pem;
+
+    location / {
+        proxy_pass http://127.0.0.1:8000;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+```
+
+## Docker Compose 生产编排
+
+`docker-compose.prod.yml` 将 API 暴露为 `8000:8000`。常见做法：
+
+1. 仅在本机绑定 `127.0.0.1:8000`（修改 `ports` 为 `127.0.0.1:8000:8000`），由宿主机 Nginx/Caddy 反代。
+2. 或使用 Caddy/Nginx 容器与 `api` 服务同一 Compose 网络，反代 `http://api:8000`。
+
+Compose 文件顶部注释说明了 TLS 由外部反代负责，应用容器内仍监听 HTTP。
+
+## Redis 密码
+
+生产 Redis 启用 `--requirepass`，通过环境变量 `REDIS_PASSWORD` 注入：
+
+```bash
+export REDIS_PASSWORD=$(openssl rand -hex 16)
+docker-compose -f docker-compose.prod.yml up -d
+```
+
+`REDIS_URL` 格式：`redis://:${REDIS_PASSWORD}@redis:6379/0`
+
+## 相关文件
+
+| 文件 | 说明 |
+|------|------|
+| `docker-compose.prod.yml` | Redis auth、`REDIS_URL` 含密码 |
+| `.github/workflows/ci.yml` | `pip-audit` 依赖漏洞扫描 |
+| `backend/requirements-lock.txt` | 可复现依赖锁 |
+
+## 运维确认清单
+
+- [ ] 域名 DNS 指向服务器
+- [ ] 反代配置生效，HTTP 自动跳转 HTTPS
+- [ ] 证书续期策略（Caddy 自动 / certbot cron）
+- [ ] `REDIS_PASSWORD`、`JWT_SECRET`、`POSTGRES_PASSWORD` 已轮换为强随机值
+- [ ] 应用日志/监控可关联 `X-Request-ID`（见 `/api/health`）

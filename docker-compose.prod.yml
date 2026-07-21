@@ -1,9 +1,11 @@
 # 生产环境 Docker Compose 配置
 # 使用方式: docker-compose -f docker-compose.prod.yml up -d
 #
+# TLS：应用容器内仍监听 HTTP；生产 HTTPS 由宿主机 Nginx/Caddy 反代终结，见 docs/deploy-tls.md
+#
 # ⚠️ 必须设置以下环境变量（不可使用空默认值）：
-#   POSTGRES_USER, POSTGRES_PASSWORD, JWT_SECRET, LLM_API_KEY
-#   示例：export POSTGRES_USER=audit POSTGRES_PASSWORD=$(openssl rand -hex 16) JWT_SECRET=$(openssl rand -hex 32) LLM_API_KEY=sk-xxx
+#   POSTGRES_USER, POSTGRES_PASSWORD, JWT_SECRET, LLM_API_KEY, REDIS_PASSWORD
+#   示例：export POSTGRES_USER=audit POSTGRES_PASSWORD=$(openssl rand -hex 16) JWT_SECRET=$(openssl rand -hex 32) REDIS_PASSWORD=$(openssl rand -hex 16) LLM_API_KEY=sk-xxx
 
 name: audit-report-worker
 
@@ -19,7 +21,7 @@ services:
       - DATABASE_URL=postgresql://${POSTGRES_USER:?POSTGRES_USER must be set}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@postgres:5432/auditdb
       - JWT_SECRET=${JWT_SECRET:?JWT_SECRET must be set}
       - LLM_API_KEY=${LLM_API_KEY:-}
-      - REDIS_URL=redis://redis:6379/0
+      - REDIS_URL=redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set}@redis:6379/0
       - APP_DEBUG=false
     # 生产环境：不挂载源代码，不使用 --reload
     command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 4
@@ -38,6 +40,7 @@ services:
 
   redis:
     image: redis:7-alpine
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:?REDIS_PASSWORD must be set}"]
     volumes:
       - redisdata:/data
     # 生产环境不暴露端口到宿主机

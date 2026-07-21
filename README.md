@@ -123,6 +123,8 @@ docker-compose down -v       # 停止容器并删除数据卷（清空数据库�
 
 前端同样按 `Ctrl + C` 停止。
 
+生产部署 TLS 终结与 Redis 密码配置见 [`docs/deploy-tls.md`](docs/deploy-tls.md)。
+
 ---
 
 ## 环境变量说明

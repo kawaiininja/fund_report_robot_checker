@@ -23,6 +23,10 @@ jobs:
           cache: 'pip'
           cache-dependency-path: backend/requirements-lock.txt
       - run: pip install -r requirements-lock.txt
+      - name: Dependency audit
+        run: |
+          pip install pip-audit
+          pip-audit -r requirements-lock.txt
       - run: pytest --tb=short -q
 
   frontend:
