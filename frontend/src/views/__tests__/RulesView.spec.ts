@@ -93,10 +93,12 @@ describe('RulesView.vue', () => {
     expect(listModules).toHaveBeenCalledWith({ pageKey: 'rules_engine' })
 
     // Check if tabs are rendered based on the mocked response
+    // （公式编辑器为前端固定功能页，始终追加在模块列表末尾）
     const tabItems = wrapper.findAll('.tab-item')
-    expect(tabItems.length).toBe(2)
+    expect(tabItems.length).toBe(3)
     expect(tabItems[0].text()).toContain('Mock 报告分类')
     expect(tabItems[1].text()).toContain('Mock 数据提取')
+    expect(tabItems[2].text()).toContain('公式编辑器')
   })
 
   it('falls back to default tabs if listModules fails', async () => {
@@ -118,8 +120,13 @@ describe('RulesView.vue', () => {
 
     // Fallback tabs should be present
     const tabItems = wrapper.findAll('.tab-item')
-    expect(tabItems.length).toBe(5) // classification, fundInfo, extraction, reconciliation, accountExtraction
+    expect(tabItems.length).toBe(6) // classification, fundInfo, extraction, reconciliation, formulaEditor, accountExtraction
     expect(tabItems[0].text()).toContain('报告分类')
+    // 公式编辑器应紧邻钩稽公式右侧
+    const labels = tabItems.map(t => t.text())
+    const reconIdx = labels.findIndex(t => t.includes('钩稽公式'))
+    expect(reconIdx).toBeGreaterThanOrEqual(0)
+    expect(labels[reconIdx + 1]).toContain('公式编辑器')
   })
 
   it('hydrates view state from backend', async () => {

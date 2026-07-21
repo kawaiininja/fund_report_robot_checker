@@ -38,23 +38,23 @@ export interface UfaField {
 }
 
 export async function validateFormula(formula: string, sheet = ''): Promise<ValidateResult> {
-  const res = await client.post('/api/recon-rules/validate', { formula, sheet })
+  const res = await client.post('/recon-rules/validate', { formula, sheet })
   return res.data
 }
 
 export async function batchValidate(
   items: Array<{ formula: string; rule_no?: string; sheet?: string }>,
 ): Promise<BatchValidateResponse> {
-  const res = await client.post('/api/formula-editor/batch-validate', { items })
+  const res = await client.post('/formula-editor/batch-validate', { items })
   return res.data
 }
 
 export async function dryRunFormula(reportId: string, formula: string, sheet = ''): Promise<DryRunResponse> {
-  const res = await client.post('/api/formula-editor/dry-run', { report_id: reportId, formula, sheet })
+  const res = await client.post('/formula-editor/dry-run', { report_id: reportId, formula, sheet })
   return res.data
 }
 
 export async function listUfaFields(reportId: string): Promise<UfaField[]> {
-  const res = await client.get(`/api/reports/${reportId}/ufa-fields`)
+  const res = await client.get(`/reports/${reportId}/ufa-fields`)
   return res.data.fields
 }

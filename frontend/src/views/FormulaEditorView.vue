@@ -1,10 +1,10 @@
 <script setup lang="ts">
 /**
- * 公式编辑器独立页面
+ * 公式编辑器
+ * 作为「规则引擎」页的子标签（钩稽公式右侧）嵌入展示，也可独立挂载。
  * 三栏布局：左栏 key 树 / 中栏编辑器 / 右栏试算+批量校验
  */
 import { ref, computed, onMounted, watch, nextTick, onUnmounted } from 'vue'
-import { RouterLink } from 'vue-router'
 import { listReports, type Report } from '@/api/report'
 import {
   validateFormula,
@@ -39,7 +39,8 @@ const loadingReports = ref(false)
 async function loadReports() {
   loadingReports.value = true
   try {
-    const data = await listReports({ pageSize: 9999 })
+    // 后端 page_size 上限为 100
+    const data = await listReports({ pageSize: 100 })
     reports.value = data.items
   } catch (e: any) {
     toast?.error?.(e?.response?.data?.message || '加载报告列表失败')
@@ -413,10 +414,6 @@ onUnmounted(() => {
         </div>
       </div>
     </div>
-
-    <div class="formula-editor-footer">
-      <RouterLink to="/rules">公式批量导入/导出规则库请前往 规则引擎 → 钩稽公式</RouterLink>
-    </div>
   </div>
 </template>
 
@@ -751,12 +748,6 @@ onUnmounted(() => {
 
 .mono {
   font-family: 'SF Mono', 'Menlo', monospace;
-}
-
-.formula-editor-footer {
-  padding-top: 12px;
-  flex-shrink: 0;
-  font-size: 13px;
 }
 
 /* 仅保留与全局 components.css 定义不同的 tag-skip 覆盖 */

@@ -71,9 +71,7 @@ const router = createRouter({
     },
     {
       path: '/formula-editor',
-      name: 'FormulaEditor',
-      component: () => import('@/views/FormulaEditorView.vue'),
-      meta: { title: '公式编辑器', icon: '🧮' },
+      redirect: { path: '/rules', query: { tab: 'formulaEditor' } },
     },
     {
       path: '/knowledge-base',

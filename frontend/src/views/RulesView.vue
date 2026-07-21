@@ -24,10 +24,13 @@ import type { AccountRuleSheet } from '@/api/accountExtractionRules'
 import { getDraft, upsertDraft, deleteDraft, extractConflictError } from '@/api/pageConfig'
 import { usePageConfig } from '@/composables/usePageConfig'
 import { useQuickPagination } from '@/composables/useQuickPagination'
+import { useRoute } from 'vue-router'
 import { debounce } from '@/utils/debounce'
 import { inject } from 'vue'
+import FormulaEditorView from './FormulaEditorView.vue'
 
 const toast: any = inject('toast')
+const route = useRoute()
 
 const {
   tabMeta,
@@ -46,9 +49,27 @@ const FALLBACK_TAB_META: Record<string, { label: string; icon: string; ruleKind?
   fundInfo: { label: '基金信息', icon: '📊' },
   extraction: { label: '数据提取', icon: '📝' },
   reconciliation: { label: '钩稽公式', icon: '🔗', ruleKind: 'reconciliation' },
+  formulaEditor: { label: '公式编辑器', icon: '🧮' },
   accountExtraction: { label: '账务提取', icon: '💰', ruleKind: 'accountExtraction' },
 }
+const FORMULA_EDITOR_TAB_META = { label: '公式编辑器', icon: '🧮' }
 const activeTab = ref<string>('classification')
+
+// 公式编辑器是前端固定功能页（非后端模块配置），始终插入到「钩稽公式」右侧
+function withFormulaEditorTab(meta: Record<string, { label: string; icon: string; ruleKind?: string }>) {
+  const result: Record<string, { label: string; icon: string; ruleKind?: string }> = {}
+  for (const [key, value] of Object.entries(meta)) {
+    if (key === 'formulaEditor') continue
+    result[key] = value
+    if (key === 'reconciliation') {
+      result.formulaEditor = FORMULA_EDITOR_TAB_META
+    }
+  }
+  if (!result.formulaEditor) {
+    result.formulaEditor = FORMULA_EDITOR_TAB_META
+  }
+  return result
+}
 
 const showNewRuleModal = ref(false)
 const showEditRuleModal = ref(false)
@@ -382,6 +403,10 @@ async function loadRules() {
   // 账务提取 tab 不走规则列表逻辑（改为展示账务数据提取规则表）
   if (activeTab.value === 'accountExtraction') {
     loadAcctExtRules()
+    return
+  }
+  // 公式编辑器 tab 为独立功能组件，不走规则列表逻辑
+  if (activeTab.value === 'formulaEditor') {
     return
   }
   loading.value = true
@@ -1396,10 +1421,11 @@ const saveAcctExtState = bindStateToConfig('accountExtraction', {
 
 onMounted(async () => {
   await loadPageModules(FALLBACK_TAB_META as any)
+  tabMeta.value = withFormulaEditorTab(tabMeta.value)
   if (!tabMeta.value[activeTab.value]) {
     activeTab.value = Object.keys(tabMeta.value)[0] || 'classification'
   }
-  
+
   await loadPageStates({
     '_global': saveGlobalState,
     'classification': saveClassificationState,
@@ -1408,6 +1434,12 @@ onMounted(async () => {
     'reconciliation': saveReconState,
     'accountExtraction': saveAcctExtState
   })
+
+  // 支持通过 ?tab=xxx 定位子标签（如 /formula-editor 重定向而来）
+  const queryTab = route?.query?.tab
+  if (typeof queryTab === 'string' && tabMeta.value[queryTab]) {
+    activeTab.value = queryTab
+  }
 
   await loadCategoryTree()
   loadRules()
@@ -2062,6 +2094,11 @@ async function handleImportFile(e: Event) {
       </div>
     </div>
 
+    <!-- ============ 公式编辑器（子标签页，紧邻「钩稽公式」右侧） ============ -->
+    <div v-if="activeTab === 'formulaEditor'" class="formula-editor-tab">
+      <FormulaEditorView />
+    </div>
+
     <!-- ============ 账务数据提取模块（读取 docs/rule_engine/账务数据提取规则表.xlsx） ============ -->
     <div v-if="activeTab === 'accountExtraction'" class="card">
       <div class="card-header rules-header">
@@ -2432,6 +2469,14 @@ async function handleImportFile(e: Event) {
 </template>
 
 <style scoped>
+/* 公式编辑器子标签：给定确定高度，让嵌入页面的三栏布局与原独立页一致（内部滚动） */
+.formula-editor-tab {
+  display: flex;
+  flex-direction: column;
+  height: calc(100vh - var(--header-height) - 110px);
+  min-height: 480px;
+}
+
 .action-btns {
   display: flex;
   gap: 6px;
