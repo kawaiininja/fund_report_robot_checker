@@ -11,6 +11,7 @@ from typing import Any, AsyncIterator
 
 import httpx
 
+from .circuit_breaker import get_llm_breaker
 from .config import settings
 
 logger = logging.getLogger(__name__)
@@ -99,36 +100,44 @@ class LLMClient:
         if response_format:
             body["response_format"] = response_format
 
+        if not get_llm_breaker().allow():
+            raise LLMClientError("circuit_open", status_code=503)
+
         last_error = None
-        for attempt in range(self.max_retries):
-            try:
-                result = await self._request("/chat/completions", body, timeout=timeout or self.default_timeout)
-                choice = result["choices"][0]
-                return {
-                    "content": choice["message"]["content"],
-                    "model": result.get("model", use_model),
-                    "usage": result.get("usage", {}),
-                    "finish_reason": choice.get("finish_reason", "stop"),
-                }
-            except LLMClientError as e:
-                last_error = e
-                # 429 / 5xx 重试
-                if e.status_code and (e.status_code == 429 or e.status_code >= 500):
-                    wait = e.retry_after or (2 ** attempt)
-                    logger.warning(f"LLM 请求失败 (attempt {attempt + 1}/{self.max_retries}), "
-                                   f"status={e.status_code}, 等待 {wait:.1f}s: {e}")
+        try:
+            for attempt in range(self.max_retries):
+                try:
+                    result = await self._request("/chat/completions", body, timeout=timeout or self.default_timeout)
+                    choice = result["choices"][0]
+                    get_llm_breaker().record_success()
+                    return {
+                        "content": choice["message"]["content"],
+                        "model": result.get("model", use_model),
+                        "usage": result.get("usage", {}),
+                        "finish_reason": choice.get("finish_reason", "stop"),
+                    }
+                except LLMClientError as e:
+                    last_error = e
+                    # 429 / 5xx 重试
+                    if e.status_code and (e.status_code == 429 or e.status_code >= 500):
+                        wait = e.retry_after or (2 ** attempt)
+                        logger.warning(f"LLM 请求失败 (attempt {attempt + 1}/{self.max_retries}), "
+                                       f"status={e.status_code}, 等待 {wait:.1f}s: {e}")
+                        await asyncio.sleep(wait)
+                        continue
+                    # 其他错误直接抛出
+                    raise
+                except (httpx.TimeoutException, httpx.ConnectError) as e:
+                    last_error = LLMClientError(f"网络错误: {e}")
+                    wait = 2 ** attempt
+                    logger.warning(f"LLM 网络错误 (attempt {attempt + 1}/{self.max_retries}), 等待 {wait:.1f}s: {e}")
                     await asyncio.sleep(wait)
                     continue
-                # 其他错误直接抛出
-                raise
-            except (httpx.TimeoutException, httpx.ConnectError) as e:
-                last_error = LLMClientError(f"网络错误: {e}")
-                wait = 2 ** attempt
-                logger.warning(f"LLM 网络错误 (attempt {attempt + 1}/{self.max_retries}), 等待 {wait:.1f}s: {e}")
-                await asyncio.sleep(wait)
-                continue
 
-        raise last_error or LLMClientError("LLM 调用失败，已达最大重试次数")
+            raise last_error or LLMClientError("LLM 调用失败，已达最大重试次数")
+        except Exception:
+            get_llm_breaker().record_failure()
+            raise
 
     async def chat_json(
         self,
