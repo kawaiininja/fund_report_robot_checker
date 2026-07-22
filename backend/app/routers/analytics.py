@@ -21,7 +21,15 @@ from ..schemas.analytics import (
     TrendOut,
 )
 from ..services.analytics_classification import compute_issue_distribution
-from ..services.analytics_dates import day_bucket, dialect_name, format_day_key
+from ..services.analytics_dates import (
+    _add_workdays,
+    _is_workday,
+    _next_workday,
+    _workdays_between,
+    day_bucket,
+    dialect_name,
+    format_day_key,
+)
 from ..services.analytics_metrics import (
     compute_cost_savings,
     compute_robot_performance,
@@ -30,6 +38,27 @@ from ..services.analytics_metrics import (
 )
 
 router = APIRouter()
+
+
+def compute_disclosure_progress(now: datetime) -> int:
+    """信披窗口进度（工作日口径）：已过工作日 / 窗口工作日 × 100，不在窗口内返回 0"""
+    # 基金季报/半年报/年报的披露窗口（工作日）：
+    # Q1季报: 4月1日起15个工作日; 半年报: 7月1日起60个工作日;
+    # Q3季报: 10月1日起15个工作日; 年报: 1月1日起90个工作日
+    disclosure_windows = [
+        (1, 1, 90),   # 年报
+        (4, 1, 15),   # Q1季报
+        (7, 1, 60),   # 半年报
+        (10, 1, 15),  # Q3季报
+    ]
+    today = now.date()
+    for month, day, window_workdays in disclosure_windows:
+        window_start = _next_workday(datetime(now.year, month, day).date())
+        window_end = _add_workdays(window_start, window_workdays)
+        if window_start <= today <= window_end:
+            elapsed = _workdays_between(window_start, today)
+            return min(100, round(elapsed / window_workdays * 100))
+    return 0
 
 
 @router.get("/analytics/dashboard")
@@ -103,34 +132,8 @@ async def dashboard(
         ).count()
         trend_data.append(count)
 
-    # 信披窗口进度计算
-    # 基金季报/半年报/年报的披露窗口（工作日）：
-    # Q1季报: 4月1日起15个工作日; Q2半年报: 7月1日起60个工作日（8月底）;
-    # Q3季报: 10月1日起15个工作日; 年报: 次年1月1日起90个工作日（3月底）
-    disclosure_windows = [
-        (1, 1, 90),   # 年报：1月1日起90天窗口
-        (4, 1, 22),   # Q1季报：4月1日起22天窗口
-        (7, 1, 60),   # 半年报：7月1日起60天窗口
-        (10, 1, 22),  # Q3季报：10月1日起22天窗口
-    ]
-    disclosure_progress = 0
-    for month, day, window_days in disclosure_windows:
-        window_start = now.replace(month=month, day=day, hour=0, minute=0, second=0, microsecond=0)
-        window_end = window_start + timedelta(days=window_days)
-        if window_start <= now <= window_end:
-            elapsed = (now - window_start).days
-            disclosure_progress = min(100, round(elapsed / window_days * 100))
-            break
-    # 如果不在任何窗口内，找到下一个窗口并显示 0
-    if disclosure_progress == 0:
-        for month, day, window_days in disclosure_windows:
-            window_start = now.replace(month=month, day=day, hour=0, minute=0, second=0, microsecond=0)
-            if window_start > now:
-                disclosure_progress = 0
-                break
-        else:
-            # 当前年所有窗口已过，下一个是明年1月
-            disclosure_progress = 0
+    # 信披窗口进度（工作日口径，见 compute_disclosure_progress）
+    disclosure_progress = compute_disclosure_progress(now)
 
     from ..services.pipeline_metrics import compute_batch_pipeline
 

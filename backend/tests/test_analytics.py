@@ -1,8 +1,49 @@
 """统计接口测试"""
 
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
+from app.routers.analytics import (
+    _add_workdays,
+    _next_workday,
+    _workdays_between,
+    compute_disclosure_progress,
+)
 from tests.conftest import seed_audit_session, seed_fund, seed_report, seed_issue, seed_rule, seed_user
+
+
+class TestDisclosureWorkdays:
+    def test_next_workday_rolls_weekend(self):
+        # 2026-07-04 是周六 → 顺延到 7-06 周一
+        assert _next_workday(date(2026, 7, 4)) == date(2026, 7, 6)
+        # 工作日不变
+        assert _next_workday(date(2026, 7, 1)) == date(2026, 7, 1)
+
+    def test_workdays_between(self):
+        # 2026-07-01(三) ~ 2026-07-07(二)：7 天含 5 个工作日
+        assert _workdays_between(date(2026, 7, 1), date(2026, 7, 7)) == 5
+        assert _workdays_between(date(2026, 7, 4), date(2026, 7, 5)) == 0  # 纯周末
+        assert _workdays_between(date(2026, 7, 7), date(2026, 7, 1)) == 0  # 倒序
+
+    def test_add_workdays(self):
+        # 从 2026-07-01(三) 起第 15 个工作日 → 2026-07-21(二)
+        assert _add_workdays(date(2026, 7, 1), 15) == date(2026, 7, 21)
+        assert _add_workdays(date(2026, 7, 1), 1) == date(2026, 7, 1)
+        # 起始日为周末时先顺延：2026-10-03(六) 起第 1 个工作日 → 10-05(一)
+        assert _add_workdays(date(2026, 10, 3), 1) == date(2026, 10, 5)
+
+    def test_progress_in_half_year_window(self):
+        # 2026-07-22(三) 在半年报窗口内：7-01 起已过 16 个工作日，16/60 = 27%
+        assert compute_disclosure_progress(datetime(2026, 7, 22)) == 27
+
+    def test_progress_window_first_and_last_day(self):
+        # 窗口首日：1/60 = 2%
+        assert compute_disclosure_progress(datetime(2026, 7, 1)) == 2
+        # 窗口最后工作日：60/60 = 100%
+        assert compute_disclosure_progress(datetime(2026, 9, 22)) == 100
+
+    def test_progress_outside_window(self):
+        # 2026-05-20 不在任何窗口（Q1 窗口 4-01 起 15 个工作日，约至 4-21）
+        assert compute_disclosure_progress(datetime(2026, 5, 20)) == 0
 
 
 class TestDashboard:
