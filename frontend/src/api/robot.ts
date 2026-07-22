@@ -35,6 +35,7 @@ export async function sendRobotMessage(
   reportId: string | null,
   message: string,
   onEvent: (event: RobotChatEvent) => void,
+  signal?: AbortSignal,
 ): Promise<void> {
   const token = localStorage.getItem('access_token')
 
@@ -49,6 +50,7 @@ export async function sendRobotMessage(
       report_id: reportId || undefined,
       message,
     }),
+    signal,
   })
 
   if (!response.ok) {
@@ -88,6 +90,18 @@ export async function sendRobotMessage(
 
 export async function getChatHistory(sessionId: string, limit: number = 20) {
   const res = await client.get(`/robot/history/${sessionId}`, { params: { limit } })
+  return res.data
+}
+
+export interface RobotSession {
+  session_id: string
+  title: string
+  last_active_at: string | null
+  message_count: number
+}
+
+export async function getChatSessions(): Promise<{ sessions: RobotSession[] }> {
+  const res = await client.get('/robot/sessions')
   return res.data
 }
 

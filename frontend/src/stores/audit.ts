@@ -11,13 +11,15 @@ import {
   type Issue,
 } from '@/api/report'
 import { updateIssueStatus } from '@/api/issue'
-import { sendRobotMessage, type RobotChatEvent } from '@/api/robot'
+import { sendRobotMessage, getChatHistory, getChatSessions, type RobotChatEvent, type RobotSession } from '@/api/robot'
 
 interface ChatMessage {
-  role: 'user' | 'assistant'
+  role: 'user' | 'assistant' | 'system'
   content: string
   thinking?: boolean
 }
+
+const ROBOT_SESSION_KEY = 'robot_session_id'
 
 interface AuditStage {
   name: string
@@ -52,6 +54,7 @@ export const useAuditStore = defineStore('audit', () => {
   const robotSessionId = ref<string | null>(null)
   const robotMessages = ref<ChatMessage[]>([])
   const robotLoading = ref(false)
+  const robotSessions = ref<RobotSession[]>([])
 
   // 加载状态
   const loading = ref(false)
@@ -181,9 +184,18 @@ export const useAuditStore = defineStore('audit', () => {
     }
   }
 
+  let robotAbortController: AbortController | null = null
+
+  function stopRobotChat() {
+    robotAbortController?.abort()
+    robotAbortController = null
+    robotLoading.value = false
+  }
+
   async function sendRobotChat(message: string) {
     robotMessages.value.push({ role: 'user', content: message })
     robotLoading.value = true
+    robotAbortController = new AbortController()
 
     let fullReply = ''
 
@@ -196,13 +208,10 @@ export const useAuditStore = defineStore('audit', () => {
           switch (event.type) {
             case 'session':
               robotSessionId.value = event.data.session_id
+              localStorage.setItem(ROBOT_SESSION_KEY, event.data.session_id)
               break
             case 'thinking':
-              robotMessages.value.push({
-                role: 'assistant',
-                content: `🔍 ${event.data.label}: ${event.data.content}`,
-                thinking: true,
-              })
+              // 思考过程不在聊天区展示
               break
             case 'chunk':
               fullReply += event.data.content
@@ -219,14 +228,64 @@ export const useAuditStore = defineStore('audit', () => {
               break
           }
         },
+        robotAbortController.signal,
       )
     } catch (e: any) {
-      robotMessages.value.push({
-        role: 'assistant',
-        content: `❌ 请求失败: ${e.message}`,
-      })
+      if (e?.name === 'AbortError') {
+        // 用户主动中止：保留已流出的部分内容，状态条提示
+        robotMessages.value.push({ role: 'system', content: '⏹ 已中止' })
+      } else {
+        robotMessages.value.push({
+          role: 'assistant',
+          content: `❌ 请求失败: ${e.message}`,
+        })
+      }
       robotLoading.value = false
+    } finally {
+      robotAbortController = null
     }
+  }
+
+  function newRobotChat() {
+    stopRobotChat()
+    robotSessionId.value = null
+    robotMessages.value = []
+    localStorage.removeItem(ROBOT_SESSION_KEY)
+  }
+
+  async function _loadSessionMessages(sessionId: string) {
+    const res = await getChatHistory(sessionId, 50)
+    robotMessages.value = (res.messages || []).map((m: any) => ({
+      role: m.role as ChatMessage['role'],
+      content: m.content,
+    }))
+  }
+
+  async function restoreRobotChat() {
+    // 面板挂载时恢复 localStorage 中的会话
+    const sid = localStorage.getItem(ROBOT_SESSION_KEY)
+    if (!sid || robotMessages.value.length > 0) return
+    robotSessionId.value = sid
+    try {
+      await _loadSessionMessages(sid)
+    } catch {
+      // 会话失效（如已清除）时静默回退到新对话
+      newRobotChat()
+    }
+  }
+
+  async function loadRobotSessions() {
+    const res = await getChatSessions()
+    robotSessions.value = res.sessions || []
+  }
+
+  async function switchRobotSession(sessionId: string) {
+    if (sessionId === robotSessionId.value) return
+    stopRobotChat()
+    robotSessionId.value = sessionId
+    localStorage.setItem(ROBOT_SESSION_KEY, sessionId)
+    robotMessages.value = []
+    await _loadSessionMessages(sessionId)
   }
 
   function selectSection(sectionId: string) {
@@ -258,7 +317,8 @@ export const useAuditStore = defineStore('audit', () => {
     auditProgress.value = 0
     robotSessionId.value = null
     robotMessages.value = []
-    robotLoading.value = false
+    localStorage.removeItem(ROBOT_SESSION_KEY)
+    stopRobotChat()
     loading.value = false
     clearSharedError()
     issuesError.value = null
@@ -282,6 +342,7 @@ export const useAuditStore = defineStore('audit', () => {
     robotSessionId,
     robotMessages,
     robotLoading,
+    robotSessions,
     loading,
     error,
     issuesError,
@@ -293,6 +354,11 @@ export const useAuditStore = defineStore('audit', () => {
     startAudit,
     handleIssue,
     sendRobotChat,
+    stopRobotChat,
+    newRobotChat,
+    restoreRobotChat,
+    loadRobotSessions,
+    switchRobotSession,
     selectSection,
     selectIssue,
     clearError,

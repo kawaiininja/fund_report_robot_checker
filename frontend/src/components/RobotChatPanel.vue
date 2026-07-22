@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { ref, nextTick, watch, onMounted, onUnmounted } from 'vue'
+import { marked } from 'marked'
+import DOMPurify from 'dompurify'
 import { useAppStore } from '@/stores/app'
 import { useAuditStore } from '@/stores/audit'
 
@@ -7,6 +9,36 @@ const appStore = useAppStore()
 const auditStore = useAuditStore()
 const inputText = ref('')
 const chatBody = ref<HTMLElement | null>(null)
+const showHistory = ref(false)
+
+function toggleHistory() {
+  showHistory.value = !showHistory.value
+  if (showHistory.value) {
+    auditStore.loadRobotSessions()
+  }
+}
+
+async function pickSession(sessionId: string) {
+  await auditStore.switchRobotSession(sessionId)
+  showHistory.value = false
+}
+
+function formatSessionTime(iso: string | null): string {
+  if (!iso) return ''
+  const d = new Date(iso)
+  const mm = String(d.getMonth() + 1).padStart(2, '0')
+  const dd = String(d.getDate()).padStart(2, '0')
+  const hh = String(d.getHours()).padStart(2, '0')
+  const mi = String(d.getMinutes()).padStart(2, '0')
+  return `${mm}-${dd} ${hh}:${mi}`
+}
+
+marked.setOptions({ breaks: true, gfm: true })
+
+// 助手消息的 markdown 渲染（LLM 输出不可信，经 DOMPurify 消毒）
+function renderMarkdown(content: string): string {
+  return DOMPurify.sanitize(marked.parse(content, { async: false }))
+}
 
 const quickChips = [
   '这份报告有什么问题？',
@@ -14,54 +46,6 @@ const quickChips = [
   '检查持仓披露合规性',
   '与上期数据对比',
 ]
-
-// 执行步骤数据
-const execSteps = ref([
-  { id: 1, label: 'PDF 解析', status: 'done', detail: '提取 18 个章节' },
-  { id: 2, label: '结构化提取', status: 'done', detail: '识别 45 个数据项' },
-  { id: 3, label: '规则引擎校验', status: 'done', detail: '执行 51 条规则' },
-  { id: 4, label: 'LLM 语义校验', status: 'running', detail: '分析中...' },
-  { id: 5, label: '生成审核报告', status: 'pending', detail: '' },
-])
-
-// 执行步骤卡显示条件：审核中 或 最近有审文对话且包含执行相关内容
-const showExecSteps = ref(false)
-watch(
-  () => auditStore.auditRunning,
-  (running) => {
-    if (running) {
-      showExecSteps.value = true
-    }
-  },
-  { immediate: true },
-)
-
-// 当对话中包含"执行步骤"相关关键词时也显示步骤卡
-watch(
-  () => auditStore.robotMessages.length,
-  () => {
-    const lastMsg = auditStore.robotMessages[auditStore.robotMessages.length - 1]
-    if (lastMsg?.role === 'assistant') {
-      const content = lastMsg.content.toLowerCase()
-      if (content.includes('正在') || content.includes('执行') || content.includes('分析') || content.includes('校验') || content.includes('审核中')) {
-        showExecSteps.value = true
-        // 根据消息内容动态调整步骤状态
-        if (content.includes('规则') || content.includes('校验完成')) {
-          execSteps.value[2].status = 'done'
-          execSteps.value[3].status = 'running'
-        }
-        if (content.includes('语义') || content.includes('分析完成')) {
-          execSteps.value[3].status = 'done'
-          execSteps.value[4].status = 'running'
-        }
-        if (content.includes('完成') || content.includes('审核报告已生成')) {
-          execSteps.value[4].status = 'done'
-          setTimeout(() => { showExecSteps.value = false }, 3000)
-        }
-      }
-    }
-  },
-)
 
 function sendMessage(text?: string) {
   const msg = text || inputText.value.trim()
@@ -120,7 +104,7 @@ watch(
 
 function startDrag(e: MouseEvent) {
   if (e.button !== 0) return
-  if ((e.target as HTMLElement).closest('.h-close')) return
+  if ((e.target as HTMLElement).closest('.h-actions')) return
   
   hasManuallyDragged.value = true // 标记用户已手动拖拽对话框，不再自动追随圆形按钮
   
@@ -177,7 +161,7 @@ function stopDrag() {
 
 function startTouchDrag(e: TouchEvent) {
   if (e.touches.length !== 1) return
-  if ((e.target as HTMLElement).closest('.h-close')) return
+  if ((e.target as HTMLElement).closest('.h-actions')) return
   
   hasManuallyDragged.value = true // 标记用户已手动拖拽对话框，不再自动追随圆形按钮
   
@@ -257,6 +241,7 @@ function handleResize() {
 
 onMounted(() => {
   window.addEventListener('resize', handleResize)
+  auditStore.restoreRobotChat()
 })
 
 onUnmounted(() => {
@@ -286,36 +271,51 @@ onUnmounted(() => {
         <div class="h-name">审文 · 数字员工</div>
         <div class="h-sub">● 在线 · 随时为你服务</div>
       </div>
-      <div class="h-close" @click="appStore.toggleRobotChat">✕</div>
+      <div class="h-actions">
+        <div class="h-btn" title="历史会话" @click="toggleHistory">🕐</div>
+        <div class="h-btn" title="新对话" @click="auditStore.newRobotChat">✚</div>
+        <div class="h-btn h-close" title="关闭" @click="appStore.toggleRobotChat">✕</div>
+      </div>
     </div>
     <div class="robot-chat-body" ref="chatBody">
-      <div
-        v-for="(msg, idx) in auditStore.robotMessages"
-        :key="idx"
-        class="robot-msg"
-        :class="msg.role"
-      >
-        <div class="m-avatar">{{ msg.role === 'assistant' ? '🤖' : '👤' }}</div>
-        <div class="m-bubble" :class="{ thinking: msg.thinking }">{{ msg.content }}</div>
-      </div>
+      <template v-for="(msg, idx) in auditStore.robotMessages" :key="idx">
+        <div v-if="msg.role === 'system'" class="robot-sysnote">{{ msg.content }}</div>
+        <div v-else class="robot-msg" :class="msg.role">
+          <div class="m-avatar">{{ msg.role === 'assistant' ? '🤖' : '👤' }}</div>
+          <div
+            v-if="msg.role === 'assistant' && !msg.thinking"
+            class="m-bubble markdown-body"
+            v-html="renderMarkdown(msg.content)"
+          ></div>
+          <div v-else class="m-bubble" :class="{ thinking: msg.thinking }">{{ msg.content }}</div>
+        </div>
+      </template>
       <div v-if="auditStore.robotMessages.length === 0" class="robot-welcome">
         <div class="welcome-avatar">🤖</div>
         <div>你好！我是审文，你的定期报告审核助手。有什么需要我帮忙的吗？</div>
       </div>
-      <!-- 执行步骤卡 -->
-      <div v-if="showExecSteps" class="robot-exec-mini">
-        <div class="exec-title">🤖 审核执行中...</div>
-        <div v-for="step in execSteps" :key="step.id" class="exec-step" :class="step.status">
-          <span class="exec-indicator">
-            <span v-if="step.status === 'done'" class="exec-check">✓</span>
-            <span v-else-if="step.status === 'running'" class="exec-spinner"></span>
-            <span v-else class="exec-dot"></span>
-          </span>
-          <span class="exec-label">{{ step.label }}</span>
-          <span class="exec-detail">{{ step.detail }}</span>
+    </div>
+    <transition name="drawer">
+      <div v-if="showHistory" class="history-drawer">
+        <div class="d-head">
+          <span>历史会话</span>
+          <span class="d-close" @click="showHistory = false">✕</span>
+        </div>
+        <div class="d-list">
+          <div
+            v-for="s in auditStore.robotSessions"
+            :key="s.session_id"
+            class="d-item"
+            :class="{ current: s.session_id === auditStore.robotSessionId }"
+            @click="pickSession(s.session_id)"
+          >
+            <div class="d-title">{{ s.title }}</div>
+            <div class="d-meta">{{ formatSessionTime(s.last_active_at) }} · {{ s.message_count }}条</div>
+          </div>
+          <div v-if="auditStore.robotSessions.length === 0" class="d-empty">暂无历史会话</div>
         </div>
       </div>
-    </div>
+    </transition>
     <div class="robot-quick-chips">
       <span
         v-for="chip in quickChips"
@@ -330,11 +330,17 @@ onUnmounted(() => {
       <input
         v-model="inputText"
         type="text"
-        placeholder="输入你的问题..."
+        :placeholder="auditStore.robotLoading ? '正在回答...' : '输入你的问题...'"
         :disabled="auditStore.robotLoading"
         @keyup.enter="sendMessage()"
       />
-      <button class="send-btn" @click="sendMessage()" :disabled="auditStore.robotLoading">➤</button>
+      <button
+        v-if="auditStore.robotLoading"
+        class="stop-btn"
+        title="中止对话"
+        @click="auditStore.stopRobotChat"
+      >■</button>
+      <button v-else class="send-btn" @click="sendMessage()">➤</button>
     </div>
   </div>
 </template>
@@ -415,8 +421,14 @@ onUnmounted(() => {
   margin-top: 2px;
 }
 
-.robot-chat-head .h-close {
+.robot-chat-head .h-actions {
   margin-left: auto;
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.robot-chat-head .h-btn {
   cursor: pointer;
   width: 26px;
   height: 26px;
@@ -425,11 +437,99 @@ onUnmounted(() => {
   align-items: center;
   justify-content: center;
   color: white;
-  font-size: 14px;
+  font-size: 13px;
 }
 
-.robot-chat-head .h-close:hover {
+.robot-chat-head .h-btn:hover {
   background: rgba(255, 255, 255, 0.22);
+}
+
+.robot-sysnote {
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-sub);
+  margin: 8px 0;
+}
+
+.history-drawer {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 78%;
+  background: white;
+  border-left: 1px solid var(--border);
+  box-shadow: -8px 0 24px rgba(17, 24, 39, 0.12);
+  display: flex;
+  flex-direction: column;
+  z-index: 5;
+}
+
+.drawer-enter-active,
+.drawer-leave-active {
+  transition: transform 0.2s ease, opacity 0.2s ease;
+}
+
+.drawer-enter-from,
+.drawer-leave-to {
+  transform: translateX(100%);
+  opacity: 0;
+}
+
+.history-drawer .d-head {
+  padding: 14px 16px;
+  font-size: 14px;
+  font-weight: 600;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.history-drawer .d-close {
+  cursor: pointer;
+  color: var(--text-sub);
+  font-size: 13px;
+}
+
+.history-drawer .d-list {
+  flex: 1;
+  overflow-y: auto;
+}
+
+.history-drawer .d-item {
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border);
+  cursor: pointer;
+}
+
+.history-drawer .d-item:hover {
+  background: #F9FAFB;
+}
+
+.history-drawer .d-item.current {
+  background: var(--robot-light, #EEF2FF);
+  border-left: 3px solid var(--robot, #6366F1);
+}
+
+.history-drawer .d-title {
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.history-drawer .d-meta {
+  font-size: 11px;
+  color: var(--text-sub);
+  margin-top: 4px;
+}
+
+.history-drawer .d-empty {
+  padding: 40px 16px;
+  text-align: center;
+  color: var(--text-sub);
+  font-size: 13px;
 }
 
 .robot-chat-body {
@@ -509,6 +609,97 @@ onUnmounted(() => {
   border-top-right-radius: 2px;
 }
 
+/* 助手 markdown 渲染样式（v-html 内容需 :deep 穿透 scoped） */
+.m-bubble.markdown-body {
+  line-height: 1.65;
+}
+
+.m-bubble.markdown-body :deep(p) {
+  margin: 0 0 8px;
+}
+
+.m-bubble.markdown-body :deep(p:last-child) {
+  margin-bottom: 0;
+}
+
+.m-bubble.markdown-body :deep(h1),
+.m-bubble.markdown-body :deep(h2),
+.m-bubble.markdown-body :deep(h3),
+.m-bubble.markdown-body :deep(h4) {
+  font-size: 14px;
+  font-weight: 600;
+  margin: 10px 0 6px;
+}
+
+.m-bubble.markdown-body :deep(h1:first-child),
+.m-bubble.markdown-body :deep(h2:first-child),
+.m-bubble.markdown-body :deep(h3:first-child) {
+  margin-top: 0;
+}
+
+.m-bubble.markdown-body :deep(ul),
+.m-bubble.markdown-body :deep(ol) {
+  margin: 6px 0;
+  padding-left: 18px;
+}
+
+.m-bubble.markdown-body :deep(li) {
+  margin: 2px 0;
+}
+
+.m-bubble.markdown-body :deep(table) {
+  border-collapse: collapse;
+  margin: 8px 0;
+  font-size: 12px;
+  width: 100%;
+}
+
+.m-bubble.markdown-body :deep(th),
+.m-bubble.markdown-body :deep(td) {
+  border: 1px solid var(--border);
+  padding: 4px 8px;
+  text-align: left;
+}
+
+.m-bubble.markdown-body :deep(th) {
+  background: #F3F4F6;
+  font-weight: 600;
+}
+
+.m-bubble.markdown-body :deep(code) {
+  background: #F3F4F6;
+  border-radius: 4px;
+  padding: 1px 5px;
+  font-size: 12px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.m-bubble.markdown-body :deep(pre) {
+  background: #1F2937;
+  color: #F9FAFB;
+  border-radius: 8px;
+  padding: 10px 12px;
+  overflow-x: auto;
+  margin: 8px 0;
+}
+
+.m-bubble.markdown-body :deep(pre code) {
+  background: transparent;
+  color: inherit;
+  padding: 0;
+}
+
+.m-bubble.markdown-body :deep(blockquote) {
+  border-left: 3px solid var(--robot);
+  margin: 6px 0;
+  padding: 2px 10px;
+  color: var(--text-sub);
+}
+
+.m-bubble.markdown-body :deep(a) {
+  color: var(--robot);
+}
+
 .robot-quick-chips {
   display: flex;
   gap: 6px;
@@ -580,90 +771,21 @@ onUnmounted(() => {
   cursor: not-allowed;
 }
 
-/* 执行步骤卡 */
-.robot-exec-mini {
-  background: white;
-  border: 1px solid #C7D2FE;
-  border-radius: 10px;
-  padding: 10px 12px;
-  margin: 8px 0;
-}
-
-.exec-title {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--robot);
-  margin-bottom: 8px;
-}
-
-.exec-step {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 4px 0;
-  font-size: 12px;
-}
-
-.exec-step.done {
-  color: var(--success);
-}
-
-.exec-step.running {
-  color: var(--primary);
-  font-weight: 500;
-}
-
-.exec-step.pending {
-  color: var(--text-sub);
-  opacity: 0.5;
-}
-
-.exec-indicator {
-  width: 18px;
-  height: 18px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.exec-check {
-  width: 16px;
-  height: 16px;
+.robot-chat-input .stop-btn {
+  width: 34px;
+  height: 34px;
   border-radius: 50%;
-  background: var(--success);
+  background: #EF4444;
   color: white;
-  font-size: 10px;
   display: flex;
   align-items: center;
   justify-content: center;
+  cursor: pointer;
+  border: none;
+  font-size: 12px;
 }
 
-.exec-spinner {
-  width: 14px;
-  height: 14px;
-  border: 2px solid #C7D2FE;
-  border-top-color: var(--primary);
-  border-radius: 50%;
-  animation: spin 0.8s linear infinite;
-}
-
-@keyframes spin {
-  to { transform: rotate(360deg); }
-}
-
-.exec-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--border);
-}
-
-.exec-label {
-  min-width: 80px;
-}
-
-.exec-detail {
-  color: var(--text-sub);
-  font-size: 11px;
+.robot-chat-input .stop-btn:hover {
+  background: #DC2626;
 }
 </style>
