@@ -60,8 +60,11 @@ async def test_llm_stream_excludes_other_users_history(db):
     mock_client = MagicMock()
     mock_client.chat_stream = fake_stream
 
-    with patch("app.routers.robot.get_chat_client", return_value=mock_client):
-        async for _ in _call_llm_stream("hello", None, db, str(sid), user_id=other.id):
+    from app.services.kg_service import KGChunk
+    chunks = [KGChunk(source="test.md", heading="测试", text="测试内容")]
+
+    with patch("app.services.robot_service.get_chat_client", return_value=mock_client):
+        async for _ in _call_llm_stream("hello", "kg", chunks, db, str(sid), user_id=other.id):
             pass
 
     history_contents = [

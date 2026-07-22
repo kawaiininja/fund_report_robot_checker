@@ -37,6 +37,9 @@ class Settings(BaseSettings):
     UPLOAD_DIR: str = "/tmp/audit-uploads"
     MAX_UPLOAD_SIZE_MB: int = 50
 
+    # 审文对话知识图谱（留空则默认 <repo_root>/docs/agents）
+    KG_DOCS_DIR: str = ""
+
     # Redis（任务进度存储）
     REDIS_URL: str = "redis://localhost:6379/0"
     TASK_PROGRESS_TTL_SECONDS: int = 86400

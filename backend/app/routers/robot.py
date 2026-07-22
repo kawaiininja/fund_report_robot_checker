@@ -2,8 +2,8 @@
 
 import json
 import uuid
-from datetime import datetime, timedelta
-from fastapi import APIRouter, Depends, HTTPException, Request
+from datetime import datetime
+from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel
 from sqlalchemy import func as sa_func
 from sqlalchemy.orm import Session, joinedload
@@ -12,10 +12,17 @@ from starlette.responses import StreamingResponse
 from ..core.config import settings
 from ..core.data_access import require_report_access
 from ..core.database import get_db, SessionLocal
-from ..core.llm_client import get_chat_client, LLMClientError
 from ..core.security import get_current_user
-from ..models.models import RobotChatMessage, AuditSession, Report, AuditIssue, Fund, User
-from ..services.robot_service import build_chat_context
+from ..models.models import RobotChatMessage, Report, AuditIssue, User
+from ..services import kg_service
+from ..services.audit_metrics import compute_recent_audit_quality
+from ..services.robot_service import (
+    OUT_OF_SCOPE_REPLY,
+    stream_data_chat,
+    stream_general_chat,
+    stream_kg_chat,
+    understand_query,
+)
 
 router = APIRouter()
 
@@ -108,29 +115,18 @@ async def robot_chat(
     session_id = body.session_id or str(uuid.uuid4())
     user_id = current_user.id
 
-    # 获取报告上下文（在 DI session 关闭前完成，结果传入闭包）
-    report_context = ""
+    # 指定报告时校验访问权限
     if body.report_id:
-        report = require_report_access(db, current_user, body.report_id)
-        if report.parsed_structure:
-            sections = report.parsed_structure.get("document_tree", [])
-            section_titles = [s.get("title", "") for s in sections]
-            report_context = f"报告类型: {report.report_type}\n报告期间: {report.period_end}\n章节: {', '.join(section_titles)}"
+        require_report_access(db, current_user, body.report_id)
 
     # SSE 流式响应
     async def event_stream():
         # session event
         yield f"event: session\ndata: {json.dumps({'session_id': session_id})}\n\n"
 
-        # thinking steps
-        thinking_steps = [
-            {"step": 1, "label": "检索相关规则", "content": "正在查找与您问题相关的审核规则..."},
-            {"step": 2, "label": "检索报告上下文", "content": "正在加载报告相关数据..."},
-        ]
-        for step in thinking_steps:
-            yield f"event: thinking\ndata: {json.dumps(step)}\n\n"
+        # 第 1 步：语义理解
+        yield f"event: thinking\ndata: {json.dumps({'step': 1, 'label': '语义理解', 'content': '正在理解您的问题意图，提取检索关键词...'})}\n\n"
 
-        # LLM 调用（如果任一模型 API Key 已配置）
         stream_db = SessionLocal()
         try:
             # 用户消息与助手消息统一使用 stream_db，避免会话不一致
@@ -151,10 +147,62 @@ async def robot_chat(
                 )
 
             if settings.LLM_API_KEY or settings.LLM_CHAT_API_KEY:
+                understanding = await understand_query(body.message)
+                related = understanding.get("project_related")
+                query_type = understanding.get("query_type")
+                intent_hint = understanding.get("intent") or body.message
+                data_report = None
+
+                if query_type == "data_query":
+                    # 数据查询 → 确定性计算审核质量指标，LLM 仅组织语言
+                    yield f"event: thinking\ndata: {json.dumps({'step': 2, 'label': '识别为数据查询', 'content': f'该问题需要查询实时审核数据（{intent_hint}），正在计算指标...'})}\n\n"
+                    data_report = compute_recent_audit_quality(stream_db, workdays=3)
+                    win = data_report["window"]
+                    yield f"event: thinking\ndata: {json.dumps({'step': 3, 'label': '查询审核数据库', 'content': f'已统计 {win["start"]} 至 {win["end"]}（{len(win["workdays"])} 个工作日）的审核数据：完成审核 {data_report["reports_audited"]} 份，发现问题 {data_report["issues"]["total"]} 条，正在生成回答...'})}\n\n"
+                    reply_kind = "data"
+                    kg_chunks = None
+                elif query_type == "general" or (query_type is None and related is False):
+                    # 非项目问题 → 模型自身能力直接回答
+                    yield f"event: thinking\ndata: {json.dumps({'step': 2, 'label': '问题路由', 'content': f'该问题与项目无关（{intent_hint}），将由模型自身知识回答。'})}\n\n"
+                    reply_kind = "general"
+                    kg_chunks = None
+                else:
+                    # 项目问题（或无法判定）→ 优先检索知识图谱
+                    kw_hint = "、".join(understanding.get("keywords") or []) or body.message
+                    yield f"event: thinking\ndata: {json.dumps({'step': 2, 'label': '检索知识图谱', 'content': f'该问题涉及项目本身，正在知识图谱中查找：{kw_hint}'})}\n\n"
+                    kg_chunks = kg_service.retrieve(body.message, understanding.get("keywords"))
+
+                    if kg_chunks:
+                        sources = "、".join(sorted({c.source for c in kg_chunks}))
+                        yield f"event: thinking\ndata: {json.dumps({'step': 3, 'label': '知识图谱增强', 'content': f'已检索到 {len(kg_chunks)} 段相关内容（来源：{sources}），正在结合知识图谱生成回答...'})}\n\n"
+                        reply_kind = "kg"
+                    elif related is True:
+                        # 项目问题但知识图谱未命中 → 固定超纲回复（不调用 LLM）
+                        yield f"event: thinking\ndata: {json.dumps({'step': 3, 'label': '未检索到相关内容', 'content': '知识图谱中没有与该问题相关的内容。'})}\n\n"
+                        yield f"event: chunk\ndata: {json.dumps({'content': OUT_OF_SCOPE_REPLY})}\n\n"
+                        try:
+                            stream_db.add(RobotChatMessage(
+                                session_id=session_id,
+                                role="assistant",
+                                content=OUT_OF_SCOPE_REPLY,
+                                user_id=user_id,
+                            ))
+                            stream_db.commit()
+                        except Exception:
+                            stream_db.rollback()
+                        yield f"event: done\ndata: {json.dumps({'session_id': session_id})}\n\n"
+                        return
+                    else:
+                        # 语义理解失败的降级：KG 未命中 → 回退模型自身能力回答
+                        yield f"event: thinking\ndata: {json.dumps({'step': 3, 'label': '回退通用回答', 'content': '知识图谱中未检索到相关内容，改用模型自身知识回答。'})}\n\n"
+                        reply_kind = "general"
+                        kg_chunks = None
+
                 try:
                     full_reply = ""
                     async for chunk_text in _call_llm_stream(
-                        body.message, body.report_id, stream_db, session_id, report_context, user_id,
+                        body.message, reply_kind, kg_chunks, stream_db, session_id, user_id,
+                        data_report=data_report,
                     ):
                         if chunk_text:
                             full_reply += chunk_text
@@ -233,16 +281,57 @@ async def get_chat_history(
     }
 
 
+@router.get("/robot/sessions")
+async def list_chat_sessions(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """当前用户的对话会话列表（按最后活跃倒序，最多 20 个）"""
+    rows = (
+        db.query(
+            RobotChatMessage.session_id,
+            sa_func.count().label("cnt"),
+            sa_func.max(RobotChatMessage.created_at).label("last_at"),
+        )
+        .filter(RobotChatMessage.user_id == current_user.id)
+        .group_by(RobotChatMessage.session_id)
+        .order_by(sa_func.max(RobotChatMessage.created_at).desc())
+        .limit(20)
+        .all()
+    )
+
+    sessions = []
+    for r in rows:
+        first_user_msg = (
+            db.query(RobotChatMessage.content)
+            .filter(
+                RobotChatMessage.session_id == r.session_id,
+                RobotChatMessage.user_id == current_user.id,
+                RobotChatMessage.role == "user",
+            )
+            .order_by(RobotChatMessage.created_at.asc())
+            .first()
+        )
+        title = first_user_msg[0][:40] if first_user_msg and first_user_msg[0] else "（空会话）"
+        sessions.append({
+            "session_id": str(r.session_id),
+            "title": title,
+            "last_active_at": r.last_at.isoformat() if r.last_at else None,
+            "message_count": r.cnt,
+        })
+    return {"sessions": sessions}
+
+
 async def _call_llm_stream(
     message: str,
-    report_id: str | None,
+    reply_kind: str,
+    kg_chunks: list | None,
     db: Session,
     session_id: str,
-    report_context: str = "",
     user_id: str | None = None,
+    data_report: dict | None = None,
 ):
-    """调用对话模型，异步生成器逐块返回（真流式）"""
-    # 构建上下文
+    """按路由结果调用对话模型（数据查询 / KG 增强 / 通用回答），异步生成器逐块返回"""
     history_query = db.query(RobotChatMessage).filter(
         RobotChatMessage.session_id == session_id,
     )
@@ -255,26 +344,13 @@ async def _call_llm_stream(
         .all()
     )
     history = list(reversed(history))
+    history_dicts = [{"role": h.role, "content": h.content} for h in history]
 
-    messages = build_chat_context(
-        session_id=session_id,
-        user_message=message,
-        report_context=report_context,
-        history=[{"role": h.role, "content": h.content} for h in history],
-    )
-
-    # 真流式：逐块 yield，用户可即时看到每个 chunk
-    try:
-        client = get_chat_client()
-        async for chunk_text in client.chat_stream(
-            messages,
-            temperature=0.6,
-            max_tokens=1000,
-            timeout=60.0,
-        ):
-            if chunk_text:
-                yield chunk_text
-    except LLMClientError as e:
-        yield f"（LLM 调用失败：{str(e)}）"
-    except Exception as e:
-        yield f"（LLM 异常：{str(e)}）"
+    if reply_kind == "data":
+        stream = stream_data_chat(message, data_report or {}, history=history_dicts)
+    elif reply_kind == "kg":
+        stream = stream_kg_chat(message, kg_chunks or [], history=history_dicts)
+    else:
+        stream = stream_general_chat(message, history=history_dicts)
+    async for chunk_text in stream:
+        yield chunk_text

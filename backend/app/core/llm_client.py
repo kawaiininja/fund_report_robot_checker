@@ -123,6 +123,11 @@ class LLMClient:
                     }
                 except LLMClientError as e:
                     last_error = e
+                    # 部分模型仅允许 temperature=1，自动降级重试
+                    if "invalid temperature" in str(e) and body.get("temperature") != 1:
+                        logger.warning(f"模型 {use_model} 仅允许 temperature=1，已自动调整重试")
+                        body["temperature"] = 1
+                        continue
                     # 429 / 5xx 重试
                     if e.status_code and (e.status_code == 429 or e.status_code >= 500):
                         wait = e.retry_after or (2 ** attempt)
@@ -229,33 +234,42 @@ class LLMClient:
         }
 
         try:
-            client = self._get_http()
-            async with client.stream(
-                "POST",
-                "/chat/completions",
-                headers={"Content-Type": "application/json"},
-                json=body,
-                timeout=timeout or self.default_timeout,
-            ) as response:
-                if response.status_code != 200:
-                    error_body = await response.aread()
-                    raise LLMClientError(
-                        f"LLM API 返回 {response.status_code}: {error_body.decode()}",
-                        status_code=response.status_code,
-                    )
-                async for line in response.aiter_lines():
-                    if not line.startswith("data: "):
-                        continue
-                    data = line[6:].strip()
-                    if data == "[DONE]":
-                        break
-                    try:
-                        chunk = json.loads(data)
-                        delta = chunk["choices"][0].get("delta", {})
-                        if "content" in delta:
-                            yield delta["content"]
-                    except (json.JSONDecodeError, KeyError, IndexError):
-                        continue
+            for _temp_adjusted in (False, True):
+                client = self._get_http()
+                async with client.stream(
+                    "POST",
+                    "/chat/completions",
+                    headers={"Content-Type": "application/json"},
+                    json=body,
+                    timeout=timeout or self.default_timeout,
+                ) as response:
+                    if response.status_code != 200:
+                        error_body = await response.aread()
+                        # 部分模型仅允许 temperature=1，自动降级重试一次
+                        if (not _temp_adjusted and response.status_code == 400
+                                and b"invalid temperature" in error_body
+                                and body.get("temperature") != 1):
+                            logger.warning(f"模型 {use_model} 仅允许 temperature=1，已自动调整重试")
+                            body["temperature"] = 1
+                            continue
+                        raise LLMClientError(
+                            f"LLM API 返回 {response.status_code}: {error_body.decode()}",
+                            status_code=response.status_code,
+                        )
+                    async for line in response.aiter_lines():
+                        if not line.startswith("data: "):
+                            continue
+                        data = line[6:].strip()
+                        if data == "[DONE]":
+                            break
+                        try:
+                            chunk = json.loads(data)
+                            delta = chunk["choices"][0].get("delta", {})
+                            if "content" in delta:
+                                yield delta["content"]
+                        except (json.JSONDecodeError, KeyError, IndexError):
+                            continue
+                break
             get_llm_breaker().record_success()
             inc("llm_calls_total", {"result": "success"})
         except Exception:
