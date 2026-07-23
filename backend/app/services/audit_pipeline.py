@@ -1,7 +1,7 @@
 """审核 Pipeline 服务
 
 从 reports.py 提取的核心审核管道逻辑，职责单一：
-解析 → 预处理 → 结构化提取 → 三通道审核 → LLM 并发复核 → 结果入库
+解析 → 预处理 → 结构化提取 → 通道 U/B + C 审核 → LLM 并发复核 → 结果入库
 
 性能备注(2026-05): Pipeline 内部 CPU 密集操作已用 asyncio.to_thread() 包裹，
 但同步 SQLAlchemy ORM 操作(db.query/commit)仍在事件循环中执行。
@@ -18,8 +18,7 @@ from types import SimpleNamespace
 from datetime import datetime, timezone
 
 from ..core.config import settings
-from ..core.db_thread import run_with_thread_db
-from ..models.models import AuditSession, Report, Rule, Fund
+from ..models.models import AuditSession, Report, Rule
 from .scanner import update_scan_log_stage
 
 logger = logging.getLogger(__name__)
@@ -304,7 +303,7 @@ async def run_audit_pipeline(
     from ..services.docx_parser import detect_file_type
     from ..services.docx_preprocessor import preprocess_docx
     from ..services.extraction import extract_structured_data, validate_extraction_data
-    from ..services.rules_engine import run_rules, RuleContext, IssueCandidate
+    from ..services.rule_models import IssueCandidate
     from ..services.robot_service import call_llm_for_review
     from ..services.db_validator import run_db_validation
     from ..services.report_template import ReportTemplateRegistry, PreprocessingContext
@@ -688,21 +687,22 @@ async def run_audit_pipeline(
 
         sections_dict_for_audit = _get_sections_dict()
 
-        # --- 子任务 N: 数值钩稽核对（通道A + 通道B）---
+        # --- 子任务 N: 数值钩稽核对（通道 U + 通道 B）---
+        # 通道 A（DSL / @register_rule）已从审核流水线退役：规则包删除后
+        # run_rules 仅加载 UnifiedRule(enabled+production)，生产库恒为 0，无产出。
+        # Rules 管理页 / UnifiedRule / dry-run API 仍保留，不在此路径执行。
         async def _run_numeric_subtask() -> list[IssueCandidate]:
-            """数值类审核：规则引擎 + DB验证 + UFA，不依赖LLM"""
+            """数值类审核：UFA 勾稽 + DB 验证，不依赖 LLM"""
             numeric_issues: list[IssueCandidate] = []
 
-            # 提前抓取 disabled_codes
+            # 提前抓取 disabled_codes（供通道 U 过滤）
             disabled_codes = [
                 r.code for r in db.query(Rule).filter(Rule.enabled == False).all()  # noqa: E712
             ]
 
             # 通道 U: UFA 底稿提取与确定性数据稽核（DOCX only）
-            ufa_store = None
             try:
                 from ..services.channel_u_service import run_channel_u
-                from ..services.ufa.pg_data_loader import PostgresDataLoader
 
                 channel_u = run_channel_u(
                     db=db,
@@ -722,47 +722,8 @@ async def run_audit_pipeline(
                         len(channel_u.issues),
                         channel_u.summary,
                     )
-                    ufa_store = PostgresDataLoader(db).load_store(str(channel_u.extract_run_id))
             except Exception as e:
                 logger.error(f"[Pipeline] 通道U异常（不阻塞）: {e}", exc_info=True)
-
-            # 通道 A: 规则引擎
-            try:
-                from ..services.data_resolver import load_standardized_data
-
-                # 预查 DB 权威基金类型，避免 get_fund_type() 文本匹配误判
-                fund_type_from_db = ""
-                if report.fund_id:
-                    fund_rec = db.query(Fund).filter(Fund.id == report.fund_id).first()
-                    if fund_rec and fund_rec.type:
-                        fund_type_from_db = fund_rec.type
-                std_data = await asyncio.to_thread(
-                    run_with_thread_db,
-                    load_standardized_data,
-                    report_id,
-                    extracted_data=extracted_data,
-                    sections=sections_dict_for_audit,
-                )
-                ctx = RuleContext(
-                    report_id=report_id,
-                    report_type=report.report_type,
-                    sections=sections_dict_for_audit,
-                    extracted_data=extracted_data,
-                    standardized_data=std_data,
-                    ufa_store=ufa_store,
-                    disabled_rule_codes=disabled_codes,
-                    db_fund_type=fund_type_from_db,
-                )
-                rule_issues = await asyncio.to_thread(run_rules, ctx)
-                stamped_a = _stamp_issue_origin(
-                    rule_issues,
-                    issue_source="rule",
-                    element_type="data",
-                )
-                numeric_issues.extend(stamped_a)
-                logger.info(f"[Pipeline] 通道A（规则引擎）: {len(rule_issues)} issues")
-            except Exception as e:
-                logger.error(f"[Pipeline] 通道A异常（不阻塞）: {e}", exc_info=True)
 
             # 通道 B: DB 验证
             if extracted_data:

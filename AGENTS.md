@@ -162,6 +162,7 @@ python scripts/run_channel_u_diagnostic.py  # 通道 U 诊断
 - 复用已有 Docker 容器用 `docker start audit-postgres audit-redis`（独立容器名），不是 compose 默认名；若用 `docker-compose` 需先 `export POSTGRES_USER POSTGRES_PASSWORD JWT_SECRET`（yml 用了 `${VAR:?}` 必填语法）。
 - `frontend/src/api/fund.ts` 仍未做 snake_case → camelCase 映射（已知技术债，其他 `api/*.ts` 已遵守）。
 - 新增规则用 `@register_rule` 装饰器注册到 `registry.py`，**勿重建**单体文件（历史 `legacy_engine.py` 已拆分删除）。
++ 审核流水线数值通道已退役通道 A（DSL/`@register_rule`）；硬勾稽走通道 U，库校验走通道 B。`UnifiedRule` / Rules 页仍用于规则治理与分类，勿假设 `run_rules` 会在审核中自动执行。
 - 同步 Session 与 `asyncio.to_thread()` 混用，DB 操作可能运行在事件循环中，长查询会阻塞循环——注意放入线程池或控制时长。
 - `docs/字段映射与勾稽校验对应方案.md` 已引入 UFA 统一字段地址中间层，桥接勾稽规则四层定位式与提取结果扁平列名；修改抽取/勾稽字段时先查该文档。
 - 应用启动时（`main.py` lifespan）会调用 `services/ufa/rules_manager.py` 加载 UFA 钩稽规则；规则目录由 `UFA_RULES_DIR` 指定，解析失败默认仅打印警告，置 `UFA_RULES_FAIL_FAST=true` 则启动中止。
@@ -174,7 +175,7 @@ python scripts/run_channel_u_diagnostic.py  # 通道 U 诊断
 
 ## 规则统一治理（策略 A）
 
-> ⚠️ 本章节描述的统一规则治理为进行中工作：相关迁移脚本与服务文件（`011_create_unified_rule_tables`、`rule_execution_dispatcher.py`、`rule_registry_service.py` 等）已在版本控制中跟踪，仍处于迭代修改状态。当前分支 `feature/audit-panel-classification` 正在做 reconciliation 引擎迁移——原 `ufa/reconciliation/` 子目录（9 个文件）已删除，勾稽执行引擎迁移至 `fund_extractor/reconciliation/`（通过 `pg_data_loader.py` 桥接）。新环境落地前勿假设 DB 已应用统一规则表迁移——需先执行 `alembic upgrade head` 与 `backend/scripts/rule_migration/` 下的导入脚本。
+> ⚠️ 本章节描述的统一规则治理为进行中工作：相关迁移脚本与服务文件（`011_create_unified_rule_tables`、`rule_execution_dispatcher.py`、`rule_registry_service.py` 等）已在版本控制中跟踪，仍处于迭代修改状态。reconciliation 引擎迁移工作（原在 `feature/audit-panel-classification` 分支进行，已合入 `main`）——原 `ufa/reconciliation/` 子目录（9 个文件）已删除，勾稽执行引擎迁移至 `fund_extractor/reconciliation/`（通过 `pg_data_loader.py` 桥接）。新环境落地前勿假设 DB 已应用统一规则表迁移——需先执行 `alembic upgrade head` 与 `backend/scripts/rule_migration/` 下的导入脚本。
 
 > 依据 `docs/规则统一治理实施方案-策略A.md`，四类规则（分类/抽取/比对/一致性校验）从"代码+DB+Excel 三处孤立"收敛为"DB 单一真相源 + Excel 作为导入源 + 统一执行调度"。
 
@@ -300,6 +301,7 @@ python scripts/run_channel_u_diagnostic.py  # 通道 U 诊断
 | HTTP 客户端 | Axios | `^1.16.0` |
 | 图表 | ECharts 6 | `^6.0.0` |
 | HTML 消毒 | DOMPurify | `^3.4.2` |
+| Markdown 渲染 | marked | `^18.0.7`，报告内容 Markdown→HTML |
 | 测试 | Vitest + jsdom + @vue/test-utils | `^4.1.6` |
 | 包管理 | npm + `package-lock.json` | 无 ESLint / Prettier / Dockerfile |
 
@@ -710,12 +712,11 @@ const { issues, selectedIssue, handleSelectIssue } = useAuditWorkbench()
   → extraction_dispatcher(数值+文本双通道调度)
   → extraction_persistence(5 张 extracted_* 表落库)
   → 链式触发 audit_pipeline（入口 `audit_pipeline.py:run_audit_pipeline`）
-  → data_resolver.load_standardized_data 从 SQL 构建 StandardizedReportData（通道A内部）
   → 双子任务并行审核 (asyncio.gather):
       子任务N（数值，不依赖LLM）:
-        通道A rules_engine.run_rules     — 先 DSL 再 @register_rule 装饰器规则
+        通道U channel_u_service.run_channel_u — UFA 底稿提取与确定性稽核（仅 DOCX；配置缺失时软失败）
         通道B db_validator.run_db_validation — 数据库级勾稽校验
-        通道U channel_u_service.run_channel_u — UFA 底稿提取与确定性稽核（仅 DOCX，单通道模式：仅使用 fund_extractor 纯规则提取，不再降级到 fund_extraction；配置缺失时软失败返回空字段+warning issue）
+        （通道A 已退役：原 DSL / @register_rule 空转，不再参与审核流水线）
       子任务T（文字，依赖LLM）:
         通道C text_auditor.run_text_audit — LLM 逐章节审核
   → LLM 批量并发复核 _batch_llm_review（Semaphore=5, timeout=300s；confirmed=False 则跳过不入库）
@@ -727,7 +728,7 @@ const { issues, selectedIssue, handleSelectIssue } = useAuditWorkbench()
 要点：
 
 - **DOCX 双路径**：新路径为 `docx_preprocessor → docx_html_converter → docx_numbering`（修/转/算三模块协同，保留段落样式/内联格式/表格/合并单元格/图片）；旧"纯文本→Markdown→HTML"二次转换已弃用但仍存于 `extraction.py`/`parser.py`/`preprocessor.py`。PDF 仍用 `pdfplumber` 提文本后走 Markdown→HTML。
-- **规则引擎**：`rules/registry.py` 的 `@register_rule(category, codes)` 装饰器注册规则，签名为 `(RuleContext) -> list[IssueCandidate]`；`rules_engine.py` 是薄调度层（先 DSL 再装饰器规则）。历史 `legacy_engine.py` 已拆分为 `disclosure_rules.py`/`financial_statement_rules.py`/`fund_type_specific_rules.py`/`extracted_data_rules.py` 等并删除，**新规则一律用装饰器注册，勿重建单体**。
+- **数值稽核**：硬勾稽以通道 U（UFA 公式 AST）为主，通道 B 做库内跨期/阈值等；原通道 A（`rules_engine.run_rules` + DSL/`@register_rule`）已从审核流水线移除。`UnifiedRule` / Rules 页 / dry-run API 仍保留作规则治理，不自动进审核。
 - **双 LLM 策略**：审核模型 `get_audit_client`（高精度低温度，JSON 稳定）；对话模型 `get_chat_client`（低延迟流式，未配置则回退审核模型）。
 - **文件扫描器**：`SCAN_WATCH_DIR` 非空时启动扫描循环；文件名优先严格格式 `{基金代码}_{报告类型}_{其余信息}.pdf/.docx`，否则关键词模糊匹配（命中 `年度报告`/`半年度报告`/`季度报告` 等）；基金代码缺失时按名称子串匹配库，仍失败用 `UNKNOWN` 占位以确保入库触发流水线。
 - **钩稽比对**：`routers/reconciliation.py` 跨报告交叉比对，配置见 `backend/config/reconciliation_rules.yaml`；字段映射经 UFA 中间层（见 `docs/字段映射与勾稽校验对应方案.md`）。
@@ -780,7 +781,7 @@ mockData.ts               ← 测试用 mock（仅 __tests__/ 引用）
 | 任务 | 必改文件 |
 |------|----------|
 | 新增后端 API 端点 | `models/models.py` → `schemas/<domain>.py` → `services/<domain>.py` → `routers/<domain>.py` → `main.py`(`include_router`) → 涉及 schema 变更时新建 Alembic 迁移 → 前端 `api/<domain>.ts`(含 `mapXxx`) |
-| 新增校验规则 | `services/rules/<新文件>` + `registry.py` 注册（用 `@register_rule`，勿重建单体） |
+| 新增校验规则 | 优先写入独立勾稽表 / Channel U（`recon_*`）；勿假设审核流水线会跑 `@register_rule`（通道 A 已退役） |
 | 新增抽取字段 | `extraction_dispatcher.py` + `extraction_persistence.py` + 对应 `extracted_*` ORM 模型 + `字段映射与勾稽校验对应方案.md` |
 | 新增前端页面 | `views/XxxView.vue` + `router/index.ts` + `api/<domain>.ts`(含 `mapXxx`) |
 | 新增 LLM Prompt | `services/prompts/` + `text_auditor.py` 或 `robot_service.py` |
