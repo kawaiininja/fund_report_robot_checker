@@ -4,6 +4,7 @@ import { marked } from 'marked'
 import DOMPurify from 'dompurify'
 import { useAppStore } from '@/stores/app'
 import { useAuditStore } from '@/stores/audit'
+import { DAILY_BRIEF_PROMPT } from '@/views/analytics/formatDailyBrief'
 
 const appStore = useAppStore()
 const auditStore = useAuditStore()
@@ -44,7 +45,7 @@ const quickChips = [
   '这份报告有什么问题？',
   '净值增长率是否异常？',
   '检查持仓披露合规性',
-  '与上期数据对比',
+  DAILY_BRIEF_PROMPT,
 ]
 
 function sendMessage(text?: string) {
