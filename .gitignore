@@ -97,3 +97,6 @@ output/
 backend/alembic/__pycache__/
 backend/alembic/versions/__pycache__/
 .gstack/
+
+# ===== Git worktrees =====
+.worktrees/
