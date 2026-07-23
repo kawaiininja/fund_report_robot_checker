@@ -161,7 +161,7 @@ async function loadData() {
   try {
     const quarterParam = selectedQuarter.value || undefined
     const [summaryRes, trendRes, perfRes, distRes, radarRes, heatmapRes, costRes, timelineRes] = await Promise.allSettled([
-      getSummary(quarterParam),
+      getSummary(quarterParam ? { quarter: quarterParam } : undefined),
       getTrend(trendDaysMap[timeRange.value] ?? 30, quarterParam),
       getRulePerformance(),
       getIssueDistribution(),
