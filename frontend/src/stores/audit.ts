@@ -12,6 +12,11 @@ import {
 } from '@/api/report'
 import { updateIssueStatus } from '@/api/issue'
 import { sendRobotMessage, getChatHistory, getChatSessions, type RobotChatEvent, type RobotSession } from '@/api/robot'
+import { getSummary } from '@/api/analytics'
+import {
+  DAILY_BRIEF_PROMPT,
+  formatDailyBrief,
+} from '@/views/analytics/formatDailyBrief'
 
 interface ChatMessage {
   role: 'user' | 'assistant' | 'system'
@@ -192,7 +197,34 @@ export const useAuditStore = defineStore('audit', () => {
     robotLoading.value = false
   }
 
+  async function generateDailyBrief() {
+    if (robotLoading.value) return
+    robotMessages.value.push({ role: 'user', content: DAILY_BRIEF_PROMPT })
+    robotLoading.value = true
+    try {
+      const summary = await getSummary({ period: 'today' })
+      robotMessages.value.push({
+        role: 'assistant',
+        content: formatDailyBrief(summary),
+      })
+    } catch (e: any) {
+      const detail =
+        e?.response?.data?.detail || e?.message || '未知错误'
+      robotMessages.value.push({
+        role: 'assistant',
+        content: `❌ 今日简报加载失败：${detail}`,
+      })
+    } finally {
+      robotLoading.value = false
+    }
+  }
+
   async function sendRobotChat(message: string) {
+    const trimmed = message.trim()
+    if (trimmed === DAILY_BRIEF_PROMPT) {
+      await generateDailyBrief()
+      return
+    }
     robotMessages.value.push({ role: 'user', content: message })
     robotLoading.value = true
     robotAbortController = new AbortController()
@@ -354,6 +386,7 @@ export const useAuditStore = defineStore('audit', () => {
     startAudit,
     handleIssue,
     sendRobotChat,
+    generateDailyBrief,
     stopRobotChat,
     newRobotChat,
     restoreRobotChat,
