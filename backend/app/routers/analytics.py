@@ -3,7 +3,7 @@
 from datetime import datetime, timedelta
 from typing import Optional
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import case, func
 from sqlalchemy.orm import Session
 
@@ -164,11 +164,16 @@ async def dashboard(
 @router.get("/analytics/summary", response_model=AnalyticsSummaryOut)
 async def summary(
     quarter: Optional[str] = Query(None, description="季度筛选，如 2026Q1"),
+    period: Optional[str] = Query(None, description="时间窗，仅支持 today"),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     """统计 KPI 摘要"""
-    return compute_summary(db, quarter)
+    if period is not None and period != "today":
+        raise HTTPException(status_code=400, detail="period 仅支持 today")
+    if quarter and period:
+        raise HTTPException(status_code=400, detail="period 与 quarter 不能同时使用")
+    return compute_summary(db, quarter=quarter, period=period)
 
 
 @router.get("/analytics/trend", response_model=TrendOut)

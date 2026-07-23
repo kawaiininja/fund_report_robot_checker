@@ -226,6 +226,46 @@ class TestSummary:
         assert resp.status_code == 200
         assert resp.json()["period_reports"] == 1
 
+    def test_summary_period_today_empty(self, client):
+        """period=today 空库返回合法零值"""
+        resp = client.get("/api/analytics/summary", params={"period": "today"})
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["period_reports"] == 0
+        assert data["period_danger_handled"] == 0
+        assert "perf_rating" in data
+        assert "deltas" in data
+
+    def test_summary_period_today_counts_today_only(self, client, db):
+        """period=today 只统计今日创建的报告"""
+        fund = seed_fund(db)
+        today_r = seed_report(db, fund, status="审核完成")
+        yesterday_r = seed_report(db, fund, status="审核完成")
+        now = datetime.now()
+        today_r.created_at = now.replace(hour=10, minute=0, second=0, microsecond=0)
+        yesterday_r.created_at = (now - timedelta(days=1)).replace(
+            hour=10, minute=0, second=0, microsecond=0
+        )
+        db.add_all([today_r, yesterday_r])
+        db.commit()
+
+        resp = client.get("/api/analytics/summary", params={"period": "today"})
+        assert resp.status_code == 200
+        assert resp.json()["period_reports"] == 1
+
+    def test_summary_period_and_quarter_conflict(self, client):
+        """period 与 quarter 同时传返回 400"""
+        resp = client.get(
+            "/api/analytics/summary",
+            params={"period": "today", "quarter": "2026Q1"},
+        )
+        assert resp.status_code == 400
+
+    def test_summary_period_invalid(self, client):
+        """非法 period 返回 400"""
+        resp = client.get("/api/analytics/summary", params={"period": "week"})
+        assert resp.status_code == 400
+
 
 class TestTrend:
     def test_trend_default(self, client):

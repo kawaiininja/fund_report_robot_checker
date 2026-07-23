@@ -46,24 +46,39 @@ def parse_quarter(quarter: str | None) -> tuple[datetime | None, datetime | None
 def period_bounds(
     quarter: str | None,
     now: datetime | None = None,
+    *,
+    period: str | None = None,
 ) -> tuple[datetime, datetime, int, datetime | None]:
-    """返回 (period_start, period_end, period_days, quarter_start_or_none)"""
+    """返回 (period_start, period_end, period_days, quarter_start_or_none)
+
+    period="today"：今日 00:00 → now，period_days 固定为 1。
+    quarter 与 period 的互斥由路由层校验；本函数若同时收到二者，优先 quarter。
+    """
     now = now or datetime.now()
     today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
     q_start, q_end = parse_quarter(quarter)
     if q_start and q_end:
         period_start, period_end = q_start, q_end
-    else:
-        period_start = today_start - timedelta(days=30)
-        period_end = now
+        period_days = (period_end - period_start).days or 1
+        return period_start, period_end, period_days, q_start
+    if period == "today":
+        return today_start, now, 1, None
+    period_start = today_start - timedelta(days=30)
+    period_end = now
     period_days = (period_end - period_start).days or 30
-    return period_start, period_end, period_days, q_start
+    return period_start, period_end, period_days, None
 
 
-def compute_summary(db: Session, quarter: str | None = None) -> dict:
+def compute_summary(
+    db: Session,
+    quarter: str | None = None,
+    period: str | None = None,
+) -> dict:
     """统计 KPI 摘要（含自动通过率、平均审核用时、人工确认率、环比 delta）"""
     now = datetime.now()
-    period_start, period_end, period_days, _ = period_bounds(quarter, now)
+    period_start, period_end, period_days, _ = period_bounds(
+        quarter, now, period=period
+    )
 
     total_issues = db.query(AuditIssue).count()
     total_reports = db.query(Report).count()
