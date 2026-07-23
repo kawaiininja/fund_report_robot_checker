@@ -230,8 +230,14 @@ export async function getDashboard() {
   return res.data
 }
 
-export async function getSummary(quarter?: string): Promise<AnalyticsSummary> {
-  const res = await client.get('/analytics/summary', { params: quarter ? { quarter } : {} })
+export async function getSummary(options?: {
+  quarter?: string
+  period?: 'today'
+}): Promise<AnalyticsSummary> {
+  const params: Record<string, string> = {}
+  if (options?.quarter) params.quarter = options.quarter
+  if (options?.period) params.period = options.period
+  const res = await client.get('/analytics/summary', { params })
   return mapAnalyticsSummary(res.data)
 }
 
