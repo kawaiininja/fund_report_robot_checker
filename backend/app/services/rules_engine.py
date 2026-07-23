@@ -1,7 +1,12 @@
 """
-规则引擎入口 — 钩稽校验编排
+规则引擎入口 — UnifiedRule 批量执行（管理端 / 兼容调用）
 
-已重构为使用 RuleExecutionDispatcher (统一规则调度器)。
+已重构为使用 RuleExecutionDispatcher。
+
+重要：审核流水线（audit_pipeline）已退役通道 A，不再调用本模块。
+`run_rules` 仅供管理端 dry-run/test、脚本与兼容导入使用；
+加载条件为 UnifiedRule(enabled=True, status=production)。
+硬勾稽请走 Channel U；库校验请走 Channel B。
 """
 
 from __future__ import annotations
@@ -32,7 +37,7 @@ def get_rule_summary():
     return {"total": 0, "categories": []}
 
 def run_rules(ctx: RuleContext) -> list[IssueCandidate]:
-    """使用统一调度器执行所有启用的规则"""
+    """执行 enabled+production 的 UnifiedRule（不参与审核流水线）。"""
     db = SessionLocal()
     try:
         # 获取要执行的统一规则

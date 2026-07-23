@@ -10,7 +10,7 @@ export interface IssuePresentationInput {
 
 const SOURCE_LABELS: Record<string, string> = {
   data_validator: 'Channel U · 数据稽核',
-  rule: '规则引擎',
+  rule: '规则引擎（历史）',
   ai_audit: 'AI 审核',
   manual: '人工录入',
 }

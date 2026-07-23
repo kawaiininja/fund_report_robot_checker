@@ -120,37 +120,11 @@ else:
         traceback.print_exc()
 
 # ============================================================
-# Step 5: 规则引擎审核
+# Step 5: 规则引擎审核（通道 A 已退役 — 跳过）
 # ============================================================
-print("\n⚖️  【Step 5】规则引擎审核 (rules_engine.run_rules)")
-try:
-    from app.services.rules_engine import run_rules, RuleContext
-
-    extracted_data = {}
-    if extraction_result:
-        extracted_data = extraction_result.to_parsed_structure_data()
-
-    # RuleContext 现在需要 sections（list[dict]）
-    sections_dict = []
-    if preprocessed and hasattr(preprocessed, 'sections'):
-        sections_dict = [s.to_dict() if hasattr(s, 'to_dict') else dict(s) for s in preprocessed.sections]
-
-    ctx = RuleContext(
-        report_id='test-040003-q1',
-        report_type='季报',
-        sections=sections_dict,
-        extracted_data=extracted_data if extracted_data else None,
-    )
-    issues = run_rules(ctx)
-    print(f"   检出 Issue 数: {len(issues)}")
-    for i, issue in enumerate(issues[:5]):
-        print(f"   - [{issue.severity}] {issue.title}")
-    if len(issues) > 5:
-        print(f"   ... 共 {len(issues)} 条")
-    print("   ✅ 规则引擎执行成功")
-except Exception as e:
-    log_issue("规则引擎", "严重", "run_rules 抛出异常", e)
-    traceback.print_exc()
+print("\n⚖️  【Step 5】规则引擎审核 (已退役，跳过 run_rules)")
+print("   ℹ️  通道 A 已从审核流水线移除；硬勾稽请看 Channel U / B")
+print("   ✅ 跳过")
 
 # ============================================================
 # Step 6: 数据库验证

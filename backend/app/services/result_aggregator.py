@@ -103,12 +103,13 @@ def merge_issues_to_task(
     task_id: str,
     issues: List[Dict[str, Any]],
     db: Session,
-    issue_source: str = "rule",
+    issue_source: str = "data_validator",
     element_type: str = "mixed",
 ) -> Dict[str, Any]:
     """
     将问题列表合并写入 AuditIssue 表，关联到 AuditTask。
     差异合并策略：保留已处理问题状态，仅更新/新增/标记消除。
+    默认 issue_source=data_validator（通道 A 退役后新写入不再默认标 rule）。
     """
     try:
         uid = UUID(task_id)

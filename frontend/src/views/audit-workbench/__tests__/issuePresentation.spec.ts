@@ -38,6 +38,8 @@ describe('issuePresentation', () => {
 
   it('maps known source labels', () => {
     expect(getIssueSourceLabel('data_validator')).toContain('Channel U')
+    expect(getIssueSourceLabel('rule')).toContain('历史')
+    expect(getIssueSourceLabel('ai_audit')).toBe('AI 审核')
   })
 })
 

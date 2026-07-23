@@ -123,7 +123,7 @@ export const useAuditStore = defineStore('audit', () => {
     auditStages.value = [
       { name: 'pdf_parse', label: 'PDF 解析', status: 'pending', progress: 0 },
       { name: 'preprocess', label: '文本预处理', status: 'pending', progress: 0 },
-      { name: 'rules_engine', label: '规则引擎', status: 'pending', progress: 0 },
+      { name: 'rules_engine', label: '数值稽核', status: 'pending', progress: 0 },
       { name: 'llm_review', label: 'LLM 复核', status: 'pending', progress: 0 },
     ]
 

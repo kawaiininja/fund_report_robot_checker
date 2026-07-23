@@ -2,11 +2,14 @@
 
 依据：docs/规则统一治理实施方案-策略A.md §6.1 / §6.2
 
-路由：
-- python_decorator → 加载 engine_ref 指定模块，调用 rule_fn(ctx)
-- dsl              → 调用 dsl_engine.evaluate_dsl()
-- ufa_ast          → 从 FormulaAstCache 查 AST，调 evaluator
-- regex            → re.match
+当前路由（生产 dispatcher）：
+- dsl     → dsl_engine.evaluate_dsl()
+- ufa_ast → FormulaAstCache 查找（审核勾稽主路径在 Channel U，此处多为框架/空壳）
+- regex   → re.findall 章节内容
+- 其他（含历史 python_decorator）→ UNKNOWN_ENGINE
+
+说明：`@register_rule` / python_decorator 实现包已删除，审核流水线也不再调用本调度器；
+本模块服务 Rules 管理端 test/dry-run 与统一规则治理。
 
 execute_batch 支持：稳定排序、灰度过滤、单规则异常隔离、超时返回 partial、stable_issue_key 去重。
 执行后写 rule_execution_log，关联 rule_version_id。

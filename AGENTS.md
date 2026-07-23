@@ -161,8 +161,7 @@ python scripts/run_channel_u_diagnostic.py  # 通道 U 诊断
 - `config.py` 读取的调试开关字段是 `APP_DEBUG`（不是 `DEBUG`）。`.env.example` 与 `README.md` 已统一使用 `APP_DEBUG=true`；若你从旧文档复制配置仍写 `DEBUG=true` 将不生效。
 - 复用已有 Docker 容器用 `docker start audit-postgres audit-redis`（独立容器名），不是 compose 默认名；若用 `docker-compose` 需先 `export POSTGRES_USER POSTGRES_PASSWORD JWT_SECRET`（yml 用了 `${VAR:?}` 必填语法）。
 - `frontend/src/api/fund.ts` 仍未做 snake_case → camelCase 映射（已知技术债，其他 `api/*.ts` 已遵守）。
-- 新增规则用 `@register_rule` 装饰器注册到 `registry.py`，**勿重建**单体文件（历史 `legacy_engine.py` 已拆分删除）。
-+ 审核流水线数值通道已退役通道 A（DSL/`@register_rule`）；硬勾稽走通道 U，库校验走通道 B。`UnifiedRule` / Rules 页仍用于规则治理与分类，勿假设 `run_rules` 会在审核中自动执行。
+- 审核流水线数值通道已退役通道 A（DSL/`@register_rule`）；硬勾稽走通道 U，库校验走通道 B。`UnifiedRule` / Rules 页仍用于规则治理与分类，勿假设 `run_rules` 会在审核中自动执行。历史 `issue_source=rule` 问题保留展示为「规则引擎（历史）」。说明见 [`docs/channel-a-retirement.md`](docs/channel-a-retirement.md)。
 - 同步 Session 与 `asyncio.to_thread()` 混用，DB 操作可能运行在事件循环中，长查询会阻塞循环——注意放入线程池或控制时长。
 - `docs/字段映射与勾稽校验对应方案.md` 已引入 UFA 统一字段地址中间层，桥接勾稽规则四层定位式与提取结果扁平列名；修改抽取/勾稽字段时先查该文档。
 - 应用启动时（`main.py` lifespan）会调用 `services/ufa/rules_manager.py` 加载 UFA 钩稽规则；规则目录由 `UFA_RULES_DIR` 指定，解析失败默认仅打印警告，置 `UFA_RULES_FAIL_FAST=true` 则启动中止。
@@ -193,8 +192,8 @@ python scripts/run_channel_u_diagnostic.py  # 通道 U 诊断
 |------|----------|---------------|---------|
 | 旧 `Rule` 表 | `db` | `regex` | `RuleExecutionDispatcher._exec_regex` |
 | `RuleConfig` 表 | `db` | `dsl` | `RuleExecutionDispatcher._exec_dsl` |
-| `@register_rule` | `python` | `python_decorator` | `RuleExecutionDispatcher._exec_python` |
-| UFA Excel 勾稽 | `excel_import` | `ufa_ast` | `RuleExecutionDispatcher._exec_ufa_ast` |
+| `@register_rule`（已删实现） | `python` | `python_decorator` | **不可执行**（dispatcher 返回 UNKNOWN_ENGINE；勿再依赖） |
+| UFA Excel 勾稽 | `excel_import` | `ufa_ast` | 审核主路径走 Channel U；dispatcher 内多为空壳 |
 
 ### 关键服务
 
@@ -345,7 +344,7 @@ backend/
 │   ├── schemas/             # Pydantic DTO（按领域拆分）
 │   ├── routers/             # API 路由模块，统一挂在 /api 下（清单见 main.py 的 include_router 调用）
 │   ├── services/            # 业务逻辑层（流水线/抽取/规则引擎/文本审核/导出/DOCX 解析/对话）
-│   │   └── rules/           # 规则子包：registry(装饰器) / dsl_rules / disclosure_rules / financial_statement_rules / fund_type_specific_rules / extracted_data_rules / conditions / supplemental（新规则一律用 @register_rule 注册）
+│   │   └── （原 services/rules/ 装饰器规则包已删除；审核硬勾稽见 channel_u_service / fund_extractor）
 │   └── utils/filename_parser.py
 ├── src/fund_extractor/      # 纯规则提取引擎（单通道，Excel 配置驱动，被 UFA 通道U 桥接调用）
 └── tests/                   # 后端测试（SQLite in-memory）
@@ -802,7 +801,7 @@ frontend/src/api/dictionary.ts   # 前端 API 层 + mapDictionary()
 ```
 
 其他常见任务的文件链：
-- **新增校验规则**：`services/rules/disclosure_rules.py`（或新建文件）→ `services/rules/registry.py`（`@register_rule` 注册）→ `services/rules_engine.py`（自动发现）
+- **新增校验规则**：写入独立勾稽表 `recon_*` / Channel U；勿再往已删除的 `services/rules/` 加 `@register_rule`。管理端 UnifiedRule dry-run 与审核流水线解耦。
 - **新增抽取字段**：`services/extraction_dispatcher.py`（调度逻辑）→ `services/extraction_persistence.py`（落库）→ `models/models.py`（对应的 `extracted_*` 表）→ `docs/字段映射与勾稽校验对应方案.md`
 - **新增前端页面**：`views/DictionaryView.vue` → `router/index.ts`（路由定义 + `meta.requiredRole`）→ `api/dictionary.ts`（`mapDictionary()` 转换）
 
@@ -820,11 +819,12 @@ frontend/src/api/dictionary.ts   # 前端 API 层 + mapDictionary()
     --report-path <docx路径> --fund-code <基金代码> --report-type <年报|中报|季报>
   ```
 
-#### 2. 规则引擎未触发预期规则？
+#### 2. 审核未触发预期勾稽规则？
 
-- 检查 `@register_rule` 中的 `codes` 参数是否匹配当前基金的 `fund_code`
-- 检查规则是否在 `registry.py` 的 `ALL_RULES`（或 `DISCLOSURE_RULES` 等分类列表）中
-- 运行规则覆盖率检查：`cd backend && python scripts/rule_coverage.py`
+- 审核流水线已退役通道 A（`run_rules` / `@register_rule`），数值问题主要来自 **Channel U** 与 **Channel B**
+- 查 `ufa_reconciliation_result` / 工作台数据稽核面板；跨期需历史报告已抽取
+- 管理端 dry-run：确认 `UnifiedRule` 为 `enabled + status=production`（当前库多为 draft 分类规则，不进审核）
+- 可选：`cd backend && python scripts/rule_coverage.py`（覆盖率脚本可能已过时）
 
 #### 3. 前端页面白屏 / 路由跳转异常？
 

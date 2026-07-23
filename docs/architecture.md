@@ -168,8 +168,8 @@ Stage 4: 结构化输出 → Stage4Output (完整章节树 + 全文 + 元数据)
     ┌─────────────────────┐  ┌─────────────────────┐
     │  子任务 N: 数值审核  │  │  子任务 T: 文字审核   │
     │                     │  │                     │
-    │  通道A: RulesEngine │  │  通道C: TextAuditor  │
-    │  (规则引擎)         │  │  (文字AI审核)        │
+    │  通道U: Channel U   │  │  通道C: TextAuditor  │
+    │  (UFA 底稿勾稽)      │  │  (文字AI审核)        │
     │         +           │  │                     │
     │  通道B: DBValidator │  │  LLM 逐章节审核     │
     │  (数据库验证)        │  │  置信度<0.6 自动降级 │
@@ -186,43 +186,13 @@ Stage 4: 结构化输出 → Stage4Output (完整章节树 + 全文 + 元数据)
               AuditIssue 入库 → 状态 "待复核"
 ```
 
-### 3.2 通道 A：规则引擎 (RulesEngine)
+> **通道 A 已退役**（原 `rules_engine.run_rules` / DSL / `@register_rule`）：实现包删除后空转，已从 `audit_pipeline` 摘除。历史 `issue_source=rule` 问题保留；`run_rules` 仅供管理端 dry-run。硬勾稽以通道 U 为主。
 
-**职责**：数值钩稽核对、跨表平衡、跨期连续性等确定性规则校验。
+### 3.2 通道 A：规则引擎 (RulesEngine) — 已退役
 
-**执行流程**：
+**状态**：不再参与审核流水线。原职责（文档内数值勾稽、类型红线等）由 **通道 U**（UFA 公式）与 **通道 B**（库内校验）覆盖。详见 [`docs/channel-a-retirement.md`](channel-a-retirement.md)。
 
-```
-1. 查询禁用规则: db.query(Rule).filter(Rule.enabled == False)
-2. 加载标准化数据: load_standardized_data(db, report_id, extracted_data, sections)
-3. 构建 RuleContext: report_id, report_type, sections, extracted_data, standardized_data, disabled_rule_codes
-4. 执行规则: run_rules(ctx) → List[IssueCandidate]
-```
-
-**规则引擎三层架构**：
-
-| 层级 | 实现 | 说明 |
-|------|------|------|
-| DSL Rules | `services/dsl_engine.py` | 从 `rule_config` 表动态加载 DSL 表达式，运行时解析执行 |
-| Registry Rules | `services/rules/registry.py` | 装饰器注册式规则，支持 15 个分类过滤 |
-| Legacy Engine | `services/rules/legacy_engine.py` (60KB) | 最核心的业务规则实现，包含数值钩稽、跨期比对等复杂逻辑 |
-
-**规则分类**：basic, disclosure, financial_statement, extracted_data, fund_type, general, equity, bond, index, money_market, qdii, quarterly, annual, holder, cross_period
-
-**注册机制**：
-
-```python
-# registry.py — 装饰器注册
-class RuleRegistry:
-    _rules: dict[str, list[Callable]] = {}
-    
-    @classmethod
-    def register(cls, category: str):
-        def decorator(func):
-            cls._rules.setdefault(category, []).append(func)
-            return func
-        return decorator
-```
+**复活条件**（若未来需要）：恢复 `@register_rule` 实现或把业务规则迁入 `UnifiedRule(status=production)`，并接通 dispatcher 的可执行引擎；再评估是否重新挂回 `audit_pipeline`。
 
 ### 3.3 通道 B：DB 验证器 (DBValidator)
 
@@ -256,12 +226,12 @@ if extracted_data:
 
 ### 3.5 并行策略与结果聚合
 
-**并行策略**：通道 A + B（数值审核）作为一个子任务 N，通道 C（文字审核）作为子任务 T，二者通过 `asyncio.gather` 完全并行：
+**并行策略**：通道 U + B（数值审核）作为一个子任务 N，通道 C（文字审核）作为子任务 T，二者通过 `asyncio.gather` 完全并行：
 
 ```python
 numeric_result, text_result = await asyncio.gather(
-    _run_numeric_subtask(),   # 通道A + B
-    _run_text_subtask(),      # 通道C
+    _run_numeric_subtask(),   # 通道 U + B
+    _run_text_subtask(),      # 通道 C
 )
 
 issue_candidates = list(numeric_result) + list(text_result)

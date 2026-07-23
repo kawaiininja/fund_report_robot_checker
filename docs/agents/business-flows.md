@@ -13,7 +13,7 @@ flowchart TB
     SAVE --> EXTR["5. LLM 结构化数据提取<br/>extraction.py → extraction_dispatcher.py<br/>→ extraction_persistence.py"]
     EXTR --> WAIT(["人工/自动触发审核<br/>POST /api/reports/{id}/audit"])
     WAIT --> SESS["6. 创建 AuditSession<br/>异步 run_audit_pipeline"]
-    SESS --> CHAN{"7. 四通道并行审核<br/>audit_pipeline.py"}
+    SESS --> CHAN{"7. 多通道并行审核<br/>audit_pipeline.py<br/>U+B ∥ C（A 已退役）"}
     CHAN --> REVIEW["8. LLM 批量复核<br/>_batch_llm_review"]
     REVIEW --> AGG["9. 问题归并落库<br/>result_aggregator.persist_pipeline_issues"]
     AGG --> STATUS["10. 报告状态 → 待复核"]
@@ -26,21 +26,20 @@ flowchart TB
 **自动扫描路径**（旁路入口）：
 `scanner.py`（发现新文件）→ `extraction_pipeline.py`（解析→提取→入库）→ 链式触发 `run_audit_pipeline`。
 
-## 2. A / B / U / C 四审核通道
+## 2. U / B / C 审核通道（A 已退役）
 
 ```mermaid
 graph LR
-    PIPE["audit_pipeline<br/>asyncio.gather 并行"] --> A["<b>A · 规则引擎</b><br/>rules_engine.py<br/>确定性数值/文档内一致性<br/>DSL + @register_rule 装饰器规则"]
-    PIPE --> B["<b>B · DB 验证</b><br/>db_validator.py<br/>LLM 提取值 vs DB 标准化数据<br/>跨期/阈值/完整性"]
+    PIPE["audit_pipeline<br/>asyncio.gather 并行"] --> B["<b>B · DB 验证</b><br/>db_validator.py<br/>跨期/阈值/完整性"]
     PIPE --> U["<b>U · UFA 底稿勾稽</b><br/>channel_u_service.py（仅 DOCX）<br/>统一字段地址提取<br/>当期/跨期公式 AST 勾稽"]
-    PIPE --> C["<b>C · LLM 文字审核</b><br/>text_auditor.py<br/>按章节: 语义/合规/风险<br/>格式/一致性"]
-    A & B & U & C --> MERGE["_batch_llm_review<br/>批量复核"]
+    PIPE --> C["<b>C · LLM 文字审核</b><br/>text_auditor.py<br/>按章节: 语义/合规/风险"]
+    B & U & C --> MERGE["_batch_llm_review<br/>批量复核"]
     MERGE --> OUT["result_aggregator<br/>→ audit_issue"]
 ```
 
 | 通道 | 审核对象 | 实现 | 结果形态 |
 |---|---|---|---|
-| A | 数值计算与文档内一致性 | `services/rules_engine.py` → `rule_execution_dispatcher`（dsl/ufa_ast/regex） | 结构化问题 |
+| ~~A~~ | ~~数值/文档内一致性~~ | ~~`rules_engine.run_rules`~~ | **已退役**（历史 `issue_source=rule` 保留） |
 | B | 提取数据与 DB 基准比对 | `services/db_validator.py` | 差异问题 |
 | U | 底稿字段勾稽（当期+跨期） | `services/channel_u_service.py` + `src/fund_extractor/` | 勾稽差异 |
 | C | 文字表述 | `services/text_auditor.py` → LLM | 语义问题 |
