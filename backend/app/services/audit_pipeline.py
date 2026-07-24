@@ -732,13 +732,12 @@ async def run_audit_pipeline(
             """数值类审核：UFA 勾稽 + DB 验证，不依赖 LLM"""
             numeric_issues: list[IssueCandidate] = []
 
-            # 提前抓取 disabled_codes（供通道 U 过滤）
-            disabled_codes = [
-                r.code for r in db.query(Rule).filter(Rule.enabled == False).all()  # noqa: E712
-            ]
-
             # 通道 U: UFA 底稿提取与确定性数据稽核（DOCX only）
             if channel_flags["u"]:
+                # 提前抓取 disabled_codes（供通道 U 过滤）
+                disabled_codes = [
+                    r.code for r in db.query(Rule).filter(Rule.enabled == False).all()  # noqa: E712
+                ]
                 try:
                     from ..services.channel_u_service import run_channel_u
 
@@ -849,7 +848,9 @@ async def run_audit_pipeline(
         effective_llm_review = channel_flags["l"] and llm_review
         if not channel_flags["l"]:
             logger.info("[Pipeline] 通道L已禁用（audit_channel_l_enabled=false），跳过 LLM 复核")
-        update_task_progress(task_id, "llm_review", 0.8)
+            update_task_progress(task_id, "llm_review", 1.0, extra={"skipped": True})
+        else:
+            update_task_progress(task_id, "llm_review", 0.8)
         update_scan_log_stage(task_id, sub_stage="llm_review")
 
         rule_map = {r.code: r for r in db.query(Rule).all()}

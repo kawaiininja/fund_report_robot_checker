@@ -203,10 +203,10 @@ async function loadChannelConfig() {
     const map = Object.fromEntries(
       ((data.items as { key: string; value: string }[]) || []).map((i) => [i.key, i.value]),
     )
-    channelU.value = map.audit_channel_u_enabled !== 'false'
-    channelB.value = map.audit_channel_b_enabled !== 'false'
-    channelC.value = map.audit_channel_c_enabled !== 'false'
-    channelL.value = map.audit_channel_l_enabled !== 'false'
+    channelU.value = (map.audit_channel_u_enabled || '').trim().toLowerCase() !== 'false'
+    channelB.value = (map.audit_channel_b_enabled || '').trim().toLowerCase() !== 'false'
+    channelC.value = (map.audit_channel_c_enabled || '').trim().toLowerCase() !== 'false'
+    channelL.value = (map.audit_channel_l_enabled || '').trim().toLowerCase() !== 'false'
   } catch (e) {
     console.error('加载审核通道配置失败', e)
   } finally {
