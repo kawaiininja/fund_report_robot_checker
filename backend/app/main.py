@@ -79,6 +79,18 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             print(f"[startup] Folder scanner FAILED: {e}")
 
+    # 重投被重启打断的报告（内存中排队的提取/审核任务会随进程丢失）
+    try:
+        from .services.extraction_pipeline import resume_interrupted_pipelines
+        resumed = await resume_interrupted_pipelines()
+        if resumed["extract"] or resumed["audit"]:
+            print(
+                f"[startup] Resumed interrupted pipelines:"
+                f" extract={resumed['extract']} audit={resumed['audit']}"
+            )
+    except Exception as e:
+        print(f"[startup] Interrupted pipeline resume FAILED: {e}")
+
     # 页面配置定期清理任务
     try:
         from .core.database import SessionLocal

@@ -18,7 +18,9 @@ from .scanner import update_scan_log_stage
 logger = logging.getLogger(__name__)
 
 _MAX_CONCURRENT_EXTRACTIONS = 3
+_MAX_CONCURRENT_AUDITS = 3
 _extraction_semaphore = asyncio.Semaphore(_MAX_CONCURRENT_EXTRACTIONS)
+_audit_semaphore = asyncio.Semaphore(_MAX_CONCURRENT_AUDITS)
 
 
 def _markdown_table_to_html(markdown_text: str) -> str:
@@ -85,16 +87,76 @@ def _structured_from_sections(sections_data: list[dict]) -> SimpleNamespace:
     )
 
 
+async def run_audit_with_limit(task_id: str, report_id: str, session_id: str) -> None:
+    """审核是 LLM 密集型阶段，用独立信号量限流，不占用提取槽位。"""
+    async with _audit_semaphore:
+        await run_audit_pipeline(
+            task_id=task_id,
+            report_id=report_id,
+            session_id=session_id,
+            audit_only=True,
+        )
+
+
 async def run_extraction_pipeline(task_id: str, report_id: str) -> None:
     async with _extraction_semaphore:
         session_id = await _run_extraction_pipeline_body(task_id, report_id)
+    if session_id:
+        await run_audit_with_limit(task_id, report_id, session_id)
+
+
+async def resume_interrupted_pipelines() -> dict[str, int]:
+    """重投被进程重启打断的报告，返回各阶段重投数量。
+
+    提取/审核任务由 asyncio.create_task 排队，进程重启后全部丢失：
+    - "待提取"/"待审核"：重新跑完整提取 pipeline（会重建审核会话）
+    - "审核中"：提取已完成，用最近一次 AuditSession 只补跑审核
+    """
+    from ..core.database import SessionLocal
+
+    db = SessionLocal()
+    try:
+        rows = (
+            db.query(Report.id, Report.status)
+            .filter(Report.status.in_(["待提取", "待审核", "审核中"]))
+            .all()
+        )
+        pending_extract = [str(r[0]) for r in rows if r[1] in ("待提取", "待审核")]
+        pending_audit = [str(r[0]) for r in rows if r[1] == "审核中"]
+
+        session_by_report: dict[str, str] = {}
+        if pending_audit:
+            for report_id, session_id in (
+                db.query(AuditSession.report_id, AuditSession.id)
+                .filter(AuditSession.report_id.in_([uuid.UUID(r) for r in pending_audit]))
+                .order_by(AuditSession.started_at.desc())
+                .all()
+            ):
+                session_by_report.setdefault(str(report_id), str(session_id))
+    finally:
+        db.close()
+
+    for report_id in pending_extract:
+        task_id = str(uuid.uuid4())
+        init_task(task_id)
+        asyncio.create_task(
+            run_extraction_pipeline(task_id=task_id, report_id=report_id)
+        )
+
+    for report_id in pending_audit:
+        task_id = str(uuid.uuid4())
+        init_task(task_id)
+        session_id = session_by_report.get(report_id)
         if session_id:
-            await run_audit_pipeline(
-                task_id=task_id,
-                report_id=report_id,
-                session_id=session_id,
-                audit_only=True,
+            asyncio.create_task(
+                run_audit_with_limit(task_id, report_id, session_id)
             )
+        else:
+            asyncio.create_task(
+                run_extraction_pipeline(task_id=task_id, report_id=report_id)
+            )
+
+    return {"extract": len(pending_extract), "audit": len(pending_audit)}
 
 
 async def _run_extraction_pipeline_body(task_id: str, report_id: str) -> str | None:
