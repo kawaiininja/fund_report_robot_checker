@@ -69,10 +69,20 @@ const showScannerConfigModal = ref(false)
 
 // 系统配置
 const ufaTolerance = ref('0.01')
+const analyticsManualHours = ref('1.54')
+const analyticsHourlyRate = ref('550')
 const configLoading = ref(false)
+
+// 审核通道开关
+const channelU = ref(true)
+const channelB = ref(true)
+const channelC = ref(true)
+const channelL = ref(true)
+const channelLoading = ref(false)
 
 // 页面配置管理
 const pageModules = ref<any[]>([])
+const pageConfigPageKey = ref<'rules_engine' | 'analytics'>('rules_engine')
 const loadingPageModules = ref(false)
 const showAddModuleModal = ref(false)
 const newModule = ref({ moduleKey: '', displayName: '', parentKey: '', icon: '', ruleKind: '', sortOrder: 0 })
@@ -148,10 +158,13 @@ async function loadAuditLogs() {
 async function loadSystemConfig() {
   configLoading.value = true
   try {
-    const data = await getSystemConfig('ufa_reconciliation_tolerance')
-    if (data.items && data.items.length > 0) {
-      ufaTolerance.value = data.items[0].value
-    }
+    const data = await getSystemConfig()
+    const map = Object.fromEntries(
+      ((data.items as { key: string; value: string }[]) || []).map((i) => [i.key, i.value]),
+    )
+    ufaTolerance.value = map.ufa_reconciliation_tolerance ?? '0.01'
+    analyticsManualHours.value = map.analytics_manual_hours_per_report ?? '1.54'
+    analyticsHourlyRate.value = map.analytics_hourly_rate ?? '550'
   } catch (e) {
     console.error('加载系统配置失败', e)
   } finally {
@@ -163,13 +176,58 @@ async function handleSaveConfig() {
   configLoading.value = true
   try {
     await updateSystemConfig([
-      { key: 'ufa_reconciliation_tolerance', value: String(ufaTolerance.value), description: 'UFA 勾稽容差' }
+      { key: 'ufa_reconciliation_tolerance', value: String(ufaTolerance.value), description: 'UFA 勾稽容差' },
+      {
+        key: 'analytics_manual_hours_per_report',
+        value: String(analyticsManualHours.value),
+        description: '统计分析：单份报告等效人工工时（小时）',
+      },
+      {
+        key: 'analytics_hourly_rate',
+        value: String(analyticsHourlyRate.value),
+        description: '统计分析：人工时薪（元/小时）',
+      },
     ])
     toast?.success?.('系统配置已保存')
   } catch (e) {
     toast?.error?.('保存配置失败')
   } finally {
     configLoading.value = false
+  }
+}
+
+async function loadChannelConfig() {
+  channelLoading.value = true
+  try {
+    const data = await getSystemConfig()
+    const map = Object.fromEntries(
+      ((data.items as { key: string; value: string }[]) || []).map((i) => [i.key, i.value]),
+    )
+    channelU.value = map.audit_channel_u_enabled !== 'false'
+    channelB.value = map.audit_channel_b_enabled !== 'false'
+    channelC.value = map.audit_channel_c_enabled !== 'false'
+    channelL.value = map.audit_channel_l_enabled !== 'false'
+  } catch (e) {
+    console.error('加载审核通道配置失败', e)
+  } finally {
+    channelLoading.value = false
+  }
+}
+
+async function handleSaveChannels() {
+  channelLoading.value = true
+  try {
+    await updateSystemConfig([
+      { key: 'audit_channel_u_enabled', value: String(channelU.value), description: '审核通道U：UFA 底稿勾稽（仅 DOCX）' },
+      { key: 'audit_channel_b_enabled', value: String(channelB.value), description: '审核通道B：DB 数值验证' },
+      { key: 'audit_channel_c_enabled', value: String(channelC.value), description: '审核通道C：文字 AI 审核' },
+      { key: 'audit_channel_l_enabled', value: String(channelL.value), description: '审核通道L：LLM 并发复核（全局总闸）' },
+    ])
+    toast?.success?.('审核通道配置已保存，下次审核生效')
+  } catch (e) {
+    toast?.error?.('保存通道配置失败')
+  } finally {
+    channelLoading.value = false
   }
 }
 
@@ -325,7 +383,7 @@ async function loadPageModules() {
   loadingPageModules.value = true
   pageConfigError.value = ''
   try {
-    const res = await listModules({ pageKey: 'rules_engine', includeInactive: true })
+    const res = await listModules({ pageKey: pageConfigPageKey.value, includeInactive: true })
     pageModules.value = res.modules
   } catch (e: any) {
     pageConfigError.value = e?.message || '加载模块失败'
@@ -349,7 +407,7 @@ async function moveModule(index: number, direction: number) {
   }))
   
   try {
-    const res = await reorderModules('rules_engine', items)
+    const res = await reorderModules(pageConfigPageKey.value, items)
     pageModules.value = res.modules
     toast?.success?.('排序已更新')
   } catch (e: any) {
@@ -361,7 +419,7 @@ async function handleAddModule() {
   if (!newModule.value.moduleKey || !newModule.value.displayName) return
   try {
     await createModule({
-      pageKey: 'rules_engine',
+      pageKey: pageConfigPageKey.value,
       moduleKey: newModule.value.moduleKey,
       displayName: newModule.value.displayName,
       parentKey: newModule.value.parentKey || undefined,
@@ -418,6 +476,7 @@ watch(activeTab, (tab) => {
   if (tab === 'logs' && auditLogs.value.length === 0) loadAuditLogs()
   if (tab === 'scanner') loadScannerStatus()
   if (tab === 'sysconfig') loadSystemConfig()
+  if (tab === 'channels') loadChannelConfig()
   if (tab === 'pageconfig' && pageModules.value.length === 0) loadPageModules()
 })
 
@@ -650,6 +709,7 @@ async function handleDeleteDict() {
       <span class="tab-item" :class="{ active: activeTab === 'scanner' }" @click="activeTab = 'scanner'">📂 文件夹扫描</span>
       <span class="tab-item" :class="{ active: activeTab === 'sysconfig' }" @click="activeTab = 'sysconfig'">⚙️ 全局配置</span>
       <span class="tab-item" :class="{ active: activeTab === 'pageconfig' }" @click="activeTab = 'pageconfig'">🛠️ 页面配置管理</span>
+      <span class="tab-item" :class="{ active: activeTab === 'channels' }" @click="activeTab = 'channels'">🚦 审核通道</span>
     </div>
 
     <!-- 用户管理 -->
@@ -853,12 +913,59 @@ async function handleDeleteDict() {
       <div class="form-container" style="padding: 20px;">
         <div class="form-group" style="max-width: 400px;">
           <label>UFA 勾稽容差</label>
-          <div style="display: flex; gap: 10px;">
-            <input type="number" step="0.01" class="form-control" v-model="ufaTolerance" placeholder="默认 0.01">
-            <button class="btn btn-primary" :disabled="configLoading" @click="handleSaveConfig">{{ configLoading ? '保存中...' : '保存' }}</button>
-          </div>
+          <input type="number" step="0.01" class="form-control" v-model="ufaTolerance" placeholder="默认 0.01">
           <div style="font-size: 12px; color: var(--text-sub); margin-top: 8px;">控制数值稽核比对时的最大允许误差范围。</div>
         </div>
+        <div class="form-group" style="max-width: 400px; margin-top: 16px;">
+          <label>统计分析 · 单份报告人工工时（小时）</label>
+          <input type="number" step="0.01" min="0.01" class="form-control" v-model="analyticsManualHours" placeholder="默认 1.54">
+          <div style="font-size: 12px; color: var(--text-sub); margin-top: 8px;">用于「节省工时 / 成本」测算；留空或非法值时回退默认 1.54。</div>
+        </div>
+        <div class="form-group" style="max-width: 400px; margin-top: 16px;">
+          <label>统计分析 · 人工时薪（元/小时）</label>
+          <input type="number" step="1" min="1" class="form-control" v-model="analyticsHourlyRate" placeholder="默认 550">
+          <div style="font-size: 12px; color: var(--text-sub); margin-top: 8px;">用于折合金额；修改后统计分析页成本卡立即按新值计算。</div>
+        </div>
+        <div style="margin-top: 16px;">
+          <button class="btn btn-primary" :disabled="configLoading" @click="handleSaveConfig">{{ configLoading ? '保存中...' : '保存' }}</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 审核通道 -->
+    <div v-if="activeTab === 'channels'" class="card">
+      <div class="card-header">
+        <span class="card-title">审核通道</span>
+      </div>
+      <div class="form-container" style="padding: 20px;">
+        <div class="form-group" style="max-width: 560px;">
+          <label style="display: flex; align-items: center; gap: 8px;">
+            <input type="checkbox" v-model="channelU"> 通道 U · UFA 底稿勾稽
+          </label>
+          <div style="font-size: 12px; color: var(--text-sub); margin-top: 4px;">仅 DOCX；提取 UFA 底稿并做确定性数值勾稽，不依赖 LLM。</div>
+        </div>
+        <div class="form-group" style="max-width: 560px; margin-top: 16px;">
+          <label style="display: flex; align-items: center; gap: 8px;">
+            <input type="checkbox" v-model="channelB"> 通道 B · DB 数值验证
+          </label>
+          <div style="font-size: 12px; color: var(--text-sub); margin-top: 4px;">提取数据与库内数据比对，不依赖 LLM。</div>
+        </div>
+        <div class="form-group" style="max-width: 560px; margin-top: 16px;">
+          <label style="display: flex; align-items: center; gap: 8px;">
+            <input type="checkbox" v-model="channelC"> 通道 C · 文字 AI 审核
+          </label>
+          <div style="font-size: 12px; color: var(--text-sub); margin-top: 4px;">LLM 逐章节审查文字表述；未配置 LLM_API_KEY 时自动跳过。</div>
+        </div>
+        <div class="form-group" style="max-width: 560px; margin-top: 16px;">
+          <label style="display: flex; align-items: center; gap: 8px;">
+            <input type="checkbox" v-model="channelL"> 通道 L · LLM 并发复核
+          </label>
+          <div style="font-size: 12px; color: var(--text-sub); margin-top: 4px;">对已发现问题做 LLM 二次复核（并发 ≤5、超时 5 分钟）。全局总闸：关闭时任何审核都不做 LLM 复核。</div>
+        </div>
+        <div style="margin-top: 16px;">
+          <button class="btn btn-primary" :disabled="channelLoading" @click="handleSaveChannels">{{ channelLoading ? '保存中...' : '保存' }}</button>
+        </div>
+        <div style="font-size: 12px; color: var(--text-sub); margin-top: 8px;">开关保存后对下一次审核生效（批量管线与手动触发均受控）；进行中的任务不受影响。</div>
       </div>
     </div>
 
@@ -1031,9 +1138,20 @@ async function handleDeleteDict() {
 
     <!-- 页面配置管理 -->
     <div v-if="activeTab === 'pageconfig'" class="card">
-      <div class="card-header" style="display: flex; justify-content: space-between; align-items: center;">
-        <span class="card-title">页面配置管理 (rules_engine)</span>
-        <button class="btn btn-primary" @click="showAddModuleModal = true">➕ 新增模块</button>
+      <div class="card-header" style="display: flex; justify-content: space-between; align-items: center; gap: 12px;">
+        <span class="card-title">页面配置管理</span>
+        <div style="display: flex; gap: 8px; align-items: center;">
+          <select
+            v-model="pageConfigPageKey"
+            class="form-select"
+            style="width: auto; min-width: 160px;"
+            @change="loadPageModules"
+          >
+            <option value="rules_engine">规则引擎</option>
+            <option value="analytics">统计分析</option>
+          </select>
+          <button class="btn btn-primary" @click="showAddModuleModal = true">➕ 新增模块</button>
+        </div>
       </div>
 
       <div v-if="loadingPageModules" class="loading" style="padding: 40px; text-align: center;">正在加载模块配置...</div>
