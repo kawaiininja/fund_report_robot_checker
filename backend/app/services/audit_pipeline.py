@@ -325,7 +325,7 @@ async def run_audit_pipeline(
         2. 模板匹配与预处理
         2.5. 文本提取与结构化
         3. LLM 结构化数据提取
-        3.5. 三通道审核（规则引擎 + DB验证 + 文字AI审核）
+        3.5. 三通道审核（通道U UFA勾稽 + 通道B DB验证 + 通道C 文字AI审核，可经 system_config 开关禁用）
         4. 问题入库 + LLM 并发复核
         5. 完成
     """
@@ -372,6 +372,11 @@ async def run_audit_pipeline(
             _rollback_report_status()
             return
 
+        channel_flags = _read_channel_flags(db)
+        logger.info(
+            "[Pipeline] 审核通道开关: U=%s B=%s C=%s L=%s",
+            channel_flags["u"], channel_flags["b"], channel_flags["c"], channel_flags["l"],
+        )
 
         skip_extraction = audit_only and bool(
             report.parsed_structure and report.parsed_structure.get("sections")
@@ -733,32 +738,37 @@ async def run_audit_pipeline(
             ]
 
             # 通道 U: UFA 底稿提取与确定性数据稽核（DOCX only）
-            try:
-                from ..services.channel_u_service import run_channel_u
+            if channel_flags["u"]:
+                try:
+                    from ..services.channel_u_service import run_channel_u
 
-                channel_u = run_channel_u(
-                    db=db,
-                    report=report,
-                    file_path=file_path_str,
-                    disabled_rule_codes=disabled_codes,
-                )
-                if channel_u:
-                    stamped_u = _stamp_issue_origin(
-                        channel_u.issues,
-                        issue_source="data_validator",
-                        element_type="data",
+                    channel_u = run_channel_u(
+                        db=db,
+                        report=report,
+                        file_path=file_path_str,
+                        disabled_rule_codes=disabled_codes,
                     )
-                    numeric_issues.extend(stamped_u)
-                    logger.info(
-                        "[Pipeline] 通道U（UFA稽核）: %s issues, summary=%s",
-                        len(channel_u.issues),
-                        channel_u.summary,
-                    )
-            except Exception as e:
-                logger.error(f"[Pipeline] 通道U异常（不阻塞）: {e}", exc_info=True)
+                    if channel_u:
+                        stamped_u = _stamp_issue_origin(
+                            channel_u.issues,
+                            issue_source="data_validator",
+                            element_type="data",
+                        )
+                        numeric_issues.extend(stamped_u)
+                        logger.info(
+                            "[Pipeline] 通道U（UFA稽核）: %s issues, summary=%s",
+                            len(channel_u.issues),
+                            channel_u.summary,
+                        )
+                except Exception as e:
+                    logger.error(f"[Pipeline] 通道U异常（不阻塞）: {e}", exc_info=True)
+            else:
+                logger.info("[Pipeline] 通道U已禁用（audit_channel_u_enabled=false），跳过")
 
             # 通道 B: DB 验证
-            if extracted_data:
+            if not channel_flags["b"]:
+                logger.info("[Pipeline] 通道B已禁用（audit_channel_b_enabled=false），跳过")
+            elif extracted_data:
                 try:
                     db_result = await asyncio.to_thread(run_db_validation, report_id, extracted_data)
                     db_issues = db_result.issues
@@ -780,6 +790,12 @@ async def run_audit_pipeline(
         async def _run_text_subtask() -> list[IssueCandidate]:
             """文字类审核：LLM逐章节审核，含单章节重试"""
             text_issues: list[IssueCandidate] = []
+
+            if not channel_flags["c"]:
+                logger.info("[Pipeline] 通道C已禁用（audit_channel_c_enabled=false），跳过文字类AI审核")
+                update_task_progress(task_id, "parallel_audit", 0.7,
+                                     extra={"subtask_text": {"status": "skipped", "issues": 0}})
+                return text_issues
 
             if not settings.LLM_API_KEY:
                 logger.info("[Pipeline] LLM_API_KEY 未配置，跳过文字类AI审核")
@@ -829,7 +845,10 @@ async def run_audit_pipeline(
         logger.info(f"[Pipeline] Stage 3.5 完成（并行双子任务合计）: "
                      f"numeric={len(numeric_result)}, text={len(text_result)}, total={len(issue_candidates)}")
 
-        # ---- Stage 4: 问题入库 + LLM 并发复核 ----
+        # ---- Stage 4: 问题入库 + LLM 并发复核（通道 L，全局总闸 AND 请求级参数）----
+        effective_llm_review = channel_flags["l"] and llm_review
+        if not channel_flags["l"]:
+            logger.info("[Pipeline] 通道L已禁用（audit_channel_l_enabled=false），跳过 LLM 复核")
         update_task_progress(task_id, "llm_review", 0.8)
         update_scan_log_stage(task_id, sub_stage="llm_review")
 
@@ -837,7 +856,7 @@ async def run_audit_pipeline(
 
         # 批量并发 LLM 复核
         review_results = await _batch_llm_review(
-            issue_candidates, structured, rule_map, call_llm_for_review, llm_review,
+            issue_candidates, structured, rule_map, call_llm_for_review, effective_llm_review,
         )
 
         from ..services.result_aggregator import persist_pipeline_issues

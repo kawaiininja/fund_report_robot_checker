@@ -44,3 +44,34 @@ class TestReadChannelFlags:
         monkeypatch.setattr(db, "query", _boom)
         flags = _read_channel_flags(db)
         assert flags == {"u": True, "b": True, "c": True, "l": True}
+
+
+import inspect
+
+from app.services.audit_pipeline import run_audit_pipeline
+
+
+class TestChannelFlagWiring:
+    """源码级回归：pipeline 必须读取 flags 并在四个通道处设卡。"""
+
+    def test_flags_read_at_pipeline_start(self):
+        source = inspect.getsource(run_audit_pipeline)
+        assert "_read_channel_flags(db)" in source
+
+    def test_channel_u_gated(self):
+        source = inspect.getsource(run_audit_pipeline)
+        assert 'channel_flags["u"]' in source
+
+    def test_channel_b_gated(self):
+        source = inspect.getsource(run_audit_pipeline)
+        assert 'channel_flags["b"]' in source
+
+    def test_channel_c_gated(self):
+        source = inspect.getsource(run_audit_pipeline)
+        assert 'channel_flags["c"]' in source
+
+    def test_channel_l_master_switch(self):
+        source = inspect.getsource(run_audit_pipeline)
+        assert 'effective_llm_review = channel_flags["l"] and llm_review' in source
+        # _batch_llm_review 必须收到 effective_llm_review 而不是原始 llm_review
+        assert "call_llm_for_review, effective_llm_review," in source
