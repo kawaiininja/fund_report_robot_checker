@@ -27,6 +27,38 @@ logger = logging.getLogger(__name__)
 _LLM_REVIEW_CONCURRENCY = 5      # 最多 5 个并发 LLM 复核请求
 _LLM_REVIEW_TIMEOUT_SEC = 300.0  # 整体 LLM 复核超时 5 分钟
 
+# ---- 审核通道开关（system_config 键值，fail-open）----
+_AUDIT_CHANNEL_FLAG_KEYS = {
+    "u": "audit_channel_u_enabled",
+    "b": "audit_channel_b_enabled",
+    "c": "audit_channel_c_enabled",
+    "l": "audit_channel_l_enabled",
+}
+
+
+def _read_channel_flags(db) -> dict[str, bool]:
+    """读取审核通道开关。
+
+    只有值明确为 "false"（大小写不敏感、去空白）才关闭；
+    key 缺失、其他值或读取异常一律视为开启（fail-open，审核可用性优先）。
+    """
+    flags = {channel: True for channel in _AUDIT_CHANNEL_FLAG_KEYS}
+    try:
+        from ..models.models import SystemConfig
+
+        rows = (
+            db.query(SystemConfig)
+            .filter(SystemConfig.key.in_(_AUDIT_CHANNEL_FLAG_KEYS.values()))
+            .all()
+        )
+        values = {row.key: (row.value or "").strip().lower() for row in rows}
+        for channel, key in _AUDIT_CHANNEL_FLAG_KEYS.items():
+            if values.get(key) == "false":
+                flags[channel] = False
+    except Exception:
+        logger.warning("[Pipeline] 读取审核通道开关失败，默认全部开启", exc_info=True)
+    return flags
+
 
 def _attach_child(parent: dict, target_id: str, child: dict) -> bool:
     """递归将子节点挂载到文档树"""
