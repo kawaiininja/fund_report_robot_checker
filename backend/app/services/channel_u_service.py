@@ -150,8 +150,14 @@ def run_channel_u(
     fund_code = (report.fund.code if report.fund else "").strip()
     report_type = _to_ufa_report_type(report.report_type or "")
     registry = rules_manager.get_fund_registry()
+    matched_table_names = pipeline_summary.get("matched_table_names", [])
+    raw_text = report.raw_text or ""
     issues.extend(
-        _missing_collection_table_issues(fund_code, report_type, extracted_fields, registry)
+        _missing_collection_table_issues(
+            fund_code, report_type, extracted_fields, registry,
+            matched_table_names=matched_table_names,
+            raw_text=raw_text,
+        )
     )
 
     extract_run.summary = {
@@ -475,8 +481,17 @@ def _missing_collection_table_issues(
     report_type: str,
     extracted_fields: list,
     registry,
+    matched_table_names: list[str] | None = None,
+    raw_text: str = "",
 ) -> list[IssueCandidate]:
-    """Compare fund registry collection list vs extracted standard table names."""
+    """Compare fund registry collection list vs extracted standard table names.
+
+    Tables matched by naming rules but containing only "无" (empty data) are
+    included via ``matched_table_names`` so they are not falsely flagged as
+    missing. Additionally, when the raw_text is available, we check whether
+    the table name appears in the report content — if it does, the table
+    exists but has no extractable data (e.g. "无"), and we skip the issue.
+    """
     if not registry or not fund_code or not registry.has_fund(fund_code):
         return []
 
@@ -500,11 +515,24 @@ def _missing_collection_table_issues(
         for field in extracted_fields
         if getattr(field, "table_name", "")
     }
+    # Merge matched table names (includes "无" tables that produced no fields)
+    if matched_table_names:
+        for name in matched_table_names:
+            norm_name = normalize_collected_table(name, report_type)
+            if norm_name:
+                extracted_categories.add(norm_name)
+
     issues: list[IssueCandidate] = []
     for table_name in expected:
         norm = normalize_collected_table(table_name, report_type)
         matched = normalize_collected_table_fuzzy(table_name, report_type, extracted_categories)
         if not matched:
+            # Fallback: check if table name appears in raw text (indicates
+            # table exists but has "无" content, not a true extraction gap)
+            if raw_text:
+                bare_name = table_name.split(" ", 1)[-1] if " " in table_name else table_name
+                if bare_name and bare_name in raw_text:
+                    continue  # Table exists in report but is empty
             issues.append(IssueCandidate(
                 rule_code="UFA-SCOPE-MISSING",
                 severity="warning",
