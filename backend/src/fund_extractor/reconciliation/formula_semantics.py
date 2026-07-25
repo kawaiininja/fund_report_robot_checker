@@ -6,6 +6,7 @@ when evaluated as Decimal equality.
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 # Comparing different code field types is a semantic error.
@@ -17,6 +18,33 @@ CODE_FIELD_KEYWORDS = (
     "下属分级基金的交易代码",
 )
 _CODE_FIELD_KEYWORDS = CODE_FIELD_KEYWORDS
+
+_NON_PRIMARY_SHARE_RE = re.compile(r"（份额[二三四五六]）")
+_TRADING_CODE_KEYWORDS = frozenset({"交易代码", "下属分级基金的交易代码"})
+_MAIN_CODE_COMPATIBLE_KEYWORDS = _TRADING_CODE_KEYWORDS | {"基金主代码"}
+
+
+def _is_main_code_vs_primary_trading_code(
+    left: str,
+    right: str,
+    left_codes: list[str],
+    right_codes: list[str],
+) -> bool:
+    """True when the mismatch is 基金主代码 ↔ 主份额交易代码 — a meaningful invariant.
+
+    基金主代码本质上就是主份额（份额一）的交易代码，跨字段等值比对有业务意义
+    （UFA-555/557/559/561）。交易代码一侧指向份额二~六时与主代码必然不等，
+    仍属配置错误，不放行。
+    """
+    if not (set(left_codes) | set(right_codes)) <= _MAIN_CODE_COMPATIBLE_KEYWORDS:
+        return False
+    all_codes = left_codes + right_codes
+    if "基金主代码" not in all_codes or not any(c in _TRADING_CODE_KEYWORDS for c in all_codes):
+        return False
+    for side, codes in ((left, left_codes), (right, right_codes)):
+        if any(c in _TRADING_CODE_KEYWORDS for c in codes) and _NON_PRIMARY_SHARE_RE.search(side):
+            return False
+    return True
 
 
 def is_code_field_text(*parts: str | None) -> bool:
@@ -33,6 +61,7 @@ def normalize_code_value(raw: str | None) -> str:
 
 # Comparing different time windows is a semantic error.
 _TIME_WINDOW_KEYWORDS = (
+    "过去一个月",
     "过去三个月",
     "过去六个月",
     "过去一年",
@@ -45,11 +74,50 @@ _TIME_WINDOW_KEYWORDS = (
 )
 
 # Comparing unrelated volatility / return metrics is a semantic error.
+# Std-dev labels are checked first; return labels ignore tokens already claimed
+# by their “…标准差” form (e.g. 业绩比较基准收益率标准差 must not also count as 收益率).
 _STD_METRIC_KEYWORDS = (
     "业绩比较基准收益率标准差",
     "份额净值增长率标准差",
     "累计净值增长率标准差",
 )
+
+_RETURN_METRIC_KEYWORDS = (
+    "业绩比较基准收益率",
+    "份额净值增长率",
+    "累计净值增长率",
+)
+
+
+def _extract_metric_labels(text: str) -> list[str]:
+    """Return distinct metric labels on one formula side (std preferred over return)."""
+    labels: list[str] = []
+    for kw in _STD_METRIC_KEYWORDS:
+        if kw in text:
+            labels.append(kw)
+    claimed = set(labels)
+    for kw in _RETURN_METRIC_KEYWORDS:
+        if f"{kw}标准差" in text:
+            continue
+        if kw in text and kw not in claimed:
+            labels.append(kw)
+    return labels
+
+# Comparing different share classes (份额一 vs 份额二) is a semantic error,
+# except:
+# - intentional 基金主代码 ↔ 主份额交易代码 invariants
+# - same field path across share columns (e.g. 报告期末基金份额总额 份额一=份额二)
+_SHARE_CLASS_RE = re.compile(r"（份额[一二三四五六]）")
+
+
+def _strip_share_markers(text: str) -> str:
+    """Remove share-class tokens so fund-total column consistency can be compared."""
+    return _SHARE_CLASS_RE.sub("", text).replace("__", "_").rstrip("_")
+
+
+def _same_field_path_ignoring_share(left: str, right: str) -> bool:
+    """True when left/right differ only by share-class markers (UFA-250/256)."""
+    return _strip_share_markers(left) == _strip_share_markers(right)
 
 
 def validate_formula_semantics(
@@ -62,7 +130,11 @@ def validate_formula_semantics(
     Checks:
     1. Left/right compare different code field types (主代码 vs 交易代码)
     2. Left/right use different time-window labels
-    3. Left/right use different std-dev metric families
+    3. Left/right use different metric families (收益率 vs 标准差, or
+       distinct std-dev families)
+    4. Left/right reference different share classes (份额一 vs 份额二),
+       unless they are the same field path (column-consistency) or the
+       main-code ↔ primary trading-code invariant
     """
     warnings: list[dict[str, Any]] = []
     if "=" not in formula:
@@ -74,19 +146,23 @@ def validate_formula_semantics(
     left_codes = [kw for kw in _CODE_FIELD_KEYWORDS if kw in left]
     right_codes = [kw for kw in _CODE_FIELD_KEYWORDS if kw in right]
     if left_codes and right_codes and set(left_codes) != set(right_codes):
-        warnings.append({
-            "rule_no": rule_no,
-            "rule_sheet": rule_sheet,
-            "warning_type": "code_field_mismatch",
-            "message": (
-                f"公式左侧代码字段 {left_codes} 与右侧代码字段 {right_codes} 不同，"
-                "等值比对可能产生误报"
-            ),
-        })
+        if not _is_main_code_vs_primary_trading_code(left, right, left_codes, right_codes):
+            warnings.append({
+                "rule_no": rule_no,
+                "rule_sheet": rule_sheet,
+                "warning_type": "code_field_mismatch",
+                "message": (
+                    f"公式左侧代码字段 {left_codes} 与右侧代码字段 {right_codes} 不同，"
+                    "等值比对可能产生误报"
+                ),
+            })
 
     left_windows = [kw for kw in _TIME_WINDOW_KEYWORDS if kw in left]
     right_windows = [kw for kw in _TIME_WINDOW_KEYWORDS if kw in right]
-    if left_windows and right_windows and set(left_windows) != set(right_windows):
+    # 含除法的公式是比率推导（如 (1+本期累计)/(1+上期累计)-1 = 过去六个月 的
+    # 复利连续性勾稽），两侧窗口不同正是其业务含义，不做窗口一致性校验。
+    is_ratio_equation = "/" in formula
+    if not is_ratio_equation and left_windows and right_windows and set(left_windows) != set(right_windows):
         warnings.append({
             "rule_no": rule_no,
             "rule_sheet": rule_sheet,
@@ -97,8 +173,8 @@ def validate_formula_semantics(
             ),
         })
 
-    left_metrics = [kw for kw in _STD_METRIC_KEYWORDS if kw in left]
-    right_metrics = [kw for kw in _STD_METRIC_KEYWORDS if kw in right]
+    left_metrics = _extract_metric_labels(left)
+    right_metrics = _extract_metric_labels(right)
     if left_metrics and right_metrics and set(left_metrics) != set(right_metrics):
         warnings.append({
             "rule_no": rule_no,
@@ -109,6 +185,26 @@ def validate_formula_semantics(
                 "等值比对无业务意义"
             ),
         })
+
+    left_shares = _SHARE_CLASS_RE.findall(left)
+    right_shares = _SHARE_CLASS_RE.findall(right)
+    if left_shares and right_shares and set(left_shares) != set(right_shares):
+        # Exempt: 主代码 ≡ 主份额交易代码; same field across share columns (UFA-250/256).
+        if (
+            not _is_main_code_vs_primary_trading_code(
+                left, right, left_codes, right_codes
+            )
+            and not _same_field_path_ignoring_share(left, right)
+        ):
+            warnings.append({
+                "rule_no": rule_no,
+                "rule_sheet": rule_sheet,
+                "warning_type": "share_class_mismatch",
+                "message": (
+                    f"公式左侧份额 {sorted(set(left_shares))} 与右侧份额 "
+                    f"{sorted(set(right_shares))} 不同，等值比对无业务意义"
+                ),
+            })
 
     return warnings
 
