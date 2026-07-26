@@ -21,7 +21,9 @@ import {
   type UfaFieldValue,
   type UfaReconciliationResult,
 } from '@/api/report'
-import { flashIssueTarget, focusIssueHighlight, getIssueHighlightPos, scrollToHighlightTarget } from './highlight'
+import { flashIssueTarget, focusIssueHighlight, focusReconLeftItem, getIssueHighlightPos, scrollToHighlightTarget } from './highlight'
+import { nextLeftItemIndex } from './reconLocate'
+import type { UfaReconciliationLeftItem } from '@/api/report'
 import { loadMockData } from './mockData'
 import {
   buildAuditPanelModel,
@@ -605,7 +607,51 @@ export function useAuditWorkbench() {
     }, 120)
   }
 
-  function selectCrossResult(row: any) {
+  // ---- 钩稽项 → 原文定位 ----
+  const reconLocate = ref<{ key: string; items: UfaReconciliationLeftItem[]; index: number } | null>(null)
+
+  async function locateLeftItem(item: UfaReconciliationLeftItem, toastFn?: any) {
+    if (viewMode.value !== 'original') {
+      viewMode.value = 'original'
+    }
+    if (!auditStore.contentHtml && reportId.value) {
+      await auditStore.loadContent(reportId.value)
+    }
+    await nextTick()
+    let ok = focusReconLeftItem(contentRef.value, item)
+    if (!ok) {
+      // 内容 DOM 可能尚未渲染完成，再试一次（对齐 selectIssue 的重试模式）
+      await new Promise((resolve) => window.setTimeout(resolve, 120))
+      ok = focusReconLeftItem(contentRef.value, item)
+    }
+    if (!ok) {
+      toastFn?.warning?.('未在原文中找到该数据项')
+    }
+  }
+
+  async function selectReconRow(key: string, items: UfaReconciliationLeftItem[] | undefined, toastFn?: any) {
+    if (!items?.length) {
+      toastFn?.info?.('该钩稽项无可定位的数据项')
+      return
+    }
+    reconLocate.value = { key, items, index: 0 }
+    await locateLeftItem(items[0], toastFn)
+  }
+
+  function cycleReconLeftItem(dir: 1 | -1, toastFn?: any) {
+    const loc = reconLocate.value
+    if (!loc) return
+    const index = nextLeftItemIndex(loc.index, loc.items.length, dir)
+    reconLocate.value = { ...loc, index }
+    void locateLeftItem(loc.items[index], toastFn)
+  }
+
+  function selectCrossResult(row: any, toastFn?: any) {
+    if (row?.source === 'ufa-cross' && Array.isArray(row?.leftItems) && row.leftItems.length > 0) {
+      void selectReconRow(row.stableKey || row.ruleCode, row.leftItems, toastFn)
+      return
+    }
+    // ……原有函数体保持不变……
     if (!contentRef.value) return
     if (viewMode.value !== 'original') {
       viewMode.value = 'original'
@@ -846,6 +892,7 @@ export function useAuditWorkbench() {
     searchVisible, searchText, searchMatches, currentMatchIndex,
     mockMode, loadError, reportId, downloading, isRecentReport,
     showSubmitModal, submitting, showVersionHistory, versionHistory,
+    reconLocate,
     compareSources,
     compareResults: compareResultsLegacy,
     compareResultsNormalized: compareResults,
@@ -878,7 +925,7 @@ export function useAuditWorkbench() {
     textTabState,
     issueStats, reportTitle, structuredData, flatTree, groupedUfaFields, filteredIssues,
     // 方法
-    retryLoad, retryTab, selectNode, selectIssue, selectCrossResult, handleContentClick,
+    retryLoad, retryTab, selectNode, selectIssue, selectCrossResult, selectReconRow, cycleReconLeftItem, handleContentClick,
     handleIssueAction, startAudit, toggleNode, severityLabel,
     zoomIn, zoomOut, zoomReset,
     performSearch, searchNext, searchPrev,
