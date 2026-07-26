@@ -50,6 +50,7 @@ const ufa = (overrides: Partial<UfaReconciliationResult> = {}): UfaReconciliatio
   rightValue: null,
   diffValue: null,
   message: null,
+  leftItems: [],
   ...overrides,
 })
 
@@ -727,6 +728,7 @@ const ufaCrossRow = (overrides: Partial<UfaReconciliationResult> = {}): UfaRecon
   rightValue: '200',
   diffValue: '-100',
   message: '差异超阈值',
+  leftItems: [],
   ...overrides,
 })
 

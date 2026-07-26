@@ -1,6 +1,9 @@
 import { describe, it, expect } from 'vitest'
 import type { UfaReconciliationResult } from '@/api/report'
-import { filterUfaReconciliations } from '../auditPanelClassification'
+import {
+  filterUfaReconciliations,
+  mapUfaCrossResultToCrossPanelRow,
+} from '../auditPanelClassification'
 
 describe('UFA Reconciliations Filtering', () => {
   const mockResults: UfaReconciliationResult[] = [
@@ -15,6 +18,7 @@ describe('UFA Reconciliations Filtering', () => {
       rightValue: '100',
       diffValue: '0',
       message: '核对一致',
+      leftItems: [],
     },
     {
       id: 'result-002',
@@ -27,6 +31,7 @@ describe('UFA Reconciliations Filtering', () => {
       rightValue: '190',
       diffValue: '10',
       message: '不一致',
+      leftItems: [],
     },
     {
       id: 'result-003',
@@ -39,6 +44,7 @@ describe('UFA Reconciliations Filtering', () => {
       rightValue: null,
       diffValue: null,
       message: '公式解析异常',
+      leftItems: [],
     },
     {
       id: 'result-004',
@@ -51,6 +57,7 @@ describe('UFA Reconciliations Filtering', () => {
       rightValue: null,
       diffValue: null,
       message: '跳过校验',
+      leftItems: [],
     },
   ]
 
@@ -64,5 +71,22 @@ describe('UFA Reconciliations Filtering', () => {
     const filtered = filterUfaReconciliations(mockResults, 'mismatch')
     expect(filtered).toHaveLength(2)
     expect(filtered.map((r) => r.ruleCode)).toEqual(['G-002', 'G-003'])
+  })
+})
+
+describe('UFA leftItems mapping', () => {
+  it('passes leftItems through to CrossPanelRow for cross rows', () => {
+    const row: UfaReconciliationResult = {
+      id: 'r1', ruleCode: 'CY-001', ruleName: '跨期规则',
+      formula: 'A = B', status: 'failed', severity: 'warning',
+      leftValue: '1', rightValue: '2', diffValue: '1', message: null,
+      leftItems: [
+        { ufaKey: 'A_项目_期间', tableIndex: 5, row: 2, col: 1, cellText: '1,234.56' },
+      ],
+    }
+    const panelRow = mapUfaCrossResultToCrossPanelRow(row)
+    expect(panelRow.leftItems).toHaveLength(1)
+    expect(panelRow.leftItems?.[0].tableIndex).toBe(5)
+    expect(panelRow.leftItems?.[0].cellText).toBe('1,234.56')
   })
 })
