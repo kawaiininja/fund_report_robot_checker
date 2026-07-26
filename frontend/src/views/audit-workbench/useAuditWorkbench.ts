@@ -622,6 +622,7 @@ export function useAuditWorkbench() {
     if (!ok) {
       // 内容 DOM 可能尚未渲染完成，再试一次（对齐 selectIssue 的重试模式）
       await new Promise((resolve) => window.setTimeout(resolve, 120))
+      await nextTick()
       ok = focusReconLeftItem(contentRef.value, item)
     }
     if (!ok) {
