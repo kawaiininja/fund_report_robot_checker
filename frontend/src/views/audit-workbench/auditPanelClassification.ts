@@ -11,6 +11,7 @@
 import type {
   Issue,
   UfaReconciliationResult,
+  UfaReconciliationLeftItem,
   ReconciliationMatrixRow,
   CrossPeriodRow,
 } from '@/api/report'
@@ -63,6 +64,7 @@ export interface CrossPanelRow {
   severity: 'danger' | 'warning' | 'info'
   diffValue?: string | null
   valueOrigin?: string
+  leftItems?: UfaReconciliationLeftItem[]
 }
 
 export interface AuditPanelInput {
@@ -745,6 +747,7 @@ export function mapUfaCrossResultToCrossPanelRow(row: UfaReconciliationResult): 
     severity: severityMap[row.severity] ?? 'warning',
     diffValue: row.diffValue ?? null,
     valueOrigin: row.valueOrigin ?? 'real',
+    leftItems: row.leftItems,
   }
 }
 

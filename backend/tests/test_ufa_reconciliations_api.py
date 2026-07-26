@@ -217,6 +217,63 @@ class TestUfaReconciliationsApi:
         res = client.get(f"/api/reports/{report.id}/ufa-reconciliations?scope=other")
         assert res.status_code == 422
 
+    def test_left_items_resolved_from_field_values(self, client, db):
+        """公式左侧数据项应从 UFAFieldValue 解析出原文定位明细。"""
+        from app.models.models import UFAExtractionRun, UFAFieldValue
+
+        fund = seed_fund(db, code="888020", name="定位明细基金")
+        report = seed_report(db, fund=fund, report_type="年报")
+        db.commit()
+
+        extract_run = UFAExtractionRun(
+            id=uuid.uuid4(), report_id=report.id, fund_code=fund.code,
+            report_type=report.report_type, period="2025", status="success",
+        )
+        db.add(extract_run)
+        db.flush()
+
+        db.add(UFAFieldValue(
+            id=uuid.uuid4(), run_id=extract_run.id, report_id=report.id,
+            category="bs", ufa_address="4.1 资产负债表_货币资金_期末",
+            label="货币资金", raw_value="1,234.56", numeric_value=1234.56,
+            source_table_index=5, source_row=2, source_col=1,
+        ))
+
+        recon_run = UFAReconciliationRun(
+            id=uuid.uuid4(), extract_run_id=extract_run.id,
+            report_id=report.id, scope="current", status="success",
+        )
+        db.add(recon_run)
+        db.flush()
+
+        db.add(UFAReconciliationResult(
+            id=uuid.uuid4(), run_id=recon_run.id,
+            rule_code="LOC-001", rule_name="定位规则",
+            formula="4.1 资产负债表_货币资金_期末 + ZZZ_缺字段 = 4.1 资产负债表_资产合计_期末",
+            status="failed", severity="warning",
+            left_value="1234.56", right_value="0",
+        ))
+        db.commit()
+
+        res = client.get(f"/api/reports/{report.id}/ufa-reconciliations?scope=current")
+        assert res.status_code == 200
+        items = res.json()["results"][0]["left_items"]
+        # ZZZ_缺字段 查不到 → 跳过；右侧 token 不出现
+        assert items == [{
+            "ufa_key": "4.1 资产负债表_货币资金_期末",
+            "table_index": 5,
+            "row": 2,
+            "col": 1,
+            "cell_text": "1,234.56",
+        }]
+
+    def test_left_items_empty_when_no_fields(self, client, db):
+        """无提取字段时 left_items 为空数组而非报错。"""
+        report, current_run, _, _, _ = self._create_runs_pair(db)
+
+        res = client.get(f"/api/reports/{report.id}/ufa-reconciliations?scope=current")
+        assert res.status_code == 200
+        assert res.json()["results"][0]["left_items"] == []
 
 class TestLegacyCrossPeriodApi:
     def test_null_share_changes_does_not_500(self, client, db):
@@ -243,3 +300,4 @@ class TestLegacyCrossPeriodApi:
         assert data["report_id"] == str(curr.id)
         assert data["previous_report_id"] == str(prev.id)
         assert data["rows"] == []
+

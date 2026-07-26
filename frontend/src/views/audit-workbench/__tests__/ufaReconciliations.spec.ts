@@ -1,6 +1,9 @@
 import { describe, it, expect } from 'vitest'
 import type { UfaReconciliationResult } from '@/api/report'
-import { filterUfaReconciliations } from '../auditPanelClassification'
+import {
+  filterUfaReconciliations,
+  mapUfaCrossResultToCrossPanelRow,
+} from '../auditPanelClassification'
 
 describe('UFA Reconciliations Filtering', () => {
   const mockResults: UfaReconciliationResult[] = [
@@ -18,6 +21,7 @@ describe('UFA Reconciliations Filtering', () => {
       missingFields: [],
       placeholderFields: [],
       valueOrigin: 'real',
+      leftItems: [],
     },
     {
       id: 'result-002',
@@ -33,6 +37,7 @@ describe('UFA Reconciliations Filtering', () => {
       missingFields: [],
       placeholderFields: [],
       valueOrigin: 'real',
+      leftItems: [],
     },
     {
       id: 'result-003',
@@ -48,6 +53,7 @@ describe('UFA Reconciliations Filtering', () => {
       missingFields: [],
       placeholderFields: [],
       valueOrigin: 'real',
+      leftItems: [],
     },
     {
       id: 'result-004',
@@ -63,6 +69,7 @@ describe('UFA Reconciliations Filtering', () => {
       missingFields: [],
       placeholderFields: [],
       valueOrigin: 'real',
+      leftItems: [],
     },
     {
       id: 'result-005',
@@ -78,6 +85,7 @@ describe('UFA Reconciliations Filtering', () => {
       missingFields: [],
       placeholderFields: [],
       valueOrigin: 'real',
+      leftItems: [],
     },
   ]
 
@@ -97,5 +105,23 @@ describe('UFA Reconciliations Filtering', () => {
   it('hides EXTRACT soft warnings even when filter is "all"', () => {
     const filtered = filterUfaReconciliations(mockResults, 'all')
     expect(filtered.every((r) => !r.ruleCode.startsWith('UFA-EXTRACT-'))).toBe(true)
+  })
+})
+
+describe('UFA leftItems mapping', () => {
+  it('passes leftItems through to CrossPanelRow for cross rows', () => {
+    const row: UfaReconciliationResult = {
+      id: 'r1', ruleCode: 'CY-001', ruleName: '跨期规则',
+      formula: 'A = B', status: 'failed', severity: 'warning',
+      leftValue: '1', rightValue: '2', diffValue: '1', message: null,
+      missingFields: [], placeholderFields: [], valueOrigin: 'real',
+      leftItems: [
+        { ufaKey: 'A_项目_期间', tableIndex: 5, row: 2, col: 1, cellText: '1,234.56' },
+      ],
+    }
+    const panelRow = mapUfaCrossResultToCrossPanelRow(row)
+    expect(panelRow.leftItems).toHaveLength(1)
+    expect(panelRow.leftItems?.[0].tableIndex).toBe(5)
+    expect(panelRow.leftItems?.[0].cellText).toBe('1,234.56')
   })
 })

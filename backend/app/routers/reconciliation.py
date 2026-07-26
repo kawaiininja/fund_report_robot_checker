@@ -19,6 +19,7 @@ from ..core.security import get_current_user
 from ..models.models import AuditIssue, Report, Rule, UFAExtractionRun, UFAFieldValue, UFAReconciliationRun, UFAReconciliationResult
 from ..services.data_resolver import load_standardized_data
 from ..services.db_validator import DBValidator
+from ..services.recon_left_items import resolve_left_items
 from ..services.rule_utils import approx_eq, parse_num
 
 router = APIRouter()
@@ -78,6 +79,14 @@ class UFAFieldsOut(BaseModel):
     fields: list[UFAFieldValueOut]
 
 
+class UFALeftItemOut(BaseModel):
+    ufa_key: str
+    table_index: int | None = None
+    row: int | None = None
+    col: int | None = None
+    cell_text: str = ""
+
+
 class UFAReconciliationResultOut(BaseModel):
     id: str
     rule_code: str
@@ -92,6 +101,7 @@ class UFAReconciliationResultOut(BaseModel):
     missing_fields: list[str] = []
     placeholder_fields: list[str] = []
     value_origin: str = "real"
+    left_items: list[UFALeftItemOut] = []
 
 
 class UFAReconciliationsOut(BaseModel):
@@ -399,6 +409,12 @@ def get_ufa_reconciliations(
         .all()
     )
 
+    field_rows = (
+        db.query(UFAFieldValue)
+        .filter(UFAFieldValue.run_id == recon_run.extract_run_id)
+        .all()
+    )
+
     return UFAReconciliationsOut(
         report_id=str(report_id),
         run_id=str(recon_run.id),
@@ -422,6 +438,7 @@ def get_ufa_reconciliations(
                     _extra_list(r.extra, "missing_fields"),
                     _extra_list(r.extra, "placeholder_fields"),
                 ),
+                left_items=resolve_left_items(r.formula, field_rows),
             )
             for r in results
         ]

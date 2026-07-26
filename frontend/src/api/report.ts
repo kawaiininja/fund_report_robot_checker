@@ -664,6 +664,14 @@ export async function getUfaFields(reportId: string): Promise<UfaFieldsResponse>
   }
 }
 
+export interface UfaReconciliationLeftItem {
+  ufaKey: string
+  tableIndex: number | null
+  row: number | null
+  col: number | null
+  cellText: string
+}
+
 export interface UfaReconciliationResult {
   id: string
   ruleCode: string
@@ -678,6 +686,7 @@ export interface UfaReconciliationResult {
   missingFields: string[]
   placeholderFields: string[]
   valueOrigin: string
+  leftItems: UfaReconciliationLeftItem[]
 }
 
 export interface UfaReconciliationsResponse {
@@ -712,6 +721,15 @@ export async function getUfaReconciliations(
       missingFields: Array.isArray(r.missing_fields) ? r.missing_fields.map(String) : [],
       placeholderFields: Array.isArray(r.placeholder_fields) ? r.placeholder_fields.map(String) : [],
       valueOrigin: String(r.value_origin ?? 'real'),
+      leftItems: Array.isArray(r.left_items)
+        ? r.left_items.map((it: any) => ({
+            ufaKey: String(it.ufa_key ?? ''),
+            tableIndex: it.table_index == null ? null : Number(it.table_index),
+            row: it.row == null ? null : Number(it.row),
+            col: it.col == null ? null : Number(it.col),
+            cellText: String(it.cell_text ?? ''),
+          }))
+        : [],
     })),
   }
 }

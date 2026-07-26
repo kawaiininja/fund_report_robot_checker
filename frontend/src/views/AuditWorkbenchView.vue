@@ -19,6 +19,7 @@ import { sanitizeReportHtml } from '@/utils/sanitize'
 import SubmitReviewModal from './audit-workbench/SubmitReviewModal.vue'
 import VersionHistoryModal from './audit-workbench/VersionHistoryModal.vue'
 import type { PanelFinding } from './audit-workbench/auditPanelClassification'
+import { shortUfaKey } from './audit-workbench/reconLocate'
 
 const toast: any = inject('toast')
 
@@ -30,6 +31,7 @@ const {
   searchVisible, searchText, searchMatches, currentMatchIndex,
   mockMode, loadError, downloading, isRecentReport,
   showSubmitModal, submitting, showVersionHistory, versionHistory,
+  reconLocate,
   compareSources, compareResults, crossPeriods, crossFilter, filteredCrossResults,
   currentFilter, filteredUfaReconciliations, textChecks, ufaSummary, ufaFields,
   comparisonError, currentError, crossError, crossNoPrevious,
@@ -37,7 +39,7 @@ const {
   auditPanelModel, compareTabState, currentTabState, crossTabState, issuesTabState, textTabState,
   issueStats, reportTitle, structuredData, flatTree, groupedUfaFields,
   // 方法
-  retryLoad, retryTab, selectNode, selectIssue, selectCrossResult, handleContentClick,
+  retryLoad, retryTab, selectNode, selectIssue, selectCrossResult, selectReconRow, cycleReconLeftItem, handleContentClick,
   handleIssueAction, startAudit, toggleNode, severityLabel,
   zoomIn, zoomOut, zoomReset,
   performSearch, searchNext, searchPrev,
@@ -495,6 +497,8 @@ function crossReconTagTone(row: { status?: string | null; severity?: string | nu
                 :key="row.id || row.ruleCode"
                 class="current-recon-card"
                 :class="['status-' + row.status, { 'status-invalid': isUnknownReconStatus(row.status) }]"
+                @click="selectReconRow(row.id || row.ruleCode, row.leftItems, toast)"
+                style="cursor: pointer;"
               >
                 <div class="current-recon-header">
                   <span class="tag" :class="'tag-' + (row.status === 'pass' ? 'success' : row.status === 'skipped' ? 'info' : 'danger')">
@@ -527,6 +531,19 @@ function crossReconTagTone(row: { status?: string | null; severity?: string | nu
                 <div class="current-recon-message" v-if="row.message">
                   <span class="message-icon">💬</span>
                   <span class="message-text">{{ row.message }}</span>
+                </div>
+                <div
+                  v-if="reconLocate && reconLocate.key === (row.id || row.ruleCode) && reconLocate.items.length > 1"
+                  class="recon-locate-bar"
+                  @click.stop
+                >
+                  <button class="recon-locate-btn" @click="cycleReconLeftItem(-1, toast)">‹</button>
+                  <span class="recon-locate-count">数据项 {{ reconLocate.index + 1 }}/{{ reconLocate.items.length }}</span>
+                  <button class="recon-locate-btn" @click="cycleReconLeftItem(1, toast)">›</button>
+                  <span class="recon-locate-key" :title="reconLocate.items[reconLocate.index].ufaKey">
+                    {{ shortUfaKey(reconLocate.items[reconLocate.index].ufaKey) }}
+                  </span>
+                  <span class="recon-locate-val">{{ reconLocate.items[reconLocate.index].cellText || '—' }}</span>
                 </div>
               </div>
             </div>
@@ -570,7 +587,7 @@ function crossReconTagTone(row: { status?: string | null; severity?: string | nu
                 'level-' + (row.severity || row.level || 'info'),
                 { 'status-invalid': isUnknownReconStatus(row.status) },
               ]"
-              @click="selectCrossResult(row)"
+              @click="selectCrossResult(row, toast)"
               style="cursor: pointer;"
             >
               <div class="cross-header">
@@ -589,6 +606,19 @@ function crossReconTagTone(row: { status?: string | null; severity?: string | nu
               </div>
               <div v-if="isPlaceholderZero(row)" class="value-origin-badge" :class="'origin-' + row.valueOrigin">
                 {{ valueOriginLabel(row.valueOrigin) }}
+              </div>
+              <div
+                v-if="reconLocate && reconLocate.key === (row.stableKey || row.ruleCode) && reconLocate.items.length > 1"
+                class="recon-locate-bar"
+                @click.stop
+              >
+                <button class="recon-locate-btn" @click="cycleReconLeftItem(-1, toast)">‹</button>
+                <span class="recon-locate-count">数据项 {{ reconLocate.index + 1 }}/{{ reconLocate.items.length }}</span>
+                <button class="recon-locate-btn" @click="cycleReconLeftItem(1, toast)">›</button>
+                <span class="recon-locate-key" :title="reconLocate.items[reconLocate.index].ufaKey">
+                  {{ shortUfaKey(reconLocate.items[reconLocate.index].ufaKey) }}
+                </span>
+                <span class="recon-locate-val">{{ reconLocate.items[reconLocate.index].cellText || '—' }}</span>
               </div>
             </div>
             <div v-if="crossTabState === 'empty'" class="panel-state">
@@ -1322,4 +1352,28 @@ function crossReconTagTone(row: { status?: string | null; severity?: string | nu
 
 /* 通用 */
 .no-issues { text-align: center; color: var(--text-sub); padding: 20px; font-size: 13px; }
+
+/* 钩稽项定位切换条 */
+.recon-locate-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+  padding: 4px 8px;
+  background: var(--bg-base, #f6f8fa);
+  border-radius: 6px;
+  font-size: 12px;
+}
+.recon-locate-btn {
+  border: 1px solid var(--border, #d0d7de);
+  background: #fff;
+  border-radius: 4px;
+  width: 22px;
+  height: 22px;
+  cursor: pointer;
+  line-height: 1;
+}
+.recon-locate-count { color: var(--text-sub, #57606a); }
+.recon-locate-key { font-weight: 500; }
+.recon-locate-val { color: var(--text-sub, #57606a); font-variant-numeric: tabular-nums; }
 </style>

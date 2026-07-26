@@ -53,6 +53,7 @@ const ufa = (overrides: Partial<UfaReconciliationResult> = {}): UfaReconciliatio
   missingFields: [],
   placeholderFields: [],
   valueOrigin: 'real',
+  leftItems: [],
   ...overrides,
 })
 
@@ -746,6 +747,7 @@ const ufaCrossRow = (overrides: Partial<UfaReconciliationResult> = {}): UfaRecon
   missingFields: [],
   placeholderFields: [],
   valueOrigin: 'real',
+  leftItems: [],
   ...overrides,
 })
 
