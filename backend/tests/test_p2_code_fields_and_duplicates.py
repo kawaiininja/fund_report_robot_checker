@@ -105,6 +105,40 @@ class TestDuplicateTracking:
         assert store.duplicate_count == 1
         assert store.get_raw("CODE") == "001071"
 
+    def test_number_then_dash_placeholder_not_duplicate(self):
+        """附注表常见：同地址先抽到金额，再抽到「-」占位，不应触发 EXTRACT-001。"""
+        store = UFAStore()
+        store.add(ExtractedField(
+            table_name="T", item="等于：本金",
+            raw_value="555,511,509.65",
+            numeric_value=Decimal("555511509.65"),
+            ufa="6.4.7.1 货币资金_等于：本金_本期末",
+        ))
+        store.add(ExtractedField(
+            table_name="T", item="等于：本金",
+            raw_value="-",
+            numeric_value=None,
+            ufa="6.4.7.1 货币资金_等于：本金_本期末",
+        ))
+        assert store.duplicate_count == 0
+        assert store.get("6.4.7.1 货币资金_等于：本金_本期末") == Decimal("555511509.65")
+
+    def test_dash_then_number_not_duplicate_and_upgrades_raw(self):
+        store = UFAStore()
+        store.add(ExtractedField(
+            table_name="T", item="本金",
+            raw_value="—", numeric_value=None, ufa="KEY",
+        ))
+        store.add(ExtractedField(
+            table_name="T", item="本金",
+            raw_value="1,234.00",
+            numeric_value=Decimal("1234.00"),
+            ufa="KEY",
+        ))
+        assert store.duplicate_count == 0
+        assert store.get("KEY") == Decimal("1234.00")
+        assert store.get_raw("KEY") == "1,234.00"
+
     def test_duplicate_details_shape_for_issue_message(self):
         store = UFAStore()
         store.add(ExtractedField(

@@ -2,7 +2,7 @@
  * 审文对话接口
  * 阶段二：接入 SSE 流式
  */
-import client from './client'
+import client, { fetchWithAuth } from './client'
 
 export interface SessionData {
   session_id: string
@@ -30,25 +30,32 @@ export type RobotChatEvent =
   | { type: 'chunk'; data: ChunkData }
   | { type: 'done'; data: DoneData }
 
+export interface RobotIssueStats {
+  danger: number
+  warning: number
+  info: number
+  skip: number
+}
+
 export async function sendRobotMessage(
   sessionId: string | null,
   reportId: string | null,
   message: string,
   onEvent: (event: RobotChatEvent) => void,
   signal?: AbortSignal,
+  issueStats?: RobotIssueStats | null,
 ): Promise<void> {
-  const token = localStorage.getItem('access_token')
-
-  const response = await fetch('/api/robot/chat', {
+  // 原生 fetch 不走 axios 拦截器；用 fetchWithAuth 在 401 时刷新 token 并重试
+  const response = await fetchWithAuth('/api/robot/chat', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
     },
     body: JSON.stringify({
       session_id: sessionId || undefined,
       report_id: reportId || undefined,
       message,
+      issue_stats: issueStats || undefined,
     }),
     signal,
   })
@@ -102,6 +109,13 @@ export interface RobotSession {
 
 export async function getChatSessions(): Promise<{ sessions: RobotSession[] }> {
   const res = await client.get('/robot/sessions')
+  return res.data
+}
+
+export async function deleteChatSession(
+  sessionId: string,
+): Promise<{ session_id: string; deleted: number }> {
+  const res = await client.delete(`/robot/sessions/${sessionId}`)
   return res.data
 }
 

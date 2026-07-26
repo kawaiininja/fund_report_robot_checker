@@ -48,6 +48,7 @@ export interface ComparisonPanelRow {
   reportValue: string
   sourceValues: Record<'sec3' | 'bs' | 'eq' | 'port', string>
   matchState: 'match' | 'tolerance' | 'mismatch'
+  diffValue?: string | null
 }
 
 export interface CrossPanelRow {
@@ -60,6 +61,8 @@ export interface CrossPanelRow {
   formula?: string
   status: string
   severity: 'danger' | 'warning' | 'info'
+  diffValue?: string | null
+  valueOrigin?: string
 }
 
 export interface AuditPanelInput {
@@ -102,11 +105,19 @@ export function isActionableStatus(status?: string | null): boolean {
   return !NON_ACTIONABLE_STATUSES.has(status)
 }
 
+/** Channel U 抽取软警告（EXTRACT-001/002），不在当期勾稽列表展示。 */
+export function isUfaExtractDiagnostic(ruleCode?: string | null): boolean {
+  return Boolean(ruleCode && /^UFA-EXTRACT-\d+/i.test(ruleCode))
+}
+
 export function filterUfaReconciliations(
   rows: UfaReconciliationResult[],
   filter: UfaFilter,
 ): UfaReconciliationResult[] {
-  return filter === 'all' ? rows : rows.filter((row) => isActionableStatus(row.status))
+  const withoutDiagnostics = rows.filter((row) => !isUfaExtractDiagnostic(row.ruleCode))
+  return filter === 'all'
+    ? withoutDiagnostics
+    : withoutDiagnostics.filter((row) => isActionableStatus(row.status))
 }
 
 /** DB ruleId 是 UUID；业务 ruleCode 只存在于 reconciliation detail。 */
@@ -303,6 +314,7 @@ function findingFromComparison(row: ComparisonPanelRow): PanelFinding {
     status: row.matchState,
     dataQuality: row.stableKey && row.field ? 'valid' : 'invalid',
     original: row,
+    diffValue: row.diffValue ?? null,
   }
 }
 
@@ -341,6 +353,7 @@ function findingFromCross(row: CrossPanelRow): PanelFinding {
     formula: row.formula || undefined,
     leftValue: row.currentValue ?? null,
     rightValue: row.previousValue ?? null,
+    diffValue: row.diffValue ?? null,
   }
 }
 
@@ -372,6 +385,17 @@ function normalizeReconValue(value: unknown): string {
     if (Number.isFinite(num)) return String(num)
   }
   return text
+}
+
+/** Compute numeric diff (current − previous) when both values are parseable numbers. */
+function computeNumericDiff(current: unknown, previous: unknown): string | null {
+  const curr = normalizeReconValue(current)
+  const prev = normalizeReconValue(previous)
+  if (!curr || !prev) return null
+  const cn = Number(curr)
+  const pn = Number(prev)
+  if (!Number.isFinite(cn) || !Number.isFinite(pn)) return null
+  return String(cn - pn)
 }
 
 function inferIssueScopeFromText(issue: Issue): 'current' | 'cross' | null {
@@ -673,6 +697,7 @@ export function mapMatrixRowToComparisonPanelRow(row: ReconciliationMatrixRow): 
     reportValue: row.left?.value != null ? String(row.left.value) : '—',
     sourceValues,
     matchState,
+    diffValue: row.delta != null ? String(row.delta) : null,
   }
 }
 
@@ -693,6 +718,8 @@ export function mapLegacyCrossRowToCrossPanelRow(row: CrossPeriodRow, index: num
     formula: (row as any).formula,
     status: row.status,
     severity: severityMap[row.level] ?? 'warning',
+    diffValue: computeNumericDiff(row.currentValue, row.previousValue),
+    valueOrigin: 'unknown',
   }
 }
 
@@ -716,6 +743,8 @@ export function mapUfaCrossResultToCrossPanelRow(row: UfaReconciliationResult): 
     formula: row.formula,
     status: row.status,
     severity: severityMap[row.severity] ?? 'warning',
+    diffValue: row.diffValue ?? null,
+    valueOrigin: row.valueOrigin ?? 'real',
   }
 }
 
@@ -734,7 +763,7 @@ export function buildAuditPanelModel(input: AuditPanelInput): AuditPanelModel {
 
   const specialized: PanelFinding[] = [
     ...input.current
-      .filter((row) => isActionableStatus(row.status))
+      .filter((row) => !isUfaExtractDiagnostic(row.ruleCode) && isActionableStatus(row.status))
       .map((row) => findingFromUfa(row, 'current')),
     ...input.cross
       .filter((row) => isActionableStatus(row.status))
@@ -768,7 +797,9 @@ export function buildAuditPanelModel(input: AuditPanelInput): AuditPanelModel {
       {
         key: 'current',
         label: '当期比对',
-        count: input.current.filter((row) => isActionableStatus(row.status)).length,
+        count: input.current.filter(
+          (row) => !isUfaExtractDiagnostic(row.ruleCode) && isActionableStatus(row.status),
+        ).length,
       },
       {
         key: 'cross',

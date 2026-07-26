@@ -3,7 +3,7 @@
 import json
 import uuid
 from datetime import datetime
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 from sqlalchemy import func as sa_func
 from sqlalchemy.orm import Session, joinedload
@@ -18,6 +18,9 @@ from ..services import kg_service
 from ..services.audit_metrics import compute_recent_audit_quality
 from ..services.robot_service import (
     OUT_OF_SCOPE_REPLY,
+    format_report_issue_stats_reply,
+    is_report_issue_question,
+    normalize_issue_stats,
     stream_data_chat,
     stream_general_chat,
     stream_kg_chat,
@@ -98,10 +101,52 @@ async def robot_diary(
     return {"entries": diary_entries}
 
 
+class IssueStatsIn(BaseModel):
+    danger: int = 0
+    warning: int = 0
+    info: int = 0
+    skip: int = 0
+
+
 class ChatRequest(BaseModel):
     session_id: str | None = None
     report_id: str | None = None
     message: str
+    # 与审核工作台面板四维统计对齐（前端传入，优先使用）
+    issue_stats: IssueStatsIn | None = None
+
+
+def _report_label(db: Session, report_id: str) -> str:
+    report = (
+        db.query(Report)
+        .options(joinedload(Report.fund))
+        .filter(Report.id == report_id)
+        .first()
+    )
+    if not report:
+        return "当前报告"
+    fund_name = report.fund.name if report.fund else "未知基金"
+    return f"{fund_name} {report.report_type or '报告'}"
+
+
+def _db_issue_stats(db: Session, report_id: str) -> dict[str, int]:
+    """无前端面板统计时的降级：仅基于 audit_issue 表（不含面板合成的 UFA 失败项）。"""
+    rows = (
+        db.query(AuditIssue.severity, AuditIssue.status)
+        .filter(AuditIssue.report_id == report_id)
+        .all()
+    )
+    stats = {"danger": 0, "warning": 0, "info": 0, "skip": 0}
+    for severity, status in rows:
+        if severity == "danger":
+            stats["danger"] += 1
+        elif severity == "warning":
+            stats["warning"] += 1
+        elif severity == "info":
+            stats["info"] += 1
+        if status == "已忽略" or severity == "skip":
+            stats["skip"] += 1
+    return stats
 
 
 @router.post("/robot/chat")
@@ -146,12 +191,73 @@ async def robot_chat(
                     "保存用户消息失败 session_id=%s", session_id, exc_info=True,
                 )
 
+            # 「这份报告有什么问题」→ 绑定工作台当前报告 + 面板四维统计（确定性回复）
+            wants_report_issues = is_report_issue_question(body.message)
+            if wants_report_issues and not body.report_id:
+                tip = (
+                    "请先在「审核工作台」打开一份报告，再问「这份报告有什么问题」。"
+                    "我会按审核面板上的严重 / 警告 / 提示 / 跳过四个维度回答。"
+                )
+                yield f"event: thinking\ndata: {json.dumps({'step': 2, 'label': '缺少报告上下文', 'content': '未绑定审核工作台当前报告。'})}\n\n"
+                yield f"event: chunk\ndata: {json.dumps({'content': tip})}\n\n"
+                try:
+                    stream_db.add(RobotChatMessage(
+                        session_id=session_id, role="assistant", content=tip, user_id=user_id,
+                    ))
+                    stream_db.commit()
+                except Exception:
+                    stream_db.rollback()
+                yield f"event: done\ndata: {json.dumps({'session_id': session_id})}\n\n"
+                return
+
+            if wants_report_issues and body.report_id:
+                label = _report_label(stream_db, body.report_id)
+                if body.issue_stats is not None:
+                    stats = normalize_issue_stats(body.issue_stats.model_dump())
+                    source_note = "审核面板实时统计"
+                else:
+                    stats = _db_issue_stats(stream_db, body.report_id)
+                    source_note = "数据库问题表（降级，可能不含面板合成项）"
+                reply = format_report_issue_stats_reply(label, stats)
+                yield f"event: thinking\ndata: {json.dumps({'step': 2, 'label': '读取当前报告问题', 'content': f'已绑定「{label}」，统计来源：{source_note}。'})}\n\n"
+                yield f"event: chunk\ndata: {json.dumps({'content': reply})}\n\n"
+                try:
+                    stream_db.add(RobotChatMessage(
+                        session_id=session_id, role="assistant", content=reply, user_id=user_id,
+                    ))
+                    stream_db.commit()
+                except Exception:
+                    stream_db.rollback()
+                yield f"event: done\ndata: {json.dumps({'session_id': session_id})}\n\n"
+                return
+
             if settings.LLM_API_KEY or settings.LLM_CHAT_API_KEY:
                 understanding = await understand_query(body.message)
                 related = understanding.get("project_related")
                 query_type = understanding.get("query_type")
                 intent_hint = understanding.get("intent") or body.message
                 data_report = None
+
+                # LLM 也可能判为 report_issues：有 report_id 时走确定性统计
+                if query_type == "report_issues" and body.report_id:
+                    label = _report_label(stream_db, body.report_id)
+                    stats = (
+                        normalize_issue_stats(body.issue_stats.model_dump())
+                        if body.issue_stats is not None
+                        else _db_issue_stats(stream_db, body.report_id)
+                    )
+                    reply = format_report_issue_stats_reply(label, stats)
+                    yield f"event: thinking\ndata: {json.dumps({'step': 2, 'label': '识别为当前报告问题查询', 'content': f'已绑定「{label}」，按审核面板四维统计作答。'})}\n\n"
+                    yield f"event: chunk\ndata: {json.dumps({'content': reply})}\n\n"
+                    try:
+                        stream_db.add(RobotChatMessage(
+                            session_id=session_id, role="assistant", content=reply, user_id=user_id,
+                        ))
+                        stream_db.commit()
+                    except Exception:
+                        stream_db.rollback()
+                    yield f"event: done\ndata: {json.dumps({'session_id': session_id})}\n\n"
+                    return
 
                 if query_type == "data_query":
                     # 数据查询 → 确定性计算审核质量指标，LLM 仅组织语言
@@ -320,6 +426,27 @@ async def list_chat_sessions(
             "message_count": r.cnt,
         })
     return {"sessions": sessions}
+
+
+@router.delete("/robot/sessions/{session_id}")
+async def delete_chat_session(
+    session_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """删除当前用户的指定会话（物理删除该 session 下全部消息）"""
+    deleted = (
+        db.query(RobotChatMessage)
+        .filter(
+            RobotChatMessage.session_id == session_id,
+            RobotChatMessage.user_id == current_user.id,
+        )
+        .delete(synchronize_session=False)
+    )
+    if deleted == 0:
+        raise HTTPException(status_code=404, detail="会话不存在或无权删除")
+    db.commit()
+    return {"session_id": session_id, "deleted": deleted}
 
 
 async def _call_llm_stream(

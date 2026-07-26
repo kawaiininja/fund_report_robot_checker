@@ -1,6 +1,6 @@
 # 知识图谱 · 前端架构
 
-[← 返回总览](README.md) | 相关：[后端模块](backend-modules.md) · [业务流程](business-flows.md)
+[← 返回总览](README.md) | 相关：[后端模块](backend-modules.md) · [业务流程](business-flows.md) · [文档库与规则引擎](docs-and-rules-pages.md) · [知识库管理](knowledge-base-page.md) · [统计分析](analytics-page.md) · [系统管理](admin-page.md)
 
 > 路径根：`frontend/src/`。技术栈：Vue 3 + Vite + Pinia + Vue Router + axios + ECharts。
 
@@ -28,17 +28,17 @@ graph LR
 | Path | View 文件 | 职责 | 权限 |
 |---|---|---|---|
 | `/login` | `LoginView.vue` | 登录 | 公开 |
-| `/` → `/dashboard` | `DashboardView.vue` | KPI、工作流监控、扫描状态、机器人日记摘要 | 登录 |
+| `/` → `/dashboard` | `DashboardView.vue` | KPI、**批量处理流程监控**（启停扫描）、扫描状态、机器人日记摘要 | 登录 |
 | `/reports` | `ReportsView.vue` | 报告列表/筛选/分页/批量上传 | 登录 |
 | `/audit`, `/audit/:reportId` | `AuditWorkbenchView.vue` | ★ 三栏审核工作台：文档树 + 内容查看 + 5 页签审核面板 | 登录 |
 | `/issues` | `IssuesView.vue` | 全局问题列表/筛选/批量导出 | 登录 |
-| `/docs` | `DocsView.vue` | 文档库 + 上传 | 登录 |
-| `/rules` | `RulesView.vue` | 规则引擎页签：报告分类/数据提取/勾稽公式 | 登录 |
-| `/formula-editor` → `/rules?tab=formulaEditor` | `FormulaEditorView.vue` | 公式编辑/dry-run/批量校验 | 登录 |
-| `/knowledge-base` | `KnowledgeBaseView.vue` | 基金管理 + 报告模板管理页签 | 登录 |
-| `/funds` → `/knowledge-base` | `FundsView.vue` | 基金独立页（亦内嵌于知识库） | 登录 |
-| `/analytics` | `AnalyticsView.vue` | 图表/趋势/问题分布/成本节省 | 登录 |
-| `/admin` | `AdminView.vue` | 用户管理/审计日志/扫描配置/系统配置 | **admin** |
+| `/docs` | `DocsView.vue` | 文档库：定期报告(真实)/法律·公告(Mock) + 关联关系图；详见 [文档库与规则引擎](docs-and-rules-pages.md) | 登录 |
+| `/rules` | `RulesView.vue` | 规则引擎六 Tab：分类/基金信息/提取/钩稽/公式编辑器/账务提取；详见 [文档库与规则引擎](docs-and-rules-pages.md) | 登录 |
+| `/formula-editor` → `/rules?tab=formulaEditor` | `FormulaEditorView.vue` | 公式编辑/dry-run/批量校验（嵌入规则引擎页） | 登录 |
+| `/knowledge-base` | `KnowledgeBaseView.vue` | 知识库三 Tab：产品管理 / 模板管理 / 历史问题库；详见 [知识库管理](knowledge-base-page.md) | 登录 |
+| `/funds` → `/knowledge-base` | （重定向） | 原 Funds 独立页已并入知识库「产品管理」 | 登录 |
+| `/analytics` | `AnalyticsView.vue` | 审文绩效看板：九模块 KPI/趋势/分布/雷达/热力/规则/成长线/成本；详见 [统计分析](analytics-page.md) | 登录 |
+| `/admin` | `AdminView.vue` | 六 Tab：用户/数据源(mock)/审计日志/扫描/全局配置/页面模块；详见 [系统管理](admin-page.md) | **admin** |
 | `/robot-diary` | `RobotDiaryView.vue` | 机器人工作日记全览 | 登录 |
 | `/:pathMatch(.*)*` | `NotFoundView.vue` | 404 | 公开 |
 
@@ -78,7 +78,9 @@ graph TB
 | Composable | 职责 | 使用方 |
 |---|---|---|
 | `useAuditWorkbench.ts` | 工作台数据加载与 UI 状态 | `AuditWorkbenchView` |
-| `usePageConfig.ts` | 页面模块加载、视图状态水合、防抖自动保存（409 冲突重试）、草稿 CRUD | `RulesView`, `KnowledgeBaseView`, `AdminView` |
+| `usePageConfig.ts` | 页面模块加载、视图状态水合、防抖自动保存（409 冲突重试）、草稿 CRUD | `RulesView`, `KnowledgeBaseView`, `AdminView`, `AnalyticsView`（经 `useAnalyticsModules`） |
+| `views/analytics/useAnalyticsData.ts` | 统计分析八路并行拉数、季度/天数、洞察文案 | `AnalyticsView` |
+| `views/analytics/useAnalyticsModules.ts` | 注册表显隐/排序 + `_global.hiddenModules` | `AnalyticsView` |
 | `useQuickPagination.ts` | 9 按钮快速分页器 | Reports / Docs / Admin / Issues / Funds / KnowledgeBase |
 
 ## API 传输层（api/client.ts）
@@ -91,16 +93,16 @@ graph TB
 
 | 页面 | API 模块 | 后端端点（示例） |
 |---|---|---|
-| DashboardView | analytics, issue, report, robot, scan_task, scanner | `/analytics/dashboard`, `/issues`, `/reports`, `/robot/diary`, `/scan-tasks`, `/scanner/status` |
+| DashboardView | analytics, issue, report, robot, scan_task, scanner | `/analytics/dashboard`（含 `pipeline` 五阶段）、`/scanner/start|stop|status`、`/scanner/scan-now`、`/scan-tasks`、`/robot/diary` 等；批量处理见 [业务流程 §1.1](business-flows.md#11-批量处理流程文件夹扫描管线) |
 | ReportsView | report, accountData, auditData | `/reports`, `/reports/upload`, `/reports/{id}/download`, `/reports/{id}/account-files` |
 | AuditWorkbenchView | report | `/reports/{id}/content`, `/reports/{id}/issues`, `/reports/{id}/audit`, `/reports/{id}/reconciliation-matrix`, `/reports/{id}/cross-period`, `/reports/{id}/ufa-reconciliations`, `/reports/{id}/submit-review`, `/tasks/{id}/progress` |
 | IssuesView | issue | `/issues`, `/issues/{id}/status` |
-| DocsView | report (doc 子集) | `/docs`, `/docs/upload`, `/docs/{id}/versions` |
-| RulesView | accountExtractionRules, extractionRules, fundInfo, reconRules, pageConfig | `/account-extraction-rules`, `/extraction-rules`, `/fund-info`, `/recon-rules`, `/page-config/*` |
+| DocsView | report（定期报告）+ docs | `/reports*`（已完成列表）、`/docs`, `/docs/upload`, `/docs/{id}/versions`；模块说明见 [文档库与规则引擎](docs-and-rules-pages.md) |
+| RulesView | rule, accountExtractionRules, extractionRules, fundInfo, reconRules, pageConfig | `/rules/unified*`, `/account-extraction-rules`, `/extraction-rules`, `/fund-info`, `/recon-rules`, `/page-config/*`；Tab 矩阵见 [文档库与规则引擎](docs-and-rules-pages.md) |
 | FormulaEditorView | report, formulaEditor | `/recon-rules/validate`, `/formula-editor/batch-validate`, `/formula-editor/dry-run` |
-| KnowledgeBaseView / FundsView | fund, issueLibrary, reportTemplate | `/funds`, `/funds/import`, `/issue-library`, `/report-templates` |
-| AnalyticsView | analytics | `/analytics/{dashboard,summary,trend,issue-distribution,rule-performance,heatmap,robot-performance,cost-savings,...}` |
-| AdminView | admin, pageConfig, scanner | `/admin/users`, `/admin/audit-logs`, `/admin/system-config`, `/scanner/*` |
+| KnowledgeBaseView | fund, issueLibrary, reportTemplate | `/funds*`, `/issue-library*`, `/report-templates*`；三 Tab 说明见 [知识库管理](knowledge-base-page.md) |
+| AnalyticsView | analytics | `/analytics/{summary,trend,issue-distribution,rule-performance,heatmap,robot-performance,cost-savings,growth-timeline}`；九模块说明见 [统计分析](analytics-page.md)（`dashboard` 属 DashboardView） |
+| AdminView | admin, pageConfig, scanner, dictionary | `/admin/users`, `/admin/system-config`, `/scanner/*`, `/page-config/*`, `/dictionary*`；六 Tab 与 mock/缺口见 [系统管理](admin-page.md)（`audit-logs` 后端装饰器当前缺失） |
 | RobotDiaryView | robot | `/robot/diary` |
 | LoginView | auth | `/auth/login`, `/auth/me`, `/auth/change-password` |
 
@@ -117,4 +119,5 @@ graph TB
 
 ## 已知事项
 
-- `api/knowledgeBase.ts` 当前使用 localStorage mock，真实 `/knowledge-bases` 端点被注释（技术债）。
+- `api/knowledgeBase.ts` 当前使用 localStorage mock，真实 `/knowledge-bases` 端点被注释（技术债）；**知识库管理页未使用该 mock**，实际三 Tab 见 [knowledge-base-page.md](knowledge-base-page.md)。
+- 文档库法律/公告 Tab 与关联关系图为前端示意；规则引擎六 Tab 与配置→审核边界见 [docs-and-rules-pages.md](docs-and-rules-pages.md)。

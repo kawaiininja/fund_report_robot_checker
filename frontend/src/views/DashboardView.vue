@@ -278,7 +278,7 @@ onMounted(async () => {
           total: s.total,
           done: s.done,
           pct: s.pct,
-          status: s.status,
+          status: s.pct >= 100 ? 'completed' : s.status,
           sub: s.sub,
         }))
         if (d.pipeline.overview) {
@@ -297,8 +297,8 @@ onMounted(async () => {
           { icon: '📥', label: '文件读取', total, done: 0, pct: 0, status: 'pending', sub: '等待扫描' },
           { icon: '📂', label: '文件分拣', total, done: 0, pct: 0, status: 'pending', sub: '按基金类型归类' },
           { icon: '🔍', label: '信息提取', total, done: 0, pct: 0, status: 'pending', sub: '结构化入库' },
-          { icon: '🤖', label: '审文审核', total, done: auditing + completed, pct: total ? Math.round(((auditing + completed) / total) * 100) : 0, status: auditing > 0 ? 'current' : 'pending', sub: `审核中 ${auditing} 份` },
-          { icon: '✅', label: '结果复核', total, done: completed, pct: total ? Math.round((completed / total) * 100) : 0, status: completed > 0 ? 'current' : 'pending', sub: `待复核 ${d.reports?.pending_review ?? 0} 份` },
+          { icon: '🤖', label: '审文审核', total, done: auditing + completed, pct: total ? Math.round(((auditing + completed) / total) * 100) : 0, status: total > 0 && auditing + completed >= total ? 'completed' : auditing > 0 ? 'current' : 'pending', sub: `审核中 ${auditing} 份` },
+          { icon: '✅', label: '结果复核', total, done: completed, pct: total ? Math.round((completed / total) * 100) : 0, status: total > 0 && completed >= total ? 'completed' : completed > 0 ? 'current' : 'pending', sub: `待复核 ${d.reports?.pending_review ?? 0} 份` },
         ]
       }
 
@@ -532,7 +532,7 @@ function throughputAreaPoints(): string {
         >
           <div class="p-icon" :class="stage.status === 'current' ? 'p-robot' : stage.status === 'completed' ? 'p-green' : ''">
             {{ stage.icon }}
-            <span v-if="stage.status === 'current' || stage.status === 'completed'" class="p-pulse" :style="{ animationDelay: i * 0.3 + 's' }"></span>
+            <span v-if="stage.status === 'current'" class="p-pulse" :style="{ animationDelay: i * 0.3 + 's' }"></span>
           </div>
           <div class="p-name" :style="stage.status === 'current' ? 'color: var(--robot)' : stage.status === 'completed' ? 'color: var(--success)' : ''" :class="{ 'p-name-link': stage.label === '结果复核' }" :tabindex="stage.label === '结果复核' ? 0 : undefined" :role="stage.label === '结果复核' ? 'link' : undefined" :aria-label="stage.label === '结果复核' ? '前往报告中心' : undefined" @click="stage.label === '结果复核' && $router.push('/reports')" @keydown.enter="stage.label === '结果复核' && $router.push('/reports')">{{ stage.label }}{{ stage.label === '结果复核' ? ' →' : '' }}</div>
           <div class="p-progress">
@@ -963,6 +963,7 @@ function throughputAreaPoints(): string {
 
 .p-progress-green {
   background: var(--success);
+  animation: none;
 }
 
 .p-progress-robot {

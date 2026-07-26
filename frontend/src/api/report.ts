@@ -675,6 +675,9 @@ export interface UfaReconciliationResult {
   rightValue: string | null
   diffValue: string | null
   message: string | null
+  missingFields: string[]
+  placeholderFields: string[]
+  valueOrigin: string
 }
 
 export interface UfaReconciliationsResponse {
@@ -706,6 +709,9 @@ export async function getUfaReconciliations(
       rightValue: r.right_value == null ? null : String(r.right_value),
       diffValue: r.diff_value == null ? null : String(r.diff_value),
       message: r.message == null ? null : String(r.message),
+      missingFields: Array.isArray(r.missing_fields) ? r.missing_fields.map(String) : [],
+      placeholderFields: Array.isArray(r.placeholder_fields) ? r.placeholder_fields.map(String) : [],
+      valueOrigin: String(r.value_origin ?? 'real'),
     })),
   }
 }

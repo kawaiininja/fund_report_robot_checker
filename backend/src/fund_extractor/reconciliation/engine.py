@@ -12,6 +12,7 @@ from ..config.fund_registry import FundRegistry
 from ..config.reconciliation_rules import ReconciliationRules
 from ..observability.errors import ErrorCode, ReconStatus
 from ..output.sqlite_sink import SQLiteSink
+from ..ufa.address import ExtractedField
 from ..ufa.store import UFAStore
 from .data_loader import ExtractionRunMeta, SQLiteReconciliationDataLoader
 from .evaluator import FormulaEvaluator
@@ -152,7 +153,11 @@ class ReconciliationEngine:
             }
             store = self.data_loader.load_combined_store(extract_run_id, prefixed_run_ids)
         else:
-            store = current_store
+            # 季报/中报当期公式常写成「一季报_… / 中报_…」；把本期字段别名挂上
+            # 对应前缀，才能在 current scope 命中无前缀的提取结果。
+            store = self._with_self_period_aliases(
+                current_store, self._self_period_prefix_tokens(meta),
+            )
 
         establish_date = self._resolve_establish_date(meta, fund_registry)
         rule_list, skipped_new_fund_rules, skipped_missing_history = self._filter_rules_for_context(
@@ -361,6 +366,99 @@ class ReconciliationEngine:
     def _all_cross_period_prefix_tokens(self) -> set[str]:
         return set(self.CROSS_PERIOD_PREFIXES) | set(self.CROSS_PERIOD_PREFIX_ALIASES)
 
+    def _self_period_canonical_prefixes(self, meta: ExtractionRunMeta | None) -> set[str]:
+        """Canonical prefixes that mean "this report" rather than history.
+
+        Quarterly/semi current-sheet formulas are often authored as
+        ``一季报_…`` / ``中报_…``. Those must run in ``scope=current`` against
+        the current extract, not be treated as cross-period history.
+        """
+        if meta is None:
+            return set()
+        rt = (meta.report_type or "").strip()
+        rt_l = rt.lower()
+        period = meta.period or ""
+
+        if rt in {"中报"} or rt_l in {"semi", "semiannual"} or "中报" in rt:
+            return {"中报"}
+        if rt in {"年报"} or rt_l in {"annual", "yearly"} or "年报" in rt:
+            # Annual current formulas are unprefixed.
+            return set()
+
+        quarter: int | None = None
+        match = re.search(r"Q(\d)", period, re.IGNORECASE)
+        if match:
+            quarter = int(match.group(1))
+        elif rt_l in {"q1", "1q"} or rt in {"一季报"} or "1季" in rt:
+            quarter = 1
+        elif rt_l in {"q2", "2q"} or rt in {"二季报"} or "2季" in rt:
+            quarter = 2
+        elif rt_l in {"q3", "3q"} or rt in {"三季报"} or "3季" in rt:
+            quarter = 3
+        elif rt_l in {"q4", "4q"} or rt in {"四季报"} or "4季" in rt:
+            quarter = 4
+        elif "季报" in rt or rt_l in {"quarterly", "季报"}:
+            # Generic 季报 without quarter → derive from period_end-like period.
+            match = re.search(r"Q(\d)", period, re.IGNORECASE)
+            if match:
+                quarter = int(match.group(1))
+
+        if quarter in {1, 2, 3, 4}:
+            return {f"{quarter}季度报"}
+        return set()
+
+    def _self_period_prefix_tokens(self, meta: ExtractionRunMeta | None) -> set[str]:
+        """Canonical + alias tokens for the current report period."""
+        canonical = self._self_period_canonical_prefixes(meta)
+        if not canonical:
+            return set()
+        tokens = set(canonical)
+        for alias, target in self.CROSS_PERIOD_PREFIX_ALIASES.items():
+            if target in canonical:
+                tokens.add(alias)
+        return tokens
+
+    def _with_self_period_aliases(self, store: UFAStore, prefix_tokens: set[str]) -> UFAStore:
+        """Duplicate current fields under self-period prefixes for formula lookup."""
+        if not prefix_tokens:
+            return store
+        aliased = UFAStore()
+        for field in store.fields:
+            aliased.add(field)
+            ufa = field.ufa or ""
+            if not ufa:
+                continue
+            # Skip fields that already carry a report-period prefix.
+            head = ufa.split("_", 1)[0] if "_" in ufa else ""
+            if head in self._all_cross_period_prefix_tokens():
+                continue
+            for token in prefix_tokens:
+                aliased.add(
+                    ExtractedField(
+                        table_name=field.table_name,
+                        share=field.share,
+                        sub_table=field.sub_table,
+                        item=field.item,
+                        period=field.period,
+                        column_name=field.column_name,
+                        raw_value=field.raw_value,
+                        numeric_value=field.numeric_value,
+                        ufa=f"{token}_{ufa}",
+                        source_table_index=field.source_table_index,
+                        source_row=field.source_row,
+                        source_col=field.source_col,
+                    )
+                )
+        return aliased
+
+    def _strip_leading_report_prefix(self, ref: str) -> str:
+        tokens = self._all_cross_period_prefix_tokens()
+        for token in sorted(tokens, key=len, reverse=True):
+            prefix = f"{token}_"
+            if ref.startswith(prefix):
+                return ref[len(prefix):]
+        return ref
+
     def _extract_cross_period_prefixes(self, formulas: Iterable[str]) -> set[str]:
         prefixes: set[str] = set()
         tokens = self._all_cross_period_prefix_tokens()
@@ -392,12 +490,22 @@ class ReconciliationEngine:
         """
         actual_shares = self._actual_shares(current_store, fund_type=fund_type)
         current_tables = self._current_tables(current_store)
+        self_canonical = self._self_period_canonical_prefixes(meta)
+        self_tokens = self._self_period_prefix_tokens(meta)
+        report_type = (meta.report_type or "").strip() if meta is not None else ""
+        report_quarter = self._meta_quarter(meta)
 
         result = []
         skipped_for_new_fund = []
         skipped_missing_history: list[tuple[ReconciliationRule, str]] = []
         routed_foreign_internal = 0
         for rule in rules:
+            if report_type and not rule.is_applicable_for_report(report_type, report_quarter):
+                if scope in {"cross", "all"}:
+                    skipped_missing_history.append(
+                        (rule, "规则不适用本期报告类型，跳过")
+                    )
+                continue
             refs = self._formula_field_refs(rule.formula)
             if refs is None:
                 result.append(rule)
@@ -406,21 +514,32 @@ class ReconciliationEngine:
                 continue
             needed_prefixes = self._cross_period_prefixes_in_refs(refs)
             if scope == "current":
-                # Current-period runs must not evaluate cross-period formulas.
-                if needed_prefixes:
+                # True history prefixes must not run in current scope.
+                # Self-period prefixes (一季报_/中报_ on the matching report) stay.
+                foreign_prefixes = needed_prefixes - self_canonical
+                if foreign_prefixes:
                     continue
                 # Skip rules that need note tables never extracted for this fund
                 # (stock notes on bond funds, open-end tables on REITs, …).
-                if self._references_missing_current_table(refs, current_tables):
+                if self._references_missing_current_table(
+                    refs,
+                    current_tables,
+                    self_prefix_tokens=self_tokens,
+                    report_type=report_type,
+                ):
                     continue
             elif scope in {"cross", "all"}:
                 # 分流：仅引用单一历史前缀、无本期字段的公式（如 中报_A=中报_B）
                 # 属于该历史报告的内部勾稽，不应出现在本期跨期结果里。
+                # 若该前缀恰为本期（季报审一季报公式），应由 current scope 承接。
                 if self._is_foreign_period_internal_rule(refs):
                     routed_foreign_internal += 1
                     continue
-                # 跳过被标记为不适用跨期的规则（如 3.2.1 滚动窗口指标）
-                if rule.skip_cross:
+                # 滚动窗口跨期等值无业务意义（过去N月/年随报告期平移）。
+                # skip_cross 元数据 + 引擎自动识别双保险；不含「自合同生效起至今」。
+                if rule.skip_cross or self._same_rolling_window_across_periods(
+                    rule.formula, needed_prefixes
+                ):
                     skipped_missing_history.append(
                         (rule, "不适用跨期比对（公式涉及滚动窗口指标，不同报告期计算窗口不同）")
                     )
@@ -433,7 +552,19 @@ class ReconciliationEngine:
                     else:
                         skipped_missing_history.append((rule, reason))
                     continue
-                if self._references_missing_current_table(refs, current_tables):
+                # 年报专期间列（…_本年度/_上年度/_前年度 结尾）在中报/季报的对应
+                # 表中不存在，本期侧只能落入 placeholder 0，产生伪 failed。
+                if self._current_side_requires_annual_periods(refs, meta):
+                    skipped_missing_history.append(
+                        (rule, "本期报告无年度期间列（本年度/上年度/前年度），跳过年报专用跨期勾稽")
+                    )
+                    continue
+                if self._references_missing_current_table(
+                    refs,
+                    current_tables,
+                    self_prefix_tokens=self_tokens,
+                    report_type=report_type,
+                ):
                     continue
                 if (
                     meta is not None
@@ -454,6 +585,60 @@ class ReconciliationEngine:
                 routed_foreign_internal,
             )
         return result, skipped_for_new_fund, skipped_missing_history
+
+    # 分离式标签（…_上年度，期间前有下划线）：中报/季报的 3.1、7.4.x 等表
+    # 根本没有这些列，一律跳过年报专用跨期勾稽。
+    _ANNUAL_PERIOD_SUFFIX_RE = re.compile(
+        r"_(?:本年度|上年度|前年度)(?:（份额[一二三四五六]）)?$"
+    )
+    # 粘合式标签（…_实收基金上年度，期间前无下划线）只跳 上年度/前年度：
+    # 中报 6.3 的「上年度」列是上年同期可比期间（半年），与年报全年度口径
+    # 天然不等，且规则语言无 一中报_ 前缀，同比比对不可表达；
+    # 而 6.3 的「本年度」列就是本期（如 期初 = 去年报期末 的连续性勾稽），
+    # 在中报上合法，不得误伤。
+    _GLUED_PRIOR_PERIOD_SUFFIX_RE = re.compile(
+        r"(?:^|[^_])(?:上年度|前年度)(?:（份额[一二三四五六]）)?$"
+    )
+
+    def _current_side_requires_annual_periods(
+        self,
+        refs: list[str],
+        meta: ExtractionRunMeta | None,
+    ) -> bool:
+        """True when an unprefixed (current-side) ref ends with an annual-only
+        period label and the current report is not an annual report.
+
+        中报/季报的 3.1、7.4.x 等表使用 本期/上期、本期末/上年度末 列，
+        没有 本年度/上年度/前年度 列；注意 「上年度末」 不以 上年度 结尾，
+        不会被本正则误伤。中报 6.3 净资产变动表的「上年度」列是上年同期
+        可比期间（半年），与年报全年度口径不等，粘合式 上年度/前年度
+        （实收基金上年度）同样跳过；其「本年度」列即本期，粘合式 本年度
+        （如实收基金本年度）在中报上合法，保留评估。
+        """
+        if meta is None:
+            return False
+        rt = (meta.report_type or "").strip()
+        if not rt:
+            return False
+        if rt in {"年报"} or "年报" in rt or rt.lower() in {"annual", "yearly"}:
+            return False
+        cross_tokens = self._all_cross_period_prefix_tokens()
+        for ref in refs:
+            head = ref.split("_", 1)[0] if "_" in ref else ""
+            if head in cross_tokens:
+                continue
+            if self._ANNUAL_PERIOD_SUFFIX_RE.search(ref):
+                return True
+            if self._GLUED_PRIOR_PERIOD_SUFFIX_RE.search(ref):
+                return True
+        return False
+
+    @staticmethod
+    def _meta_quarter(meta: ExtractionRunMeta | None) -> int | None:
+        if meta is None:
+            return None
+        match = re.search(r"Q(\d)", meta.period or "", re.IGNORECASE)
+        return int(match.group(1)) if match else None
 
     def _cross_period_prefixes_in_refs(self, refs: list[str]) -> set[str]:
         needed: set[str] = set()
@@ -479,6 +664,37 @@ class ReconciliationEngine:
             if head not in cross_tokens:
                 return False
         return True
+
+    # Calendar-relative windows that shift every report period. Equality across
+    # 一季报/四季报/… is meaningless. Cumulative-from-inception labels are
+    # intentionally absent (自基金合同生效起至今 / 成立以来).
+    _ROLLING_WINDOW_KEYWORDS = (
+        "过去一个月",
+        "过去三个月",
+        "过去六个月",
+        "过去一年",
+        "过去三年",
+        "过去五年",
+    )
+
+    def _same_rolling_window_across_periods(
+        self,
+        formula: str,
+        needed_prefixes: set[str],
+    ) -> bool:
+        """True when both sides use the same rolling window across report periods.
+
+        Example (skip): ``…_过去三个月_份额净值增长率 = 四季报_…_过去三个月_…``
+        Example (keep): ``…_自基金合同生效起至今_… = 四季报_…_自基金合同生效起至今_…``
+        """
+        if not needed_prefixes or "=" not in formula:
+            return False
+        left, right = formula.split("=", 1)
+        left_wins = [kw for kw in self._ROLLING_WINDOW_KEYWORDS if kw in left]
+        right_wins = [kw for kw in self._ROLLING_WINDOW_KEYWORDS if kw in right]
+        if not left_wins or not right_wins:
+            return False
+        return set(left_wins) == set(right_wins)
 
     def _resolve_establish_date(
         self,
@@ -620,19 +836,82 @@ class ReconciliationEngine:
                 prefixes.add(ref.split("_", 1)[0])
         return prefixes
 
-    def _references_missing_current_table(self, refs: list[str], current_tables: set[str]) -> bool:
+    # Formula table names may embed share class: 「6.4.7.8 未分配利润（份额一）」
+    # while extract stores table_name without it: 「6.4.7.8 未分配利润」.
+    _SHARE_IN_TABLE_RE = re.compile(r"[（(]份额[一二三四五六][）)]")
+
+    def _references_missing_current_table(
+        self,
+        refs: list[str],
+        current_tables: set[str],
+        *,
+        self_prefix_tokens: set[str] | None = None,
+        report_type: str = "",
+    ) -> bool:
         cross_tokens = self._all_cross_period_prefix_tokens()
+        self_tokens = self_prefix_tokens or set()
         for ref in refs:
-            if any(ref.startswith(f"{prefix}_") for prefix in cross_tokens):
-                continue
-            table = self._formula_table_name(ref)
-            if table and table not in current_tables:
+            working = ref
+            has_report_prefix = any(ref.startswith(f"{prefix}_") for prefix in cross_tokens)
+            if has_report_prefix:
+                # History prefixes: ignore for current-table presence checks.
+                # Self-period prefixes (一季报_/中报_ on matching report): strip and check.
+                if not any(ref.startswith(f"{token}_") for token in self_tokens):
+                    continue
+                working = self._strip_leading_report_prefix(ref)
+            table = self._formula_table_name(working)
+            if table and not self._table_is_present(table, current_tables, report_type):
                 return True
         return False
+
+    def _table_is_present(
+        self,
+        table: str,
+        current_tables: set[str],
+        report_type: str = "",
+    ) -> bool:
+        """True when *table* exists in the current extract (share/chapter tolerant)."""
+        candidates = self._table_presence_candidates(table, report_type)
+        if candidates & current_tables:
+            return True
+        stripped_current = {
+            self._SHARE_IN_TABLE_RE.sub("", t).strip() for t in current_tables if t
+        }
+        return bool(candidates & stripped_current)
+
+    def _table_presence_candidates(self, table: str, report_type: str) -> set[str]:
+        from fund_extractor.utils.chapter_mapping import normalize_collected_table
+
+        variants = {table, self._SHARE_IN_TABLE_RE.sub("", table).strip()}
+        target = self._chapter_target_report_type(report_type)
+        if target:
+            for base in list(variants):
+                remapped = normalize_collected_table(base, target)
+                variants.add(remapped)
+                variants.add(self._SHARE_IN_TABLE_RE.sub("", remapped).strip())
+        return {v for v in variants if v}
+
+    @staticmethod
+    def _chapter_target_report_type(report_type: str) -> str:
+        rt = (report_type or "").strip()
+        rt_l = rt.lower()
+        if rt in {"中报"} or rt_l in {"semi", "semiannual"} or "中报" in rt:
+            return "中报"
+        if (
+            rt in {"季报", "一季报", "二季报", "三季报", "四季报"}
+            or rt_l in {"quarterly", "q1", "q2", "q3", "q4", "1q", "2q", "3q", "4q"}
+            or "季报" in rt
+        ):
+            return "季报"
+        return ""
 
     def _formula_table_name(self, ref: str) -> str | None:
         if "_" not in ref:
             return None
-        table = ref.split("_", 1)[0]
+        # Strip a leading report-period prefix so table detection sees ``5.1 …``.
+        working = self._strip_leading_report_prefix(ref)
+        if "_" not in working:
+            return None
+        table = working.split("_", 1)[0]
         return table if re.match(r"^\d", table) or "表" in table else None
 

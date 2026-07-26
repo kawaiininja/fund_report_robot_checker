@@ -21,6 +21,25 @@ class FormulaEvaluationError(ValueError):
 
 
 class FormulaEvaluator:
+    # Keep in sync with ReconciliationEngine.CROSS_PERIOD_PREFIXES / PREFIX_ALIASES
+    # and UFAStore.PREFIX_MAP. Used to detect cross-period formulas and to avoid
+    # treating historical absence as a current-table hit.
+    _CROSS_PERIOD_PREFIXES = (
+        "去年报",
+        "前年报",
+        "中报",
+        "一季报",
+        "二季报",
+        "三季报",
+        "四季报",
+        "去年年报",
+        "前年年报",
+        "4季度报",
+        "3季度报",
+        "2季度报",
+        "1季度报",
+    )
+
     def __init__(
         self,
         tolerance: Decimal | str = Decimal("0.01"),
@@ -59,9 +78,10 @@ class FormulaEvaluator:
 
         missing: list[str] = []
         blank: list[str] = []
+        placeholder: list[str] = []
         try:
-            left = self._eval(equation.left, store, missing, blank)
-            right = self._eval(equation.right, store, missing, blank)
+            left = self._eval(equation.left, store, missing, blank, placeholder)
+            right = self._eval(equation.right, store, missing, blank, placeholder)
         except FormulaEvaluationError as exc:
             if str(exc) == ErrorCode.E_SUBTABLE_AMBIGUOUS.value:
                 return ReconciliationResult(
@@ -74,6 +94,7 @@ class FormulaEvaluator:
                 formula=equation.source,
                 status="evaluation_failed",
                 missing_fields=missing,
+                placeholder_fields=self._dedupe(placeholder),
                 message=str(exc),
             )
 
@@ -84,17 +105,31 @@ class FormulaEvaluator:
                 left_value=left,
                 right_value=right,
                 missing_fields=self._dedupe(missing),
+                placeholder_fields=self._dedupe(placeholder),
             )
 
-        # Blank ("—"/"") coerced to 0 on one side only → treat as extraction gap,
-        # not a numeric mismatch (e.g. 股票公允价值本年度 blank while 股票投资有值).
+        # Blank ("—"/"") coerced to 0 on one side only.
+        # Current-period: treat as extraction gap (e.g. 股票公允价值本年度 blank
+        # while 股票投资有值) → field_missing.
+        # Cross-period: disclosure N/A on one report (e.g. C-share 过去三年 was
+        # "-" before the 3-year window) → skip equality, do not raise 提取缺失.
         if blank and ((left == 0 and right != 0) or (right == 0 and left != 0)):
+            if self._formula_has_cross_period_ref(equation.source):
+                return ReconciliationResult(
+                    formula=equation.source,
+                    status=ReconStatus.SKIPPED.value,
+                    left_value=left,
+                    right_value=right,
+                    placeholder_fields=self._dedupe(placeholder),
+                    message="跨期一侧为披露空值（-），不适用等值比对",
+                )
             return ReconciliationResult(
                 formula=equation.source,
                 status="field_missing",
                 left_value=left,
                 right_value=right,
                 missing_fields=self._dedupe(blank),
+                placeholder_fields=self._dedupe(placeholder),
                 message="一侧字段为空（非数值零），按提取缺失处理",
             )
 
@@ -125,6 +160,7 @@ class FormulaEvaluator:
                         right_value=right,
                         diff_value=diff,
                         message="子集口径：含「其中」一侧不超过另一侧，视为通过",
+                        placeholder_fields=self._dedupe(placeholder),
                     )
 
         return ReconciliationResult(
@@ -133,6 +169,7 @@ class FormulaEvaluator:
             left_value=left,
             right_value=right,
             diff_value=diff,
+            placeholder_fields=self._dedupe(placeholder),
         )
 
     def _try_code_string_equality(
@@ -180,31 +217,57 @@ class FormulaEvaluator:
             message="代码字段按字符串等比对（保留前导零）",
         )
 
+    _SHARE_IN_TABLE_RE = re.compile(r"[（(]份额[一二三四五六][）)]")
+
+    @classmethod
+    def _formula_has_cross_period_ref(cls, formula: str) -> bool:
+        """True when the formula references another report via a period prefix."""
+        return any(f"{prefix}_" in formula for prefix in cls._CROSS_PERIOD_PREFIXES)
+
     def _is_table_extracted(self, token: str, store: UFAStore) -> bool:
         """Check if the table for a missing token was successfully extracted in the current run."""
         # Cross-period prefixed fields must not fall back to 0 when history is absent.
-        cross_prefixes = (
-            "去年报", "前年报", "中报", "一季报", "二季报", "三季报", "四季报",
-            "去年年报", "前年年报", "4季度报", "3季度报", "2季度报", "1季度报",
-        )
-        if any(token.startswith(f"{prefix}_") for prefix in cross_prefixes):
+        if any(token.startswith(f"{prefix}_") for prefix in self._CROSS_PERIOD_PREFIXES):
             return False
         parts = token.split("_")
         if not parts:
             return False
-        prefix = ""
         table_name = parts[0]
         if parts[0] in store.PREFIX_MAP.values() or parts[0] in store.PREFIX_MAP.keys():
             if len(parts) > 1:
-                prefix = parts[0] + "_"
                 table_name = parts[1]
             else:
                 return False
-        table_key = prefix + table_name
-        for key in store._field_keys:
-            if key.startswith(table_key + "_") or key == table_key:
-                return True
+        for candidate in self._table_name_lookup_candidates(table_name):
+            for key in store._field_keys:
+                if key.startswith(candidate + "_") or key == candidate:
+                    return True
         return False
+
+    def _table_name_lookup_candidates(self, table_name: str) -> list[str]:
+        """Share-stripped + annual→midyear/quarter chapter variants of a table head."""
+        from fund_extractor.utils.chapter_mapping import ANNUAL_TO_SEMI, ANNUAL_TO_QUARTERLY
+
+        bases = [table_name]
+        stripped = self._SHARE_IN_TABLE_RE.sub("", table_name).strip()
+        if stripped and stripped not in bases:
+            bases.append(stripped)
+        out: list[str] = []
+        seen: set[str] = set()
+        for base in bases:
+            for candidate in (base,):
+                if candidate and candidate not in seen:
+                    seen.add(candidate)
+                    out.append(candidate)
+            for mapping in (ANNUAL_TO_SEMI, ANNUAL_TO_QUARTERLY):
+                for annual_prefix, target_prefix in mapping.items():
+                    if base.startswith(annual_prefix):
+                        remapped = target_prefix + base[len(annual_prefix) :]
+                        if remapped and remapped not in seen:
+                            seen.add(remapped)
+                            out.append(remapped)
+                        break
+        return out
 
     def _eval(
         self,
@@ -212,9 +275,12 @@ class FormulaEvaluator:
         store: UFAStore,
         missing: list[str],
         blank: list[str] | None = None,
+        placeholder: list[str] | None = None,
     ) -> Decimal:
         if blank is None:
             blank = []
+        if placeholder is None:
+            placeholder = []
         if isinstance(expr, Number):
             return expr.value
         if isinstance(expr, FieldRef):
@@ -234,14 +300,15 @@ class FormulaEvaluator:
                     missing.append(expr.token)
                     return Decimal("0")
                 if self._is_table_extracted(expr.token, store):
+                    placeholder.append(expr.token)
                     return Decimal("0")
                 missing.append(expr.token)
                 return Decimal("0")
             return value
         if isinstance(expr, BinaryOp):
             missing_before = len(missing)
-            left = self._eval(expr.left, store, missing, blank)
-            right = self._eval(expr.right, store, missing, blank)
+            left = self._eval(expr.left, store, missing, blank, placeholder)
+            right = self._eval(expr.right, store, missing, blank, placeholder)
             if expr.op == "+":
                 return left + right
             if expr.op == "-":
@@ -254,7 +321,7 @@ class FormulaEvaluator:
                 return left / right
             raise FormulaEvaluationError(f"unsupported operator: {expr.op}")
         if isinstance(expr, FunctionCall):
-            return self._eval_function(expr, store, missing, blank)
+            return self._eval_function(expr, store, missing, blank, placeholder)
         raise FormulaEvaluationError(f"unsupported expression: {expr!r}")
 
     def _eval_function(
@@ -263,13 +330,16 @@ class FormulaEvaluator:
         store: UFAStore,
         missing: list[str],
         blank: list[str] | None = None,
+        placeholder: list[str] | None = None,
     ) -> Decimal:
         if blank is None:
             blank = []
+        if placeholder is None:
+            placeholder = []
         name = expr.name.upper()
         if name == "ROUND":
-            value = self._eval(expr.args[0], store, missing, blank)
-            places = self._eval(expr.args[1], store, missing, blank)
+            value = self._eval(expr.args[0], store, missing, blank, placeholder)
+            places = self._eval(expr.args[1], store, missing, blank, placeholder)
             try:
                 quant = Decimal("1").scaleb(-int(places))
                 return value.quantize(quant, rounding=ROUND_HALF_UP)
@@ -277,10 +347,10 @@ class FormulaEvaluator:
                 raise FormulaEvaluationError("invalid ROUND precision") from exc
 
         if name == "SUM":
-            return self._eval_sum(expr.args[0], store, missing, blank)
+            return self._eval_sum(expr.args[0], store, missing, blank, placeholder)
 
         if name == "MIN":
-            values = [self._eval(arg, store, missing, blank) for arg in expr.args]
+            values = [self._eval(arg, store, missing, blank, placeholder) for arg in expr.args]
             return min(values)
 
         raise FormulaEvaluationError(f"unsupported function: {expr.name}")
@@ -295,9 +365,12 @@ class FormulaEvaluator:
         store: UFAStore,
         missing: list[str],
         blank: list[str] | None = None,
+        placeholder: list[str] | None = None,
     ) -> Decimal:
         if blank is None:
             blank = []
+        if placeholder is None:
+            placeholder = []
         if isinstance(expr, FieldRef):
             if store.has_sub_table_ambiguity(expr.token):
                 missing.append(expr.token)
@@ -332,12 +405,13 @@ class FormulaEvaluator:
                 return sum(prefix_values, Decimal("0"))
 
             if self._is_table_extracted(expr.token, store):
+                placeholder.append(expr.token)
                 return Decimal("0")
 
             missing.append(expr.token)
             return Decimal("0")
 
-        return self._eval(expr, store, missing, blank)
+        return self._eval(expr, store, missing, blank, placeholder)
 
     @staticmethod
     def _subordinate_share_total_alias(token: str) -> str | None:

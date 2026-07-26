@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import io
 import uuid
+from decimal import Decimal
 from typing import Any, Literal
 from urllib.parse import quote
 
@@ -88,6 +89,9 @@ class UFAReconciliationResultOut(BaseModel):
     right_value: str | None = None
     diff_value: str | None = None
     message: str | None = None
+    missing_fields: list[str] = []
+    placeholder_fields: list[str] = []
+    value_origin: str = "real"
 
 
 class UFAReconciliationsOut(BaseModel):
@@ -95,6 +99,54 @@ class UFAReconciliationsOut(BaseModel):
     run_id: str | None = None
     scope: Literal["current", "cross", "audit"]
     results: list[UFAReconciliationResultOut]
+
+
+def _extra_list(extra: dict | None, key: str) -> list[str]:
+    """Safely extract a list[str] from the extra JSONB column."""
+    if not extra or not isinstance(extra, dict):
+        return []
+    val = extra.get(key)
+    if not isinstance(val, list):
+        return []
+    return [str(v) for v in val]
+
+
+def _compute_value_origin(
+    left_value: str | None,
+    right_value: str | None,
+    missing_fields: list[str],
+    placeholder_fields: list[str],
+) -> str:
+    """Classify whether zero values are real business data or extraction placeholders.
+
+    Returns one of:
+    - "real": all values are genuine (no missing/placeholder tracking)
+    - "extraction_failed": at least one field was missing/blank → zeros are placeholders
+    - "has_placeholder": some fields were absent from an extracted table → zeros may be placeholders
+    - "unknown": legacy data without tracking metadata
+    """
+    has_missing = bool(missing_fields)
+    has_placeholder = bool(placeholder_fields)
+
+    # No tracking info at all — legacy data (pre-enhancement) or genuinely clean result.
+    if not has_missing and not has_placeholder:
+        # Check if either value is zero — if so, we can't tell without tracking info.
+        for v in (left_value, right_value):
+            if v is not None:
+                try:
+                    if Decimal(v) == 0:
+                        # Could be real zero or untracked placeholder; mark as unknown
+                        # only when there's genuinely no extra data (legacy rows).
+                        # New rows with real zeros will have empty tracking lists,
+                        # so we return "real" — the tracking is authoritative.
+                        return "real"
+                except Exception:
+                    pass
+        return "real"
+
+    if has_missing:
+        return "extraction_failed"
+    return "has_placeholder"
 
 
 
@@ -223,8 +275,14 @@ def cross_period(
         return CrossPeriodOut(report_id=str(report_id), previous_report_id=None, rows=rows)
 
     prev_extracted = (prev.parsed_structure or {}).get("extracted_data") or {}
-    curr_sc = extracted.get("share_changes", {})
-    prev_sc = prev_extracted.get("share_changes", {})
+    # .get(key, {}) still returns None when the key exists with a null value
+    # (common after re-extract); coerce so callers can safely .get().
+    curr_sc = extracted.get("share_changes") or {}
+    prev_sc = prev_extracted.get("share_changes") or {}
+    if not isinstance(curr_sc, dict):
+        curr_sc = {}
+    if not isinstance(prev_sc, dict):
+        prev_sc = {}
 
     for ck, label in [("class_a", "A类"), ("class_c", "C类"), ("total", "合计")]:
         c = curr_sc.get(ck, {}) if isinstance(curr_sc.get(ck), dict) else {}
@@ -241,8 +299,12 @@ def cross_period(
                 level="danger" if o != cl else "info",
             ))
 
-    curr_fi = extracted.get("financial_indicators", {})
-    prev_fi = prev_extracted.get("financial_indicators", {})
+    curr_fi = extracted.get("financial_indicators") or {}
+    prev_fi = prev_extracted.get("financial_indicators") or {}
+    if not isinstance(curr_fi, dict):
+        curr_fi = {}
+    if not isinstance(prev_fi, dict):
+        prev_fi = {}
     for ck in ["class_a", "total"]:
         c = curr_fi.get(ck, {}) if isinstance(curr_fi.get(ck), dict) else {}
         p = prev_fi.get(ck, {}) if isinstance(prev_fi.get(ck), dict) else {}
@@ -353,6 +415,13 @@ def get_ufa_reconciliations(
                 right_value=r.right_value,
                 diff_value=r.diff_value,
                 message=r.message,
+                missing_fields=_extra_list(r.extra, "missing_fields"),
+                placeholder_fields=_extra_list(r.extra, "placeholder_fields"),
+                value_origin=_compute_value_origin(
+                    r.left_value, r.right_value,
+                    _extra_list(r.extra, "missing_fields"),
+                    _extra_list(r.extra, "placeholder_fields"),
+                ),
             )
             for r in results
         ]

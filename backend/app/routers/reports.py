@@ -509,11 +509,14 @@ async def extract_report_data(
     if not settings.LLM_API_KEY:
         raise HTTPException(status_code=503, detail={"code": "LLM_NOT_CONFIGURED", "message": "LLM API Key 未配置"})
 
-    import asyncio
-    from ..services.extraction import extract_structured_data, validate_extraction_data
+    from ..services.extraction import (
+        extract_structured_data,
+        validate_extraction_data,
+        enrich_sections_from_html,
+    )
 
     raw_text = ""
-    sections_dict = []
+    sections_dict: list[dict] = []
 
     # 优先从独立列读取（H-5），回退到 parsed_structure 兼容旧数据
     if r.raw_text:
@@ -521,7 +524,11 @@ async def extract_report_data(
     elif r.parsed_structure:
         raw_text = r.parsed_structure.get("raw_text", "")
 
-    if not raw_text and r.file_url:
+    # 优先复用已切分 sections（避免重解析导致 full_text 错位）
+    if r.parsed_structure and isinstance(r.parsed_structure.get("sections"), list):
+        sections_dict = list(r.parsed_structure["sections"])
+
+    if not sections_dict and not raw_text and r.file_url:
         from ..core.file_safety import safe_resolve_upload_path
         try:
             file_path_obj = safe_resolve_upload_path(r.file_url)
@@ -543,7 +550,7 @@ async def extract_report_data(
                 sections_dict = [s.model_dump() for s in structured.sections]
         except Exception:
             pass
-    elif raw_text and r.parsed_structure:
+    elif not sections_dict and raw_text and r.parsed_structure:
         from ..services.docx_parser import detect_file_type as _detect_file_type
         from ..services.preprocessor import preprocess
         from ..services.docx_preprocessor import preprocess_docx
@@ -563,8 +570,15 @@ async def extract_report_data(
             structured = preprocess(raw_text, report_id=report_id)
         sections_dict = [s.model_dump() for s in structured.sections]
 
-    if not raw_text:
+    if not raw_text and not sections_dict:
         raise HTTPException(status_code=409, detail={"code": "NO_TEXT", "message": "报告无文本内容"})
+
+    # DOCX 表格在 content_html：回填章节纯文本供 LLM 使用
+    sections_dict = enrich_sections_from_html(sections_dict, r.content_html)
+    if not raw_text and sections_dict:
+        raw_text = "\n".join(
+            (s.get("full_text") or "") for s in sections_dict[:8]
+        )
 
     task_list = tasks.split(",") if tasks else None
     result = await extract_structured_data(
@@ -576,15 +590,23 @@ async def extract_report_data(
 
     extracted_data = result.to_parsed_structure_data()
     if extracted_data:
+        from sqlalchemy.orm.attributes import flag_modified
+
         if not r.parsed_structure:
             r.parsed_structure = {}
-        r.parsed_structure["extracted_data"] = extracted_data
+        # 合并写入，避免部分任务成功时冲掉已有字段
+        merged = dict(r.parsed_structure.get("extracted_data") or {})
+        merged.update(extracted_data)
+        r.parsed_structure["extracted_data"] = merged
 
-        warnings = validate_extraction_data(extracted_data)
+        warnings = validate_extraction_data(merged)
         if warnings:
             r.parsed_structure["extraction_warnings"] = warnings
 
+        # JSONB in-place mutation won't persist without flag_modified
+        flag_modified(r, "parsed_structure")
         db.commit()
+        extracted_data = merged
 
     return {
         "report_id": str(r.id),

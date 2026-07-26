@@ -15,6 +15,9 @@ describe('UFA Reconciliations Filtering', () => {
       rightValue: '100',
       diffValue: '0',
       message: '核对一致',
+      missingFields: [],
+      placeholderFields: [],
+      valueOrigin: 'real',
     },
     {
       id: 'result-002',
@@ -27,6 +30,9 @@ describe('UFA Reconciliations Filtering', () => {
       rightValue: '190',
       diffValue: '10',
       message: '不一致',
+      missingFields: [],
+      placeholderFields: [],
+      valueOrigin: 'real',
     },
     {
       id: 'result-003',
@@ -39,6 +45,9 @@ describe('UFA Reconciliations Filtering', () => {
       rightValue: null,
       diffValue: null,
       message: '公式解析异常',
+      missingFields: [],
+      placeholderFields: [],
+      valueOrigin: 'real',
     },
     {
       id: 'result-004',
@@ -51,18 +60,42 @@ describe('UFA Reconciliations Filtering', () => {
       rightValue: null,
       diffValue: null,
       message: '跳过校验',
+      missingFields: [],
+      placeholderFields: [],
+      valueOrigin: 'real',
+    },
+    {
+      id: 'result-005',
+      ruleCode: 'UFA-EXTRACT-001',
+      ruleName: 'UFA 提取过程异常',
+      formula: '',
+      status: 'skipped',
+      severity: 'info',
+      leftValue: null,
+      rightValue: null,
+      diffValue: null,
+      message: 'duplicate UFA values ignored: 1',
+      missingFields: [],
+      placeholderFields: [],
+      valueOrigin: 'real',
     },
   ]
 
-  it('returns all results when filter is "all"', () => {
+  it('returns all non-diagnostic results when filter is "all"', () => {
     const filtered = filterUfaReconciliations(mockResults, 'all')
     expect(filtered).toHaveLength(4)
     expect(filtered[0].ruleCode).toBe('G-001')
+    expect(filtered.map((r) => r.ruleCode)).not.toContain('UFA-EXTRACT-001')
   })
 
   it('returns only mismatch (failed or evaluation_failed) results when filter is "mismatch"', () => {
     const filtered = filterUfaReconciliations(mockResults, 'mismatch')
     expect(filtered).toHaveLength(2)
     expect(filtered.map((r) => r.ruleCode)).toEqual(['G-002', 'G-003'])
+  })
+
+  it('hides EXTRACT soft warnings even when filter is "all"', () => {
+    const filtered = filterUfaReconciliations(mockResults, 'all')
+    expect(filtered.every((r) => !r.ruleCode.startsWith('UFA-EXTRACT-'))).toBe(true)
   })
 })

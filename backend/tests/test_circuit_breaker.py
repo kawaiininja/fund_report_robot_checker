@@ -25,7 +25,6 @@ def test_half_open_after_timeout():
 
 @pytest.mark.asyncio
 async def test_chat_json_fallback_succeeds_in_half_open(monkeypatch):
-    import app.core.circuit_breaker as cb_module
     from app.core.llm_client import LLMClient, LLMClientError
 
     t = [0.0]
@@ -35,8 +34,6 @@ async def test_chat_json_fallback_succeeds_in_half_open(monkeypatch):
     t[0] = 11.0
     assert breaker.allow() is True
     assert breaker.state == "half_open"
-
-    cb_module._llm_breaker = breaker
 
     call_count = [0]
 
@@ -52,7 +49,9 @@ async def test_chat_json_fallback_succeeds_in_half_open(monkeypatch):
 
     monkeypatch.setattr(LLMClient, "_request", fake_request)
 
-    client = LLMClient(api_key="k", api_base="http://x/v1", model="m", max_retries=1)
+    client = LLMClient(
+        api_key="k", api_base="http://x/v1", model="m", max_retries=1, breaker=breaker
+    )
     result = await client.chat_json([{"role": "user", "content": "hi"}])
     assert result["data"] == {"ok": True}
     assert breaker.state == "closed"
@@ -61,16 +60,16 @@ async def test_chat_json_fallback_succeeds_in_half_open(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_chat_stream_respects_circuit_breaker(monkeypatch):
-    import app.core.circuit_breaker as cb_module
     from app.core.llm_client import LLMClient, LLMClientError
     from app.core.metrics import render_prometheus
 
     breaker = CircuitBreaker(failure_threshold=1, recovery_timeout_sec=60)
     breaker.record_failure()
     assert breaker.allow() is False
-    cb_module._llm_breaker = breaker
 
-    client = LLMClient(api_key="k", api_base="http://x/v1", model="m", max_retries=1)
+    client = LLMClient(
+        api_key="k", api_base="http://x/v1", model="m", max_retries=1, breaker=breaker
+    )
     with pytest.raises(LLMClientError, match="circuit_open") as exc:
         async for _ in client.chat_stream([{"role": "user", "content": "hi"}]):
             pass
@@ -80,13 +79,11 @@ async def test_chat_stream_respects_circuit_breaker(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_chat_stream_records_success_and_failure(monkeypatch):
-    import app.core.circuit_breaker as cb_module
     import httpx
     from app.core.llm_client import LLMClient, LLMClientError
     from app.core.metrics import render_prometheus
 
     breaker = CircuitBreaker(failure_threshold=5, recovery_timeout_sec=60)
-    cb_module._llm_breaker = breaker
 
     class FakeStreamResponse:
         status_code = 200
@@ -125,7 +122,9 @@ async def test_chat_stream_records_success_and_failure(monkeypatch):
             return httpx.Response(200, json={}, request=req)
 
     monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
-    client = LLMClient(api_key="k", api_base="http://x/v1", model="m", max_retries=1)
+    client = LLMClient(
+        api_key="k", api_base="http://x/v1", model="m", max_retries=1, breaker=breaker
+    )
     chunks = [c async for c in client.chat_stream([{"role": "user", "content": "hi"}])]
     assert chunks == ["hi"]
     assert breaker.state == "closed"
@@ -152,9 +151,32 @@ async def test_chat_stream_records_success_and_failure(monkeypatch):
             return FailStreamResponse()
 
     monkeypatch.setattr(httpx, "AsyncClient", FailAsyncClient)
-    client2 = LLMClient(api_key="k", api_base="http://x/v1", model="m", max_retries=1)
+    client2 = LLMClient(
+        api_key="k", api_base="http://x/v1", model="m", max_retries=1, breaker=breaker
+    )
     with pytest.raises(LLMClientError):
         async for _ in client2.chat_stream([{"role": "user", "content": "hi"}]):
             pass
     assert breaker._failure_count == 1
     assert 'llm_calls_total{result="error"}' in render_prometheus()
+
+
+def test_audit_and_chat_breakers_are_independent():
+    """审核熔断器与对话熔断器互不影响"""
+    from app.core.circuit_breaker import get_audit_breaker, get_chat_breaker
+
+    audit = get_audit_breaker()
+    chat = get_chat_breaker()
+
+    # 初始状态均为 closed
+    assert audit.state == "closed"
+    assert chat.state == "closed"
+
+    # 审核熔断器连续失败 → 打开
+    for _ in range(5):
+        audit.record_failure()
+    assert audit.state == "open"
+
+    # 对话熔断器不受影响，仍然 closed
+    assert chat.state == "closed"
+    assert chat.allow() is True

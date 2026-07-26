@@ -11,7 +11,15 @@ import {
   type Issue,
 } from '@/api/report'
 import { updateIssueStatus } from '@/api/issue'
-import { sendRobotMessage, getChatHistory, getChatSessions, type RobotChatEvent, type RobotSession } from '@/api/robot'
+import {
+  sendRobotMessage,
+  getChatHistory,
+  getChatSessions,
+  deleteChatSession,
+  type RobotChatEvent,
+  type RobotSession,
+  type RobotIssueStats,
+} from '@/api/robot'
 import { getSummary } from '@/api/analytics'
 import {
   DAILY_BRIEF_PROMPT,
@@ -60,6 +68,8 @@ export const useAuditStore = defineStore('audit', () => {
   const robotMessages = ref<ChatMessage[]>([])
   const robotLoading = ref(false)
   const robotSessions = ref<RobotSession[]>([])
+  /** 审核工作台面板四维统计（严重/警告/提示/跳过），供「这份报告有什么问题」对齐面板 */
+  const robotPanelIssueStats = ref<RobotIssueStats | null>(null)
 
   // 加载状态
   const loading = ref(false)
@@ -219,6 +229,10 @@ export const useAuditStore = defineStore('audit', () => {
     }
   }
 
+  function setRobotPanelIssueStats(stats: RobotIssueStats | null) {
+    robotPanelIssueStats.value = stats
+  }
+
   async function sendRobotChat(message: string) {
     const trimmed = message.trim()
     if (trimmed === DAILY_BRIEF_PROMPT) {
@@ -261,6 +275,7 @@ export const useAuditStore = defineStore('audit', () => {
           }
         },
         robotAbortController.signal,
+        robotPanelIssueStats.value,
       )
     } catch (e: any) {
       if (e?.name === 'AbortError') {
@@ -320,6 +335,14 @@ export const useAuditStore = defineStore('audit', () => {
     await _loadSessionMessages(sessionId)
   }
 
+  async function deleteRobotSession(sessionId: string) {
+    await deleteChatSession(sessionId)
+    robotSessions.value = robotSessions.value.filter((s) => s.session_id !== sessionId)
+    if (robotSessionId.value === sessionId) {
+      newRobotChat()
+    }
+  }
+
   function selectSection(sectionId: string) {
     selectedSectionId.value = sectionId
   }
@@ -349,6 +372,7 @@ export const useAuditStore = defineStore('audit', () => {
     auditProgress.value = 0
     robotSessionId.value = null
     robotMessages.value = []
+    robotPanelIssueStats.value = null
     localStorage.removeItem(ROBOT_SESSION_KEY)
     stopRobotChat()
     loading.value = false
@@ -375,6 +399,7 @@ export const useAuditStore = defineStore('audit', () => {
     robotMessages,
     robotLoading,
     robotSessions,
+    robotPanelIssueStats,
     loading,
     error,
     issuesError,
@@ -385,6 +410,7 @@ export const useAuditStore = defineStore('audit', () => {
     loadIssues,
     startAudit,
     handleIssue,
+    setRobotPanelIssueStats,
     sendRobotChat,
     generateDailyBrief,
     stopRobotChat,
@@ -392,6 +418,7 @@ export const useAuditStore = defineStore('audit', () => {
     restoreRobotChat,
     loadRobotSessions,
     switchRobotSession,
+    deleteRobotSession,
     selectSection,
     selectIssue,
     clearError,

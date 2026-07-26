@@ -229,6 +229,7 @@ class DbConfigLoader:
                 "excluded_fund_codes": getattr(row, "excluded_fund_codes", None) or [],
                 "applicable_fund_types": getattr(row, "applicable_fund_types", None) or [],
                 "excluded_fund_types": getattr(row, "excluded_fund_types", None) or [],
+                "applicable_report_types": getattr(row, "applicable_report_types", None) or [],
                 "remark": getattr(row, "remark", None) or "",
             }
 
@@ -245,6 +246,7 @@ class DbConfigLoader:
                 excluded_fund_types=meta["excluded_fund_types"],
                 applicable_fund_codes=meta["applicable_fund_codes"],
                 excluded_fund_codes=meta["excluded_fund_codes"],
+                applicable_report_types=meta["applicable_report_types"],
                 remark=meta["remark"],
             )
 
@@ -274,6 +276,7 @@ class DbConfigLoader:
                     excluded_fund_types=row.excluded_fund_types or [],
                     applicable_fund_codes=meta.get("applicable_fund_codes", []),
                     excluded_fund_codes=meta.get("excluded_fund_codes", []),
+                    applicable_report_types=row.applicable_report_types or [],
                     remark=meta.get("remark", "")
                     or (row.applicable_report_types and "; ".join(row.applicable_report_types))
                     or "",

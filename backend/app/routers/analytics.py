@@ -267,7 +267,7 @@ async def robot_performance(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """审文能力雷达 — 按 Rule.category 聚合各维度得分"""
+    """审文能力雷达 — 按 issue_source（审核通道）聚合各维度得分"""
     return compute_robot_performance(db)
 
 

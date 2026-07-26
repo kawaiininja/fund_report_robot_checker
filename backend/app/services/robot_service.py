@@ -228,19 +228,86 @@ _KG_SYSTEM_PROMPT = """你是基金定期报告审核系统的智能助手（审
 _UNDERSTAND_PROMPT = """请对以下用户问题进行语义理解，用于路由与检索。
 仅输出 JSON，不要输出其他内容：
 {{"intent": "一句话概括用户意图",
-  "query_type": "data_query | project_qa | general",
+  "query_type": "data_query | project_qa | general | report_issues",
   "project_related": true/false,
   "keywords": ["3-6 个检索关键词或短语，保留专业术语原文"]}}
 
 query_type 判定规则：
+- report_issues：询问当前打开的这份报告的审核问题/问题统计（如"这份报告有什么问题"、"问题概况"、"几个严重问题"）
 - data_query：询问系统的实时统计、指标或审核数据（如"最近审核质量怎么样"、"这几天审了多少报告"、"danger 问题处理率"等需要查询数据库才能回答的问题）
 - project_qa：询问项目本身的概念、流程、实现（如系统功能、审核通道、规则引擎、勾稽、UFA、部署等，可用文档知识回答）
 - general：与项目无关的一般性问题（闲聊、通用知识等）
 
-project_related=true 表示问题涉及"定期报告数字员工"项目本身（data_query 与 project_qa 均为 true）；
+project_related=true 表示问题涉及"定期报告数字员工"项目本身（data_query、project_qa、report_issues 均为 true）；
 project_related=false 表示与项目无关（对应 general）。
 
 用户问题：{question}"""
+
+
+_REPORT_ISSUE_HINTS = (
+    "有什么问题",
+    "什么问题",
+    "哪些问题",
+    "问题统计",
+    "几个问题",
+    "多少问题",
+    "问题概况",
+    "发现问题",
+    "审核结果",
+    "审核问题",
+    "问题分布",
+)
+
+
+def is_report_issue_question(message: str) -> bool:
+    """启发式：用户是否在问「当前报告」的审核问题概况。"""
+    text = (message or "").strip()
+    if not text:
+        return False
+    if any(h in text for h in _REPORT_ISSUE_HINTS):
+        return True
+    return "这份报告" in text and "问题" in text
+
+
+def normalize_issue_stats(raw: dict | None) -> dict[str, int]:
+    """统一四维统计字段（与前端审核面板口径一致）。"""
+    raw = raw or {}
+    def _n(key: str) -> int:
+        try:
+            return max(0, int(raw.get(key) or 0))
+        except (TypeError, ValueError):
+            return 0
+    return {
+        "danger": _n("danger"),
+        "warning": _n("warning"),
+        "info": _n("info"),
+        "skip": _n("skip"),
+    }
+
+
+def format_report_issue_stats_reply(report_label: str, stats: dict[str, int]) -> str:
+    """按审核面板「严重/警告/提示/跳过」四维生成确定性回复（不经 LLM，避免数字漂移）。"""
+    s = normalize_issue_stats(stats)
+    total = s["danger"] + s["warning"] + s["info"]
+    lines = [
+        f"当前审核工作台打开的是 **{report_label}**。",
+        "",
+        "按审核面板「问题」统计（与面板四维一致）：",
+        f"- **严重**：{s['danger']}",
+        f"- **警告**：{s['warning']}",
+        f"- **提示**：{s['info']}",
+        f"- **跳过**：{s['skip']}",
+    ]
+    if total == 0 and s["skip"] == 0:
+        lines.append("")
+        lines.append("目前面板上暂无已汇总的问题条目。")
+    else:
+        lines.append("")
+        lines.append(
+            f"其中严重/警告/提示合计 **{total}** 条"
+            + (f"；另有跳过 **{s['skip']}** 条。" if s["skip"] else "。")
+        )
+    return "\n".join(lines)
 
 
 async def understand_query(message: str) -> dict:
@@ -249,6 +316,14 @@ async def understand_query(message: str) -> dict:
     LLM 调用失败时降级：project_related=None（调用方先尝试 KG 检索，未命中则走通用回答）。
     """
     safe_message = _sanitize_untrusted_text(message, _MAX_USER_MESSAGE_LEN)
+
+    # 熔断器打开时跳过 LLM 调用，直接降级，避免每次对话都触发 circuit_open 错误
+    from ..core.circuit_breaker import get_chat_breaker
+    chat_breaker = get_chat_breaker()
+    if not chat_breaker.allow():
+        logger.warning("对话熔断器处于 %s 状态，语义理解直接降级", chat_breaker.state)
+        return {"intent": "", "query_type": None, "project_related": None, "keywords": []}
+
     try:
         client = get_chat_client()
         response = await client.chat_json(
@@ -263,7 +338,7 @@ async def understand_query(message: str) -> dict:
             keywords = [str(keywords)]
         related = data.get("project_related")
         query_type = data.get("query_type")
-        if query_type not in ("data_query", "project_qa", "general"):
+        if query_type not in ("data_query", "project_qa", "general", "report_issues"):
             query_type = None
         return {
             "intent": str(data.get("intent", "")),

@@ -5,26 +5,28 @@
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted, watch, nextTick } from 'vue'
 import * as echarts from 'echarts/core'
-import { LineChart, PieChart, BarChart, RadarChart } from 'echarts/charts'
+import { LineChart, PieChart, BarChart, RadarChart, HeatmapChart } from 'echarts/charts'
 import { CanvasRenderer } from 'echarts/renderers'
 import {
   TooltipComponent,
   LegendComponent,
   GridComponent,
   RadarComponent,
+  VisualMapComponent,
 } from 'echarts/components'
 
-// 按需注册
 echarts.use([
   LineChart,
   PieChart,
   BarChart,
   RadarChart,
+  HeatmapChart,
   CanvasRenderer,
   TooltipComponent,
   LegendComponent,
   GridComponent,
   RadarComponent,
+  VisualMapComponent,
 ])
 
 const props = defineProps<{

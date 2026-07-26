@@ -1,6 +1,8 @@
 # 知识图谱 · 系统架构
 
-[← 返回总览](README.md) | 相关：[后端模块](backend-modules.md) · [前端](frontend.md) · [数据模型](data-model.md) · [外部集成](integrations.md)
+[← 返回总览](README.md) | 相关：[**能力大模块**](capability-modules.md) · [后端模块](backend-modules.md) · [前端](frontend.md) · [数据模型](data-model.md) · [外部集成](integrations.md)
+
+> 本篇按**技术分层**描述系统。若需要「产品有哪些大块、各自干什么」，先看 [capability-modules.md](capability-modules.md)。
 
 ## 分层架构图谱
 

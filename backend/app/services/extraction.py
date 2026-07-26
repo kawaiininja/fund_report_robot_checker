@@ -115,7 +115,9 @@ SECTION_MAPPING = {
     "task3_top10": {
         "prompt_file": "task3_top10.txt",
         "section_finders": [
-            lambda sections: _find_section_by_title(sections, ["5.3.1", "前十名股票", "重仓股"]),
+            lambda sections: _find_section_by_title(
+                sections, ["5.3.1", "前十名股票投资明细", "前十名股票", "重仓股"]
+            ),
         ],
         "content_selector": "section",
         "max_chars": 8000,
@@ -123,7 +125,10 @@ SECTION_MAPPING = {
     "task4_shares": {
         "prompt_file": "task4_shares.txt",
         "section_finders": [
-            lambda sections: _find_section_by_title(sections, ["§6", "6", "开放式基金份额变动"]),
+            # 勿用裸 "6"：会误匹配 "4.6 报告期内..." 等小节
+            lambda sections: _find_section_by_title(
+                sections, ["§6", "开放式基金份额变动"]
+            ),
         ],
         "content_selector": "section",
         "max_chars": 4000,
@@ -131,7 +136,10 @@ SECTION_MAPPING = {
     "task5_nav_performance": {
         "prompt_file": "task5_nav_performance.txt",
         "section_finders": [
-            lambda sections: _find_section_by_title(sections, ["3.2", "基金净值表现"]),
+            # 优先完整标题；勿仅用 "3.2"（会误匹配 "4.3.2"）
+            lambda sections: _find_section_by_title(
+                sections, ["3.2 基金净值表现", "基金净值表现"]
+            ),
         ],
         "content_selector": "section",
         "max_chars": 8000,
@@ -140,13 +148,72 @@ SECTION_MAPPING = {
 
 
 def _find_section_by_title(sections: list[dict], keywords: list[str]) -> dict | None:
-    """根据关键词查找匹配的章节"""
-    for sec in sections:
-        title = sec.get("title", "")
-        for kw in keywords:
+    """根据关键词查找匹配的章节（按 keywords 优先级，取首次命中）。"""
+    for kw in keywords:
+        for sec in sections:
+            title = sec.get("title", "") or ""
             if kw in title:
                 return sec
     return None
+
+
+def _strip_html_to_text(html: str) -> str:
+    if not html:
+        return ""
+    text = re.sub(r"(?is)<script[^>]*>.*?</script>", " ", html)
+    text = re.sub(r"(?is)<style[^>]*>.*?</style>", " ", text)
+    text = re.sub(r"<br\s*/?>", "\n", text, flags=re.I)
+    text = re.sub(r"</p>", "\n", text, flags=re.I)
+    text = re.sub(r"</tr>", "\n", text, flags=re.I)
+    text = re.sub(r"</(h[1-6]|div|li|table)>", "\n", text, flags=re.I)
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+def enrich_sections_from_html(
+    sections: list[dict],
+    content_html: str | None,
+) -> list[dict]:
+    """
+    DOCX 高保真路径下表格在 content_html，section.full_text 常为空/错位。
+    用 data-node-id 截取 HTML 并回填为可给 LLM 的纯文本（含子章节）。
+    """
+    if not sections:
+        return sections
+    if not content_html:
+        return sections
+
+    from ..utils.filename_parser import extract_html_section
+
+    enriched: list[dict] = []
+    for i, sec in enumerate(sections):
+        sec = dict(sec)
+        level = int(sec.get("level") or 0)
+        parts: list[str] = []
+        sid = sec.get("id")
+        if sid is not None:
+            chunk = extract_html_section(content_html, str(sid))
+            parts.append(_strip_html_to_text(chunk))
+        # 合并更深层子章节（如 3.2 下的 3.2.1）
+        for j in range(i + 1, len(sections)):
+            child = sections[j]
+            child_level = int(child.get("level") or 0)
+            if child_level <= level:
+                break
+            cid = child.get("id")
+            if cid is not None:
+                chunk = extract_html_section(content_html, str(cid))
+                parts.append(_strip_html_to_text(chunk))
+            ft = (child.get("full_text") or "").strip()
+            if ft and ft not in ("\u3000", "　"):
+                parts.append(ft)
+        merged = "\n".join(p for p in parts if p).strip()
+        if merged:
+            sec["full_text"] = merged
+        enriched.append(sec)
+    return enriched
 
 
 def _extract_section_text(sections: list[dict], task_name: str, raw_text: str = "") -> str | None:
@@ -169,8 +236,9 @@ def _extract_section_text(sections: list[dict], task_name: str, raw_text: str = 
     for finder in mapping["section_finders"]:
         section = finder(sections)
         if section:
-            text = section.get("full_text", "")
-            if text:
+            text = (section.get("full_text") or "").strip()
+            # 忽略全角空格占位
+            if text and text not in ("\u3000", "　"):
                 return text[:mapping["max_chars"]]
 
     return None
@@ -300,15 +368,14 @@ async def _call_llm_for_task(
         # 调用 LLM
         messages = [{"role": "user", "content": prompt}]
 
-        # 估算 token，动态调整 max_tokens
-        input_tokens = LLMClient.estimate_tokens(prompt)
-        max_tokens = min(4096, max(1024, input_tokens // 2))
+        # 结构化提取输出可能较长（前十/净值多期），固定给足输出预算，避免截断半截 JSON
+        max_tokens = 4096
 
         response = await client.chat_json(
             messages,
             temperature=0.1,
             max_tokens=max_tokens,
-            timeout=90.0,
+            timeout=180.0,
         )
 
         return ExtractionResult(

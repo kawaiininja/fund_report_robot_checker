@@ -7,6 +7,16 @@
 
 **首次上手顺序**：Quick Reference（启动）→ 常见陷阱（避坑）→ §12 核心架构说明（理解数据流）→ 任务→必改文件矩阵（动手前查）。
 
+### AI Agent 速览（TL;DR）
+
+> 如果你是 AI 编程助手，先读这 5 条建立全局认知，再按需深入各章节。
+
+- **项目本质**：公募基金定期报告智能审核系统。FastAPI + Vue 3 前后端分离。核心管线：DOCX/PDF 解析 → 结构化数据抽取 → 规则引擎（U/B 通道）+ LLM 文本审核（C 通道）→ 问题生成与修复建议。
+- **关键入口**：`app/main.py`（lifespan 启动钩子）、`app/services/audit_pipeline.py`（审核主流程）、`frontend/src/views/audit-workbench/`（工作台）。
+- **核心不变量**：通道 A（DSL / `@register_rule`）已退役不可用；数值审核走通道 U + B；`fund_extractor` 在 `backend/src/` 需 PYTHONPATH 注入；`.env` 禁止覆盖；LLM 实际指向 Moonshot 非 OpenAI。
+- **最易踩坑**：`APP_DEBUG` 非 `DEBUG`；docker-compose 需先 export 三个变量；同步 Session 可能阻塞事件循环；已应用的 Alembic 迁移禁止修改。
+- **改代码前必查**：§12 任务→必改文件矩阵（定位所有需改文件）+ §14 检查清单（RBAC/schema/sanitize/通道 A 误用）。
+
 ## 目录
 
 - [Quick Reference](#quick-reference) — 启动 / 构建 / 测试 / 数据库 / 日志 / 辅助脚本 / 常用地址 / RBAC
@@ -73,6 +83,8 @@ cd backend && pytest tests/test_auth.py::test_func         # 单用例
 cd backend && pytest tests/rules/                          # 规则子目录单测
 cd backend && pytest tests/fund_extractor/ -k "extract"   # 按用例名过滤子目录
 cd backend && pytest -x --tb=short                         # 首败即停
+
+# 后端测试无需手动设置 PYTHONPATH（conftest.py 已自动处理 fund_extractor 路径注入）
 
 # 前端（每行可独立执行）
 cd frontend && npm run test                                # Vitest 一次性
@@ -169,6 +181,16 @@ python scripts/run_channel_u_diagnostic.py  # 通道 U 诊断
 - `.env` 中 `SCAN_WATCH_DIR` / `SCAN_TARGET_DIR` / `UFA_RULES_DIR` 为本机绝对路径，换环境或新实例须确认这些路径存在或置空，否则扫描器/UFA 规则加载会异常。
 - `fund_extractor` 包位于 `backend/src/`（非 `backend/app/`），直接 `import` 会报 `ModuleNotFoundError`；运行时由 `fund_extractor_bridge.py` 的 `ensure_fund_extractor_path()` 注入 `PYTHONPATH`。CLI 调用须确保 `backend/src` 在 `PYTHONPATH` 中。
 - **关键执行时序**：`main.py` 第 3-4 行在模块加载最顶部（早于所有其他 import）执行 `ensure_fund_extractor_path()`，这是 app 内任何位置 `import fund_extractor.*` 不报错的根本前提。直接单独 import 某个 service 文件（绕过 main.py）时需自行先调用此函数。
+
+### 禁止修改/删除/覆盖的文件
+
+| 文件/目录 | 原因 |
+|-----------|------|
+| `backend/.env` | 含本机 LLM provider 等实际配置，覆盖会导致功能异常 |
+| `.codebuddy/` | 项目协作数据（团队/记忆），非临时缓存 |
+| `backend/alembic/versions/*` | 已应用的迁移脚本禁止修改，发现问题须新建迁移修复 |
+| `dump.rdb` | Redis 持久化快照，勿提交也勿删除 |
+| `output/` | `fund_extractor` 提取产物，非代码但可能被诊断脚本引用 |
 
 ---
 
@@ -640,6 +662,7 @@ const { issues, selectedIssue, handleSelectIssue } = useAuditWorkbench()
 | `UFA_RULES_DIR` | UFA 钩稽规则目录（空则仅加载内置规则） | 空 |
 | `UFA_RULES_FAIL_FAST` | 启动时 UFA 规则解析失败是否中止启动 | `false` |
 | `CORS_ORIGINS` | 允许的跨域来源 | `["http://localhost:5173", "http://localhost:5174"]` |
+| `RULE_SOURCE` | UFA 规则加载来源 | `db`（可选：`excel`、`legacy`） |
 
 > **重要注意**：`config.py` 实际读取的调试字段是 `APP_DEBUG`（通过 `@field_validator` 支持字符串 `"true"/"1"/"yes"` 转布尔）。`.env.example` 与 `README.md` 已统一使用 `APP_DEBUG=true`；若从旧文档复制配置仍写 `DEBUG=true` 将不生效。
 
@@ -775,6 +798,25 @@ mockData.ts               ← 测试用 mock（仅 __tests__/ 引用）
 
 新增工作台功能时，业务逻辑放 `useAuditWorkbench.ts`，纯函数（高亮/转换）拆到独立 `.ts` 并配套 `__tests__/*.spec.ts`。
 
+### 前端全局数据流
+
+```
+Pinia Stores
+  ├─ stores/app.ts        — 用户信息、角色、全局 UI 状态（侧边栏折叠等）
+  └─ stores/audit.ts      — 当前报告、提取结果、问题列表、审核状态
+         │
+         ▼ 通过 composable / 组件消费
+Views（各页面组件）
+  ├─ 通过 api/*.ts（Axios + JWT 自动注入 + 401 刷新队列）↔ 后端
+  ├─ 通过 useAuditWorkbench() 消费 audit store（工作台核心逻辑）
+  └─ 通过 router meta.requiredRole + RBAC 角色层级做页面级鉴权
+```
+
+关键约定：
+- **不要在 Vue 组件中直接消费后端 `snake_case` 字段**。每个 `api/*.ts` 必须配套 `mapXxx()` 函数做 `snake_case → camelCase` 转换。
+- **SSE 流式接口**（机器人对话）使用原生 `fetch` + `ReadableStream`，不走 Axios。
+- **所有用户可见的 HTML 内容**必须经过 `sanitizeReportHtml()` 或 `sanitizeChatHtml()` 消毒。
+
 ### 任务 → 必改文件矩阵
 
 | 任务 | 必改文件 |
@@ -784,6 +826,7 @@ mockData.ts               ← 测试用 mock（仅 __tests__/ 引用）
 | 新增抽取字段 | `extraction_dispatcher.py` + `extraction_persistence.py` + 对应 `extracted_*` ORM 模型 + `字段映射与勾稽校验对应方案.md` |
 | 新增前端页面 | `views/XxxView.vue` + `router/index.ts` + `api/<domain>.ts`(含 `mapXxx`) |
 | 新增 LLM Prompt | `services/prompts/` + `text_auditor.py` 或 `robot_service.py` |
+| 修改 LLM 调用方式 | `core/llm_client.py` → `core/circuit_breaker.py`（熔断配套）→ `services/text_auditor.py` / `robot_service.py`（调用方）→ `.env`（如有 provider 变更） |
 | 新增钩稽规则 | `backend/config/reconciliation_rules.yaml` + `routers/reconciliation.py` |
 
 #### 具体文件路径示例（以"新增后端 API 端点"为例）
@@ -878,3 +921,13 @@ frontend/src/api/dictionary.ts   # 前端 API 层 + mapDictionary()
 - [ ] 前端修改是否引入新的 HTML 渲染？必须使用 `sanitizeReportHtml()` 或 `sanitizeChatHtml()` 消毒。
 - [ ] 安全敏感修改是否检查了 RBAC 角色校验？是否影响 JWT / 上传鉴权中间件？
 - [ ] 修改完成后：前后端分别运行测试，确认通过。
+
+### Code Review 必查（Top 5）
+
+本仓库最常见的 5 类遗漏，提交前逐条自检：
+
+1. **RBAC**：新端点是否使用了 `Depends(get_current_user)` + `require_role()`？路由守卫 `meta.requiredRole` 是否设置？
+2. **snake_case → camelCase**：新 API 调用是否在 `api/*.ts` 中写了 `mapXxx()` 转换函数？
+3. **HTML 消毒**：新引入的用户可见 HTML 渲染是否调用了 `sanitizeReportHtml()` 或 `sanitizeChatHtml()`？
+4. **Schema 变更**：新增/修改 ORM 模型是否配套了 Alembic 迁移（`alembic revision --autogenerate`）？
+5. **通道 A 误用**：是否误假设审核流水线会执行 DSL / `@register_rule`？（通道 A 已退役，数值问题来自通道 U + B）

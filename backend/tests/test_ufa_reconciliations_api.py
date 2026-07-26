@@ -216,3 +216,30 @@ class TestUfaReconciliationsApi:
 
         res = client.get(f"/api/reports/{report.id}/ufa-reconciliations?scope=other")
         assert res.status_code == 422
+
+
+class TestLegacyCrossPeriodApi:
+    def test_null_share_changes_does_not_500(self, client, db):
+        """extracted_data.share_changes=null must not crash /cross-period (re-extract case)."""
+        from datetime import date
+
+        fund = seed_fund(db, code="888014", name="空份额跨期基金")
+        prev = seed_report(db, fund=fund, report_type="q3")
+        prev.period_end = date(2024, 9, 30)
+        prev.parsed_structure = {"extracted_data": {}}
+        curr = seed_report(db, fund=fund, report_type="q4")
+        curr.period_end = date(2024, 12, 31)
+        curr.parsed_structure = {
+            "extracted_data": {
+                "share_changes": None,
+                "financial_indicators": None,
+            }
+        }
+        db.commit()
+
+        res = client.get(f"/api/reports/{curr.id}/cross-period")
+        assert res.status_code == 200, res.text
+        data = res.json()
+        assert data["report_id"] == str(curr.id)
+        assert data["previous_report_id"] == str(prev.id)
+        assert data["rows"] == []

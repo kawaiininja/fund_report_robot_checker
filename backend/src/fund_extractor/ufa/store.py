@@ -33,20 +33,40 @@ class UFAStore:
         self._fields: list[ExtractedField] = []
         # (ufa, kept_text, ignored_text) — numeric or identifier conflicts
         self._duplicates: list[tuple[str, str, str]] = []
+        # Lazily built tolerant-lookup map (date-paren / 费↔费用 variants → real key)
+        self._tolerant_map: dict[str, str] | None = None
+
+    _DATE_PAREN_RE = re.compile(r"（\d{4}年\d{1,2}月\d{1,2}日）")
+    # Note-table empty cells often use ASCII/Unicode dashes — not real conflicts.
+    _BLANK_PLACEHOLDERS = frozenset({"", "-", "—", "–", "－"})
 
     def _norm(self, key: str) -> str:
         """Normalize whitespaces (spaces, newlines, tabs) in keys."""
         return re.sub(r"\s+", " ", key).strip()
 
+    @classmethod
+    def _is_blank_placeholder(cls, raw: str | None) -> bool:
+        return (raw or "").strip() in cls._BLANK_PLACEHOLDERS
+
     def add(self, field: ExtractedField) -> None:
         self._fields.append(field)
         norm_ufa = self._norm(field.ufa)
         self._field_keys.add(norm_ufa)
+        self._tolerant_map = None
         incoming_raw = field.raw_value or ""
         if norm_ufa in self._raw_values:
             kept_raw = self._raw_values[norm_ufa]
-            if incoming_raw and kept_raw != incoming_raw and field.numeric_value is None:
-                # Identifier / blank-numeric conflict (no Decimal path)
+            if self._is_blank_placeholder(kept_raw) and not self._is_blank_placeholder(incoming_raw):
+                # Upgrade placeholder first-wins raw when a real value arrives later.
+                self._raw_values[norm_ufa] = incoming_raw
+            elif (
+                incoming_raw
+                and kept_raw != incoming_raw
+                and field.numeric_value is None
+                and not self._is_blank_placeholder(incoming_raw)
+                and not self._is_blank_placeholder(kept_raw)
+            ):
+                # Identifier conflict (no Decimal path); ignore blank/"-" placeholders.
                 self._duplicates.append((norm_ufa, kept_raw, incoming_raw))
         else:
             self._raw_values[norm_ufa] = incoming_raw
@@ -55,6 +75,8 @@ class UFAStore:
             existing = self._data.get(norm_ufa)
             if existing is None:
                 self._data[norm_ufa] = field.numeric_value
+                if self._is_blank_placeholder(self._raw_values.get(norm_ufa)) and incoming_raw:
+                    self._raw_values[norm_ufa] = incoming_raw
             elif existing != field.numeric_value:
                 self._duplicates.append(
                     (norm_ufa, str(existing), str(field.numeric_value)),
@@ -114,8 +136,29 @@ class UFAStore:
     def is_blank_numeric_field(self, ufa_key: str) -> bool:
         norm_key = self._norm(ufa_key)
         key = norm_key if norm_key in self._raw_values else self._norm(self.formula_alias(norm_key))
-        raw = (self._raw_values.get(key) or "").strip()
-        return raw in {"", "-", "—", "–"}
+        return self._is_blank_placeholder(self._raw_values.get(key))
+
+    def _tolerant_lookup(self, key: str) -> str | None:
+        """Resolve cross-year label drift: 基金合同生效日（YYYY年M月D日）日期括号、
+        费用科目 费/费用 后缀差异（同一科目不同年份 PDF 写法不同）。"""
+        if self._tolerant_map is None:
+            mapping: dict[str, str] = {}
+            for field_key in self._field_keys:
+                stripped = self._DATE_PAREN_RE.sub("", field_key)
+                if stripped != field_key:
+                    mapping.setdefault(stripped, field_key)
+                parts = field_key.split("_")
+                for i, segment in enumerate(parts):
+                    if "费用" in segment:
+                        toggled = segment.replace("费用", "费")
+                    elif "费" in segment:
+                        toggled = segment.replace("费", "费用")
+                    else:
+                        continue
+                    variant = "_".join(parts[:i] + [toggled] + parts[i + 1:])
+                    mapping.setdefault(variant, field_key)
+            self._tolerant_map = mapping
+        return self._tolerant_map.get(key)
 
     def formula_alias(self, token: str) -> str:
         # Abstract code resolution was removed; skip to explicit UFA address matching below.
@@ -160,11 +203,16 @@ class UFAStore:
         # Suffix / period reordering (e.g. _公允价值本年度 -> _本年度_公允价值)
         # 净资产合计 stays here for 7.3-style …_净资产合计上年度 tokens.
         # 7.1 REIT labels were resolved above before reordering.
-        main_token = re.sub(
+        # 仅当重排后的 key 真实存在时才采用重排形式：PG 链路落库保持「项目_期间」
+        # 原序（…_实收基金本年度），无条件重排会使 去年报_… 等带前缀 token 在
+        # alias 路径上全部 miss，产生伪 field_missing。
+        reordered_token = re.sub(
             r"_(合计|公允价值|公允价值变动|应计利息|成本|实收基金|未分配利润|净资产合计)(本年度|上年度|前年度)$",
             r"_\2_\1",
             main_token,
         )
+        if reordered_token != main_token and f"{prefix}{reordered_token}" in self._field_keys:
+            main_token = reordered_token
 
         # Match 3.1 table — accept both annual (本年度/上年度/前年度)
         # and semi-annual/quarterly (本期/上期/前期) period labels.
@@ -199,6 +247,14 @@ class UFAStore:
             ret_alt = self._try_period_alias(ret)
             if ret_alt is not None:
                 return ret_alt
+            tolerant = self._tolerant_lookup(ret)
+            if tolerant is not None:
+                return tolerant
+            # Current-side only: 年报章号公式 → 中报/季报提取键
+            if not prefix:
+                chapter_hit = self._chapter_remap_lookup(ret)
+                if chapter_hit is not None:
+                    return chapter_hit
             return ret
 
         # Tables without share class
@@ -214,6 +270,13 @@ class UFAStore:
         ret_alt = self._try_period_alias(ret)
         if ret_alt is not None:
             return ret_alt
+        tolerant = self._tolerant_lookup(ret)
+        if tolerant is not None:
+            return tolerant
+        if not prefix:
+            chapter_hit = self._chapter_remap_lookup(ret)
+            if chapter_hit is not None:
+                return chapter_hit
         return ret
 
     # Period aliases used when the formula references an annual-report column
@@ -238,6 +301,30 @@ class UFAStore:
                     alt_key = f"{base}_{alt}"
                     if alt_key in self._field_keys:
                         return alt_key
+        return None
+
+    def _chapter_remap_lookup(self, key: str) -> str | None:
+        """Map annual chapter numbers in a current-side key to midyear/quarter keys.
+
+        Cross-period prefixed keys (去年年报_/中报_/…) keep their native chapter
+        numbers and must not be remapped here.
+        """
+        from fund_extractor.utils.chapter_mapping import ANNUAL_TO_SEMI, ANNUAL_TO_QUARTERLY
+
+        for mapping in (ANNUAL_TO_SEMI, ANNUAL_TO_QUARTERLY):
+            for annual_prefix, target_prefix in mapping.items():
+                if not key.startswith(annual_prefix):
+                    continue
+                alt = target_prefix + key[len(annual_prefix) :]
+                if alt in self._field_keys:
+                    return alt
+                alt_period = self._try_period_alias(alt)
+                if alt_period is not None:
+                    return alt_period
+                tolerant = self._tolerant_lookup(alt)
+                if tolerant is not None:
+                    return tolerant
+                break
         return None
 
     @property

@@ -50,6 +50,9 @@ const ufa = (overrides: Partial<UfaReconciliationResult> = {}): UfaReconciliatio
   rightValue: null,
   diffValue: null,
   message: null,
+  missingFields: [],
+  placeholderFields: [],
+  valueOrigin: 'real',
   ...overrides,
 })
 
@@ -199,6 +202,19 @@ describe('filterUfaReconciliations', () => {
 
   it('returns all rows for filter="all"', () => {
     expect(filterUfaReconciliations(rows, 'all')).toHaveLength(6)
+  })
+
+  it('hides UFA-EXTRACT soft diagnostics for filter="all"', () => {
+    const withExtract = [
+      ...rows,
+      ufa({ id: 'ex1', ruleCode: 'UFA-EXTRACT-001', status: 'skipped', ruleName: 'UFA 提取过程异常' }),
+      ufa({ id: 'ex2', ruleCode: 'UFA-EXTRACT-002', status: 'evaluation_failed', ruleName: 'UFA 未提取到有效底稿数据' }),
+    ]
+    const result = filterUfaReconciliations(withExtract, 'all')
+    expect(result).toHaveLength(6)
+    expect(result.map((r) => r.ruleCode)).not.toEqual(
+      expect.arrayContaining(['UFA-EXTRACT-001', 'UFA-EXTRACT-002']),
+    )
   })
 
   it('filter="mismatch" includes failed and evaluation_failed', () => {
@@ -727,6 +743,9 @@ const ufaCrossRow = (overrides: Partial<UfaReconciliationResult> = {}): UfaRecon
   rightValue: '200',
   diffValue: '-100',
   message: '差异超阈值',
+  missingFields: [],
+  placeholderFields: [],
+  valueOrigin: 'real',
   ...overrides,
 })
 

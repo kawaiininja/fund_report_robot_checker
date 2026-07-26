@@ -4,6 +4,14 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 
 
+_QUARTER_TOKENS: dict[int, tuple[str, ...]] = {
+    1: ("一季报", "1季度报"),
+    2: ("二季报", "2季度报"),
+    3: ("三季报", "3季度报"),
+    4: ("四季报", "4季度报"),
+}
+
+
 @dataclass(frozen=True)
 class ReconciliationResult:
     formula: str
@@ -14,6 +22,10 @@ class ReconciliationResult:
     diff_value: Decimal | str | None = None
     missing_fields: list[str] = field(default_factory=list)
     message: str = ""
+    # Fields where the token was absent from the store but the parent table
+    # *was* extracted — the evaluator returns Decimal("0") as a placeholder.
+    # Distinguishes real business zeros from extraction-gap zeros.
+    placeholder_fields: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -30,7 +42,22 @@ class ReconciliationRule:
     excluded_fund_types: list[str] = field(default_factory=list)
     applicable_fund_codes: list[str] = field(default_factory=list)
     excluded_fund_codes: list[str] = field(default_factory=list)
+    applicable_report_types: list[str] = field(default_factory=list)
     remark: str = ""
+
+    def is_applicable_for_report(self, report_type: str, quarter: int | None = None) -> bool:
+        """True when the rule may run on the given report type / quarter.
+
+        Empty list = applicable to all. 一季报/二季报/三季报/四季报 additionally
+        match a 季报 report of the corresponding quarter.
+        """
+        if not self.applicable_report_types:
+            return True
+        rt = (report_type or "").strip()
+        candidates = {rt}
+        if quarter is not None:
+            candidates.update(_QUARTER_TOKENS.get(quarter, ()))
+        return any(t.strip() in candidates for t in self.applicable_report_types)
 
     def is_critical_101_skip(self) -> bool:
         """Skip critical #101 per DEVELOPMENT_PLAN §3.5."""

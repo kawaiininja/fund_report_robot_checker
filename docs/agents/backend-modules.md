@@ -1,6 +1,6 @@
 # 知识图谱 · 后端模块依赖
 
-[← 返回总览](README.md) | 相关：[架构](architecture.md) · [业务流程](business-flows.md) · [数据模型](data-model.md)
+[← 返回总览](README.md) | 相关：[架构](architecture.md) · [业务流程](business-flows.md) · [数据模型](data-model.md) · [统计分析](analytics-page.md) · [系统管理](admin-page.md)
 
 > 路径根：`backend/`。主应用包为 `app/`，领域子系统为 `src/fund_extractor/`。
 
@@ -106,11 +106,13 @@ graph TB
 | `issues.py` | `/api` | 问题列表、状态流转、导出 | `core.data_access` |
 | `tasks.py` | `/api` | 任务进度、事件流 | `core.redis_client` |
 | `robot.py` | `/api` | 审文对话（SSE）、历史 | `robot_service` |
-| `analytics.py` | `/api` | 仪表盘/趋势/分布/规则性能统计 | `analytics_*` |
-| `admin.py` | `/api` | 用户管理、系统配置 | — |
+| `analytics.py` | `/api` | 仪表盘(`dashboard`→Dashboard) + 统计分析九模块数据（summary/trend/…）；页面说明见 [统计分析](analytics-page.md) | `analytics_*` |
+| `admin.py` | `/api` | 用户列表/编辑、系统配置；审计日志函数存在但装饰器缺失；页面说明见 [系统管理](admin-page.md) | `audit_logger` |
 | `rules.py` | `/api` | 统一规则/分类树/测试/dry-run/版本/审批/Worker 状态 | `rule_registry_service`, `rule_execution_dispatcher`, `rule_version_service`, `worker_sync_service` |
 | `scanner.py` | `/api` | 文件夹扫描启停/配置/状态 | `services.scanner` |
 | `scan_tasks.py` | `/api/scan-tasks` | 扫描日志、分类、重试 | `scanner`, `extraction_pipeline` |
+
+> **批量扫描链**：`scanner` → `extraction_pipeline`（Semaphore≤3）→ `run_audit_pipeline(audit_only=True)`。完整流程与看板五阶段对照见 [业务流程 §1.1](business-flows.md#11-批量处理流程文件夹扫描管线)。
 | `audit_tasks.py` | `/api/audit-tasks` | 审核任务详情 | 模型层 |
 | `extraction_profiles.py` | `/api/extraction-profiles` | 提取规则配置 CRUD | 模型层 |
 | `extraction_rules.py` | `/api/extraction-rules` | 表格提取规则 CRUD（ExtElementRule/ExtNamingRule/ExtRule31） | `db_sheet_crud`, `ufa.rule_change` |

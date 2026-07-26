@@ -130,6 +130,7 @@ class ExtractPipeline:
         fields: list[ExtractedField] = []
         extracted_cells: set[tuple[int, int, int]] = set()
         table_meta: dict[int, tuple[str, str | None, str | None]] = {}
+        matched_table_names: list[str] = []  # Track ALL matched table names (including "无" tables)
 
         for t in tables:
             rule = matcher.match_best(report_type, t.text_blob)
@@ -182,6 +183,8 @@ class ExtractPipeline:
                     scoped_entry.share,
                     scoped_entry.sub_table,
                 )
+                if standard_name not in matched_table_names:
+                    matched_table_names.append(standard_name)
 
                 if standard_name == "3.1 主要会计数据和财务指标" and not actual_shares:
                     log.warning(
@@ -290,6 +293,7 @@ class ExtractPipeline:
             "duplicate_ufa_count": store.duplicate_count,
             "duplicate_ufa_keys": store.duplicate_details(limit=20),
             "actual_shares": actual_shares,
+            "matched_table_names": matched_table_names,
             "run_id": run_id,
         }
 

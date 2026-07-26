@@ -73,7 +73,7 @@ erDiagram
 | `audit_session` | id, report_id FK, operator FK, status, started_at, completed_at | 每次审核一条 |
 | `audit_issue` | id, report_id FK, rule_id FK(旧), unified_rule_id FK, rule_version_id FK, handler FK, audit_task_id FK, severity, section | 状态机见业务流程图谱 |
 | `audit_task` | id, handler_id FK, status, task_type | 扫描/提取任务 |
-| `scan_log` | id, file_info, sub_stage | 文件夹扫描日志 |
+| `scan_log` | id, file_path, file_hash(指纹), status, sub_stage, task_id, file_info_json | 批量扫描日志；状态见 [业务流程 §1.1](business-flows.md#11-批量处理流程文件夹扫描管线) |
 | `audit_logs` | id, user_id FK, action, target_type | 操作审计 |
 | `robot_chat_message` | id, user_id FK | 审文对话历史 |
 

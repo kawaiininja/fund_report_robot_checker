@@ -6,7 +6,6 @@
  * 含正文高亮联动: highlight-danger/warning/info + 点击闪烁 + 双向联动
  */
 import { inject, ref } from 'vue'
-import { useRouter } from 'vue-router'
 import { useAuditWorkbench } from './audit-workbench/useAuditWorkbench'
 import {
   findingSummaryText,
@@ -15,14 +14,15 @@ import {
   isReconFinding,
   parseFindingReconFields,
 } from './audit-workbench/issuePresentation'
-import { clearAllData, type Issue } from '@/api/report'
+import { type Issue } from '@/api/report'
 import { sanitizeReportHtml } from '@/utils/sanitize'
 import SubmitReviewModal from './audit-workbench/SubmitReviewModal.vue'
 import VersionHistoryModal from './audit-workbench/VersionHistoryModal.vue'
 import type { PanelFinding } from './audit-workbench/auditPanelClassification'
 
 const toast: any = inject('toast')
-const router = useRouter()
+
+const showExtractLog = ref(false)
 
 const {
   // 状态
@@ -48,8 +48,8 @@ const {
 void contentRef // 仅作为模板 ref 使用
 
 const viewModes = [
-  { key: 'original' as const, label: '原文' },
-  { key: 'structured' as const, label: '结构化' },
+  { key: 'original' as const, label: '报告原文' },
+  { key: 'structured' as const, label: '结构化数据' },
 ]
 
 function findingAsIssue(finding: PanelFinding): Issue | null {
@@ -66,6 +66,32 @@ function findingAiSuggestion(finding: PanelFinding): string | null {
 
 function findingDiffValue(finding: PanelFinding): string | null {
   return finding.diffValue || findingAsIssue(finding)?.diffValue || null
+}
+
+/** True when diffValue is a non-empty, non-zero value worth highlighting. */
+function isNonZeroDiff(value: unknown): boolean {
+  if (value == null) return false
+  const text = String(value).trim()
+  if (!text || text === '—' || text === '-') return false
+  const num = Number(text)
+  return Number.isFinite(num) ? num !== 0 : true
+}
+
+/** Human-readable label for zero-value origin classification. */
+function valueOriginLabel(origin?: string): string {
+  if (origin === 'extraction_failed') return '⚠ 提取缺失'
+  if (origin === 'has_placeholder') return '⚠ 占位零值'
+  if (origin === 'unknown') return '⚠ 来源未知'
+  return ''
+}
+
+/** True when at least one side is zero AND origin is not real. */
+function isPlaceholderZero(row: { leftValue?: string | null; rightValue?: string | null; currentValue?: string | null; previousValue?: string | null; valueOrigin?: string }): boolean {
+  if (!row.valueOrigin || row.valueOrigin === 'real') return false
+  const left = row.leftValue ?? row.currentValue ?? ''
+  const right = row.rightValue ?? row.previousValue ?? ''
+  const isZero = (v: string) => v === '0' || v === '0.0' || v === '0.00'
+  return isZero(left) || isZero(right)
 }
 
 function isUnknownReconStatus(status?: string | null): boolean {
@@ -87,44 +113,6 @@ function crossReconTagTone(row: { status?: string | null; severity?: string | nu
   return row.severity || row.level || 'warning'
 }
 
-// ---- 清空数据 ----
-const showClearConfirm = ref(false)
-const clearConfirmText = ref('')
-const clearing = ref(false)
-
-function handleClearAllClick() {
-  clearConfirmText.value = ''
-  showClearConfirm.value = true
-}
-
-async function handleClearAllConfirm() {
-  if (clearConfirmText.value !== '确认清空') {
-    toast?.error?.('请输入"确认清空"以继续')
-    return
-  }
-  clearing.value = true
-  try {
-    const result = await clearAllData()
-    if (result.success) {
-      toast?.success?.(result.message)
-      auditStore.resetState()
-      router.push('/reports')
-    } else {
-      toast?.error?.(result.message || '清空失败')
-    }
-  } catch (e: any) {
-    const status = e?.response?.status
-    if (status === 403) {
-      toast?.error?.('权限不足，仅管理员可执行清空操作')
-    } else {
-      const msg = e?.response?.data?.detail?.message || e?.response?.data?.message || '清空数据失败'
-      toast?.error?.(msg)
-    }
-  } finally {
-    clearing.value = false
-    showClearConfirm.value = false
-  }
-}
 </script>
 
 <template>
@@ -194,10 +182,16 @@ async function handleClearAllConfirm() {
           >
             {{ mode.label }}
           </button>
+          <button
+            class="btn btn-sm"
+            :class="{ 'btn-primary': showExtractLog }"
+            @click="showExtractLog = !showExtractLog"
+          >
+            📋 提取日志
+          </button>
         </div>
         <div class="toolbar-right">
           <button class="btn btn-sm" @click="searchVisible = !searchVisible">🔍 搜索</button>
-          <button class="btn btn-sm btn-danger" @click="handleClearAllClick">🗑️ 清空数据</button>
         </div>
       </div>
       <div v-if="searchVisible" class="doc-search-bar">
@@ -207,20 +201,41 @@ async function handleClearAllConfirm() {
         <button class="btn btn-sm" @click="searchNext" :disabled="searchMatches.length === 0">下一个</button>
         <button class="btn btn-sm" @click="searchVisible = false; searchText = ''; searchMatches = []; currentMatchIndex = -1">✕</button>
       </div>
-      <div class="ufa-summary-bar" v-if="ufaSummary">
-        <template v-if="ufaSummary.available">
-          <span class="ufa-summary-title">Channel U 数据稽核</span>
-          <span>提取 {{ ufaSummary.fieldsPersisted ?? 0 }} 字段</span>
-          <span>· 通过 {{ ufaSummary.rulesPassed ?? 0 }}</span>
-          <span>· 失败 {{ ufaSummary.rulesFailed ?? 0 }}</span>
-          <span>· 跳过 {{ ufaSummary.rulesSkipped ?? 0 }}</span>
-          <span v-if="ufaSummary.extractionEngine">· 引擎 {{ ufaSummary.extractionEngine }}</span>
-        </template>
-        <template v-else>
-          <span class="ufa-summary-title">Channel U</span>
-          <span>{{ ufaSummary.message || '暂无数据稽核记录' }}</span>
-        </template>
-      </div>
+      <transition name="extract-log-slide">
+        <div v-if="showExtractLog && ufaSummary" class="extract-log-panel">
+          <div class="extract-log-header">
+            <span class="extract-log-title">Channel U 数据稽核日志</span>
+            <button class="btn btn-sm extract-log-close" @click="showExtractLog = false">✕</button>
+          </div>
+          <div class="extract-log-body">
+            <template v-if="ufaSummary.available">
+              <div class="extract-log-row">
+                <span class="extract-log-label">提取字段</span>
+                <span class="extract-log-value">{{ ufaSummary.fieldsPersisted ?? 0 }}</span>
+              </div>
+              <div class="extract-log-row">
+                <span class="extract-log-label">通过</span>
+                <span class="extract-log-value extract-log-pass">{{ ufaSummary.rulesPassed ?? 0 }}</span>
+              </div>
+              <div class="extract-log-row">
+                <span class="extract-log-label">失败</span>
+                <span class="extract-log-value extract-log-fail">{{ ufaSummary.rulesFailed ?? 0 }}</span>
+              </div>
+              <div class="extract-log-row">
+                <span class="extract-log-label">跳过</span>
+                <span class="extract-log-value extract-log-skip">{{ ufaSummary.rulesSkipped ?? 0 }}</span>
+              </div>
+              <div class="extract-log-row" v-if="ufaSummary.extractionEngine">
+                <span class="extract-log-label">引擎</span>
+                <span class="extract-log-value">{{ ufaSummary.extractionEngine }}</span>
+              </div>
+            </template>
+            <template v-else>
+              <div class="extract-log-empty">{{ ufaSummary.message || '暂无数据稽核记录' }}</div>
+            </template>
+          </div>
+        </div>
+      </transition>
       <div class="robot-insight-bar" v-if="auditStore.issues.length > 0">
         <div class="ib-avatar">🤖</div>
         <div class="ib-body">
@@ -425,6 +440,7 @@ async function handleClearAllConfirm() {
                   <th>字段</th>
                   <th>报告值</th>
                   <th v-for="src in compareSources.filter(s => s.checked)" :key="src.id">{{ src.name }}</th>
+                  <th>差值</th>
                   <th>匹配</th>
                 </tr>
               </thead>
@@ -441,6 +457,9 @@ async function handleClearAllConfirm() {
                     :key="src.id"
                   >
                     {{ row.sourceValues?.[src.id] ?? '—' }}
+                  </td>
+                  <td class="diff-cell" :class="{ 'diff-active': isNonZeroDiff(row.diffValue) }">
+                    {{ row.diffValue ?? '—' }}
                   </td>
                   <td>
                     <span v-if="row.matchState === 'match'" class="tag tag-success">✓ 一致</span>
@@ -495,10 +514,15 @@ async function handleClearAllConfirm() {
                     <span class="recon-val-label">右值:</span>
                     <span class="recon-val-text">{{ row.rightValue != null ? row.rightValue : '—' }}</span>
                   </div>
-                  <div class="recon-val-item" v-if="row.diffValue && row.diffValue !== '0' && row.diffValue !== '0.00'">
+                  <div class="recon-val-item">
                     <span class="recon-val-label">差值:</span>
-                    <span class="recon-val-text diff-active">{{ row.diffValue }}</span>
+                    <span class="recon-val-text" :class="{ 'diff-active': isNonZeroDiff(row.diffValue) }">
+                      {{ row.diffValue || '—' }}
+                    </span>
                   </div>
+                </div>
+                <div v-if="isPlaceholderZero(row)" class="value-origin-badge" :class="'origin-' + row.valueOrigin">
+                  {{ valueOriginLabel(row.valueOrigin) }}
                 </div>
                 <div class="current-recon-message" v-if="row.message">
                   <span class="message-icon">💬</span>
@@ -559,6 +583,12 @@ async function handleClearAllConfirm() {
               <div class="cross-values">
                 <span class="cross-val">本期: {{ row.currentValue ?? row.currentVal ?? '—' }}</span>
                 <span class="cross-val">上期: {{ row.previousValue ?? row.previousVal ?? '—' }}</span>
+                <span class="cross-val" :class="{ 'diff-active': isNonZeroDiff(row.diffValue) }">
+                  差值: {{ row.diffValue || '—' }}
+                </span>
+              </div>
+              <div v-if="isPlaceholderZero(row)" class="value-origin-badge" :class="'origin-' + row.valueOrigin">
+                {{ valueOriginLabel(row.valueOrigin) }}
               </div>
             </div>
             <div v-if="crossTabState === 'empty'" class="panel-state">
@@ -628,43 +658,6 @@ async function handleClearAllConfirm() {
       :version-history="versionHistory"
       @close="showVersionHistory = false"
     />
-
-    <!-- 清空数据二次确认弹窗 -->
-    <div v-if="showClearConfirm" class="modal-overlay active" @click.self="!clearing && (showClearConfirm = false)">
-      <div class="modal" style="max-width: 460px;">
-        <div class="modal-header">⚠️ 清空全部数据</div>
-        <div class="modal-body">
-          <p style="margin-bottom: 12px; color: var(--text-sub);">
-            此操作将<strong style="color: var(--danger, #e74c3c);">永久删除</strong>报告中心和审核工作台的所有数据，包括：
-          </p>
-          <ul style="margin: 0 0 16px 20px; color: var(--text-sub); line-height: 1.8;">
-            <li>全部报告及其文件</li>
-            <li>全部审核问题</li>
-            <li>全部审核会话与对话记录</li>
-            <li>全部结构化抽取数据</li>
-            <li>全部审核任务及进度缓存</li>
-          </ul>
-          <p style="margin-bottom: 8px; font-weight: 500;">请输入 <code style="color: var(--danger, #e74c3c); font-weight: 600;">确认清空</code> 以继续：</p>
-          <input
-            v-model="clearConfirmText"
-            type="text"
-            placeholder="请输入 确认清空"
-            style="width: 100%; padding: 8px 12px; border: 1px solid var(--border); border-radius: var(--radius-md);"
-            @keyup.enter="handleClearAllConfirm"
-          />
-        </div>
-        <div class="modal-footer">
-          <button class="btn" :disabled="clearing" @click="showClearConfirm = false">取消</button>
-          <button
-            class="btn btn-danger"
-            :disabled="clearConfirmText !== '确认清空' || clearing"
-            @click="handleClearAllConfirm"
-          >
-            {{ clearing ? '清空中...' : '确认清空' }}
-          </button>
-        </div>
-      </div>
-    </div>
   </div>
 </template>
 
@@ -899,6 +892,7 @@ async function handleClearAllConfirm() {
 .compare-table { width: 100%; border-collapse: collapse; font-size: 12px; }
 .compare-table th, .compare-table td { border: 1px solid #D1D5DB; padding: 8px 10px; text-align: center; }
 .compare-table th { background: #F3F4F6; font-weight: 600; white-space: nowrap; }
+.compare-table .diff-cell { font-family: 'SF Mono', 'Menlo', monospace; }
 .row-mismatch td { background: #FEF2F2; }
 .row-tolerance td { background: #FFFBEB; }
 
@@ -993,20 +987,85 @@ async function handleClearAllConfirm() {
   color: #92400E;
   white-space: nowrap;
 }
-.ufa-summary-bar {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  align-items: center;
-  padding: 8px 12px;
+/* 提取日志面板 */
+.extract-log-panel {
   margin: 8px 12px 0;
   border-radius: 6px;
   background: #f0f9ff;
   border: 1px solid #bae6fd;
+  overflow: hidden;
+}
+.extract-log-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 12px;
+  border-bottom: 1px solid #bae6fd;
+  background: #e0f2fe;
+}
+.extract-log-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: #0c4a6e;
+}
+.extract-log-close {
+  padding: 2px 8px;
+  font-size: 14px;
+  line-height: 1;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  color: #0c4a6e;
+  opacity: 0.6;
+}
+.extract-log-close:hover { opacity: 1; }
+.extract-log-body {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  padding: 10px 12px;
   font-size: 12px;
   color: #0c4a6e;
 }
-.ufa-summary-title { font-weight: 600; margin-right: 4px; }
+.extract-log-row {
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+}
+.extract-log-label {
+  color: #64748b;
+  font-size: 11px;
+}
+.extract-log-value {
+  font-family: 'SF Mono', 'Menlo', monospace;
+  font-weight: 600;
+  font-size: 13px;
+  color: #0c4a6e;
+}
+.extract-log-pass { color: #16a34a; }
+.extract-log-fail { color: #dc2626; }
+.extract-log-skip { color: #d97706; }
+.extract-log-empty {
+  color: #64748b;
+  font-style: italic;
+}
+/* 展开/收起动画 */
+.extract-log-slide-enter-active,
+.extract-log-slide-leave-active {
+  transition: all 0.3s ease;
+  max-height: 200px;
+  opacity: 1;
+  overflow: hidden;
+}
+.extract-log-slide-enter-from,
+.extract-log-slide-leave-to {
+  max-height: 0;
+  opacity: 0;
+  margin-top: 0;
+  margin-bottom: 0;
+  padding-top: 0;
+  padding-bottom: 0;
+}
 .issue-header { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
 .issue-title { font-size: 13px; font-weight: 600; }
 .issue-desc { font-size: 12px; color: var(--text-sub); margin-bottom: 4px; line-height: 1.5; }
@@ -1200,6 +1259,37 @@ async function handleClearAllConfirm() {
 .recon-val-text.diff-active {
   color: var(--danger);
   font-weight: 600;
+}
+.diff-cell.diff-active {
+  color: var(--danger);
+  font-weight: 600;
+}
+.cross-val.diff-active {
+  color: var(--danger);
+  font-weight: 600;
+}
+.value-origin-badge {
+  display: inline-block;
+  margin-top: 4px;
+  padding: 2px 8px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 500;
+}
+.value-origin-badge.origin-extraction_failed {
+  background: #fef2f2;
+  color: #b91c1c;
+  border: 1px solid #fecaca;
+}
+.value-origin-badge.origin-has_placeholder {
+  background: #fffbeb;
+  color: #b45309;
+  border: 1px solid #fde68a;
+}
+.value-origin-badge.origin-unknown {
+  background: #f1f5f9;
+  color: #475569;
+  border: 1px solid #cbd5e1;
 }
 .current-recon-message {
   margin-top: 6px;

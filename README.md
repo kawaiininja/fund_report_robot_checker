@@ -34,7 +34,8 @@ cd backend
 pip install -r requirements-lock.txt
 
 # 配置环境变量
-cp .env.example .env
+# 注意：若 backend/.env 已存在，直接编辑使用，切勿用 cp 覆盖（见 AGENTS.md 常见陷阱）
+[ -f .env ] || cp .env.example .env
 # 编辑 .env，必须填入 LLM_API_KEY，其他项按需修改
 
 # 初始化数据库（首次运行）

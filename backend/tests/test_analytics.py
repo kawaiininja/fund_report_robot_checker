@@ -306,6 +306,38 @@ class TestCostSavings:
         assert data["saved_hours"] >= 0
         assert 0 <= data["speedup_pct"] <= 100
         assert "non_danger_ratio_pct" in data
+        assert data["manual_hours_per_report"] == 1.54
+        assert data["hourly_rate"] == 550
+
+    def test_cost_savings_reads_system_config(self, client, db):
+        """SystemConfig 覆盖人工工时与时薪"""
+        from app.models.models import SystemConfig
+
+        fund = seed_fund(db)
+        seed_report(db, fund, status="审核完成")
+        db.add_all(
+            [
+                SystemConfig(
+                    key="analytics_manual_hours_per_report",
+                    value="2.0",
+                    description="test",
+                ),
+                SystemConfig(
+                    key="analytics_hourly_rate",
+                    value="1000",
+                    description="test",
+                ),
+            ]
+        )
+        db.commit()
+
+        resp = client.get("/api/analytics/cost-savings")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["manual_hours_per_report"] == 2.0
+        assert data["hourly_rate"] == 1000
+        assert data["saved_hours"] == 2  # 1 report * 2.0h
+        assert data["saved_amount_wan"] == 0.2  # 2h * 1000 / 10000
 
 
 class TestRobotPerformance:
@@ -313,9 +345,25 @@ class TestRobotPerformance:
         resp = client.get("/api/analytics/robot-performance")
         assert resp.status_code == 200
         labels = [d["label"] for d in resp.json()["dimensions"]]
-        assert labels == ["多源比对", "文档内", "跨期", "跨文档", "文字合规", "表述匹配"]
+        assert labels == ["数值勾稽", "文字审核", "规则引擎", "人工标注"]
         for dim in resp.json()["dimensions"]:
             assert dim["value"] >= 50
+
+    def test_robot_performance_by_issue_source(self, client, db):
+        """雷达按 issue_source 聚合，不再依赖 Rule.category"""
+        fund = seed_fund(db)
+        report = seed_report(db, fund)
+        # 全部问题落在数值勾稽 → 该维度触底 50，其余通道无问题 → 100
+        for _ in range(4):
+            seed_issue(db, report, issue_source="data_validator")
+
+        resp = client.get("/api/analytics/robot-performance")
+        assert resp.status_code == 200
+        by_label = {d["label"]: d["value"] for d in resp.json()["dimensions"]}
+        assert by_label["数值勾稽"] == 50
+        assert by_label["文字审核"] == 100
+        assert by_label["规则引擎"] == 100
+        assert by_label["人工标注"] == 100
 
 
 class TestGrowthTimeline:

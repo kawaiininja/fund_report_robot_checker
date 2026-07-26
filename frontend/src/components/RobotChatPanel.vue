@@ -11,17 +11,45 @@ const auditStore = useAuditStore()
 const inputText = ref('')
 const chatBody = ref<HTMLElement | null>(null)
 const showHistory = ref(false)
+const pendingDeleteId = ref<string | null>(null)
+const deletingSessionId = ref<string | null>(null)
+const historyError = ref('')
 
 function toggleHistory() {
   showHistory.value = !showHistory.value
+  pendingDeleteId.value = null
+  historyError.value = ''
   if (showHistory.value) {
     auditStore.loadRobotSessions()
   }
 }
 
 async function pickSession(sessionId: string) {
+  if (pendingDeleteId.value === sessionId) return
   await auditStore.switchRobotSession(sessionId)
   showHistory.value = false
+  pendingDeleteId.value = null
+}
+
+async function removeSession(sessionId: string) {
+  historyError.value = ''
+  if (pendingDeleteId.value !== sessionId) {
+    pendingDeleteId.value = sessionId
+    return
+  }
+  deletingSessionId.value = sessionId
+  try {
+    await auditStore.deleteRobotSession(sessionId)
+    pendingDeleteId.value = null
+  } catch (e: any) {
+    historyError.value = e?.response?.data?.detail || e?.message || '删除失败'
+  } finally {
+    deletingSessionId.value = null
+  }
+}
+
+function cancelPendingDelete() {
+  pendingDeleteId.value = null
 }
 
 function formatSessionTime(iso: string | null): string {
@@ -297,21 +325,40 @@ onUnmounted(() => {
       </div>
     </div>
     <transition name="drawer">
-      <div v-if="showHistory" class="history-drawer">
+      <div v-if="showHistory" class="history-drawer" @click="cancelPendingDelete">
         <div class="d-head">
           <span>历史会话</span>
-          <span class="d-close" @click="showHistory = false">✕</span>
+          <span class="d-close" @click.stop="showHistory = false">✕</span>
         </div>
+        <div v-if="historyError" class="d-error">{{ historyError }}</div>
         <div class="d-list">
           <div
             v-for="s in auditStore.robotSessions"
             :key="s.session_id"
             class="d-item"
             :class="{ current: s.session_id === auditStore.robotSessionId }"
-            @click="pickSession(s.session_id)"
+            @click.stop="pickSession(s.session_id)"
           >
-            <div class="d-title">{{ s.title }}</div>
-            <div class="d-meta">{{ formatSessionTime(s.last_active_at) }} · {{ s.message_count }}条</div>
+            <div class="d-item-main">
+              <div class="d-title">{{ s.title }}</div>
+              <div class="d-meta">{{ formatSessionTime(s.last_active_at) }} · {{ s.message_count }}条</div>
+            </div>
+            <button
+              type="button"
+              class="d-del"
+              :class="{ confirm: pendingDeleteId === s.session_id }"
+              :disabled="deletingSessionId === s.session_id"
+              :title="pendingDeleteId === s.session_id ? '再次点击确认删除' : '删除会话'"
+              @click.stop="removeSession(s.session_id)"
+            >
+              {{
+                deletingSessionId === s.session_id
+                  ? '删除中'
+                  : pendingDeleteId === s.session_id
+                    ? '确认?'
+                    : '删除'
+              }}
+            </button>
           </div>
           <div v-if="auditStore.robotSessions.length === 0" class="d-empty">暂无历史会话</div>
         </div>
@@ -499,6 +546,9 @@ onUnmounted(() => {
 }
 
 .history-drawer .d-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   padding: 12px 16px;
   border-bottom: 1px solid var(--border);
   cursor: pointer;
@@ -513,6 +563,11 @@ onUnmounted(() => {
   border-left: 3px solid var(--robot, #6366F1);
 }
 
+.history-drawer .d-item-main {
+  flex: 1;
+  min-width: 0;
+}
+
 .history-drawer .d-title {
   font-size: 13px;
   overflow: hidden;
@@ -524,6 +579,42 @@ onUnmounted(() => {
   font-size: 11px;
   color: var(--text-sub);
   margin-top: 4px;
+}
+
+.history-drawer .d-del {
+  flex-shrink: 0;
+  border: 1px solid var(--border);
+  background: #fff;
+  color: var(--text-sub);
+  font-size: 12px;
+  padding: 4px 8px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.history-drawer .d-del:hover {
+  background: #FEE2E2;
+  border-color: #FECACA;
+  color: #DC2626;
+}
+
+.history-drawer .d-del.confirm {
+  background: #DC2626;
+  border-color: #DC2626;
+  color: #fff;
+}
+
+.history-drawer .d-del:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.history-drawer .d-error {
+  padding: 8px 16px;
+  font-size: 12px;
+  color: #DC2626;
+  background: #FEF2F2;
+  border-bottom: 1px solid #FECACA;
 }
 
 .history-drawer .d-empty {

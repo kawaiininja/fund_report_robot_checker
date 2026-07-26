@@ -2,7 +2,7 @@
  * 审核工作台核心逻辑 composable
  * 从 AuditWorkbenchView.vue 中抽取的可复用逻辑
  */
-import { ref, computed, onMounted, nextTick, watch } from 'vue'
+import { ref, computed, onMounted, onUnmounted, nextTick, watch } from 'vue'
 import type { DocNode } from '@/api/report'
 import { useRoute, useRouter } from 'vue-router'
 import { useAuditStore } from '@/stores/audit'
@@ -27,6 +27,7 @@ import {
   buildAuditPanelModel,
   filterUfaReconciliations,
   isActionableStatus,
+  isUfaExtractDiagnostic,
   mapLegacyCrossRowToCrossPanelRow,
   mapMatrixRowToComparisonPanelRow,
   mapUfaCrossResultToCrossPanelRow,
@@ -202,6 +203,19 @@ export function useAuditWorkbench() {
     }
   })
 
+  // 同步到审文机器人：快捷问「这份报告有什么问题」时与面板四维一致
+  watch(
+    issueStats,
+    (stats) => {
+      auditStore.setRobotPanelIssueStats({ ...stats })
+    },
+    { immediate: true },
+  )
+
+  onUnmounted(() => {
+    auditStore.setRobotPanelIssueStats(null)
+  })
+
   const reportTitle = computed(() => {
     if (auditStore.report?.fund) {
       return `${auditStore.report.fund.name} ${auditStore.report.reportType}`
@@ -282,14 +296,17 @@ export function useAuditWorkbench() {
       visible: compareResults.value.length,
     }),
   )
-  const currentTabState = computed(() =>
-    resolvePanelResourceStatus({
+  const currentTabState = computed(() => {
+    const listTotal = ufaCurrentResults.value.filter(
+      (row) => !isUfaExtractDiagnostic(row.ruleCode),
+    ).length
+    return resolvePanelResourceStatus({
       loading: currentLoading.value,
       error: currentError.value,
-      total: ufaCurrentResults.value.length,
+      total: listTotal,
       visible: filteredUfaReconciliations.value.length,
-    }),
-  )
+    })
+  })
   const crossTabState = computed(() => {
     if (crossNoPrevious.value && !crossLoading.value && !crossError.value && crossResults.value.length === 0) {
       return 'empty' as const

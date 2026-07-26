@@ -64,7 +64,9 @@ class CostSavingsOut(BaseModel):
 
 class RobotDimensionOut(BaseModel):
     label: str
-    value: int = Field(description="雷达得分：命中率越低分越高，下限 50")
+    value: int = Field(
+        description="雷达得分（按 issue_source/通道）：该通道问题占比越低分越高，下限 50"
+    )
 
 
 class RobotPerformanceOut(BaseModel):

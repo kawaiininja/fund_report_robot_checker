@@ -61,6 +61,11 @@ class PostgresReconciliationSink:
             rule_no = str(meta.get("rule_no") or "").strip()
             rule_sheet = str(meta.get("rule_sheet") or "").strip()
             rule_code = f"UFA-{rule_no}" if rule_no else "UFA-UNKNOWN"
+            extra_data: dict = {}
+            if result.missing_fields:
+                extra_data["missing_fields"] = result.missing_fields
+            if result.placeholder_fields:
+                extra_data["placeholder_fields"] = result.placeholder_fields
             self.db.add(UFAReconciliationResult(
                 run_id=uuid.UUID(str(recon_run_id)),
                 rule_code=rule_code,
@@ -77,6 +82,7 @@ class PostgresReconciliationSink:
                     result.missing_fields,
                     lookup,
                 ),
+                extra=extra_data or None,
             ))
 
     def finish_reconciliation_run(

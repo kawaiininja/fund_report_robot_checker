@@ -5,21 +5,62 @@ from datetime import datetime, timedelta
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from ..models.models import AuditIssue, AuditSession, Report, Rule
+from ..models.models import AuditIssue, AuditSession, Report, Rule, SystemConfig
 from .analytics_dates import day_bucket, dialect_name, format_day_key
 
-MANUAL_HOURS_PER_REPORT = 1.54
-HOURLY_RATE = 550
+# 成本测算默认值（可被 SystemConfig 覆盖）
+DEFAULT_MANUAL_HOURS_PER_REPORT = 1.54
+DEFAULT_HOURLY_RATE = 550.0
+CONFIG_KEY_MANUAL_HOURS = "analytics_manual_hours_per_report"
+CONFIG_KEY_HOURLY_RATE = "analytics_hourly_rate"
 
-# 雷达维度：各维度 category 互不重叠（命中率越低分越高，下限 50）
+# 兼容旧导入名（默认值；运行时请用 load_cost_params）
+MANUAL_HOURS_PER_REPORT = DEFAULT_MANUAL_HOURS_PER_REPORT
+HOURLY_RATE = DEFAULT_HOURLY_RATE
+
+# 雷达维度：按 issue_source / 审核通道聚合（通道 A 退役后不再读 Rule.category）
+# 命中率越低分越高，下限 50 —— 「该通道发现问题越少 → 能力分越高」
 ROBOT_DIMENSIONS = [
-    {"label": "多源比对", "categories": ["cross_source"]},
-    {"label": "文档内", "categories": ["in_document", "internal"]},
-    {"label": "跨期", "categories": ["cross_period", "period_comparison"]},
-    {"label": "跨文档", "categories": ["cross_document"]},
-    {"label": "文字合规", "categories": ["text_compliance", "compliance"]},
-    {"label": "表述匹配", "categories": ["expression_match", "text_match"]},
+    {"label": "数值勾稽", "issue_sources": ["data_validator"]},
+    {"label": "文字审核", "issue_sources": ["ai_audit"]},
+    {"label": "规则引擎", "issue_sources": ["rule"]},
+    {"label": "人工标注", "issue_sources": ["manual"]},
 ]
+
+
+def load_cost_params(db: Session) -> tuple[float, float]:
+    """从 SystemConfig 读取成本常量，缺失或非法时回退默认值。
+
+    Returns:
+        (manual_hours_per_report, hourly_rate)
+    """
+    keys = (CONFIG_KEY_MANUAL_HOURS, CONFIG_KEY_HOURLY_RATE)
+    rows = {
+        r.key: r.value
+        for r in db.query(SystemConfig).filter(SystemConfig.key.in_(keys)).all()
+    }
+
+    manual_hours = DEFAULT_MANUAL_HOURS_PER_REPORT
+    raw_hours = rows.get(CONFIG_KEY_MANUAL_HOURS)
+    if raw_hours is not None and str(raw_hours).strip() != "":
+        try:
+            parsed = float(raw_hours)
+            if parsed > 0:
+                manual_hours = parsed
+        except (TypeError, ValueError):
+            pass
+
+    hourly_rate = DEFAULT_HOURLY_RATE
+    raw_rate = rows.get(CONFIG_KEY_HOURLY_RATE)
+    if raw_rate is not None and str(raw_rate).strip() != "":
+        try:
+            parsed = float(raw_rate)
+            if parsed > 0:
+                hourly_rate = parsed
+        except (TypeError, ValueError):
+            pass
+
+    return manual_hours, hourly_rate
 
 
 def parse_quarter(quarter: str | None) -> tuple[datetime | None, datetime | None]:
@@ -79,6 +120,7 @@ def compute_summary(
     period_start, period_end, period_days, _ = period_bounds(
         quarter, now, period=period
     )
+    manual_hours, _hourly_rate = load_cost_params(db)
 
     total_issues = db.query(AuditIssue).count()
     total_reports = db.query(Report).count()
@@ -151,7 +193,7 @@ def compute_summary(
         confirmed_issues / handled_issues * 100, 1
     ) if handled_issues > 0 else 0.0
 
-    saved_hours = round(period_reports * 1.54)
+    saved_hours = round(period_reports * manual_hours)
 
     prev_period_start = period_start - timedelta(days=period_days)
     prev_reports = db.query(Report).filter(
@@ -312,9 +354,10 @@ def compute_trend(db: Session, days: int = 30, quarter: str | None = None) -> di
 
 def compute_cost_savings(db: Session) -> dict:
     """成本节约测算 — 基于审核量与人工对比"""
+    manual_hours, hourly_rate = load_cost_params(db)
     total_reports = db.query(Report).count()
-    saved_hours = round(total_reports * MANUAL_HOURS_PER_REPORT)
-    saved_amount_wan = round(saved_hours * HOURLY_RATE / 10000, 1)
+    saved_hours = round(total_reports * manual_hours)
+    saved_amount_wan = round(saved_hours * hourly_rate / 10000, 1)
 
     now = datetime.now()
     period_start = now - timedelta(days=30)
@@ -329,7 +372,7 @@ def compute_cost_savings(db: Session) -> dict:
             if s.completed_at and s.started_at
         ) / len(completed_sessions)
         avg_machine_minutes = avg_machine_seconds / 60
-        speedup_pct = round((1 - avg_machine_minutes / (MANUAL_HOURS_PER_REPORT * 60)) * 100)
+        speedup_pct = round((1 - avg_machine_minutes / (manual_hours * 60)) * 100)
     else:
         speedup_pct = 0
 
@@ -343,20 +386,19 @@ def compute_cost_savings(db: Session) -> dict:
         "speedup_pct": speedup_pct,
         "non_danger_ratio_pct": non_danger_ratio_pct,
         "return_reduction_pct": non_danger_ratio_pct,
-        "hourly_rate": HOURLY_RATE,
-        "manual_hours_per_report": MANUAL_HOURS_PER_REPORT,
+        "hourly_rate": int(round(hourly_rate)),
+        "manual_hours_per_report": manual_hours,
     }
 
 
 def compute_robot_performance(db: Session) -> dict:
-    """审文能力雷达 — 命中率越低分越高，下限 50"""
+    """审文能力雷达 — 按 issue_source（审核通道）聚合；命中率越低分越高，下限 50"""
     total_issues = db.query(AuditIssue).count() or 1
     result = []
     for dim in ROBOT_DIMENSIONS:
         hits = (
             db.query(func.count(AuditIssue.id))
-            .join(Rule, AuditIssue.rule_id == Rule.id)
-            .filter(Rule.category.in_(dim["categories"]))
+            .filter(AuditIssue.issue_source.in_(dim["issue_sources"]))
             .scalar()
         ) or 0
         hit_rate = hits / total_issues

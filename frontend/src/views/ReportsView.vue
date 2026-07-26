@@ -715,6 +715,7 @@ async function doDownloadAudit(kind: 'fields' | 'raw' | 'selective' | 'compress'
                   <button v-if="r.status === '审核中'" class="btn btn-sm btn-primary" :disabled="auditingIds.includes(r.id)" @click="handleTriggerAudit(r.id)">{{ auditingIds.includes(r.id) ? '启动中...' : '重新审核' }}</button>
                   <button class="btn btn-sm" @click="goToAudit(r.id)">{{ ['审核完成', '已完成', '已归档'].includes(r.status) ? '查看' : r.status === '待复核' ? '复核' : '进入审核' }}</button>
                   <button v-if="['审核完成', '已完成', '已归档', '待复核'].includes(r.status)" class="btn btn-sm" :disabled="downloadingId === r.id" @click="handleDownload(r.id, r.fundName)">{{ downloadingId === r.id ? '下载中...' : '下载' }}</button>
+                  <button v-if="['审核完成', '已完成', '已归档', '待复核'].includes(r.status)" class="btn btn-sm" :disabled="auditingIds.includes(r.id)" @click="handleTriggerAudit(r.id)">{{ auditingIds.includes(r.id) ? '启动中...' : '重新审核' }}</button>
                   <button class="btn btn-sm" @click="openAccountModal(r)">账务数据</button>
                   <button class="btn btn-sm" @click="openAuditModal(r)">审计报告</button>
                   <button class="btn btn-sm action-btn-danger" @click="handleDeleteClick(r)">删除</button>

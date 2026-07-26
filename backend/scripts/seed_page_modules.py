@@ -114,7 +114,107 @@ MODULES_DATA = [
             "type": "object",
             "properties": {}
         }
-    }
+    },
+    # ---- 统计分析页 (page_key=analytics) ----
+    {
+        "page_key": "analytics",
+        "module_key": "_global",
+        "display_name": "全局配置",
+        "icon": "🌐",
+        "rule_kind": None,
+        "sort_order": 0,
+        "config_schema": {
+            "type": "object",
+            "properties": {
+                "hiddenModules": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "default": [],
+                }
+            },
+        },
+    },
+    {
+        "page_key": "analytics",
+        "module_key": "hero",
+        "display_name": "绩效总览",
+        "icon": "🤖",
+        "rule_kind": None,
+        "sort_order": 10,
+        "config_schema": {"type": "object", "properties": {}},
+    },
+    {
+        "page_key": "analytics",
+        "module_key": "kpi",
+        "display_name": "KPI 指标",
+        "icon": "📊",
+        "rule_kind": None,
+        "sort_order": 20,
+        "config_schema": {"type": "object", "properties": {}},
+    },
+    {
+        "page_key": "analytics",
+        "module_key": "trend",
+        "display_name": "审核量趋势",
+        "icon": "📈",
+        "rule_kind": None,
+        "sort_order": 30,
+        "config_schema": {"type": "object", "properties": {}},
+    },
+    {
+        "page_key": "analytics",
+        "module_key": "severity",
+        "display_name": "问题严重度分布",
+        "icon": "📉",
+        "rule_kind": None,
+        "sort_order": 40,
+        "config_schema": {"type": "object", "properties": {}},
+    },
+    {
+        "page_key": "analytics",
+        "module_key": "radar",
+        "display_name": "能力雷达",
+        "icon": "🕸️",
+        "rule_kind": None,
+        "sort_order": 50,
+        "config_schema": {"type": "object", "properties": {}},
+    },
+    {
+        "page_key": "analytics",
+        "module_key": "heatmap",
+        "display_name": "处理节奏热力图",
+        "icon": "🔥",
+        "rule_kind": None,
+        "sort_order": 60,
+        "config_schema": {"type": "object", "properties": {}},
+    },
+    {
+        "page_key": "analytics",
+        "module_key": "top_rules",
+        "display_name": "Top 规则排行",
+        "icon": "🏆",
+        "rule_kind": None,
+        "sort_order": 70,
+        "config_schema": {"type": "object", "properties": {}},
+    },
+    {
+        "page_key": "analytics",
+        "module_key": "timeline",
+        "display_name": "成长时间线",
+        "icon": "📅",
+        "rule_kind": None,
+        "sort_order": 80,
+        "config_schema": {"type": "object", "properties": {}},
+    },
+    {
+        "page_key": "analytics",
+        "module_key": "cost",
+        "display_name": "节省人工成本",
+        "icon": "💰",
+        "rule_kind": None,
+        "sort_order": 90,
+        "config_schema": {"type": "object", "properties": {}},
+    },
 ]
 
 def seed_modules(db: Session = None):

@@ -208,3 +208,46 @@ async def update_system_config(
             db.add(new_item)
     db.commit()
     return {"status": "success"}
+
+
+@router.post("/admin/llm/reset")
+async def reset_llm_circuit(
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_role("admin")),
+):
+    """重置 LLM 熔断器并重建 HTTP 连接池（仅管理员）
+
+    适用场景：LLM API 短暂波动导致熔断器打开后无法恢复，
+    手动重置以立即恢复服务。重置后两个熔断器（审核/对话）均回到
+    closed 状态，下次 LLM 调用将使用全新 HTTP 连接池。
+    """
+    from ..core.llm_client import reset_llm_clients, get_chat_client, get_audit_client
+    from ..core.circuit_breaker import get_audit_breaker, get_chat_breaker
+
+    old_audit = get_audit_breaker().state
+    old_chat = get_chat_breaker().state
+    await reset_llm_clients()
+    # 惰性初始化新客户端，确保下次调用时自动创建
+    get_chat_client()
+    get_audit_client()
+    new_audit = get_audit_breaker().state
+    new_chat = get_chat_breaker().state
+
+    log_action(
+        db,
+        user_id=current_user.id,
+        action="reset_llm_circuit",
+        target_type="system",
+        target_id="llm_breakers",
+        old_value={"audit": old_audit, "chat": old_chat},
+        new_value={"audit": new_audit, "chat": new_chat},
+        ip_address=request.client.host if request.client else None,
+    )
+
+    return {
+        "status": "ok",
+        "old_states": {"audit": old_audit, "chat": old_chat},
+        "new_states": {"audit": new_audit, "chat": new_chat},
+        "message": "LLM 熔断器已重置（审核+对话独立），HTTP 连接池已重建",
+    }

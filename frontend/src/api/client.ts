@@ -32,6 +32,75 @@ function processQueue(error: unknown, token: string | null = null) {
   failedQueue = []
 }
 
+function clearAuthAndRedirect() {
+  localStorage.removeItem('access_token')
+  localStorage.removeItem('refresh_token')
+  window.location.href = '/login'
+}
+
+/** 刷新 access_token；多请求并发时共用一次 refresh。 */
+export async function refreshAccessToken(): Promise<string | null> {
+  const refreshToken = localStorage.getItem('refresh_token')
+  if (!refreshToken) {
+    clearAuthAndRedirect()
+    return null
+  }
+
+  if (isRefreshing) {
+    return new Promise((resolve, reject) => {
+      failedQueue.push({
+        resolve: (token: string) => resolve(token),
+        reject,
+      })
+    })
+  }
+
+  isRefreshing = true
+  try {
+    const res = await axios.post('/api/auth/refresh', { refresh_token: refreshToken })
+    const newAccessToken = res.data.access_token as string
+    localStorage.setItem('access_token', newAccessToken)
+    localStorage.setItem('refresh_token', res.data.refresh_token)
+    processQueue(null, newAccessToken)
+    return newAccessToken
+  } catch (refreshError) {
+    processQueue(refreshError, null)
+    clearAuthAndRedirect()
+    return null
+  } finally {
+    isRefreshing = false
+  }
+}
+
+/**
+ * 带 JWT 的 fetch（供 SSE / 原生 fetch 使用）。
+ * 401 时刷新 token 并重试一次，行为对齐 axios 拦截器。
+ */
+export async function fetchWithAuth(
+  input: RequestInfo | URL,
+  init: RequestInit = {},
+  retried = false,
+): Promise<Response> {
+  const headers = new Headers(init.headers)
+  const token = localStorage.getItem('access_token')
+  if (token) {
+    headers.set('Authorization', `Bearer ${token}`)
+  }
+
+  const response = await fetch(input, { ...init, headers })
+
+  if (response.status !== 401 || retried) {
+    return response
+  }
+
+  const newToken = await refreshAccessToken()
+  if (!newToken) {
+    return response
+  }
+
+  return fetchWithAuth(input, init, true)
+}
+
 client.interceptors.response.use(
   (response) => response,
   async (error) => {
@@ -44,49 +113,13 @@ client.interceptors.response.use(
     }
 
     if (error.response?.status === 401 && !originalRequest._retry) {
-      const refreshToken = localStorage.getItem('refresh_token')
-      if (!refreshToken) {
-        localStorage.removeItem('access_token')
-        localStorage.removeItem('refresh_token')
-        window.location.href = '/login'
+      originalRequest._retry = true
+      const newAccessToken = await refreshAccessToken()
+      if (!newAccessToken) {
         return Promise.reject(error)
       }
-
-      if (isRefreshing) {
-        // 已有刷新请求进行中，排队等待结果
-        return new Promise((resolve, reject) => {
-          failedQueue.push({
-            resolve: (newToken: string) => {
-              originalRequest.headers.Authorization = `Bearer ${newToken}`
-              resolve(client(originalRequest))
-            },
-            reject: (err: unknown) => {
-              reject(err)
-            },
-          })
-        })
-      }
-
-      originalRequest._retry = true
-      isRefreshing = true
-
-      try {
-        const res = await axios.post('/api/auth/refresh', { refresh_token: refreshToken })
-        const newAccessToken = res.data.access_token
-        localStorage.setItem('access_token', newAccessToken)
-        localStorage.setItem('refresh_token', res.data.refresh_token)
-        originalRequest.headers.Authorization = `Bearer ${newAccessToken}`
-        processQueue(null, newAccessToken)
-        return client(originalRequest)
-      } catch (refreshError) {
-        processQueue(refreshError, null)
-        localStorage.removeItem('access_token')
-        localStorage.removeItem('refresh_token')
-        window.location.href = '/login'
-        return Promise.reject(refreshError)
-      } finally {
-        isRefreshing = false
-      }
+      originalRequest.headers.Authorization = `Bearer ${newAccessToken}`
+      return client(originalRequest)
     }
 
     return Promise.reject(error)

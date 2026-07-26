@@ -11,7 +11,7 @@ from typing import Any, AsyncIterator
 
 import httpx
 
-from .circuit_breaker import get_llm_breaker
+from .circuit_breaker import CircuitBreaker, get_audit_breaker, get_chat_breaker, reset_llm_breaker
 from .config import settings
 from .metrics import inc
 
@@ -44,12 +44,14 @@ class LLMClient:
         model: str | None = None,
         max_retries: int = 3,
         default_timeout: float = 60.0,
+        breaker: CircuitBreaker | None = None,
     ):
         self.api_key = api_key or settings.LLM_API_KEY
         self.api_base = (api_base or settings.LLM_API_BASE).rstrip("/")
         self.model = model or settings.LLM_MODEL
         self.max_retries = max_retries
         self.default_timeout = default_timeout
+        self._breaker = breaker or get_audit_breaker()
         self._http: httpx.AsyncClient | None = None
 
     def _get_http(self) -> httpx.AsyncClient:
@@ -60,6 +62,20 @@ class LLMClient:
                 headers={"Authorization": f"Bearer {self.api_key}"},
             )
         return self._http
+
+    def _reset_http(self) -> None:
+        """关闭并丢弃当前 HTTP 客户端，下次调用时自动重建连接池。
+
+        适用于熔断器重置后或连接池老化时刷新底层连接。
+        """
+        old = self._http
+        self._http = None
+        if old is not None and not old.is_closed:
+            try:
+                # 同步上下文里无法 await aclose()，best-effort 关闭
+                old.sync_client.close()
+            except Exception:
+                pass
 
     async def aclose(self) -> None:
         if self._http is not None and not self._http.is_closed:
@@ -102,7 +118,7 @@ class LLMClient:
         if response_format:
             body["response_format"] = response_format
 
-        if not get_llm_breaker().allow():
+        if not self._breaker.allow():
             inc("llm_calls_total", {"result": "circuit_open"})
             raise LLMClientError("circuit_open", status_code=503)
 
@@ -113,7 +129,7 @@ class LLMClient:
                     result = await self._request("/chat/completions", body, timeout=timeout or self.default_timeout)
                     choice = result["choices"][0]
                     if record_breaker:
-                        get_llm_breaker().record_success()
+                        self._breaker.record_success()
                     inc("llm_calls_total", {"result": "success"})
                     return {
                         "content": choice["message"]["content"],
@@ -147,7 +163,7 @@ class LLMClient:
             raise last_error or LLMClientError("LLM 调用失败，已达最大重试次数")
         except Exception:
             if record_breaker:
-                get_llm_breaker().record_failure()
+                self._breaker.record_failure()
             inc("llm_calls_total", {"result": "error"})
             raise
 
@@ -187,7 +203,7 @@ class LLMClient:
                 timeout=timeout,
                 record_breaker=False,
             )
-            get_llm_breaker().record_success()
+            self._breaker.record_success()
         except LLMClientError as e:
             if e.status_code == 503:
                 raise
@@ -220,7 +236,7 @@ class LLMClient:
         timeout: float | None = None,
     ) -> AsyncIterator[str]:
         """流式聊天接口，逐 chunk 返回文本"""
-        if not get_llm_breaker().allow():
+        if not self._breaker.allow():
             inc("llm_calls_total", {"result": "circuit_open"})
             raise LLMClientError("circuit_open", status_code=503)
 
@@ -270,10 +286,10 @@ class LLMClient:
                         except (json.JSONDecodeError, KeyError, IndexError):
                             continue
                 break
-            get_llm_breaker().record_success()
+            self._breaker.record_success()
             inc("llm_calls_total", {"result": "success"})
         except Exception:
-            get_llm_breaker().record_failure()
+            self._breaker.record_failure()
             inc("llm_calls_total", {"result": "error"})
             raise
 
@@ -314,9 +330,17 @@ class LLMClient:
 
     @staticmethod
     def _extract_json(content: str) -> dict:
-        """从 LLM 输出中提取 JSON"""
+        """从 LLM 输出中提取 JSON（兼容 markdown 围栏与轻度截断）。"""
+        content = (content or "").strip()
+        if not content:
+            raise LLMClientError("LLM 输出为空，无法解析 JSON")
+
+        # 去掉未闭合/已闭合的 ```json 围栏
+        if content.startswith("```"):
+            content = re.sub(r"^```(?:json)?\s*", "", content, count=1, flags=re.I)
+            content = re.sub(r"\s*```\s*$", "", content)
+
         # 1. 尝试直接解析
-        content = content.strip()
         try:
             return json.loads(content)
         except json.JSONDecodeError:
@@ -332,26 +356,19 @@ class LLMClient:
 
         # 3. 尝试提取最外层 { ... } 块（使用配对花括号计数，避免贪婪跨对象匹配）
         json_str = _extract_balanced_braces(content)
-        if json_str:
-            try:
-                return json.loads(json_str)
-            except json.JSONDecodeError:
-                pass
-
-            # 4. 尝试修复常见 JSON 问题
-            # 去除尾部逗号
-            fixed = re.sub(r",\s*([}\]])", r"\1", json_str)
-            try:
-                return json.loads(fixed)
-            except json.JSONDecodeError:
-                pass
-
-            # 修复未闭合的引号
-            fixed = re.sub(r'(?<=[\[{,])\s*([^"\s:]+)\s*:', r'"\1":', fixed)
-            try:
-                return json.loads(fixed)
-            except json.JSONDecodeError:
-                pass
+        candidates = [c for c in (json_str, content[content.find("{"):] if "{" in content else None) if c]
+        for candidate in candidates:
+            for attempt in (candidate, _repair_truncated_json(candidate)):
+                if not attempt:
+                    continue
+                try:
+                    return json.loads(attempt)
+                except json.JSONDecodeError:
+                    fixed = re.sub(r",\s*([}\]])", r"\1", attempt)
+                    try:
+                        return json.loads(fixed)
+                    except json.JSONDecodeError:
+                        pass
 
         # 5. 全部失败，抛出异常
         raise LLMClientError(f"无法从 LLM 输出中提取有效 JSON，原始输出前 500 字符: {content[:500]}")
@@ -362,6 +379,45 @@ class LLMClient:
         chinese_chars = len(re.findall(r"[\u4e00-\u9fff]", text))
         other_chars = len(text) - chinese_chars
         return int(chinese_chars * 1.5 + other_chars * 0.5)
+
+
+def _repair_truncated_json(text: str) -> str | None:
+    """尽力闭合被截断的 JSON（补齐引号/括号）。无法修复则返回 None。"""
+    if not text or "{" not in text:
+        return None
+    s = text[text.find("{") :].rstrip()
+    # 去掉末尾悬空逗号/冒号
+    s = re.sub(r"[,:\s]+$", "", s)
+
+    in_string = False
+    escape = False
+    stack: list[str] = []
+    for ch in s:
+        if escape:
+            escape = False
+            continue
+        if ch == "\\":
+            if in_string:
+                escape = True
+            continue
+        if ch == '"':
+            in_string = not in_string
+            continue
+        if in_string:
+            continue
+        if ch in "{[":
+            stack.append("}" if ch == "{" else "]")
+        elif ch in "}]":
+            if stack and stack[-1] == ch:
+                stack.pop()
+
+    if in_string:
+        s += '"'
+    # 去掉补齐前可能残留的悬空逗号
+    s = re.sub(r",\s*$", "", s)
+    while stack:
+        s += stack.pop()
+    return s
 
 
 def _extract_balanced_braces(text: str) -> str | None:
@@ -403,7 +459,7 @@ def get_audit_client() -> LLMClient:
     """获取审核/提取模型客户端（精度优先）"""
     global _audit_client
     if _audit_client is None:
-        _audit_client = LLMClient()  # 使用默认 LLM_API_KEY/BASE/MODEL
+        _audit_client = LLMClient(breaker=get_audit_breaker())  # 使用默认 LLM_API_KEY/BASE/MODEL
     return _audit_client
 
 
@@ -418,6 +474,7 @@ def get_chat_client() -> LLMClient:
             api_key=settings.LLM_CHAT_API_KEY or None,  # None → 回退到 LLM_API_KEY
             api_base=settings.LLM_CHAT_API_BASE or None,
             model=settings.LLM_CHAT_MODEL or None,
+            breaker=get_chat_breaker(),
         )
     return _chat_client
 
@@ -435,3 +492,16 @@ async def close_llm_clients() -> None:
             await c.aclose()
     _audit_client = None
     _chat_client = None
+
+
+async def reset_llm_clients() -> None:
+    """重置全局 LLM 客户端 + 熔断器，用于 admin 手动重置或诊断。
+
+    关闭现有 HTTP 连接池并重建客户端单例，同时重置两个熔断器到 closed 状态。
+    """
+    global _audit_client, _chat_client
+    await close_llm_clients()
+    # 重建空单例（下次调用时惰性初始化新连接池）
+    _audit_client = None
+    _chat_client = None
+    reset_llm_breaker()  # 已在文件顶部导入
