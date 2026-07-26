@@ -81,6 +81,16 @@ describe('shortUfaKey', () => {
   it('shows the item segment of the UFA address', () => {
     expect(shortUfaKey('4.1 资产负债表_应收账款_期末')).toBe('应收账款')
   })
+  it('handles share segment before item', () => {
+    expect(shortUfaKey('表_（份额一）_项目_期间')).toBe('项目')
+  })
+  it('strips trailing _subX suffix and picks item segment', () => {
+    expect(shortUfaKey('表_项目_期间_sub1')).toBe('项目')
+    expect(shortUfaKey('表_（份额一）_项目_期间_sub1')).toBe('项目')
+  })
+  it('strips multiple trailing _subX suffixes', () => {
+    expect(shortUfaKey('表_项目_期间_sub1_sub2')).toBe('项目')
+  })
   it('truncates long text', () => {
     expect(shortUfaKey('一个很长很长的项目名超过了限制', 6)).toBe('一个很长很…')
   })
