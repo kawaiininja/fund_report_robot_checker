@@ -96,18 +96,60 @@ export function focusIssueHighlight(
 ): boolean {
   const highlightPos = getIssueHighlightPos(issue)
   const nodeId = highlightPos?.nodeId || fallbackNodeId || ''
-  
+
   let target: Element | null = null
   if (nodeId) {
     target = findHighlightTarget(container, nodeId)
   }
-  
+
   if (!target && issue?.sectionTitle) {
     target = findHighlightTargetByText(container, issue.sectionTitle)
   }
 
   if (!target) return false
-  
+
+  scrollToHighlightTarget(container, target)
+  flashIssueTarget(target)
+  return true
+}
+
+export function findTableCell(
+  container: ParentNode | null | undefined,
+  tableIndex: number | null,
+  row: number | null,
+  col: number | null,
+): Element | null {
+  if (!container || tableIndex == null || row == null || col == null) return null
+  const table = container.querySelector(`[data-node-id="table_${tableIndex}"]`)
+  if (!table) return null
+  const tr = table.querySelectorAll('tr')[row]
+  if (!tr) return null
+  return tr.querySelectorAll('td, th')[col] ?? null
+}
+
+function findCellByText(container: ParentNode, cellText: string): Element | null {
+  const needle = cellText.trim()
+  if (!needle) return null
+  const cells = container.querySelectorAll('td, th')
+  for (const cell of cells) {
+    if ((cell.textContent || '').trim() === needle) return cell
+  }
+  for (const cell of cells) {
+    if ((cell.textContent || '').includes(needle)) return cell
+  }
+  return null
+}
+
+export function focusReconLeftItem(
+  container: HTMLElement | null | undefined,
+  item: { tableIndex: number | null; row: number | null; col: number | null; cellText: string },
+): boolean {
+  if (!container) return false
+  let target = findTableCell(container, item.tableIndex, item.row, item.col)
+  if (!target && item.cellText) {
+    target = findCellByText(container, item.cellText)
+  }
+  if (!target) return false
   scrollToHighlightTarget(container, target)
   flashIssueTarget(target)
   return true
