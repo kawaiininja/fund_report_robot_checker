@@ -8,7 +8,7 @@ from app.services.ufa.rules_manager import UFARulesManager
 
 def test_manager_loads_builtin_rules_without_rules_dir():
     manager = UFARulesManager()
-    snapshot = manager.load_at_startup(None)
+    snapshot = manager.load_at_startup()
 
     rules = manager.get_reconciliation_rules("current")
     assert len(rules) >= 3
@@ -34,7 +34,7 @@ def test_manager_collects_formula_parse_errors():
 
 def test_manager_reload_returns_status_dict():
     manager = UFARulesManager()
-    manager.load_at_startup(None)
+    manager.load_at_startup()
     result = manager.reload()
 
     assert result["loaded"] is True

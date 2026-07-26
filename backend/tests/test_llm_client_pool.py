@@ -1,5 +1,6 @@
 import httpx
 import pytest
+from app.core.circuit_breaker import CircuitBreaker
 from app.core.llm_client import LLMClient
 
 
@@ -34,7 +35,9 @@ async def test_llm_client_reuses_same_async_client(monkeypatch):
             )
 
     monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
-    client = LLMClient(api_key="k", api_base="http://example.test/v1", model="m", max_retries=1)
+    # 独立熔断器：全量套件中前序测试可能打开全局单例熔断器
+    client = LLMClient(api_key="k", api_base="http://example.test/v1", model="m", max_retries=1,
+                       breaker=CircuitBreaker(name="test_llm_pool"))
     await client.chat([{"role": "user", "content": "hi"}])
     await client.chat([{"role": "user", "content": "hi2"}])
     assert len(created) == 1

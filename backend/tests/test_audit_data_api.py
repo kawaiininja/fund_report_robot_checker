@@ -40,9 +40,13 @@ def _seed_rules(db):
     db.commit()
 
 
-def test_upload_success(client, db, auth_headers):
+def test_upload_success(client, db, auth_headers, monkeypatch):
     _seed_rules(db)
     report, run = _make_report_with_run(db)
+    # 模拟「无审计勾稽规则」场景：rules_manager 单例加载的是真实 DB 规则
+    from app.services.ufa.rules_manager import get_ufa_rules_manager
+    manager = get_ufa_rules_manager()
+    monkeypatch.setattr(manager, "get_reconciliation_rules", lambda scope: [])
     res = client.post(f"/api/reports/{report.id}/audit-files",
                       files=[("files", ("audit.docx", _docx_bytes(), "application/vnd.openxmlformats-officedocument.wordprocessingml.document"))],
                       headers=auth_headers)

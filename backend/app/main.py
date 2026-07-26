@@ -232,6 +232,7 @@ async def health():
         "worker_id": worker_id,
         "ruleset_revision": revision,
         "rules_loaded": ufa_status.get("loaded", False),
+        "rules_source": "db",
         "extract_pipeline": fx_status,
         "reconciliation_current": ufa_status.get("reconciliation_current", 0),
         "reconciliation_cross": ufa_status.get("reconciliation_cross", 0),

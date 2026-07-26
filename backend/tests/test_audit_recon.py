@@ -75,9 +75,12 @@ class TestRunAuditReconciliation:
         report, run = _make_report_with_run(db)
         assert run_audit_reconciliation(db, report, run) is None
 
-    def test_no_rules_returns_none(self, db):
+    def test_no_rules_returns_none(self, db, monkeypatch):
         report, run = _make_report_with_run(db)
         _seed_audit_fields(db, report, run)
+        # 规则管理器单例可能已被前序测试加载真实 DB 规则，须显式置空
+        manager = get_ufa_rules_manager()
+        monkeypatch.setattr(manager, "get_reconciliation_rules", lambda scope: [])
         assert run_audit_reconciliation(db, report, run) is None
 
     def test_replace_semantics(self, db):
