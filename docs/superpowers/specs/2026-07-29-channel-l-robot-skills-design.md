@@ -99,9 +99,11 @@ effective_llm_review = channel_flags["l"] AND request.llm_review
 
 实现要求：
 
-- `_read_channel_flags` 对 `audit_channel_l_enabled`：仅当值明确为 `"true"`（大小写不敏感、去空白）才开启；缺失、`"false"`、其他值一律关闭。
+- `_read_channel_flags` 对 `audit_channel_l_enabled`：仅当值明确为 `"true"`（大小写不敏感、去空白）才开启；缺失、`"false"`、空串、其他值一律关闭（**fail-closed**）。
 - U/B/C 仍保持「仅 `"false"` 关闭」的 fail-open。
-- Admin UI 文案更新为：通道 L 默认关闭；打开后仍需请求带 `llm_review=true` 才会在自动管线执行。
+- **读取异常**（DB 不可用等）：U/B/C 仍 fail-open → `true`；**L 仍 fail-closed → `false`**（与默认 OFF 一致），并打 warning。不得因异常把 L 打开。
+- Admin UI：加载时对 L 与 U/B/C **分岔**——缺失/非 `"true"` 显示为未勾选；文案写明「通道 L 默认关闭；打开后仍需请求带 `llm_review=true` 才会在自动管线执行」。今日 `AdminView.vue` 对四通道一律 `!== 'false'` 视为开，**实现时必须改 L 分支**，否则 UI 会假显示「已开」。
+- 请求体 `llm_review` 默认值（今日 `schemas/report.py` 为 `True`）**本规格不改**；有效执行仍由双闸决定。缺省 L 关时即便 `llm_review=true` 也不跑自动 L。
 - 种子/迁移：若库中尚无该 key，可不插入（缺省即关）；若已存在 `"true"`，尊重现网配置，**不强制覆盖**。
 
 机器人触发的按需 L **不依赖** `audit_channel_l_enabled`（该键只管自动管线）。按需 L 的总控见 §5.5（LLM 密钥、并发队列、RBAC）。
@@ -125,13 +127,15 @@ Tool 层**不得**复制 `_batch_llm_review` / discover 循环；只做参数组
 |--------|----------|
 | 审文机器人 | 内部函数 / 同进程 await |
 | HTTP `/api/channel-l/runs` | Router → Service |
-| 自动管线 Stage 4（双闸开启时） | 逐步迁移：短期可继续调用现有 `_batch_llm_review`；中期改为「内置 filter skill」走同一 runtime，行为对齐 |
+| 自动管线 Stage 4（双闸开启时） | **本规格交付即迁入**：调用 shared runtime + 内置 published filter skill（`filter-non-ufa-issues`）；不再保留第二条独立 `_batch_llm_review` 业务路径 |
+
+**管线迁移锁定（消歧）**：实现阶段把 `_batch_llm_review` / `_review_single_issue` 的并发、UFA bypass、超时、confirmed 语义抽入 `channel_l_runtime`（filter 路径）。`audit_pipeline` Stage 4 在 `effective_llm_review=true` 时只调 runtime（`trigger=pipeline`）；旧函数可删或薄包装转发，**禁止**管线与 runtime 各维护一套复核循环。行为须与今日测试（`test_h1_h2_fix.py` 等）对齐。
 
 Runtime 职责边界：
 
-- 输入：`report_id`、`skill_version_id`（或 published skill_id）、可选 `issue_ids` / section 范围、`triggered_by`、`session_id`。
+- 输入：`report_id`、`skill_version_id`（或 published skill_id）、可选 `issue_ids` / section 范围、`triggered_by`（`robot`\|`api`\|`pipeline`）、`session_id`、进度回调。
 - 输出：`run_id`、状态机、过滤决策或新建 issues、进度回调。
-- 复用：`call_llm_for_review`（filter）与审核模型客户端（discover）；熔断走 `circuit_breaker`。
+- 复用：`call_llm_for_review`（filter；可按 skill 模板覆盖 prompt）与审核模型客户端（discover）；熔断走 `circuit_breaker`。
 
 ### 2.4 Skill Store
 
@@ -158,6 +162,8 @@ Runtime 职责边界：
 | `created_at` / `updated_at` | timestamptz | |
 
 约束：`mode` CHECK；`slug` 仅 `[a-z0-9-]+`。
+
+**循环外键**：`audit_skill.published_version_id` ↔ `audit_skill_version.skill_id` 形成环。迁移须先建两表、FK 用 `use_alter=True`（或先建表后 `op.create_foreign_key`），`published_version_id` 可空；发布时再写入指针。
 
 ### 3.2 表：`audit_skill_version`
 
@@ -207,7 +213,8 @@ Runtime 职责边界：
 }
 ```
 
-- `filter` 模式必须设 `skip_ufa: true`（与今日 `_batch_llm_review` 对 `UFA-` 前缀 bypass 对齐）；runtime 强制执行，即使 config 写 false 也 bypass UFA。
+- `filter` 模式：`on_confirmed_false` 仅作用于 **管线候选未落库** 路径（`skip_persist` = 不入库）。按需对已落库 issue 时忽略该键，一律走 §5.1「只写 run / 可选 suggestion、不改 status」。
+- `filter` 模式必须设 `skip_ufa: true`（与今日 `_batch_llm_review` 对 `UFA-` 前缀 bypass 对齐）；runtime 强制执行，即使 config 写 false 也 bypass UFA- 前缀。
 - `discover` 模式忽略 `on_confirmed_*`；使用 `discover.*`。
 
 模板占位符（实现须文档化并校验未知占位符）：
@@ -326,7 +333,7 @@ version: 3
 
 ### 4.3 异步 `run_id` 与管理端轮询
 
-`POST /api/channel-l/runs` 立即返回 `202` + `{run_id, status:"queued"}`（或短任务同步 `200` + 终态；实现二选一，**推荐一律 202 异步** 以统一机器人与 Admin）。
+`POST /api/channel-l/runs` **一律**立即返回 `202` + `{run_id, status:"queued"}`（异步统一契约；禁止短任务走同步 `200` 终态，避免机器人与 Admin 两套客户端逻辑）。后台 worker / `asyncio.create_task` 推进状态；客户端靠 SSE 或 `GET /runs/{id}` 观察。
 
 管理端 / 断线续看：
 
@@ -348,9 +355,9 @@ GET /api/channel-l/runs?report_id=&status=&limit=
 
 - 输入：报告上已有（或管线候选）issues，按 `config.scope` 过滤。
 - 对每条非 UFA 候选调用与 `call_llm_for_review` 等价的复核（可用 skill 模板覆盖默认 prompt）。
-- **UFA bypass**：`rule_code` 以 `UFA-` 开头，或 `issue_source=data_validator` 且配置要求跳过 UFA 时，不调用 LLM，视为保留（与今日管线一致）。
-- `confirmed=false`：按 config 跳过持久化或标记驳回（生产 filter 对**已落库** issue 默认不物理删除，改为写 run 结果与可选 `ai_suggestion` 更新策略：由实现选「仅报告建议、不改 status」或「标记 skip」；**不得**静默删历史人工已处理单）。
-- `confirmed=null` / 超时单项：保留并标未复核。
+- **UFA bypass（锁定，与今日 `_batch_llm_review` 一致）**：仅当候选/`AuditIssue` 的 `rule_code`（或等价 `rule_id` 展示码）以 `UFA-` 开头时跳过 LLM、视为保留。**不**因 `issue_source=data_validator` 整类 bypass（通道 B 也用该源，扩大会误跳过）。`config.scope.skip_ufa` 即便为 `false`，runtime 仍强制执行上述 UFA- 前缀 bypass。
+- **管线路径**（`trigger=pipeline`，候选尚未落库）：`confirmed=false` → 不入库（与今日一致）；`confirmed=true` → 入库并写 `ai_suggestion`；`confirmed=null`/超时 → 入库并标未复核。
+- **按需路径**（`trigger=robot|api`，针对**已落库** issue）：`confirmed=false` → **仅写入 `audit_skill_run.result_summary` 建议项，不改 `audit_issue.status`，不物理删除**；可选追加/更新 `ai_suggestion` 前缀如 `[通道L驳回建议]`。**不得**静默删历史人工已处理单。`confirmed=true`/`null` 同样只更新 run 摘要与可选 suggestion。
 - **不**把 filter 结果的 `issue_source` 改成 `ai_audit`；不伪造成通道 C。
 
 ### 5.2 `discover` 模式
@@ -374,7 +381,7 @@ GET /api/channel-l/runs?report_id=&status=&limit=
 
 ### 5.4 并发与队列
 
-- **每报告最多一个 active L**（`queued`/`running`）：新请求返回 `409` 或排队策略二选一——本规格选定：**拒绝并返回已有 `run_id`（409 Conflict + 现有 run）**，避免双开烧额度。
+- **每报告最多一个 active L**（`queued`/`running`）：新请求 **拒绝并返回已有 `run_id`（409 Conflict + 现有 run）**，避免双开烧额度（不排队）。
 - 全局并发：复用或对齐 `_LLM_REVIEW_CONCURRENCY = 5`；可另设进程级 Channel L 信号量。
 - 自动管线 L 与按需 L 共享「每报告单 active」锁，防止管线与机器人互踩。
 
@@ -512,7 +519,7 @@ GET /api/channel-l/runs?report_id=&status=&limit=
 
 | 锚点 | 路径 | 本设计如何衔接 |
 |------|------|----------------|
-| 批量 LLM 复核 | `backend/app/services/audit_pipeline.py` → `_batch_llm_review` | 自动 L 默认跳过；双闸开启时短期可继续调用；中期迁入 shared runtime |
+| 批量 LLM 复核 | `backend/app/services/audit_pipeline.py` → `_batch_llm_review` | 自动 L 默认跳过；双闸开启时**交付即**经 shared runtime + `filter-non-ufa-issues`；旧函数抽入或薄包装，禁止双路径 |
 | 通道旗标 | 同文件 `_read_channel_flags`、`effective_llm_review = channel_flags["l"] and llm_review` | L 缺省改为 OFF；双闸公式保留 |
 | 单条复核 | `backend/app/services/robot_service.py` → `call_llm_for_review` | filter 模式复用或薄封装 |
 | 机器人 SSE | `backend/app/routers/robot.py`；前端 `frontend/src/api/robot.ts` | 保留 session/thinking/chunk/done；增量 tool_call 与 channel_l_* |
@@ -523,22 +530,36 @@ GET /api/channel-l/runs?report_id=&status=&limit=
 
 ---
 
-## 9. 实现顺序建议（供后续 implementation plan 拆解）
+## 9. 默认 Skill 种子（本规格必交付）
 
-1. 迁移三表 + skill CRUD/版本/import-export API。
-2. Shared runtime（filter 对齐现网 bypass/超时）+ runs API + 每报告单 active。
-3. 管线 L 缺省 OFF + Admin 文案；双闸回归测试。
-4. 机器人 tool + SSE 新事件 + 前端进度。
-5. discover 落库 `channel_l` + 雷达/工作台展示。
-6. （可选）管线 Stage 4 改为调用内置 published filter skill。
+实现须在迁移后种子（或 `app.seed` / 专用 seed 脚本）写入并 **publish** 以下两个 skill（slug 固定，便于管线与机器人引用）：
+
+| slug | mode | 用途 |
+|------|------|------|
+| `filter-non-ufa-issues` | filter | 对齐今日管线非 UFA 二次复核；自动 Stage 4 与「帮我复核这些问题」默认技能 |
+| `discover-section-issues` | discover | 按章节/摘要发现新问题；需用户或 rule_admin 显式选择；默认 `max_new_issues=50` |
+
+种子 content：system/user prompt 从现网 `call_llm_for_review` 默认文案迁出（filter）；discover 用保守「只报高置信度、引用原文」模板。同时导出一份 Markdown 样例到 `docs/channel-l/skills/`（仅文档，非运行时读取）。
 
 ---
 
-## 10. 自审清单（本规格）
+## 10. 实现顺序建议（供后续 implementation plan 拆解）
 
-- 无 TBD/TODO 占位；决策均已落到行为。
+1. 管线 L 缺省 OFF（`_read_channel_flags` + Admin 文案/加载语义）+ 双闸回归测试（含「读取异常 L 仍关」）。
+2. 迁移三表 + ORM + 默认 skill 种子（filter/discover）+ Markdown import/export 纯函数。
+3. Shared runtime（filter 对齐现网 bypass/超时；discover 落 `channel_l`）+ runs API（一律 202）+ 每报告单 active。
+4. 管线 Stage 4 改为调用 runtime + `filter-non-ufa-issues`；删除或薄包装旧 `_batch_llm_review` 路径。
+5. Skill CRUD/版本/发布/回滚 HTTP API + 最小 Admin 技能列表/导入页。
+6. 机器人 tool + SSE 新事件 + `RobotChatPanel` 进度；工作台/`issuePresentation` + 雷达识别 `channel_l`。
+
+---
+
+## 11. 自审清单（本规格）
+
+- 无 TBD/TODO 占位；原先「二选一」已锁定：runs 一律 202；filter 已落库不改 status；管线交付即迁 runtime；UFA bypass 仅 `UFA-` 前缀；L 读异常 fail-closed。
 - 自动 L 默认关 vs 按需 L 独立总控键，不矛盾。
 - Approach 1 为主、HTTP 复用，与「1 为主、API 给管理端复用」一致。
 - Hybrid skill、mode、RBAC 与锁定决策一致。
 - 明确不写 `ai_audit_skill` 落库值，避免与口语别名冲突。
-- 范围可在一个 implementation plan 内分阶段交付。
+- 与现码对照：今日 `_read_channel_flags` / AdminView 对 L 仍为 fail-open——本规格要求改为 fail-closed，属**有意破坏性兼容修正**，测试 `test_default_all_enabled` 须改期望（`l=False`）。
+- 范围可在一个 implementation plan 内分阶段交付；完整 Skill IDE 仍范围外，最小管理 UI 在范围内。

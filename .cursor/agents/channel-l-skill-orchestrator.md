@@ -28,9 +28,12 @@ description: Expert for Channel L on-demand LLM review via 审文机器人 + ver
 - [ ] `issue_source`：通道 C = `ai_audit`；L discover = `channel_l`；filter 不伪造 C、不改写 UFA 溯源
 - [ ] SSE：旧事件语义未破坏；新事件契约与规格一致；断线可用 `run_id` 轮询
 - [ ] Skill version 不可变性与发布/回滚指针正确
-- [ ] 每报告最多一个 active L；超时 `partial` 行为明确
-- [ ] 无通道 A 回归；无复制粘贴的第二套 Channel L 实现
-- [ ] 自动 L 缺省 OFF；双闸公式保留
+- [ ] 每报告最多一个 active L；超时 `partial`；`POST /runs` 一律 202
+- [ ] UFA bypass 仅 `rule_code`/`UFA-` 前缀；不整类跳过 `data_validator`
+- [ ] 按需 filter 对已落库 issue：不改 status、不物理删除
+- [ ] 无通道 A 回归；管线 Stage 4 与 robot/API 共用同一 runtime（无第二套循环）
+- [ ] 自动 L 缺省 OFF（含读异常 fail-closed）；Admin L 加载语义与 U/B/C 分岔；双闸公式保留
+- [ ] 种子含 `filter-non-ufa-issues` / `discover-section-issues`
 
 ## 工作方式
 
