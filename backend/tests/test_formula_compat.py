@@ -95,3 +95,22 @@ def test_all_rule_formulas_parse(db):
         f"L1 公式门禁失败：{len(failures)}/{len(stored)} 条公式未通过解析\n"
         + "\n".join(failures[:20])
     )
+
+
+# 文本列（行标签列，提取器不产出数值字段），不得作为公式字段引用的取值列。
+# 回归守卫：UFA-271 右端曾误写 `_合计_行业类别`，引擎取不到右端数据项报
+# field_missing；语法/语义校验均不拦截，只能靠此门禁兜底。
+TEXT_VALUE_COLUMNS = ("行业类别",)
+
+
+def test_no_text_column_as_value_ref():
+    """任何公式字段引用不得以文本列结尾（如 `_行业类别`）。"""
+    offenders = []
+    for sheet, rule_no, formula in _iter_xlsx_formulas():
+        for col in TEXT_VALUE_COLUMNS:
+            if f"_{col}" in formula:
+                offenders.append(f"[{sheet}] {rule_no}: ..._{col} | {formula[:80]}")
+    assert not offenders, (
+        f"{len(offenders)} 条公式引用了文本列作为取值列（引擎永远取不到该字段）\n"
+        + "\n".join(offenders[:20])
+    )
