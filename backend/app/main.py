@@ -66,6 +66,15 @@ async def lifespan(app: FastAPI):
         if settings.UFA_RULES_FAIL_FAST:
             raise
 
+    # 规则热重载监听：Redis 广播优先，降级 30s 轮询 ruleset_revision。
+    # 不启动则运行中的进程永远用启动时的规则快照（纯 DB 变更感知不到）。
+    try:
+        from .services.worker_sync_service import start_reload_listener
+        start_reload_listener()
+        print("[startup] Rules reload listener started")
+    except Exception as e:
+        print(f"[startup] Rules reload listener FAILED: {e}")
+
     # 自动启动文件夹扫描（如果配置了 SCAN_WATCH_DIR）
     if settings.SCAN_WATCH_DIR:
         try:
@@ -128,6 +137,12 @@ async def lifespan(app: FastAPI):
     # 关闭时清理
     if hasattr(app.state, "page_config_cleanup_task"):
         app.state.page_config_cleanup_task.cancel()
+
+    try:
+        from .services.worker_sync_service import stop_reload_listener
+        stop_reload_listener()
+    except Exception:
+        pass
 
     try:
         from .services.scanner import stop_scan_loop

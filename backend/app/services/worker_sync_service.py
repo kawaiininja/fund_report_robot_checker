@@ -10,7 +10,7 @@
 5. 发布 API 等待 5s 确认窗口，检查活跃 worker 是否全部 loaded_revision >= target
 
 降级路径：
-- Redis 不可用：worker 每 30s 轮询 ruleset_revision
+- Redis 不可用或广播遗漏（外部脚本只递增 revision 不广播）：worker 每 30s 轮询 ruleset_revision 兜底
 - DB 加载失败：保留旧快照（§6.3.3）
 - 心跳表不可写：本地继续服务，发布 API 降级为 202 Accepted
 """
@@ -164,24 +164,31 @@ def broadcast_reload(revision: int) -> bool:
 # ---- worker 端监听 ----
 
 _listener_thread: threading.Thread | None = None
+_redis_thread: threading.Thread | None = None
 _listener_stop = threading.Event()
-_POLL_INTERVAL = 30  # Redis 不可用时轮询间隔（秒）
+_POLL_INTERVAL = 30  # 轮询 ruleset_revision 间隔（秒）
 
 
 def start_reload_listener() -> None:
-    """启动后台线程监听 Redis rules.reload 消息。
+    """启动后台线程监听规则刷新。
 
-    收到消息后调用 UFARulesManager.reload() 刷新内存快照。
-    Redis 不可用时降级为 30s 轮询 ruleset_revision。
+    两条通道并行：
+    - Redis pub/sub（快速通道，收到 rules.reload 消息立即 reload）
+    - 30s 轮询 ruleset_revision（兜底通道，始终运行）
+
+    轮询必须常驻：notify_rules_changed 等外部进程只递增 revision 不广播，
+    若仅在 Redis 不可用时才轮询，Redis 正常时规则变更将永远感知不到。
     线程为 daemon，随主进程退出。
     """
-    global _listener_thread, _listener_stop
+    global _listener_thread, _redis_thread
     if _listener_thread is not None and _listener_thread.is_alive():
         return  # 已启动
 
     _listener_stop.clear()
-    _listener_thread = threading.Thread(target=_reload_listener_loop, daemon=True)
+    _listener_thread = threading.Thread(target=_poll_loop, daemon=True)
     _listener_thread.start()
+    _redis_thread = threading.Thread(target=_redis_loop, daemon=True)
+    _redis_thread.start()
 
 
 def stop_reload_listener() -> None:
@@ -190,23 +197,20 @@ def stop_reload_listener() -> None:
     _listener_stop.set()
 
 
-def _reload_listener_loop() -> None:
-    """监听循环：优先 Redis pub/sub，降级轮询。"""
-    from app.services.ufa.rules_manager import get_ufa_rules_manager
+def _poll_loop() -> None:
+    """兜底轮询：每 30s 比对 ruleset_revision，变化时 reload；顺带维持心跳。"""
+    while not _listener_stop.is_set():
+        _poll_revision_change()
+        _listener_stop.wait(_POLL_INTERVAL)
 
-    last_known_revision = 0
 
+def _redis_loop() -> None:
+    """Redis 订阅循环：连接期间阻塞收消息，断开后等待重试。"""
     while not _listener_stop.is_set():
         try:
-            # 尝试 Redis pub/sub
-            redis_ok = _try_redis_subscribe()
-            if not redis_ok:
-                # Redis 不可用，降级轮询
-                _poll_revision_change()
+            _try_redis_subscribe()
         except Exception:
             pass
-
-        # 无论 Redis 还是轮询，都 sleep 一小段避免 CPU 空转
         _listener_stop.wait(_POLL_INTERVAL)
 
 
@@ -237,16 +241,25 @@ def _try_redis_subscribe() -> bool:
 
 
 def _poll_revision_change() -> None:
-    """轮询 ruleset_revision，发现变化时 reload。"""
+    """轮询 ruleset_revision，发现变化时 reload；每次轮询顺带更新心跳时间。"""
     try:
         db = SessionLocal()
         try:
             rev = db.query(RulesetRevision).filter(RulesetRevision.id == 1).first()
             current = rev.revision if rev else 0
-            global _last_polled_revision
-            if hasattr(_poll_revision_change, "_last_polled_revision"):
-                if current > _poll_revision_change._last_polled_revision:
-                    _do_reload(current)
+            last = getattr(_poll_revision_change, "_last_polled_revision", None)
+            if last is not None and current > last:
+                _do_reload(current)
+            elif last is None:
+                # 首次轮询：快照即启动时从 DB 加载的当前 revision，直接登记
+                upsert_heartbeat(
+                    db,
+                    loaded_revision=current,
+                    rules_loaded=True,
+                    rules_source="db",
+                )
+            else:
+                update_heartbeat_only(db)
             _poll_revision_change._last_polled_revision = current
         finally:
             db.close()
