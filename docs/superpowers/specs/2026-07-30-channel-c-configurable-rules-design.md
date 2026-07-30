@@ -23,7 +23,7 @@
 ## 2. 架构
 
 ```
-┌─ 前端 AdminView「文字审核规则」Tab ─────────────┐
+┌─ 前端 RulesView「文字审核」Tab ─────────────────┐
 │  规则条目 CRUD / prompt 片段编辑 / 执行参数表单   │
 └──────────────┬────────────────────────────────┘
                │ REST /api/text-audit-config/*
@@ -56,10 +56,12 @@
 | name | String(200) | 显示名 |
 | content | Text | 规则文本（维度描述 / 章节要求 / 禁用词及理由） |
 | default_severity | String(10) | danger/warning/info，默认 warning |
-| report_type | String(20) NULL | NULL=全局默认；annual/semi/quarterly=类型覆盖 |
+| report_type | String(20) | `''`=全局默认；annual/semi/quarterly=类型覆盖 |
 | enabled | Boolean | 默认 true；类型行 enabled=false 可压掉全局行 |
 | sort_order | Integer | prompt 内排序 |
 | created_at / updated_at | DateTime | |
+
+注：全局行 `report_type` 存空字符串 `''` 而非 NULL（Postgres 唯一索引中 NULL 互不相等，会导致全局行唯一约束失效）；查询全局行用 `report_type = ''`。3.2、3.3 同理。
 
 ### 3.2 `text_audit_prompt_segment` — prompt 片段
 
@@ -71,7 +73,7 @@
 | segment_key | String(50) | `role_instruction`（角色与总纲）/ `cross_check_instruction`（交叉审核引导）/ `dimension_extra`（维度补充说明，配合 `dimension_code`） |
 | dimension_code | String(50) NULL | 仅 `dimension_extra` 使用，标记补充说明挂到哪个维度 |
 | template_text | Text | 片段文本，支持白名单占位符（`{section_title}`、`{section_text}`、`{relevant_rules}` 等） |
-| report_type | String(20) NULL | 同 3.1 覆盖机制；(segment_key, dimension_code, report_type) 唯一 |
+| report_type | String(20) | 同 3.1 覆盖机制；(segment_key, dimension_code, report_type) 唯一 |
 | enabled | Boolean | 默认 true |
 | version | Integer | 展示用递增号，每次保存 +1 |
 | created_at / updated_at | DateTime | |
@@ -87,7 +89,7 @@
 | cross_check_max_sections | 10 | 交叉审核最多章节数 |
 | cross_check_excerpt_chars | 500 | 交叉审核每章节摘要长度 |
 
-每 key 一行，字段：key / value(Text，按 key 白名单做类型解析) / report_type(NULL=全局) / description / updated_at。
+每 key 一行，字段：key / value(Text，按 key 白名单做类型解析) / report_type(`''`=全局) / description / updated_at。
 
 ### 3.4 覆盖合并规则
 
@@ -154,7 +156,7 @@ pipeline(report_type="annual")
 
 ## 7. 前端页面
 
-`AdminView.vue` 新增「文字审核规则」Tab（或拆为独立 view 挂到规则中心，实现时按 AdminView 当前结构择一）。
+`RulesView.vue`（`/rules` 规则引擎页，现有 tab-bar 结构：classification / fundInfo / extraction / reconciliation / accountExtraction / formulaEditor）新增 `textAudit` Tab「文字审核」。
 
 顶部报告类型切换（全局默认 / 年报 / 半年报 / 季报），下方四个分区：
 
