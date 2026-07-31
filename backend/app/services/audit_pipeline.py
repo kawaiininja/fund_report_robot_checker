@@ -309,6 +309,19 @@ def _markdown_table_to_html(markdown_text: str) -> str:
     return "\n".join(html_parts)
 
 
+def _apply_confidence_downgrade(issues: list[dict], threshold: float) -> None:
+    """通道 C 置信度降级：confidence < threshold 的 danger/warning 就地降为 info。
+
+    阈值来自快照 exec_params["confidence_downgrade_threshold"]（可配置）；
+    等于阈值不降级，本为 info 的条目不受影响。
+    """
+    for ti in issues:
+        confidence = ti.get("confidence", 1.0)
+        severity = ti.get("severity", "warning")
+        if confidence < threshold and severity in ("danger", "warning"):
+            ti["severity"] = "info"
+
+
 async def run_audit_pipeline(
     task_id: str,
     report_id: str,
@@ -813,15 +826,12 @@ async def run_audit_pipeline(
                     snapshot=snapshot,
                 )
                 threshold = float(snapshot.exec_params["confidence_downgrade_threshold"])
+                # 置信度低于阈值（可配置）的自动降级为info
+                _apply_confidence_downgrade(text_issues_raw, threshold)
                 for ti in text_issues_raw:
-                    confidence = ti.get("confidence", 1.0)
-                    severity = ti.get("severity", "warning")
-                    # 置信度低于阈值（可配置）的自动降级为info
-                    if confidence < threshold and severity in ("danger", "warning"):
-                        severity = "info"
                     text_issues.append(IssueCandidate(
                         rule_code=ti.get("rule_code", "TEXT-UNKNOWN"),
-                        severity=severity,
+                        severity=ti.get("severity", "warning"),
                         section_id=ti.get("section_id", "sec1"),
                         title=ti.get("title", "文字审核问题"),
                         description=ti.get("description", ""),

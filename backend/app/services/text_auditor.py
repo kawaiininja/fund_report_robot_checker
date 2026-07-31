@@ -24,6 +24,7 @@
 import asyncio
 import logging
 import re
+from dataclasses import replace
 
 from ..core.config import settings
 from ..core.llm_client import get_llm_client, LLMClient, LLMClientError
@@ -63,7 +64,8 @@ async def run_text_audit(
         sections: 章节列表（StructuredSection 的 dict 形式）
         extracted_data: LLM 提取的结构化数据（辅助审核）
         snapshot: 文字审核配置快照；本次审核所有章节 + 交叉审核共用
-        dimensions: 审核维度列表，None 表示快照内全部启用维度
+        dimensions: 审核维度过滤；None/空 表示快照内全部启用维度，
+            显式给出时章节审核 prompt 仅包含这些维度
         llm_client: LLM 客户端
 
     Returns:
@@ -85,7 +87,17 @@ async def run_text_audit(
         return []
 
     client = llm_client or get_llm_client()
-    target_dimensions = dimensions or [d.code for d in snapshot.dimensions]
+
+    # 维度过滤：显式给出 dimensions 时，章节审核 prompt 仅含请求的维度
+    # （交叉审核 prompt 不含维度列表，仍用原快照）
+    if dimensions:
+        requested = set(dimensions)
+        section_snapshot = replace(
+            snapshot,
+            dimensions=tuple(d for d in snapshot.dimensions if d.code in requested),
+        )
+    else:
+        section_snapshot = snapshot
 
     exec_params = snapshot.exec_params
     section_max_chars = int(exec_params.get("section_max_chars", _DEFAULT_SECTION_MAX_CHARS))
@@ -111,8 +123,8 @@ async def run_text_audit(
                 section_issues = await asyncio.wait_for(
                     _audit_single_section(
                         client, section_id, section_title, full_text,
-                        target_dimensions, extracted_data,
-                        snapshot=snapshot,
+                        extracted_data,
+                        snapshot=section_snapshot,
                         max_chars=section_max_chars,
                         llm_timeout_sec=llm_call_timeout_sec,
                     ),
@@ -191,7 +203,6 @@ async def _audit_single_section(
     section_id: str,
     section_title: str,
     full_text: str,
-    dimensions: list[str],
     extracted_data: dict | None,
     *,
     snapshot: TextAuditSnapshot,
