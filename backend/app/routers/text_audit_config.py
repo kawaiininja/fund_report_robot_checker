@@ -77,8 +77,11 @@ PREVIEW_SECTION_TEXT = "（示例章节正文）"
 
 MAX_SEGMENT_TEMPLATE_CHARS = 4000
 BATCH_IMPORT_LIMIT = 200
+# 连续空白 run 上限（空格/制表/换行等）；超过即拒绝（spec §3.4.2 病态空白）
+MAX_WHITESPACE_RUN = 50
 
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+_WHITESPACE_RUN_RE = re.compile(rf"\s{{{MAX_WHITESPACE_RUN + 1},}}")
 _WORD_SPLIT_RE = re.compile(r"[\s,，、;；]+")
 
 
@@ -142,6 +145,11 @@ def _validate_template_text(segment_key: str, raw: str) -> str:
         )
     if _CONTROL_CHAR_RE.search(text):
         raise _err(400, "INVALID_SEGMENT_TEMPLATE", "片段含 NUL/控制字符")
+    if _WHITESPACE_RUN_RE.search(text):
+        raise _err(
+            400, "INVALID_SEGMENT_TEMPLATE",
+            f"片段含超长连续空白（上限 {MAX_WHITESPACE_RUN} 个连续空白字符）",
+        )
     try:
         validate_segment_placeholders(segment_key, text)
     except ValueError as e:

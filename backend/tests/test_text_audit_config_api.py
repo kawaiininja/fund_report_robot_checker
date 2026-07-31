@@ -433,6 +433,37 @@ class TestBatchImport:
         )
         assert resp.status_code == 400
 
+    def test_import_unique_race_goes_to_skipped(self, rule_admin_client, db, monkeypatch):
+        """预检查失效（并发竞态）时命中 savepoint/IntegrityError 分支：
+
+        该词入 skipped 不 500，批次继续，整单只 bump 一次 revision。
+        """
+        _create_banned_word(rule_admin_client, code="稳赢")
+        rev_before = get_current_ruleset_revision(db)
+
+        from app.routers import text_audit_config as tac_router
+
+        monkeypatch.setattr(
+            tac_router, "_existing_banned_codes", lambda db_, rt: set()
+        )
+
+        resp = rule_admin_client.post(
+            f"{BASE}/rules/batch-import",
+            json={"words": ["稳赢", "保本"], "reason": "批量导入"},
+        )
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["created"] == ["保本"]
+        assert body["skipped"] == ["稳赢"]
+
+        assert get_current_ruleset_revision(db) == rev_before + 1
+        logs = (
+            db.query(ConfigChangeLog)
+            .filter(ConfigChangeLog.action == "batch_import")
+            .all()
+        )
+        assert len(logs) == 1
+
 
 # ---- prompt-segments ----
 
@@ -554,6 +585,39 @@ class TestPromptSegments:
                 "template_text": "含控制字符\x00正文",
                 "reason": "r",
             },
+        )
+        assert resp.status_code == 400
+
+    def test_runaway_whitespace_400(self, rule_admin_client):
+        # 60 个连续空格 / 60 个连续换行均拒绝（上限 50）
+        for template in ("前缀" + " " * 60 + "后缀", "第一行" + "\n" * 60 + "第二行"):
+            resp = rule_admin_client.post(
+                f"{BASE}/prompt-segments",
+                json={
+                    "segment_key": "role_instruction",
+                    "template_text": template,
+                    "reason": "r",
+                },
+            )
+            assert resp.status_code == 400, repr(template[:20])
+            assert "空白" in resp.text
+
+    def test_normal_whitespace_ok(self, rule_admin_client):
+        resp = rule_admin_client.post(
+            f"{BASE}/prompt-segments",
+            json={
+                "segment_key": "role_instruction",
+                "template_text": "你是审核专家。\n请按以下维度检查：\n1. 完整性\n2. 合规性",
+                "reason": "r",
+            },
+        )
+        assert resp.status_code == 201, resp.text
+
+    def test_put_runaway_whitespace_400(self, rule_admin_client):
+        seg = self._create_role_segment(rule_admin_client)
+        resp = rule_admin_client.put(
+            f"{BASE}/prompt-segments/{seg['id']}",
+            json={"template_text": "角色指令" + "\t" * 60, "reason": "r"},
         )
         assert resp.status_code == 400
 
