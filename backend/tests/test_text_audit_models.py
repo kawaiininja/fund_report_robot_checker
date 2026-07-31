@@ -15,5 +15,29 @@ def test_text_audit_tables_exist(db):
     db.add(row)
     db.flush()
     assert row.id is not None
+
+    segment = TextAuditPromptSegment(
+        segment_key="role_instruction",
+        dimension_code="",
+        template_text="你是一名基金定期报告文字审核专家。",
+        report_type="",
+        enabled=True,
+        version=1,
+    )
+    db.add(segment)
+    db.flush()
+    assert segment.id is not None
+
+    config = TextAuditConfig(
+        key="section_max_chars",
+        value="6000",
+        report_type="",
+        description="单章节送审最大字符数",
+        version=1,
+    )
+    db.add(config)
+    db.flush()
+    assert config.id is not None
+
     assert hasattr(ConfigChangeLog, "revision_before")
     assert hasattr(ConfigChangeLog, "revision_after")

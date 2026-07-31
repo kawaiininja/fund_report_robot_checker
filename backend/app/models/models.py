@@ -1057,14 +1057,14 @@ class TextAuditRule(Base):
     name: Mapped[str] = mapped_column(String(200), nullable=False, comment="显示名")
     content: Mapped[str] = mapped_column(Text, nullable=False, comment="规则文本")
     default_severity: Mapped[str] = mapped_column(
-        String(10), nullable=False, default="warning", comment="danger/warning/info"
+        String(10), nullable=False, default="warning", server_default="warning", comment="danger/warning/info"
     )
     report_type: Mapped[str] = mapped_column(
-        String(20), nullable=False, server_default="", comment="''=全局默认，不用 NULL"
+        String(20), nullable=False, default="", server_default="", comment="''=全局默认，不用 NULL"
     )
-    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
-    sort_order: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
-    version: Mapped[int] = mapped_column(Integer, default=1, comment="乐观锁版本号")
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, server_default=text("true"))
+    sort_order: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    version: Mapped[int] = mapped_column(Integer, default=1, server_default="1", comment="乐观锁版本号")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 
@@ -1086,14 +1086,14 @@ class TextAuditPromptSegment(Base):
         String(50), nullable=False, comment="role_instruction/cross_check_instruction/dimension_extra"
     )
     dimension_code: Mapped[str] = mapped_column(
-        String(50), nullable=False, server_default="", comment="仅 dimension_extra 用；其他片段存 ''"
+        String(50), nullable=False, default="", server_default="", comment="仅 dimension_extra 用；其他片段存 ''"
     )
     template_text: Mapped[str] = mapped_column(Text, nullable=False)
     report_type: Mapped[str] = mapped_column(
-        String(20), nullable=False, server_default="", comment="''=全局默认，不用 NULL"
+        String(20), nullable=False, default="", server_default="", comment="''=全局默认，不用 NULL"
     )
-    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
-    version: Mapped[int] = mapped_column(Integer, default=1, comment="乐观锁版本号")
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, server_default=text("true"))
+    version: Mapped[int] = mapped_column(Integer, default=1, server_default="1", comment="乐观锁版本号")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 
@@ -1114,10 +1114,10 @@ class TextAuditConfig(Base):
     key: Mapped[str] = mapped_column(String(50), nullable=False)
     value: Mapped[str] = mapped_column(Text, nullable=False)
     report_type: Mapped[str] = mapped_column(
-        String(20), nullable=False, server_default="", comment="''=全局默认，不用 NULL"
+        String(20), nullable=False, default="", server_default="", comment="''=全局默认，不用 NULL"
     )
     description: Mapped[str | None] = mapped_column(String(500))
-    version: Mapped[int] = mapped_column(Integer, default=1, comment="乐观锁版本号")
+    version: Mapped[int] = mapped_column(Integer, default=1, server_default="1", comment="乐观锁版本号")
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 
     def __repr__(self):
