@@ -120,7 +120,7 @@ describe('RulesView.vue', () => {
 
     // Fallback tabs should be present
     const tabItems = wrapper.findAll('.tab-item')
-    expect(tabItems.length).toBe(6) // classification, fundInfo, extraction, reconciliation, formulaEditor, accountExtraction
+    expect(tabItems.length).toBe(7) // classification, fundInfo, extraction, reconciliation, formulaEditor, accountExtraction, textAudit
     expect(tabItems[0].text()).toContain('报告分类')
     // 公式编辑器应紧邻钩稽公式右侧
     const labels = tabItems.map(t => t.text())

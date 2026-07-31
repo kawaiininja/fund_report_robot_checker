@@ -105,6 +105,21 @@ MODULES_DATA = [
     },
     {
         "page_key": "rules_engine",
+        "module_key": "textAudit",
+        "display_name": "文字审核",
+        "icon": "✍️",
+        "rule_kind": None,
+        "sort_order": 50,
+        "config_schema": {
+            "type": "object",
+            "properties": {
+                "reportType": {"type": "string", "default": ""},
+                "activeSubPanel": {"type": "string", "default": "dimensions"}
+            }
+        }
+    },
+    {
+        "page_key": "rules_engine",
         "module_key": "rule_forms",
         "display_name": "规则编辑表单",
         "icon": "📝",
