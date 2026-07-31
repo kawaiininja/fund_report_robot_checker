@@ -23,6 +23,7 @@ from .routers import reconciliation_rules_excel
 from .routers import page_config
 from .routers import dictionary
 from .routers import metrics
+from .routers import text_audit_config
 
 
 @asynccontextmanager
@@ -216,6 +217,7 @@ app.include_router(reconciliation_rules_excel.router, prefix="/api/recon-rules",
 app.include_router(page_config.router, prefix="/api/page-config", tags=["页面配置持久化"])
 app.include_router(dictionary.router, prefix="/api", tags=["字典管理"])
 app.include_router(metrics.router, prefix="/api", tags=["可观测性"])
+app.include_router(text_audit_config.router, prefix="/api/text-audit-config", tags=["文字审核配置"])
 
 
 @app.get("/api/health")
