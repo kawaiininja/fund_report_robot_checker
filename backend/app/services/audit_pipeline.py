@@ -340,6 +340,7 @@ async def run_audit_pipeline(
     from ..services.db_validator import run_db_validation
     from ..services.report_template import ReportTemplateRegistry, PreprocessingContext
     from ..services.text_auditor import run_text_audit
+    from ..services.text_audit_config_service import get_snapshot, normalize_report_type
     from ..routers.tasks import update_task_progress, complete_task, fail_task, init_task
 
     def _rollback_report_status():
@@ -803,17 +804,20 @@ async def run_audit_pipeline(
                 return text_issues
 
             try:
+                # 一次审核只取一次快照：全部章节 + 交叉审核共用同一 revision
+                rt = normalize_report_type(getattr(report, "report_type", None), strict=False)
+                snapshot = get_snapshot(rt)
                 text_issues_raw = await run_text_audit(
                     sections=sections_dict_for_audit,
                     extracted_data=extracted_data,
+                    snapshot=snapshot,
                 )
+                threshold = float(snapshot.exec_params["confidence_downgrade_threshold"])
                 for ti in text_issues_raw:
                     confidence = ti.get("confidence", 1.0)
                     severity = ti.get("severity", "warning")
-                    # 置信度低于0.6的自动降级为info
-                    if confidence < 0.6 and severity == "danger":
-                        severity = "info"
-                    elif confidence < 0.6 and severity == "warning":
+                    # 置信度低于阈值（可配置）的自动降级为info
+                    if confidence < threshold and severity in ("danger", "warning"):
                         severity = "info"
                     text_issues.append(IssueCandidate(
                         rule_code=ti.get("rule_code", "TEXT-UNKNOWN"),
