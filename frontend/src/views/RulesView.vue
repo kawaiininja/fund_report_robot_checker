@@ -425,6 +425,10 @@ async function loadRules() {
   // 文字审核 tab 走独立配置接口（/api/text-audit-config），不走统一规则列表
   if (activeTab.value === 'textAudit') {
     loadTextAudit()
+    // 直达 textAudit（或视图状态恢复）且子面板为提示词时，补齐首次预览
+    if (textAuditSubPanel.value === 'prompts' && !textAuditPreview.value) {
+      loadTextAuditPreview()
+    }
     return
   }
   loading.value = true
@@ -1505,12 +1509,16 @@ async function handleTextAuditReasonConfirm() {
 }
 
 function handleTextAuditWriteError(e: any, fallback: string) {
-  if (e?.response?.status === 409) {
-    toast?.error?.('配置已被他人修改，正在重新加载最新配置')
+  const detail = e?.response?.data?.detail
+  // 仅乐观锁版本冲突走重载；DUPLICATE_CODE 等其余 409 与 400 一样展示后端 message
+  if (e?.response?.status === 409 && detail?.code === 'VERSION_CONFLICT') {
+    // 草稿 version 已过期，保留行内编辑态只会反复 409：退出编辑并加载最新配置
+    textAuditEditingRuleId.value = ''
+    textAuditEditingSegmentId.value = ''
+    toast?.error?.('配置已被他人修改，已加载最新配置，请重新编辑后再保存')
     loadTextAudit()
     return
   }
-  const detail = e?.response?.data?.detail
   toast?.error?.(detail?.message || fallback)
 }
 
@@ -1762,8 +1770,18 @@ const textAuditExecAnyDirty = computed(() =>
 )
 
 function handleTextAuditExecSave() {
-  const updates = TEXT_AUDIT_EXEC_PARAM_DEFS
-    .filter(def => textAuditExecDirty(def.key))
+  const dirtyDefs = TEXT_AUDIT_EXEC_PARAM_DEFS.filter(def => textAuditExecDirty(def.key))
+  if (dirtyDefs.length === 0) return
+  // v-model.number 空值会得到 ''，直接提交会被后端 422：保存前阻断并指出具体参数
+  const invalidDef = dirtyDefs.find(def => {
+    const v = textAuditExecDraft.value[def.key]
+    return typeof v !== 'number' || !Number.isFinite(v)
+  })
+  if (invalidDef) {
+    toast?.error?.(`参数「${invalidDef.label}」（${invalidDef.key}）的值无效，请输入数字`)
+    return
+  }
+  const updates = dirtyDefs
     .map(def => {
       // upsert：目标作用域已有行则带乐观锁版本，无行则创建
       const scopeRow = textAuditExecParams.value.find(
@@ -1776,7 +1794,6 @@ function handleTextAuditExecSave() {
       if (scopeRow) item.expectedVersion = scopeRow.version
       return item
     })
-  if (updates.length === 0) return
   openTextAuditReasonModal('保存执行参数', async () => {
     try {
       await updateTextAuditExecParams({

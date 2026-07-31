@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { mount } from '@vue/test-utils'
 import RulesView from '../RulesView.vue'
 import { listModules, listStates, getDraft } from '@/api/pageConfig'
+import { previewTextAuditPrompt } from '@/api/textAuditConfig'
 
 // Mock dependencies
 vi.mock('@/api/pageConfig', () => ({
@@ -31,6 +32,24 @@ vi.mock('@/api/extractionRules', () => ({
 vi.mock('@/api/reconRules', () => ({
   listReconRuleSheets: vi.fn().mockResolvedValue([]),
   listReconRules: vi.fn().mockResolvedValue({ data: [], total: 0 }),
+}))
+
+vi.mock('@/api/textAuditConfig', () => ({
+  listTextAuditRules: vi.fn().mockResolvedValue({ reportType: '', items: [] }),
+  createTextAuditRule: vi.fn(),
+  updateTextAuditRule: vi.fn(),
+  deleteTextAuditRule: vi.fn(),
+  batchImportBannedWords: vi.fn(),
+  listTextAuditPromptSegments: vi.fn().mockResolvedValue({ reportType: '', items: [] }),
+  createTextAuditPromptSegment: vi.fn(),
+  updateTextAuditPromptSegment: vi.fn(),
+  deleteTextAuditPromptSegment: vi.fn(),
+  listTextAuditExecParams: vi.fn().mockResolvedValue({ reportType: '', items: [] }),
+  updateTextAuditExecParams: vi.fn(),
+  deleteTextAuditExecParam: vi.fn(),
+  previewTextAuditPrompt: vi.fn().mockResolvedValue({
+    prompt: 'p', reportType: '', sectionId: 'sec1', revision: 1,
+  }),
 }))
 
 describe('RulesView.vue', () => {
@@ -189,5 +208,29 @@ describe('RulesView.vue', () => {
 
     const nameInput = wrapper.find('.modal-body input')
     expect((nameInput.element as HTMLInputElement).value).toBe('Draft Rule')
+  })
+
+  it('loads prompt preview on direct textAudit entry with prompts sub-panel restored', async () => {
+    // 视图状态恢复：activeTab=textAudit 且 activeSubPanel=prompts
+    ;(listStates as any).mockResolvedValue({
+      states: [
+        { moduleKey: '_global', version: 1, stateData: { activeTab: 'textAudit' } },
+        { moduleKey: 'textAudit', version: 1, stateData: { reportType: '', activeSubPanel: 'prompts' } },
+      ],
+    })
+
+    const wrapper = mount(RulesView, {
+      global: {
+        provide: {
+          toast: { success: vi.fn(), error: vi.fn() }
+        }
+      }
+    })
+    expect(wrapper.exists()).toBe(true)
+
+    // 预览请求带 500ms debounce
+    await new Promise(resolve => setTimeout(resolve, 700))
+
+    expect(previewTextAuditPrompt).toHaveBeenCalled()
   })
 })
