@@ -25,6 +25,7 @@ from app.services.prompt_assembler import (
     SECTION_JSON_SCHEMA,
     CROSS_CHECK_JSON_SCHEMA,
     GENERIC_SECTION_REQUIREMENT,
+    DIMENSION_LIST_TITLE,
 )
 
 ROLE = "你是一名基金定期报告文字审核专家。"
@@ -86,6 +87,14 @@ def test_omitted_dimension_not_in_prompt():
     prompt = build_section_prompt(make_snapshot(dimensions=dims), "sec3", "t", "x")
     assert "格式规范性" not in prompt
     assert "语义一致性" in prompt
+
+
+def test_empty_dimensions_omit_section_title():
+    prompt = build_section_prompt(make_snapshot(dimensions=()), "sec3", "t", "x")
+    assert DIMENSION_LIST_TITLE not in prompt
+    # 其余锁定段仍在
+    assert SAFETY_CONSTRAINT in prompt
+    assert SECTION_JSON_SCHEMA in prompt
 
 
 # ---- 章节规则精确匹配 ----
@@ -174,6 +183,33 @@ def test_render_segment_replaces_whitelisted_tokens_only():
 def test_render_segment_raises_when_value_missing():
     with pytest.raises(ValueError):
         render_segment("{dimension_code}", {"dimension_code"}, {})
+
+
+def test_render_segment_value_containing_token_is_not_rescanned():
+    # 注入值含字面量白名单 token：单遍替换下原样保留，且与迭代顺序无关（确定性）
+    out = render_segment(
+        "{dimension_code}：{dimension_name}",
+        {"dimension_code", "dimension_name"},
+        {"dimension_code": "text_compliance", "dimension_name": "注意{dimension_code}字面量"},
+    )
+    assert out == "text_compliance：注意{dimension_code}字面量"
+
+
+# ---- validator 对抗用例 ----
+
+@pytest.mark.parametrize(
+    "template",
+    ["{{a}}", "{a{b}", "{{dimension_code}}", "{}", "未闭合 {abc", "游离右括号 }"],
+)
+def test_validate_adversarial_templates_rejected(template):
+    with pytest.raises(ValueError):
+        validate_segment_placeholders("dimension_extra", template)
+
+
+def test_validate_adjacent_whitelisted_placeholders_pass():
+    validate_segment_placeholders(
+        "dimension_extra", "{dimension_code}{dimension_name}{dimension_description}"
+    )
 
 
 def test_dimension_extra_rendered_after_its_dimension():

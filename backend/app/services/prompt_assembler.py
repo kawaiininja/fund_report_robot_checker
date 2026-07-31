@@ -171,17 +171,26 @@ def validate_segment_placeholders(segment_key: str, template_text: str) -> None:
 def render_segment(
     template: str, allowed: set[str] | frozenset[str], values: dict[str, str]
 ) -> str:
-    """对白名单占位符逐项 str.replace 渲染（不做 str.format 全文渲染）。
+    """对白名单占位符做单遍替换渲染（不做 str.format 全文渲染）。
+
+    单遍扫描：编译一个匹配所有白名单 token 的正则，re.sub + 查表回调一次
+    完成替换。注入值文本绝不复扫——值里若含字面量白名单 token（如维度
+    content 中写了 "{dimension_code}"），会原样保留且输出确定，不受
+    frozenset 迭代顺序（str hash 随机化）影响。
 
     模板中出现的白名单占位符必须在 values 中有对应值，否则 raise ValueError。
     """
-    for key in allowed:
-        token = "{" + key + "}"
-        if token in template:
-            if key not in values:
-                raise ValueError(f"渲染缺少占位符 {{{key}}} 的值")
-            template = template.replace(token, str(values[key]))
-    return template
+    if not allowed:
+        return template
+    pattern = re.compile("|".join(re.escape("{" + k + "}") for k in sorted(allowed)))
+
+    def _sub(match: re.Match) -> str:
+        key = match.group(0)[1:-1]
+        if key not in values:
+            raise ValueError(f"渲染缺少占位符 {{{key}}} 的值")
+        return str(values[key])
+
+    return pattern.sub(_sub, template)
 
 
 def _render_checked(segment_key: str, template: str, values: dict[str, str]) -> str:
@@ -205,24 +214,25 @@ def build_section_prompt(
     )
     parts.append(_render_checked("role_instruction", role_template, {}))
 
-    # 2. 维度列表（锁定标题 + 快照维度；每个维度后可跟 dimension_extra）
-    dim_lines = [DIMENSION_LIST_TITLE]
-    for index, dim in enumerate(snapshot.dimensions, start=1):
-        dim_lines.append(f"{index}. {dim.name}：{dim.content}")
-        extra_template = snapshot.prompt_segments.get(("dimension_extra", dim.code))
-        if extra_template:
-            dim_lines.append(
-                _render_checked(
-                    "dimension_extra",
-                    extra_template,
-                    {
-                        "dimension_code": dim.code,
-                        "dimension_name": dim.name,
-                        "dimension_description": dim.content,
-                    },
+    # 2. 维度列表（锁定标题 + 快照维度；每个维度后可跟 dimension_extra；为空则整段省略）
+    if snapshot.dimensions:
+        dim_lines = [DIMENSION_LIST_TITLE]
+        for index, dim in enumerate(snapshot.dimensions, start=1):
+            dim_lines.append(f"{index}. {dim.name}：{dim.content}")
+            extra_template = snapshot.prompt_segments.get(("dimension_extra", dim.code))
+            if extra_template:
+                dim_lines.append(
+                    _render_checked(
+                        "dimension_extra",
+                        extra_template,
+                        {
+                            "dimension_code": dim.code,
+                            "dimension_name": dim.name,
+                            "dimension_description": dim.content,
+                        },
+                    )
                 )
-            )
-    parts.append("\n".join(dim_lines))
+        parts.append("\n".join(dim_lines))
 
     # 3. 禁用词列表（锁定标题 + 快照禁用词；为空则整段省略）
     if snapshot.banned_words:
