@@ -134,7 +134,16 @@ def _validate_severity(severity: str) -> None:
 
 
 def _validate_template_text(segment_key: str, raw: str) -> str:
-    """片段模板校验（spec §3.4.2）：strip / 长度 / 控制字符 / 占位符白名单。"""
+    """片段模板校验（spec §3.4.2）：strip / 长度 / 控制字符 / 病态空白 / 占位符白名单。
+
+    病态空白在 strip 前对原始输入判定——否则首尾的超长空白 run 会被 strip
+    静默吞掉而绕过拒绝。
+    """
+    if _WHITESPACE_RUN_RE.search(raw):
+        raise _err(
+            400, "INVALID_SEGMENT_TEMPLATE",
+            f"片段含超长连续空白（上限 {MAX_WHITESPACE_RUN} 个连续空白字符）",
+        )
     text = raw.strip()
     if not text:
         raise _err(400, "INVALID_SEGMENT_TEMPLATE", "片段内容不能为空")
@@ -145,11 +154,6 @@ def _validate_template_text(segment_key: str, raw: str) -> str:
         )
     if _CONTROL_CHAR_RE.search(text):
         raise _err(400, "INVALID_SEGMENT_TEMPLATE", "片段含 NUL/控制字符")
-    if _WHITESPACE_RUN_RE.search(text):
-        raise _err(
-            400, "INVALID_SEGMENT_TEMPLATE",
-            f"片段含超长连续空白（上限 {MAX_WHITESPACE_RUN} 个连续空白字符）",
-        )
     try:
         validate_segment_placeholders(segment_key, text)
     except ValueError as e:
