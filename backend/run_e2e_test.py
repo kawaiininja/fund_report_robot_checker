@@ -153,12 +153,14 @@ elif preprocessed is None:
 else:
     try:
         from app.services.text_auditor import run_text_audit
+        from app.services.text_audit_config_service import get_snapshot
         sections = [s.to_dict() if hasattr(s, 'to_dict') else dict(s) for s in preprocessed.sections]
         extracted_data = extraction_result.to_parsed_structure_data() if extraction_result else None
 
         audit_results = asyncio.run(run_text_audit(
             sections=sections,
             extracted_data=extracted_data,
+            snapshot=get_snapshot(""),
         ))
         print(f"   返回维度数: {len(audit_results)}")
         for r in audit_results:
