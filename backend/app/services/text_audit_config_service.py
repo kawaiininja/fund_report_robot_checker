@@ -375,32 +375,35 @@ def bump_and_log_change(
 ) -> int:
     """在调用方已开启的事务内：乐观锁校验 + 写 ConfigChangeLog + 递增全局修订号。
 
-    - 若提供 record（ORM 行）：helper 内按主键带 FOR UPDATE 重查该行
-      （populate_existing 穿透 identity map，读到 DB 当前值，避免基于
-      调用方早前加载的过期 version 通过校验造成 lost update）。
-      重查行为空（行被并发删除）或版本与 expected_record_version 不匹配
-      → raise ConflictError（Task 4 转 409）；匹配则重查行 version += 1
-      （record 为同一 identity-map 实例，调用方可见递增结果）。
+    调用时序：调用方加载行 → **先应用业务字段修改** → 调本 helper 校验版本
+    → commit。若提供 record（ORM 行）：helper 带 FOR UPDATE **标量重查**该行
+    当前 version（只读 version 列，不触碰 identity map，调用方未 flush 的
+    字段修改不受影响）：
+    - 行被并发删除（重查为空）→ raise ConflictError（Task 4 转 409）；
+    - expected_record_version 非 None 且与 DB 当前 version 不匹配
+      → raise ConflictError；
+    - 校验通过（或 expected_record_version 为 None）→
+      record.version = 当前 DB version + 1，与业务字段同一次 UPDATE 落库
+      （即"传 record 即递增"，是否提供 expected 只决定是否做版本比对）。
     - revision_before = 当前 ruleset_revision，revision_after = 递增后的值。
     - change_type 固定 'explicit'；old_value/new_value 由调用方提供（diff 语义）。
     返回新 revision。调用方负责 commit，随后 broadcast_reload。
     """
     if record is not None:
-        locked = (
-            db.query(type(record))
+        current_version = (
+            db.query(type(record).version)
             .filter(type(record).id == record.id)
             .with_for_update()
-            .populate_existing()
-            .first()
+            .scalar()
         )
-        if locked is None:
+        if current_version is None:
             raise ConflictError(f"{table_name}/{record_id} 记录不存在（可能被并发删除）")
-        if expected_record_version is not None and locked.version != expected_record_version:
+        if expected_record_version is not None and current_version != expected_record_version:
             raise ConflictError(
                 f"{table_name}/{record_id} 版本冲突: "
-                f"expected={expected_record_version} actual={locked.version}"
+                f"expected={expected_record_version} actual={current_version}"
             )
-        locked.version += 1
+        record.version = current_version + 1
 
     revision_before = get_current_ruleset_revision(db)
     revision_after = _increment_ruleset_revision(db, operator_id, reason or f"{table_name} {action}")

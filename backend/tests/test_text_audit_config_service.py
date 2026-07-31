@@ -563,13 +563,16 @@ class TestOptimisticLockRelock:
             )
         db.rollback()
 
-    def test_relock_refreshes_caller_record(self, db):
-        """重查后校验通过：调用方 record（同一 identity-map 实例）被刷新并递增。"""
+    def test_pending_field_edits_survive_helper(self, db):
+        """钉住 populate_existing 丢脏字段的 bug：调用方先改业务字段再调
+        helper，commit 后字段修改与 version 递增须同次 UPDATE 落库。"""
         operator = seed_user(db)
         record = _rule("dimension", "risk_disclosure")
         db.add(record)
         db.commit()
 
+        # Task 4 路由的自然写法：加载行 → 应用字段修改 → 调 helper → commit
+        record.content = "NEW"
         bump_and_log_change(
             db,
             operator_id=operator.id,
@@ -578,10 +581,41 @@ class TestOptimisticLockRelock:
             record_id=str(record.id),
             action="update",
             old={"content": "内容"},
-            new={"content": "新内容"},
+            new={"content": "NEW"},
             changed_fields=None,
             record=record,
             expected_record_version=1,
+        )
+        db.commit()
+
+        assert record.content == "NEW"
+        assert record.version == 2
+        # 用全新会话从 DB 复核，排除 identity map 假象
+        fresh = _TestingSessionLocal()
+        row = fresh.query(TextAuditRule).filter_by(id=record.id).one()
+        fresh.close()
+        assert row.content == "NEW"
+        assert row.version == 2
+
+    def test_increment_without_expected_version(self, db):
+        """expected_record_version=None：跳过版本比对但仍递增（传 record 即递增）。"""
+        operator = seed_user(db)
+        record = _rule("dimension", "risk_disclosure")
+        db.add(record)
+        db.commit()
+
+        bump_and_log_change(
+            db,
+            operator_id=operator.id,
+            reason="无比对递增",
+            table_name="text_audit_rule",
+            record_id=str(record.id),
+            action="update",
+            old=None,
+            new=None,
+            changed_fields=None,
+            record=record,
+            expected_record_version=None,
         )
         db.commit()
         assert record.version == 2
