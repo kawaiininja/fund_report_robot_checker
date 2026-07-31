@@ -1032,10 +1032,96 @@ class ConfigChangeLog(Base):
     )
     reason: Mapped[str | None] = mapped_column(String(256))
     version_before: Mapped[int | None] = mapped_column(Integer)
+    revision_before: Mapped[int | None] = mapped_column(Integer)
+    revision_after: Mapped[int | None] = mapped_column(Integer)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     def __repr__(self):
         return f"<ConfigChangeLog {self.table_name}/{self.record_id} action={self.action}>"
+
+
+class TextAuditRule(Base):
+    """通道 C（文字 AI 审核）规则条目 —— 维度规则 / 章节必备要求 / 禁用词。"""
+    __tablename__ = "text_audit_rule"
+    __table_args__ = (
+        UniqueConstraint("rule_type", "code", "report_type", name="uq_text_audit_rule_type_code_report"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    rule_type: Mapped[str] = mapped_column(
+        String(30), nullable=False, comment="dimension/section_requirement/banned_word"
+    )
+    code: Mapped[str] = mapped_column(String(50), nullable=False)
+    name: Mapped[str] = mapped_column(String(200), nullable=False, comment="显示名")
+    content: Mapped[str] = mapped_column(Text, nullable=False, comment="规则文本")
+    default_severity: Mapped[str] = mapped_column(
+        String(10), nullable=False, default="warning", comment="danger/warning/info"
+    )
+    report_type: Mapped[str] = mapped_column(
+        String(20), nullable=False, server_default="", comment="''=全局默认，不用 NULL"
+    )
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    sort_order: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    version: Mapped[int] = mapped_column(Integer, default=1, comment="乐观锁版本号")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+    def __repr__(self):
+        return f"<TextAuditRule {self.rule_type}/{self.code}>"
+
+
+class TextAuditPromptSegment(Base):
+    """通道 C prompt 片段 —— 角色指令 / 交叉检查指令 / 维度附加说明。"""
+    __tablename__ = "text_audit_prompt_segment"
+    __table_args__ = (
+        UniqueConstraint("segment_key", "dimension_code", "report_type", name="uq_text_audit_segment_key_dim_report"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    segment_key: Mapped[str] = mapped_column(
+        String(50), nullable=False, comment="role_instruction/cross_check_instruction/dimension_extra"
+    )
+    dimension_code: Mapped[str] = mapped_column(
+        String(50), nullable=False, server_default="", comment="仅 dimension_extra 用；其他片段存 ''"
+    )
+    template_text: Mapped[str] = mapped_column(Text, nullable=False)
+    report_type: Mapped[str] = mapped_column(
+        String(20), nullable=False, server_default="", comment="''=全局默认，不用 NULL"
+    )
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    version: Mapped[int] = mapped_column(Integer, default=1, comment="乐观锁版本号")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+    def __repr__(self):
+        return f"<TextAuditPromptSegment {self.segment_key}/{self.dimension_code}>"
+
+
+class TextAuditConfig(Base):
+    """通道 C 执行参数 KV。"""
+    __tablename__ = "text_audit_config"
+    __table_args__ = (
+        UniqueConstraint("key", "report_type", name="uq_text_audit_config_key_report"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    key: Mapped[str] = mapped_column(String(50), nullable=False)
+    value: Mapped[str] = mapped_column(Text, nullable=False)
+    report_type: Mapped[str] = mapped_column(
+        String(20), nullable=False, server_default="", comment="''=全局默认，不用 NULL"
+    )
+    description: Mapped[str | None] = mapped_column(String(500))
+    version: Mapped[int] = mapped_column(Integer, default=1, comment="乐观锁版本号")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+    def __repr__(self):
+        return f"<TextAuditConfig {self.key}={self.value}>"
 
 
 class Dictionary(Base):
