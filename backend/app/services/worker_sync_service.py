@@ -270,6 +270,10 @@ def _poll_revision_change() -> None:
 def _do_reload(revision: int) -> None:
     """执行 reload 并更新心跳。"""
     from app.services.ufa.rules_manager import get_ufa_rules_manager
+    from app.services import text_audit_config_service
+
+    # 先清理通道 C 快照缓存，确保即使 UFA reload 抛异常也已失效
+    text_audit_config_service.invalidate()
 
     manager = get_ufa_rules_manager()
     try:

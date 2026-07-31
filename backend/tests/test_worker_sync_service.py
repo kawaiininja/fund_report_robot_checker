@@ -201,6 +201,51 @@ class TestBroadcastReload:
         assert isinstance(result, bool)
 
 
+class TestDoReloadInvalidatesChannelC:
+    """_do_reload 时清理通道 C 快照缓存。"""
+
+    def _stub_reload_deps(self, monkeypatch, reload_result=None, reload_raises=False):
+        """stub UFA manager 与 SessionLocal，返回 invalidate 调用计数。"""
+        called = {"n": 0}
+        monkeypatch.setattr(
+            "app.services.text_audit_config_service.invalidate",
+            lambda: called.__setitem__("n", called["n"] + 1),
+        )
+
+        class _FakeManager:
+            def reload(self):
+                if reload_raises:
+                    raise RuntimeError("ufa reload boom")
+                return reload_result or {
+                    "success": True,
+                    "parse_errors": [],
+                    "rules_source": "db",
+                }
+
+        monkeypatch.setattr(
+            "app.services.ufa.rules_manager.get_ufa_rules_manager",
+            lambda: _FakeManager(),
+        )
+        # 心跳写库失败会被吞掉，直接让 SessionLocal 抛错以隔离 DB
+        monkeypatch.setattr(
+            "app.services.worker_sync_service.SessionLocal",
+            lambda: (_ for _ in ()).throw(RuntimeError("no db")),
+        )
+        return called
+
+    def test_do_reload_invalidates_channel_c(self, monkeypatch):
+        called = self._stub_reload_deps(monkeypatch)
+        from app.services.worker_sync_service import _do_reload
+        _do_reload(42)
+        assert called["n"] == 1
+
+    def test_do_reload_invalidates_even_when_ufa_reload_raises(self, monkeypatch):
+        called = self._stub_reload_deps(monkeypatch, reload_raises=True)
+        from app.services.worker_sync_service import _do_reload
+        _do_reload(42)
+        assert called["n"] == 1
+
+
 class TestTargetRevision:
     """获取目标 revision。"""
 
