@@ -432,7 +432,7 @@ def _increment_ruleset_revision(
 
     返回新 revision 值。
     """
-    rev = db.query(RulesetRevision).filter(RulesetRevision.id == 1).first()
+    rev = db.query(RulesetRevision).filter(RulesetRevision.id == 1).with_for_update().first()
     if rev is None:
         rev = RulesetRevision(id=1, revision=0)
         db.add(rev)
