@@ -787,3 +787,281 @@ class TestPreviewAndReload:
         body = resp.json()
         assert body["reloaded"] is True
         assert body["revision"] == get_current_ruleset_revision(db)
+
+
+# ---- 质量审查修复回归（Important 1/2 + Minor 3/4/5） ----
+
+
+class TestExecParamsCrossScopeLinkage:
+    def test_global_write_validates_override_scopes(self, rule_admin_client, db):
+        # ① annual 覆盖 llm=100（全局 section_timeout=120，合法）
+        resp = rule_admin_client.put(
+            f"{BASE}/exec-params",
+            json={
+                "updates": [{"key": "llm_call_timeout_sec", "value": 100}],
+                "report_type": "annual",
+                "reason": "年报调用超时放宽",
+            },
+        )
+        assert resp.status_code == 200, resp.text
+
+        # 全局改 section_timeout=110：annual 生效 100 < 110，仍合法 → 200
+        resp = rule_admin_client.put(
+            f"{BASE}/exec-params",
+            json={
+                "updates": [{"key": "section_timeout_sec", "value": 110}],
+                "reason": "收紧全局章节超时",
+            },
+        )
+        assert resp.status_code == 200, resp.text
+
+        # ② 全局改 section_timeout=90：全局视角 60<90 通过，但 annual 生效
+        # llm=100 >= 90 → 整单 400，错误信息指明 annual
+        rev_before = get_current_ruleset_revision(db)
+        resp = rule_admin_client.put(
+            f"{BASE}/exec-params",
+            json={
+                "updates": [{"key": "section_timeout_sec", "value": 90}],
+                "reason": "进一步收紧",
+            },
+        )
+        assert resp.status_code == 400
+        assert "annual" in resp.text
+        # 整单回滚：revision 不变、全局行仍是 110
+        assert get_current_ruleset_revision(db) == rev_before
+        resp = rule_admin_client.get(f"{BASE}/exec-params")
+        items = {i["key"]: i for i in resp.json()["items"]}
+        assert items["section_timeout_sec"]["value"] == "110"
+
+
+class TestSegmentDelete:
+    def test_delete_type_override_restores_inherit(self, rule_admin_client, db):
+        # 全局 + annual 覆盖
+        resp = rule_admin_client.post(
+            f"{BASE}/prompt-segments",
+            json={
+                "segment_key": "role_instruction",
+                "template_text": "全局角色指令",
+                "reason": "r",
+            },
+        )
+        assert resp.status_code == 201
+        resp = rule_admin_client.post(
+            f"{BASE}/prompt-segments",
+            json={
+                "segment_key": "role_instruction",
+                "template_text": "年报角色指令",
+                "report_type": "annual",
+                "reason": "r",
+            },
+        )
+        override_id = resp.json()["id"]
+        rev_before = get_current_ruleset_revision(db)
+
+        resp = rule_admin_client.delete(
+            f"{BASE}/prompt-segments/{override_id}", params={"reason": "恢复继承"}
+        )
+        assert resp.status_code == 200, resp.text
+        assert get_current_ruleset_revision(db) == rev_before + 1
+        log = (
+            db.query(ConfigChangeLog)
+            .filter(
+                ConfigChangeLog.table_name == "text_audit_prompt_segment",
+                ConfigChangeLog.action == "delete",
+            )
+            .first()
+        )
+        assert log is not None
+
+        # 恢复继承：annual 视图只剩全局行
+        resp = rule_admin_client.get(f"{BASE}/prompt-segments?report_type=annual")
+        items = resp.json()["items"]
+        assert len(items) == 1
+        assert items[0]["report_type"] == ""
+
+        # 再删 → 404
+        resp = rule_admin_client.delete(
+            f"{BASE}/prompt-segments/{override_id}", params={"reason": "r"}
+        )
+        assert resp.status_code == 404
+
+    def test_delete_global_segment_400(self, rule_admin_client):
+        resp = rule_admin_client.post(
+            f"{BASE}/prompt-segments",
+            json={
+                "segment_key": "role_instruction",
+                "template_text": "全局角色指令",
+                "reason": "r",
+            },
+        )
+        seg_id = resp.json()["id"]
+        resp = rule_admin_client.delete(
+            f"{BASE}/prompt-segments/{seg_id}", params={"reason": "r"}
+        )
+        assert resp.status_code == 400
+
+    def test_delete_segment_auditor_403(self, auditor_client):
+        import uuid as _uuid
+
+        resp = auditor_client.delete(
+            f"{BASE}/prompt-segments/{_uuid.uuid4()}", params={"reason": "r"}
+        )
+        assert resp.status_code == 403
+
+
+class TestExecParamDelete:
+    def _put_annual_override(self, client, key="section_max_chars", value=3000):
+        resp = client.put(
+            f"{BASE}/exec-params",
+            json={
+                "updates": [{"key": key, "value": value}],
+                "report_type": "annual",
+                "reason": "年报覆盖",
+            },
+        )
+        assert resp.status_code == 200, resp.text
+
+    def test_delete_type_override_restores_inherit(self, rule_admin_client, db):
+        self._put_annual_override(rule_admin_client)
+        rev_before = get_current_ruleset_revision(db)
+
+        resp = rule_admin_client.delete(
+            f"{BASE}/exec-params/section_max_chars",
+            params={"report_type": "annual", "reason": "恢复继承"},
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["report_type"] == "annual"
+        assert get_current_ruleset_revision(db) == rev_before + 1
+        log = (
+            db.query(ConfigChangeLog)
+            .filter(
+                ConfigChangeLog.table_name == "text_audit_config",
+                ConfigChangeLog.action == "delete",
+            )
+            .first()
+        )
+        assert log is not None
+
+        # 恢复继承：annual 视图无该行
+        resp = rule_admin_client.get(f"{BASE}/exec-params?report_type=annual")
+        assert resp.json()["items"] == []
+
+        # 再删 → 404
+        resp = rule_admin_client.delete(
+            f"{BASE}/exec-params/section_max_chars",
+            params={"report_type": "annual", "reason": "r"},
+        )
+        assert resp.status_code == 404
+
+    def test_delete_global_scope_400(self, rule_admin_client, db):
+        # 建一个全局行
+        resp = rule_admin_client.put(
+            f"{BASE}/exec-params",
+            json={
+                "updates": [{"key": "section_max_chars", "value": 5000}],
+                "reason": "r",
+            },
+        )
+        assert resp.status_code == 200
+        # report_type 缺省 / 显式空 → 400
+        for params in ({"reason": "r"}, {"report_type": "", "reason": "r"}):
+            resp = rule_admin_client.delete(
+                f"{BASE}/exec-params/section_max_chars", params=params
+            )
+            assert resp.status_code == 400, params
+
+    def test_delete_unknown_key_400(self, rule_admin_client):
+        resp = rule_admin_client.delete(
+            f"{BASE}/exec-params/no_such_key",
+            params={"report_type": "annual", "reason": "r"},
+        )
+        assert resp.status_code == 400
+
+    def test_delete_bad_report_type_400(self, rule_admin_client):
+        resp = rule_admin_client.delete(
+            f"{BASE}/exec-params/section_max_chars",
+            params={"report_type": "monthly", "reason": "r"},
+        )
+        assert resp.status_code == 400
+
+    def test_delete_missing_reason_400(self, rule_admin_client):
+        resp = rule_admin_client.delete(
+            f"{BASE}/exec-params/section_max_chars",
+            params={"report_type": "annual"},
+        )
+        assert resp.status_code == 400
+
+
+class TestNoOpPut:
+    def test_rule_noop_put_400(self, rule_admin_client, db):
+        created = _create_banned_word(rule_admin_client)
+        rev_before = get_current_ruleset_revision(db)
+        resp = rule_admin_client.put(
+            f"{BASE}/rules/{created['id']}",
+            json={"content": "绝对化用语", "reason": "r"},  # 与现有值一致
+        )
+        assert resp.status_code == 400
+        assert "NO_CHANGES" in resp.text
+        assert get_current_ruleset_revision(db) == rev_before
+
+    def test_segment_noop_put_400(self, rule_admin_client, db):
+        resp = rule_admin_client.post(
+            f"{BASE}/prompt-segments",
+            json={
+                "segment_key": "role_instruction",
+                "template_text": "角色指令",
+                "reason": "r",
+            },
+        )
+        seg = resp.json()
+        rev_before = get_current_ruleset_revision(db)
+        resp = rule_admin_client.put(
+            f"{BASE}/prompt-segments/{seg['id']}",
+            json={"template_text": "角色指令", "reason": "r"},
+        )
+        assert resp.status_code == 400
+        assert "NO_CHANGES" in resp.text
+        assert get_current_ruleset_revision(db) == rev_before
+
+
+class TestPreviewSectionId:
+    def test_bad_section_id_400(self, auditor_client):
+        for section_id in ("sec0", "sec8", "sec99", "abc"):
+            resp = auditor_client.get(f"{BASE}/preview-prompt?section_id={section_id}")
+            assert resp.status_code == 400, section_id
+
+    def test_valid_section_id_200(self, auditor_client):
+        resp = auditor_client.get(f"{BASE}/preview-prompt?section_id=sec7")
+        assert resp.status_code == 200
+
+
+class TestNameHandling:
+    def test_create_blank_name_400(self, rule_admin_client):
+        resp = rule_admin_client.post(
+            f"{BASE}/rules",
+            json={
+                "rule_type": "banned_word",
+                "code": "稳赢",
+                "name": "   ",
+                "content": "x",
+                "reason": "r",
+            },
+        )
+        assert resp.status_code == 400
+
+    def test_update_name_stripped(self, rule_admin_client):
+        created = _create_banned_word(rule_admin_client)
+        resp = rule_admin_client.put(
+            f"{BASE}/rules/{created['id']}",
+            json={"name": "  新名字  ", "reason": "r"},
+        )
+        assert resp.status_code == 200
+        assert resp.json()["name"] == "新名字"
+
+    def test_update_blank_name_400(self, rule_admin_client):
+        created = _create_banned_word(rule_admin_client)
+        resp = rule_admin_client.put(
+            f"{BASE}/rules/{created['id']}",
+            json={"name": "   ", "reason": "r"},
+        )
+        assert resp.status_code == 400

@@ -286,6 +286,9 @@ async def create_rule(
     code = body.code.strip()
     if not code:
         raise _err(400, "INVALID_CODE", "code 不能为空")
+    name = body.name.strip()
+    if not name:
+        raise _err(400, "INVALID_NAME", "name 不能为空")
     _validate_rule_code(rule_type, code)
     _validate_severity(body.default_severity)
     canonical = _normalize_strict(body.report_type)
@@ -298,7 +301,7 @@ async def create_rule(
 
     row = TextAuditRule(
         id=uuid.uuid4(), rule_type=rule_type, code=code,
-        name=body.name.strip(), content=body.content,
+        name=name, content=body.content,
         default_severity=body.default_severity, report_type=canonical,
         enabled=body.enabled, sort_order=body.sort_order,
     )
@@ -438,9 +441,13 @@ async def update_rule(
         changed["code"] = {"old": row.code, "new": new_code}
         row.code = new_code
 
-    if body.name is not None and body.name != row.name:
-        changed["name"] = {"old": row.name, "new": body.name}
-        row.name = body.name
+    if body.name is not None:
+        new_name = body.name.strip()
+        if not new_name:
+            raise _err(400, "INVALID_NAME", "name 不能为空")
+        if new_name != row.name:
+            changed["name"] = {"old": row.name, "new": new_name}
+            row.name = new_name
     if body.content is not None and body.content != row.content:
         changed["content"] = {"old": row.content, "new": body.content}
         row.content = body.content
@@ -454,6 +461,9 @@ async def update_rule(
     if body.sort_order is not None and body.sort_order != row.sort_order:
         changed["sort_order"] = {"old": row.sort_order, "new": body.sort_order}
         row.sort_order = body.sort_order
+
+    if not changed:
+        raise _err(400, "NO_CHANGES", "未修改任何字段")
 
     try:
         new_rev = svc.bump_and_log_change(
@@ -593,11 +603,20 @@ async def update_prompt_segment(
         raise _err(404, "NOT_FOUND", "片段不存在")
 
     if body.segment_key is not None and body.segment_key.strip() != row.segment_key:
-        raise _err(400, "IDENTITY_CHANGE_FORBIDDEN", "不允许修改 segment_key，请删除后重建")
+        raise _err(
+            400, "IDENTITY_CHANGE_FORBIDDEN",
+            "不允许修改 segment_key（身份字段）；如需变更请 DELETE 该类型覆盖行后重建",
+        )
     if body.dimension_code is not None and body.dimension_code.strip() != row.dimension_code:
-        raise _err(400, "IDENTITY_CHANGE_FORBIDDEN", "不允许修改 dimension_code，请删除后重建")
+        raise _err(
+            400, "IDENTITY_CHANGE_FORBIDDEN",
+            "不允许修改 dimension_code（身份字段）；如需变更请 DELETE 该类型覆盖行后重建",
+        )
     if body.report_type is not None and body.report_type.strip() != row.report_type:
-        raise _err(400, "IDENTITY_CHANGE_FORBIDDEN", "不允许修改 report_type，请删除后重建")
+        raise _err(
+            400, "IDENTITY_CHANGE_FORBIDDEN",
+            "不允许修改 report_type（身份字段）；如需变更请 DELETE 该类型覆盖行后重建",
+        )
 
     changed: dict[str, dict] = {}
     if body.template_text is not None and body.template_text.strip() != row.template_text:
@@ -607,6 +626,9 @@ async def update_prompt_segment(
     if body.enabled is not None and body.enabled != row.enabled:
         changed["enabled"] = {"old": row.enabled, "new": body.enabled}
         row.enabled = body.enabled
+
+    if not changed:
+        raise _err(400, "NO_CHANGES", "未修改任何字段")
 
     try:
         new_rev = svc.bump_and_log_change(
@@ -623,6 +645,42 @@ async def update_prompt_segment(
         raise _err(409, "VERSION_CONFLICT", str(e))
     _commit_broadcast_invalidate(db, new_rev)
     return _segment_out(row)
+
+
+@router.delete("/prompt-segments/{segment_id}")
+async def delete_prompt_segment(
+    segment_id: str,
+    reason: str | None = Query(None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_role("rule_admin")),
+):
+    """删除片段：仅类型覆盖行可删（恢复继承全局行）；全局行 → 400。"""
+    reason = _require_reason(reason)
+    row = (
+        db.query(TextAuditPromptSegment)
+        .filter(TextAuditPromptSegment.id == _parse_uuid(segment_id))
+        .first()
+    )
+    if row is None:
+        raise _err(404, "NOT_FOUND", "片段不存在")
+    if row.report_type == "":
+        raise _err(
+            400, "GLOBAL_ROW_DELETE_FORBIDDEN",
+            "全局片段行不可删除，请改用 enabled=false 停用",
+        )
+
+    old = {
+        "segment_key": row.segment_key, "dimension_code": row.dimension_code,
+        "report_type": row.report_type, "enabled": row.enabled,
+    }
+    db.delete(row)
+    new_rev = svc.bump_and_log_change(
+        db, operator_id=current_user.id, reason=reason,
+        table_name="text_audit_prompt_segment", record_id=str(row.id),
+        action="delete", old=old, new=None, changed_fields=None,
+    )
+    _commit_broadcast_invalidate(db, new_rev)
+    return {"success": True, "id": segment_id}
 
 
 # ============================================================
@@ -701,6 +759,37 @@ async def update_exec_params(
             f"（当前生效 {effective['llm_call_timeout_sec']:g} >= {effective['section_timeout_sec']:g}）",
         )
 
+    # 全局作用域写入会传导到所有类型覆盖作用域：逐一重算各 report_type
+    # 生效值校验联动不变量，任一作用域将违规则整单 400。
+    if canonical == "":
+        override_types = [
+            r[0]
+            for r in db.query(TextAuditConfig.report_type)
+            .filter(TextAuditConfig.report_type != "")
+            .distinct()
+            .all()
+        ]
+        for rt in override_types:
+            scoped = dict(effective)  # 全局层（含本请求更新）
+            for row in (
+                db.query(TextAuditConfig)
+                .filter(TextAuditConfig.report_type == rt)
+                .all()
+            ):
+                if row.key not in EXEC_PARAM_SPECS:
+                    continue
+                try:
+                    scoped[row.key] = float(row.value)
+                except (TypeError, ValueError):
+                    pass
+            if not scoped["llm_call_timeout_sec"] < scoped["section_timeout_sec"]:
+                raise _err(
+                    400, "EXEC_PARAM_LINKED_VIOLATION",
+                    f"report_type={rt!r} 生效值将违反 "
+                    f"llm_call_timeout_sec < section_timeout_sec"
+                    f"（{scoped['llm_call_timeout_sec']:g} >= {scoped['section_timeout_sec']:g}）",
+                )
+
     try:
         for item in body.updates:
             spec = EXEC_PARAM_SPECS[item.key]
@@ -749,6 +838,47 @@ async def update_exec_params(
     return ExecParamListOut(report_type=canonical, items=[_exec_out(r) for r in rows])
 
 
+@router.delete("/exec-params/{key}")
+async def delete_exec_param(
+    key: str,
+    report_type: str | None = Query(None),
+    reason: str | None = Query(None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_role("rule_admin")),
+):
+    """删除执行参数类型覆盖行（恢复继承全局/内置值）。
+
+    report_type 必须为非空类型作用域（strict normalize）；全局行不可删
+    （全局行删除会让该 key 静默回落内置默认，风险不对等，故不开放）。
+    """
+    reason = _require_reason(reason)
+    if key not in EXEC_PARAM_SPECS:
+        raise _err(
+            400, "UNKNOWN_EXEC_KEY",
+            f"未知执行参数 {key!r}，允许值：{sorted(EXEC_PARAM_SPECS)}",
+        )
+    canonical = _normalize_strict(report_type)
+    if canonical == "":
+        raise _err(
+            400, "GLOBAL_ROW_DELETE_FORBIDDEN",
+            "仅可删除类型覆盖行，report_type 必须指定具体报告类型",
+        )
+
+    row = db.query(TextAuditConfig).filter_by(key=key, report_type=canonical).first()
+    if row is None:
+        raise _err(404, "NOT_FOUND", f"参数 {key!r}（{canonical}）不存在类型覆盖行")
+
+    old = {"key": key, "value": row.value, "report_type": canonical}
+    db.delete(row)
+    new_rev = svc.bump_and_log_change(
+        db, operator_id=current_user.id, reason=reason,
+        table_name="text_audit_config", record_id=str(row.id),
+        action="delete", old=old, new=None, changed_fields=None,
+    )
+    _commit_broadcast_invalidate(db, new_rev)
+    return {"success": True, "key": key, "report_type": canonical}
+
+
 # ============================================================
 # 预览 / reload
 # ============================================================
@@ -761,6 +891,11 @@ async def preview_prompt(
     current_user: User = Depends(require_role("auditor")),
 ):
     """预览章节审核 prompt：与运行时同一组装器，仅使用已保存配置 + 占位常量。"""
+    if section_id not in SECTION_CODES:
+        raise _err(
+            400, "UNKNOWN_SECTION_ID",
+            f"未知 section_id {section_id!r}，允许值：{sorted(SECTION_CODES)}",
+        )
     canonical = svc.normalize_report_type(report_type, strict=False)
     snapshot = svc.get_snapshot(canonical)
     prompt = build_section_prompt(
