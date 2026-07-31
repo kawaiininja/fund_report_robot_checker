@@ -1065,3 +1065,76 @@ class TestNameHandling:
             json={"name": "   ", "reason": "r"},
         )
         assert resp.status_code == 400
+
+
+class TestExecParamDeleteLinkage:
+    def test_delete_override_breaking_invariant_400(self, rule_admin_client, db):
+        """复现序列：全局 llm=100 → annual section=150 → annual llm=140 →
+        删 annual section 覆盖行 → 回落后 llm=140 >= section=120，必须 400。
+        """
+        # ① 全局 llm_call_timeout_sec=100
+        resp = rule_admin_client.put(
+            f"{BASE}/exec-params",
+            json={
+                "updates": [{"key": "llm_call_timeout_sec", "value": 100}],
+                "reason": "全局放宽调用超时",
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        # ② annual section_timeout_sec=150
+        resp = rule_admin_client.put(
+            f"{BASE}/exec-params",
+            json={
+                "updates": [{"key": "section_timeout_sec", "value": 150}],
+                "report_type": "annual",
+                "reason": "年报章节超时放宽",
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        # ③ annual llm_call_timeout_sec=140（140 < 150 合法）
+        resp = rule_admin_client.put(
+            f"{BASE}/exec-params",
+            json={
+                "updates": [{"key": "llm_call_timeout_sec", "value": 140}],
+                "report_type": "annual",
+                "reason": "年报调用超时放宽",
+            },
+        )
+        assert resp.status_code == 200, resp.text
+
+        # ④ 删除 annual section_timeout 覆盖行 → 回落全局 120，140 >= 120 → 400
+        rev_before = get_current_ruleset_revision(db)
+        resp = rule_admin_client.delete(
+            f"{BASE}/exec-params/section_timeout_sec",
+            params={"report_type": "annual", "reason": "恢复继承"},
+        )
+        assert resp.status_code == 400
+        assert "section_timeout_sec" in resp.text
+        # 行未删除、revision 未变
+        assert get_current_ruleset_revision(db) == rev_before
+        resp = rule_admin_client.get(f"{BASE}/exec-params?report_type=annual")
+        keys = {i["key"] for i in resp.json()["items"]}
+        assert "section_timeout_sec" in keys
+
+    def test_delete_override_safe_still_ok(self, rule_admin_client):
+        """删除不触碰联动不变量的覆盖行仍正常（回落后 100 < 150）。"""
+        rule_admin_client.put(
+            f"{BASE}/exec-params",
+            json={
+                "updates": [{"key": "llm_call_timeout_sec", "value": 100}],
+                "reason": "r",
+            },
+        )
+        rule_admin_client.put(
+            f"{BASE}/exec-params",
+            json={
+                "updates": [{"key": "section_timeout_sec", "value": 150}],
+                "report_type": "annual",
+                "reason": "r",
+            },
+        )
+        resp = rule_admin_client.delete(
+            f"{BASE}/exec-params/section_timeout_sec",
+            params={"report_type": "annual", "reason": "恢复继承"},
+        )
+        assert resp.status_code == 200, resp.text

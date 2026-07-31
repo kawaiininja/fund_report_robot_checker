@@ -705,30 +705,56 @@ async def list_exec_params(
     return ExecParamListOut(report_type=canonical, items=[_exec_out(r) for r in rows])
 
 
-def _effective_exec_values(db: Session, canonical: str) -> dict[str, float]:
-    """内置默认 → 全局行 → 类型行，逐层覆盖得到生效值（供联动校验）。"""
+def _scoped_exec_values(
+    db: Session,
+    canonical: str,
+    global_overlay: dict[str, float] | None = None,
+    exclude_key: str | None = None,
+) -> dict[str, float]:
+    """某作用域生效值 = 内置默认 → 全局行 → global_overlay → 类型行。
+
+    - global_overlay：尚未落库的全局层更新（PUT 请求体内的全局写入）。
+    - exclude_key：重算时排除的类型行 key（DELETE 前预演「删掉这行后」的生效值）。
+    PUT 跨作用域联动校验与 DELETE 预演共用本函数，避免两份合并逻辑漂移。
+    """
     values: dict[str, float] = {
         k: float(v) for k, v in svc.get_builtin_snapshot().exec_params.items()
     }
-    rows = (
-        db.query(TextAuditConfig)
-        .filter(TextAuditConfig.report_type.in_(_report_types_for_read(canonical)))
-        .all()
+
+    def _apply(rows, skip_key: str | None = None) -> None:
+        for row in rows:
+            if row.key not in EXEC_PARAM_SPECS or row.key == skip_key:
+                continue
+            try:
+                values[row.key] = float(row.value)
+            except (TypeError, ValueError):
+                pass
+
+    _apply(
+        db.query(TextAuditConfig).filter(TextAuditConfig.report_type == "").all()
     )
-    by_key: dict[str, TextAuditConfig] = {}
-    for row in rows:
-        if row.key not in EXEC_PARAM_SPECS:
-            continue
-        if canonical != "" and row.report_type == canonical:
-            by_key[row.key] = row
-        elif row.key not in by_key:
-            by_key[row.key] = row
-    for key, row in by_key.items():
-        try:
-            values[key] = float(row.value)
-        except (TypeError, ValueError):
-            pass
+    if global_overlay:
+        for key, value in global_overlay.items():
+            values[key] = value
+    if canonical != "":
+        _apply(
+            db.query(TextAuditConfig)
+            .filter(TextAuditConfig.report_type == canonical)
+            .all(),
+            skip_key=exclude_key,
+        )
     return values
+
+
+def _linkage_violation(values: dict[str, float], context: str) -> HTTPException | None:
+    """llm_call_timeout_sec < section_timeout_sec 不变量检查；违反返回 400 错误。"""
+    if values["llm_call_timeout_sec"] < values["section_timeout_sec"]:
+        return None
+    return _err(
+        400, "EXEC_PARAM_LINKED_VIOLATION",
+        f"{context}：必须满足 llm_call_timeout_sec < section_timeout_sec"
+        f"（{values['llm_call_timeout_sec']:g} >= {values['section_timeout_sec']:g}）",
+    )
 
 
 @router.put("/exec-params", response_model=ExecParamListOut)
@@ -749,15 +775,18 @@ async def update_exec_params(
             )
 
     # 联动校验：llm_call_timeout_sec < section_timeout_sec（本请求叠加生效值后判定）
-    effective = _effective_exec_values(db, canonical)
-    for item in body.updates:
-        effective[item.key] = item.value
-    if not effective["llm_call_timeout_sec"] < effective["section_timeout_sec"]:
-        raise _err(
-            400, "EXEC_PARAM_LINKED_VIOLATION",
-            "必须满足 llm_call_timeout_sec < section_timeout_sec"
-            f"（当前生效 {effective['llm_call_timeout_sec']:g} >= {effective['section_timeout_sec']:g}）",
+    # 类型作用域写入叠在类型层之上；全局写入作为全局层 overlay 传入。
+    if canonical == "":
+        effective = _scoped_exec_values(
+            db, "", global_overlay={i.key: i.value for i in body.updates}
         )
+    else:
+        effective = _scoped_exec_values(db, canonical)
+        for item in body.updates:
+            effective[item.key] = item.value
+    violation = _linkage_violation(effective, "当前生效值")
+    if violation is not None:
+        raise violation
 
     # 全局作用域写入会传导到所有类型覆盖作用域：逐一重算各 report_type
     # 生效值校验联动不变量，任一作用域将违规则整单 400。
@@ -770,25 +799,12 @@ async def update_exec_params(
             .all()
         ]
         for rt in override_types:
-            scoped = dict(effective)  # 全局层（含本请求更新）
-            for row in (
-                db.query(TextAuditConfig)
-                .filter(TextAuditConfig.report_type == rt)
-                .all()
-            ):
-                if row.key not in EXEC_PARAM_SPECS:
-                    continue
-                try:
-                    scoped[row.key] = float(row.value)
-                except (TypeError, ValueError):
-                    pass
-            if not scoped["llm_call_timeout_sec"] < scoped["section_timeout_sec"]:
-                raise _err(
-                    400, "EXEC_PARAM_LINKED_VIOLATION",
-                    f"report_type={rt!r} 生效值将违反 "
-                    f"llm_call_timeout_sec < section_timeout_sec"
-                    f"（{scoped['llm_call_timeout_sec']:g} >= {scoped['section_timeout_sec']:g}）",
-                )
+            scoped = _scoped_exec_values(
+                db, rt, global_overlay={i.key: i.value for i in body.updates}
+            )
+            violation = _linkage_violation(scoped, f"report_type={rt!r} 生效值将违反约束")
+            if violation is not None:
+                raise violation
 
     try:
         for item in body.updates:
@@ -867,6 +883,15 @@ async def delete_exec_param(
     row = db.query(TextAuditConfig).filter_by(key=key, report_type=canonical).first()
     if row is None:
         raise _err(404, "NOT_FOUND", f"参数 {key!r}（{canonical}）不存在类型覆盖行")
+
+    # 删除后该 key 回落全局/内置层：预演重算本作用域生效值，若联动不变量
+    # 将被打破则拒绝（与 PUT 跨作用域校验共用 _scoped_exec_values）。
+    scoped = _scoped_exec_values(db, canonical, exclude_key=key)
+    violation = _linkage_violation(
+        scoped, f"删除覆盖行 {key!r}（{canonical}）后该作用域将违反约束"
+    )
+    if violation is not None:
+        raise violation
 
     old = {"key": key, "value": row.value, "report_type": canonical}
     db.delete(row)
