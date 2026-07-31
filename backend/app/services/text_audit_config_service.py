@@ -7,18 +7,21 @@
 - 进程内缓存（方案 a）：{canonical_report_type: (revision, snapshot)}。
   缓存命中即直接返回，不查库——信任 reload 链路会调 invalidate()；
   缓存的 revision 是构建时从 ruleset_revision 读到的值，供 get_cached_revision 诊断。
-- 兜底：加载抛异常或合并后维度为空 → get_builtin_snapshot() + warning 日志。
-  异常发生时若该类型已有旧缓存则保留旧快照，不覆盖缓存。
+- 兜底：加载抛异常或合并后维度为空 → get_builtin_snapshot() + warning 日志；
+  兜底结果不写缓存（下次调用重试查库，且避免缓存 key 与 snapshot.report_type 不符）。
 
 写助手 bump_and_log_change 供 Task 4 路由在已开启的事务内使用：
-行级乐观锁（可选）+ ConfigChangeLog（revision_before/after）+ 递增全局修订号。
+行级乐观锁（可选，helper 内带 FOR UPDATE 重查行后校验版本，避免 TOCTOU）
++ ConfigChangeLog（revision_before/after）+ 递增全局修订号。
 调用方负责 commit，随后 broadcast_reload。
 """
 
 from __future__ import annotations
 
 import logging
+import math
 import uuid
+from types import MappingProxyType
 
 from sqlalchemy.orm import Session
 
@@ -144,8 +147,8 @@ def get_builtin_snapshot() -> TextAuditSnapshot:
         dimensions=dimensions,
         section_requirements=section_requirements,
         banned_words=banned_words,
-        prompt_segments=prompt_segments,
-        exec_params=dict(_BUILTIN_EXEC_PARAMS),
+        prompt_segments=MappingProxyType(prompt_segments),
+        exec_params=MappingProxyType(dict(_BUILTIN_EXEC_PARAMS)),
     )
 
 
@@ -170,7 +173,8 @@ def get_snapshot(report_type: str) -> TextAuditSnapshot:
     """获取指定报告类型的审核快照（进程内缓存，命中即返回，不查库）。
 
     入参假定已是 canonical；非 canonical 值按 strict=False 防御性归一。
-    缓存未命中时查库构建并缓存；加载失败或合并后维度为空时兜底内置快照。
+    缓存未命中时查库构建并缓存；加载失败或合并后维度为空时兜底内置快照
+    （兜底结果不写缓存，下次调用重试查库）。
     """
     canonical = report_type
     if canonical not in _CANONICAL_REPORT_TYPES:
@@ -189,12 +193,15 @@ def get_snapshot(report_type: str) -> TextAuditSnapshot:
         )
         return get_builtin_snapshot()
 
+    if snapshot is None:
+        return get_builtin_snapshot()
+
     _snapshot_cache[canonical] = (snapshot.revision, snapshot)
     return snapshot
 
 
-def _load_snapshot(canonical: str) -> TextAuditSnapshot:
-    """查库 + 合并构建快照（每次调用新建会话）。"""
+def _load_snapshot(canonical: str) -> TextAuditSnapshot | None:
+    """查库 + 合并构建快照（每次调用新建会话）。维度为空返回 None（兜底）。"""
     db = SessionLocal()
     try:
         return _build_snapshot(db, canonical)
@@ -202,9 +209,12 @@ def _load_snapshot(canonical: str) -> TextAuditSnapshot:
         db.close()
 
 
-def _build_snapshot(db: Session, canonical: str) -> TextAuditSnapshot:
+def _build_snapshot(db: Session, canonical: str) -> TextAuditSnapshot | None:
     """按 spec §3.5 合并规则构建快照：同 code/key 类型行优先；类型行
-    enabled=False 压掉全局行（该条目不进快照）。"""
+    enabled=False 压掉全局行（该条目不进快照）。
+
+    合并后维度为空时返回 None，由 get_snapshot 兜底内置快照（不写缓存）。
+    """
     revision = get_current_ruleset_revision(db)
     report_types = ("",) if canonical == "" else ("", canonical)
 
@@ -219,7 +229,7 @@ def _build_snapshot(db: Session, canonical: str) -> TextAuditSnapshot:
         logger.warning(
             "文字审核维度合并结果为空（report_type=%r），兜底内置快照", canonical
         )
-        return get_builtin_snapshot()
+        return None
 
     segments = (
         db.query(TextAuditPromptSegment)
@@ -241,8 +251,8 @@ def _build_snapshot(db: Session, canonical: str) -> TextAuditSnapshot:
         dimensions=dimensions,
         section_requirements=section_requirements,
         banned_words=banned_words,
-        prompt_segments=prompt_segments,
-        exec_params=exec_params,
+        prompt_segments=MappingProxyType(prompt_segments),
+        exec_params=MappingProxyType(exec_params),
     )
 
 
@@ -294,6 +304,27 @@ def _merge_segments(segments: list[TextAuditPromptSegment], canonical: str) -> d
     return {key: row.template_text for key, row in picked.items()}
 
 
+def _parse_exec_param(key: str, raw: str) -> float | int | None:
+    """解析 exec_param 配置值；非法返回 None（由调用方记 warning 并回落内置默认）。
+
+    非法判定（读路径防御；范围校验归 Task 4 API 层）：
+    - 解析失败（如 int key 收到 "8000.0"）
+    - float 非有限值（nan/inf）
+    - 负数（所有参数语义上均为非负）
+    """
+    try:
+        value: float | int = (
+            float(raw) if key in _EXEC_PARAM_FLOAT_KEYS else int(raw)
+        )
+    except (TypeError, ValueError):
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if value < 0:
+        return None
+    return value
+
+
 def _merge_exec_params(configs: list[TextAuditConfig], canonical: str) -> dict[str, float | int]:
     # config 表无 enabled 字段：类型行存在即覆盖，全局行兜底内置默认值
     by_key: dict[str, TextAuditConfig] = {}
@@ -307,15 +338,14 @@ def _merge_exec_params(configs: list[TextAuditConfig], canonical: str) -> dict[s
 
     params: dict[str, float | int] = dict(_BUILTIN_EXEC_PARAMS)
     for key, row in by_key.items():
-        is_float = key in _EXEC_PARAM_FLOAT_KEYS
-        try:
-            params[key] = float(row.value) if is_float else int(row.value)
-        except (TypeError, ValueError):
+        value = _parse_exec_param(key, row.value)
+        if value is None:
             logger.warning(
                 "exec_param %r 值 %r 非法，回落内置默认值 %r",
                 key, row.value, _BUILTIN_EXEC_PARAMS[key],
             )
-            params[key] = _BUILTIN_EXEC_PARAMS[key]
+            continue
+        params[key] = value
     return params
 
 
@@ -345,19 +375,32 @@ def bump_and_log_change(
 ) -> int:
     """在调用方已开启的事务内：乐观锁校验 + 写 ConfigChangeLog + 递增全局修订号。
 
-    - 若提供 record（已加载的 ORM 行）与 expected_record_version：
-      version 不匹配 raise ConflictError（Task 4 转 409）；匹配则 record.version += 1。
+    - 若提供 record（ORM 行）：helper 内按主键带 FOR UPDATE 重查该行
+      （populate_existing 穿透 identity map，读到 DB 当前值，避免基于
+      调用方早前加载的过期 version 通过校验造成 lost update）。
+      重查行为空（行被并发删除）或版本与 expected_record_version 不匹配
+      → raise ConflictError（Task 4 转 409）；匹配则重查行 version += 1
+      （record 为同一 identity-map 实例，调用方可见递增结果）。
     - revision_before = 当前 ruleset_revision，revision_after = 递增后的值。
-    - change_type 固定 'explicit'。
+    - change_type 固定 'explicit'；old_value/new_value 由调用方提供（diff 语义）。
     返回新 revision。调用方负责 commit，随后 broadcast_reload。
     """
-    if record is not None and expected_record_version is not None:
-        if record.version != expected_record_version:
+    if record is not None:
+        locked = (
+            db.query(type(record))
+            .filter(type(record).id == record.id)
+            .with_for_update()
+            .populate_existing()
+            .first()
+        )
+        if locked is None:
+            raise ConflictError(f"{table_name}/{record_id} 记录不存在（可能被并发删除）")
+        if expected_record_version is not None and locked.version != expected_record_version:
             raise ConflictError(
                 f"{table_name}/{record_id} 版本冲突: "
-                f"expected={expected_record_version} actual={record.version}"
+                f"expected={expected_record_version} actual={locked.version}"
             )
-        record.version += 1
+        locked.version += 1
 
     revision_before = get_current_ruleset_revision(db)
     revision_after = _increment_ruleset_revision(db, operator_id, reason or f"{table_name} {action}")
