@@ -21,7 +21,10 @@ class SkillCreate(BaseModel):
 
 
 class SkillPatch(BaseModel):
-    """技能级编辑：name/description/archive；mode 技能级固定不可变（extra=forbid 拒绝）。"""
+    """技能级编辑：name/description/archive；mode 技能级固定不可变（extra=forbid 拒绝）。
+
+    archived 为单向操作（spec §3.4 归档终态）：true 置为归档，false 忽略。
+    """
 
     model_config = ConfigDict(extra="forbid")
 

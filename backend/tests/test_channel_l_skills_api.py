@@ -257,6 +257,11 @@ def test_archived_skill_cannot_publish(rule_admin_client):
     )
     assert resp.status_code == 409
 
+    # 归档为单向终态：archived=False 被忽略，不归档恢复
+    resp = rule_admin_client.patch(f"{BASE}/{sid}", json={"archived": False})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["status"] == "archived"
+
 
 def test_skill_patch_mode_immutable(rule_admin_client):
     skill = _create_skill(rule_admin_client)

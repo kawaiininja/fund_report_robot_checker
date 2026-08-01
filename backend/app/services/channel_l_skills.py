@@ -194,9 +194,7 @@ def patch_skill(db: Session, skill: AuditSkill, body, user_id: uuid.UUID | None)
         if body.description is not None:
             skill.description = body.description
     if body.archived is True:
-        skill.status = "archived"  # 归档后全部历史版本只读（各写路径检查）
-    elif body.archived is False:
-        skill.status = "published" if skill.published_version_id else "draft"
+        skill.status = "archived"  # 归档为单向终态（spec §3.4），archived=False 忽略
     skill.updated_by = user_id
     db.commit()
     db.refresh(skill)
