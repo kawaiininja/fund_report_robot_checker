@@ -40,6 +40,20 @@ class SkillConflict(Exception):
     """状态机非法迁移 / 唯一约束冲突 / 归档只读（API 409）。"""
 
 
+def _constraint_violated(e: IntegrityError, *, pg_name: str, sqlite_hint: str) -> bool:
+    """IntegrityError 是否来自指定唯一约束。
+
+    PG 从 orig.diag.constraint_name 取约束名精确匹配；SQLite 无 diag，
+    退化为错误消息子串匹配（如 "UNIQUE constraint failed: audit_skill.slug"）。
+    非预期约束（NOT NULL / FK 等）返回 False，由调用方 re-raise 不掩盖。
+    """
+    diag = getattr(getattr(e, "orig", None), "diag", None)
+    constraint_name = getattr(diag, "constraint_name", None)
+    if constraint_name is not None:
+        return constraint_name == pg_name
+    return sqlite_hint in str(e)
+
+
 # 可发布状态：draft / try（superseded、rolled_back 只能经 rollback 回到 published）
 _PUBLISHABLE_STATES = ("draft", "try")
 # 可作为回滚目标的历史状态
@@ -170,6 +184,10 @@ def create_skill(db: Session, body, user_id: uuid.UUID | None) -> AuditSkill:
         db.commit()
     except IntegrityError as e:
         db.rollback()
+        if not _constraint_violated(
+            e, pg_name="audit_skill_slug_key", sqlite_hint="audit_skill.slug"
+        ):
+            raise
         raise SkillConflict(f"slug {body.slug!r} 已存在") from e
     db.refresh(skill)
     return skill
@@ -255,6 +273,12 @@ def create_version(db: Session, skill_id: uuid.UUID, body, user_id: uuid.UUID | 
         db.commit()
     except IntegrityError as e:  # (skill_id, version) 唯一约束兜底并发
         db.rollback()
+        if not _constraint_violated(
+            e,
+            pg_name="uq_audit_skill_version_skill_version",
+            sqlite_hint="audit_skill_version.skill_id",
+        ):
+            raise
         raise SkillConflict("版本号分配冲突，请重试") from e
     db.refresh(ver)
     return ver
@@ -269,9 +293,17 @@ def _next_version_hint(db: Session, skill_id: uuid.UUID) -> int:
     return (current_max or 0) + 1
 
 
-def patch_version(db: Session, ver: AuditSkillVersion, body) -> AuditSkillVersion:
-    """draft 是唯一可编辑状态；其余 → 409。归档技能全部只读 → 409。"""
-    _require_not_archived(ver.skill)
+def patch_version(
+    db: Session, skill_id: uuid.UUID, version_id: uuid.UUID, body
+) -> AuditSkillVersion:
+    """draft 是唯一可编辑状态；其余 → 409。归档技能全部只读 → 409。
+
+    并发：先 FOR UPDATE 锁技能行，锁内重读版本状态再提交 —— 与并发
+    publish_version 互斥，避免"读时是 draft、提交时已 published"的 TOCTOU。
+    """
+    skill = _lock_skill(db, skill_id)
+    _require_not_archived(skill)
+    ver = get_version(db, skill.id, version_id)  # 锁内重读
     if ver.state != "draft":
         raise SkillConflict(f"版本状态 {ver.state} 不可编辑，仅 draft 可编辑")
     merged = {
@@ -288,10 +320,10 @@ def patch_version(db: Session, ver: AuditSkillVersion, body) -> AuditSkillVersio
         "changelog": body.changelog if body.changelog is not None else ver.changelog,
     }
     _validate_content(
-        slug=ver.skill.slug,
-        name=ver.skill.name,
-        mode=ver.skill.mode,
-        description=ver.skill.description,
+        slug=skill.slug,
+        name=skill.name,
+        mode=skill.mode,
+        description=skill.description,
         **merged,
     )
     for key, value in merged.items():
@@ -407,6 +439,10 @@ def import_skill(db: Session, text: str, user_id: uuid.UUID | None) -> AuditSkil
         db.commit()
     except IntegrityError as e:
         db.rollback()
+        if not _constraint_violated(
+            e, pg_name="audit_skill_slug_key", sqlite_hint="audit_skill.slug"
+        ):
+            raise
         raise SkillConflict(f"slug {payload.slug!r} 已存在") from e
     db.refresh(skill)
     return skill

@@ -384,3 +384,38 @@ def test_import_duplicate_slug_409(rule_admin_client):
         f"{BASE}/import", content=IMPORT_MD, headers={"content-type": "text/markdown"}
     )
     assert resp.status_code == 409
+
+
+def test_import_multipart_file(rule_admin_client):
+    resp = rule_admin_client.post(
+        f"{BASE}/import",
+        files={"file": ("skill.md", IMPORT_MD, "text/markdown")},
+    )
+    assert resp.status_code == 201, resp.text
+    assert resp.json()["slug"] == "imported-skill"
+
+
+def test_export_cross_skill_version_id_404(rule_admin_client):
+    s1 = _create_skill(rule_admin_client, slug="skill-a")
+    s2 = _create_skill(rule_admin_client, slug="skill-b")
+    v2 = _versions(rule_admin_client, s2["id"])[0]
+    # 用技能 B 的版本号导出技能 A → 404（版本不属于 A）
+    resp = rule_admin_client.get(
+        f"{BASE}/{s1['id']}/export", params={"version_id": v2["id"]}
+    )
+    assert resp.status_code == 404
+
+
+def test_version_number_collision_falls_back_to_409(rule_admin_client, monkeypatch):
+    """(skill_id, version) 唯一约束兜底：锁内版本号分配撞号 → 409（非 500）。"""
+    import app.services.channel_l_skills as svc_module
+
+    skill = _create_skill(rule_admin_client, slug="collide-skill")
+    # 强制版本号分配与既有 v1 撞号，绕过锁内 max+1 逻辑直撞唯一约束
+    monkeypatch.setattr(svc_module, "_next_version_hint", lambda db, sid: 1)
+    resp = rule_admin_client.post(
+        f"{BASE}/{skill['id']}/versions",
+        json={"system_prompt": "s", "user_prompt_template": "{{issue_title}}", "config": {}},
+    )
+    assert resp.status_code == 409
+    assert "版本号" in resp.json()["detail"]["message"]

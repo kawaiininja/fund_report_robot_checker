@@ -253,7 +253,7 @@ async def patch_version(
 ):
     """编辑版本内容：draft 是唯一可编辑状态，其余 → 409。"""
     try:
-        ver = svc.patch_version(db, svc.get_version(db, skill_id, version_id), body)
+        ver = svc.patch_version(db, skill_id, version_id, body)
     except (ValueError, svc.SkillNotFound, svc.SkillConflict) as e:
         raise _map_service_errors(e)
     return _version_out(ver)
@@ -286,11 +286,7 @@ async def rollback_skill(
 ):
     """回滚到任意历史 published/superseded/rolled_back 版本；被替换版本 → rolled_back。"""
     try:
-        target_id = uuid.UUID(body.target_version_id)
-    except ValueError:
-        raise _err(400, "VALIDATION_ERROR", "target_version_id: 非法 UUID")
-    try:
-        ver = svc.rollback(db, skill_id, target_id)
+        ver = svc.rollback(db, skill_id, body.target_version_id)
     except (ValueError, svc.SkillNotFound, svc.SkillConflict) as e:
         raise _map_service_errors(e)
     return _version_out(ver)

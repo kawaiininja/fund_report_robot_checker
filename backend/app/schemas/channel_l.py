@@ -1,5 +1,7 @@
 """Channel L 技能治理 API Schemas —— 全链路 snake_case（前端 camelCase 映射在 Task 11）"""
 
+import uuid
+
 from pydantic import BaseModel, ConfigDict
 
 
@@ -58,7 +60,7 @@ class VersionPatch(BaseModel):
 class RollbackRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    target_version_id: str
+    target_version_id: uuid.UUID
 
 
 # ---- 响应 ----
