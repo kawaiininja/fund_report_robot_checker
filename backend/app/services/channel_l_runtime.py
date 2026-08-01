@@ -26,6 +26,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Literal
 
+from sqlalchemy import update as sa_update
+
 from ..core.circuit_breaker import get_audit_breaker
 from ..core.config import settings
 from ..core.llm_client import get_audit_client
@@ -59,6 +61,13 @@ _AI_SUGGESTION_PREFIX = "[通道L复核]"
 _AI_SUGGESTION_PREFIX_RE = re.compile(r"^\[通道L[^\]]*\]\s*")
 
 _SEVERITY_RANK = {"danger": 0, "warning": 1, "info": 2}
+
+# 机器错误码 → 人类可读消息。约定（两条路径统一）：
+# error_message 存人类可读消息；机器码只存 result_summary["error_code"]。
+_ERROR_CODE_MESSAGES = {
+    "llm_key_missing": "LLM_API_KEY 未配置",
+    "circuit_open": "审核熔断器打开",
+}
 
 # filter 占位符白名单（与 channel_l_markdown.FILTER_PLACEHOLDERS 一致）
 _TEMPLATE_PLACEHOLDER_RE = re.compile(
@@ -317,15 +326,22 @@ async def _review_candidates(
     review_fn,
     meter: dict,
 ) -> list[dict | None]:
-    """批量并发复核核心循环 —— 结果形状与 audit_pipeline._batch_llm_review 逐字节一致：
+    """批量并发复核核心循环 —— 结果形状与 audit_pipeline._batch_llm_review 一致：
 
     - None → LLM 明确否决（confirmed=false），调用方跳过；
     - {"ai_suggestion": str, "skip": False} → confirmed=true，保留；
     - {..., "unreviewed": True} → confirmed=null/超时，保留并标记未复核。
+
+    有意分歧：总超时清扫只标记「真正未完成」的候选（finalized 集合之外），
+    已否决（None）项保持 None 不被复活 —— 遗留 _batch_llm_review 的清扫会把
+    已否决项改写为未复核保留，违反 confirmed=false 永不入库的规则；
+    Task 5 切换后本运行时为唯一路径，该缺陷随之终结。
     """
     llm_cfg = _resolve_llm_config(version)
     semaphore = asyncio.Semaphore(_LLM_REVIEW_CONCURRENCY)
     results: list[dict | None] = [None] * len(candidates)
+    # 已出最终结果的候选下标（含 confirmed=false 的 None 结果）
+    finalized: set[int] = set()
 
     section_texts: dict[str, str] = {}
     for sec in (getattr(structured, "sections", None) or []):
@@ -333,16 +349,15 @@ async def _review_candidates(
         if sec_id is not None:
             section_texts[sec_id] = getattr(sec, "full_text", "") or ""
 
-    async def _review_one(idx: int, candidate) -> None:
+    async def _compute_one(candidate) -> dict | None:
+        """计算单个候选的最终结果；自身不抛异常（总超时取消由外层传播）。"""
         # Channel U 确定性勾稽结果不做 LLM 否决（无条件绕过）
         if is_ufa_rule_code(getattr(candidate, "rule_code", None)):
-            results[idx] = {"ai_suggestion": None, "skip": False}
-            return
+            return {"ai_suggestion": None, "skip": False}
         rule_obj = (rule_map or {}).get(candidate.rule_code)
         if not rule_obj:
             # 无对应规则，不做复核，保留 issue
-            results[idx] = {"ai_suggestion": None, "skip": False}
-            return
+            return {"ai_suggestion": None, "skip": False}
 
         async with semaphore:
             meter["llm_calls"] += 1
@@ -364,20 +379,23 @@ async def _review_candidates(
                 review = {"confirmed": None, "reasoning": "LLM 复核超时", "confidence": 0.0}
             except Exception:
                 # LLM 失败不阻塞，保留 issue 但无复核建议
-                results[idx] = {"ai_suggestion": None, "skip": False}
-                return
+                return {"ai_suggestion": None, "skip": False}
 
-            confirmed = review.get("confirmed")
-            if confirmed is False:
-                results[idx] = None  # 标记跳过
-            elif confirmed is None:
-                results[idx] = {
-                    "ai_suggestion": "[未复核] " + (review.get("reasoning") or ""),
-                    "skip": False,
-                    "unreviewed": True,
-                }
-            else:
-                results[idx] = {"ai_suggestion": review.get("reasoning", ""), "skip": False}
+        confirmed = review.get("confirmed")
+        if confirmed is False:
+            return None  # 标记跳过
+        if confirmed is None:
+            return {
+                "ai_suggestion": "[未复核] " + (review.get("reasoning") or ""),
+                "skip": False,
+                "unreviewed": True,
+            }
+        return {"ai_suggestion": review.get("reasoning", ""), "skip": False}
+
+    async def _review_one(idx: int, candidate) -> None:
+        # 赋值与登记之间无 await，不会被取消撕开
+        results[idx] = await _compute_one(candidate)
+        finalized.add(idx)
 
     tasks = [_review_one(i, candidate) for i, candidate in enumerate(candidates)]
     try:
@@ -388,7 +406,7 @@ async def _review_candidates(
             _LLM_REVIEW_TIMEOUT_SEC,
         )
         for i in range(len(results)):
-            if results[i] is None:
+            if i not in finalized:
                 results[i] = {
                     "ai_suggestion": "[未复核] LLM 复核超时",
                     "skip": False,
@@ -504,15 +522,25 @@ async def get_run(db, run_id: str) -> AuditSkillRun | None:
 
 
 async def cancel_run(db, run_id: str, user_id: str) -> AuditSkillRun:
-    run = db.get(AuditSkillRun, _to_uuid(run_id))
-    if run is None:
-        raise ValueError(f"运行不存在: {run_id}")
-    if run.status not in ("queued", "running"):
+    """条件更新取消：仅 queued/running → cancelled。
+
+    并发下以 rowcount 为准（cancel/claim 竞态守卫）：0 行表示运行已被
+    worker 推进或已结束，不做任何修改并抛错。
+    """
+    rid = _to_uuid(run_id)
+    stmt = (
+        sa_update(AuditSkillRun)
+        .where(AuditSkillRun.id == rid, AuditSkillRun.status.in_(("queued", "running")))
+        .values(status="cancelled", finished_at=_now())
+    )
+    result = db.execute(stmt)
+    if result.rowcount == 0:
+        run = db.get(AuditSkillRun, rid)
+        if run is None:
+            raise ValueError(f"运行不存在: {run_id}")
         raise ValueError(f"运行已结束，无法取消: status={run.status}")
-    run.status = "cancelled"
-    run.finished_at = _now()
     db.commit()
-    db.refresh(run)
+    run = db.get(AuditSkillRun, rid)
     logger.info("[ChannelL] 运行已取消 run_id=%s by=%s", run.id, user_id)
     return run
 
@@ -573,11 +601,13 @@ def _finish_pipeline_run(
     run.progress = {"done": total, "total": total, "message": status}
     run.result_summary = summary
     if error_code:
-        run.error_message = error_code
+        # error_message 统一存人类可读消息；机器码只存 result_summary["error_code"]
+        run.error_message = _ERROR_CODE_MESSAGES.get(error_code, error_code)
     try:
-        db.flush()
+        # SAVEPOINT：台账写入失败只回滚本嵌套块，不回滚调用方整个事务
+        with db.begin_nested():
+            db.flush()
     except Exception:
-        db.rollback()
         logger.warning("[ChannelL] pipeline 运行台账写入失败（不影响过滤结果）", exc_info=True)
     logger.info(
         "[ChannelL] pipeline filter 完成 run_id=%s skill_version_id=%s report_id=%s "
@@ -645,10 +675,16 @@ async def run_filter_for_pipeline(
         )
         db.add(run)
         try:
-            db.flush()
+            # SAVEPOINT：台账写入失败只回滚本嵌套块，
+            # 不动调用方事务中已暂存的工作（事务边界归调用方）
+            with db.begin_nested():
+                db.flush()
         except Exception:
-            db.rollback()
             logger.warning("[ChannelL] pipeline 运行台账创建失败（不影响过滤结果）", exc_info=True)
+            try:
+                db.expunge(run)  # 防止调用方后续 commit 重复插入幻影行
+            except Exception:
+                pass
             run = None
     elif db is not None and report_id is not None and version is None:
         logger.warning(
@@ -756,11 +792,22 @@ async def _execute_filter_run(db, run: AuditSkillRun) -> AuditSkillRun:
       以 asyncio.create_task / BackgroundTasks 触发本函数；
     - 状态机：queued → running → succeeded / partial / failed，
       由本函数推进并 commit；
+    - 本执行器【不写】worker_id / lease_until / last_heartbeat_at：
+      租约认领与心跳由 Task 8 worker 负责；Task 8 的僵死运行恢复以
+      started_at 为准（无租约列接线前）；
     - 按需路径对已落库 issue：永不改 audit_issue.status、永不删除，
       只写 run.result_summary 与（confirmed=true 时的）ai_suggestion。
     """
     started = time.monotonic()
     version = db.get(AuditSkillVersion, run.skill_version_id)
+
+    # 认领前复读状态（cancel/claim 竞态守卫）：已取消/已结束的运行绝不复活
+    db.refresh(run)
+    if run.status not in ("queued", "running"):
+        logger.info(
+            "[ChannelL] 运行已取消或结束，跳过执行 run_id=%s status=%s", run.id, run.status
+        )
+        return run
 
     def _fail(error_code: str, message: str) -> AuditSkillRun:
         summary = dict(run.result_summary or {})
@@ -787,13 +834,9 @@ async def _execute_filter_run(db, run: AuditSkillRun) -> AuditSkillRun:
         return run
 
     if not getattr(settings, "LLM_API_KEY", ""):
-        return _fail("llm_key_missing", "LLM_API_KEY 未配置")
+        return _fail("llm_key_missing", _ERROR_CODE_MESSAGES["llm_key_missing"])
     if not get_audit_breaker().allow():
-        return _fail("circuit_open", "审核熔断器打开")
-
-    run.status = "running"
-    run.started_at = _now()
-    db.commit()
+        return _fail("circuit_open", _ERROR_CODE_MESSAGES["circuit_open"])
 
     # ---- 范围：已落库问题（永不改 status、永不删除）----
     query = db.query(AuditIssue).filter(AuditIssue.report_id == run.report_id)
@@ -808,6 +851,14 @@ async def _execute_filter_run(db, run: AuditSkillRun) -> AuditSkillRun:
     kept_idx, dropped = _truncate_candidates(issues, scope["max_candidates"])
     kept = [issues[i] for i in kept_idx]
 
+    # 运行起点一次性提交：状态 + 真实 total（SSE 轮询不再看到 0/0）；
+    # 此后 done 的推进节奏由 Task 8 心跳负责，完成时推进到位
+    if run.status == "queued":
+        run.status = "running"
+        run.started_at = _now()
+    run.progress = {"done": 0, "total": len(kept), "message": "running"}
+    db.commit()
+
     section_texts = _load_report_section_texts(db, run.report_id)
     llm_cfg = _resolve_llm_config(version)
     review_fn = robot_service.call_llm_for_review
@@ -817,52 +868,54 @@ async def _execute_filter_run(db, run: AuditSkillRun) -> AuditSkillRun:
     semaphore = asyncio.Semaphore(_LLM_REVIEW_CONCURRENCY)
 
     async def _review_issue(issue: AuditIssue) -> None:
-        rule_obj = _lookup_issue_rule(db, issue)
-        rule_code = getattr(rule_obj, "code", None) if rule_obj is not None else None
-        # UFA 无条件绕过（与 config.scope.skip_ufa 无关）
-        if is_ufa_rule_code(rule_code):
-            counts["bypassed_ufa"] += 1
-            return
-        rule_description = (getattr(rule_obj, "description", "") or "") if rule_obj else ""
-
-        async with semaphore:
-            meter["llm_calls"] += 1
-            try:
-                review, usage = await asyncio.wait_for(
-                    _llm_review_item(
-                        version=version,
-                        llm_cfg=llm_cfg,
-                        issue_title=issue.title or "",
-                        issue_description=issue.description or "",
-                        section_text=section_texts.get(issue.section or "", ""),
-                        rule_description=rule_description,
-                        review_fn=review_fn,
-                    ),
-                    timeout=llm_cfg["per_item_timeout_sec"],
-                )
-                _accumulate_usage(meter, usage)
-            except asyncio.TimeoutError:
-                review = {"confirmed": None, "reasoning": "LLM 复核超时", "confidence": 0.0}
-            except Exception:
-                counts["item_errors"] += 1
-                logger.warning(
-                    "[ChannelL] 单项复核异常 run_id=%s issue_id=%s",
-                    run.id,
-                    issue.id,
-                    exc_info=True,
-                )
+        try:
+            # 规则解析（含 DB 查询）必须在 per-item 错误处理内：
+            # 任何单项失败计数后继续，绝不让异常逃出 gather 把 run 卡在 running
+            rule_obj = _lookup_issue_rule(db, issue)
+            rule_code = getattr(rule_obj, "code", None) if rule_obj is not None else None
+            # UFA 无条件绕过（与 config.scope.skip_ufa 无关）
+            if is_ufa_rule_code(rule_code):
+                counts["bypassed_ufa"] += 1
                 return
+            rule_description = (getattr(rule_obj, "description", "") or "") if rule_obj else ""
 
-        confirmed = review.get("confirmed")
-        if confirmed is True:
-            issue.ai_suggestion = apply_channel_l_prefix(
-                issue.ai_suggestion, review.get("reasoning") or ""
+            async with semaphore:
+                meter["llm_calls"] += 1
+                try:
+                    review, usage = await asyncio.wait_for(
+                        _llm_review_item(
+                            version=version,
+                            llm_cfg=llm_cfg,
+                            issue_title=issue.title or "",
+                            issue_description=issue.description or "",
+                            section_text=section_texts.get(issue.section or "", ""),
+                            rule_description=rule_description,
+                            review_fn=review_fn,
+                        ),
+                        timeout=llm_cfg["per_item_timeout_sec"],
+                    )
+                    _accumulate_usage(meter, usage)
+                except asyncio.TimeoutError:
+                    review = {"confirmed": None, "reasoning": "LLM 复核超时", "confidence": 0.0}
+
+            confirmed = review.get("confirmed")
+            if confirmed is True:
+                issue.ai_suggestion = apply_channel_l_prefix(
+                    issue.ai_suggestion, review.get("reasoning") or ""
+                )
+                counts["confirmed"] += 1
+            elif confirmed is False:
+                counts["rejected"] += 1
+            else:
+                counts["unreviewed"] += 1
+        except Exception:
+            counts["item_errors"] += 1
+            logger.warning(
+                "[ChannelL] 单项复核异常 run_id=%s issue_id=%s",
+                run.id,
+                issue.id,
+                exc_info=True,
             )
-            counts["confirmed"] += 1
-        elif confirmed is False:
-            counts["rejected"] += 1
-        else:
-            counts["unreviewed"] += 1
 
     tasks = [_review_issue(issue) for issue in kept]
     try:
@@ -893,7 +946,7 @@ async def _execute_filter_run(db, run: AuditSkillRun) -> AuditSkillRun:
     if timed_out:
         summary["timeout"] = True
     run.result_summary = summary
-    run.progress = {"done": len(kept), "total": len(issues), "message": "done"}
+    run.progress = {"done": len(kept), "total": len(kept), "message": "done"}
     run.status = "partial" if (counts["item_errors"] or timed_out) else "succeeded"
     run.finished_at = _now()
     db.commit()

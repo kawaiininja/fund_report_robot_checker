@@ -18,6 +18,7 @@
 - 成本可观测：llm_calls / token_usage(prompt/completion) 写入 result_summary
 """
 
+import asyncio
 import uuid
 from types import SimpleNamespace
 
@@ -199,6 +200,35 @@ async def test_confirmed_none_marked_unreviewed(db, llm_key):
     assert "[未复核]" in results[0]["ai_suggestion"]
 
 
+async def test_total_timeout_keeps_rejected_marks_pending_unreviewed(db, llm_key, monkeypatch):
+    """总超时清扫只标记真正未完成的候选：已否决（None）项保持 None 不被复活。
+
+    （回归守卫：修复前清扫会按 results[i] is None 改写，把 confirmed=false
+    的已否决项复活为未复核保留。）
+    """
+    monkeypatch.setattr(rt, "_LLM_REVIEW_TIMEOUT_SEC", 0.3)
+    ver = _default_filter_version(db)
+
+    async def mixed(**kwargs):
+        if kwargs["issue_title"] == "快拒":
+            return {"confirmed": False, "reasoning": "误报", "confidence": 0.9}
+        await asyncio.sleep(10)  # 远超总超时
+        return {"confirmed": True, "reasoning": "x", "confidence": 1}
+
+    results = await rt.run_filter_for_pipeline(
+        candidates=[_cand(title="快拒"), _cand(title="慢一"), _cand(title="慢二")],
+        structured=_empty_structured(),
+        rule_map={"R1": _rule()},
+        skill_version=ver,
+        call_llm_for_review=mixed,
+    )
+    assert results[0] is None  # 已否决：保持 None（confirmed=false 永不入库）
+    assert results[1]["unreviewed"] is True
+    assert "超时" in results[1]["ai_suggestion"]
+    assert results[2]["unreviewed"] is True
+    assert "超时" in results[2]["ai_suggestion"]
+
+
 async def test_data_validator_source_not_treated_as_ufa(db, llm_key):
     """issue_source=data_validator 但业务码非 UFA- → 必须走 LLM。"""
     ver = _default_filter_version(db)
@@ -371,6 +401,87 @@ async def test_cancel_run(db):
         await rt.cancel_run(db, str(run.id), user_id=str(uuid.uuid4()))
 
 
+async def test_cancel_running_run_and_finished_run_rejected(db):
+    """条件更新守卫：running 可取消；已结束运行取消抛错且状态不变。"""
+    fund = seed_fund(db)
+    report = seed_report(db, fund)
+    ver = _default_filter_version(db)
+    run = await rt.start_run(
+        db, rt.StartRunRequest(report_id=str(report.id), skill_id=str(ver.skill_id), trigger="api")
+    )
+    run.status = "running"  # 模拟 worker 已认领
+    db.commit()
+
+    cancelled = await rt.cancel_run(db, str(run.id), user_id=str(uuid.uuid4()))
+    assert cancelled.status == "cancelled"
+
+    run2 = await rt.start_run(
+        db, rt.StartRunRequest(report_id=str(report.id), skill_id=str(ver.skill_id), trigger="api")
+    )
+    run2.status = "succeeded"
+    db.commit()
+    with pytest.raises(ValueError):
+        await rt.cancel_run(db, str(run2.id), user_id=str(uuid.uuid4()))
+    db.refresh(run2)
+    assert run2.status == "succeeded"  # 未被取消改动
+
+
+async def test_execute_run_skips_cancelled(db, llm_key, monkeypatch):
+    """cancel/claim 竞态守卫：执行器复读状态，已取消运行绝不复活。"""
+    fund = seed_fund(db)
+    report = seed_report(db, fund)
+    rule = seed_rule(db, code="R1")
+    issue = seed_issue(db, report, rule_id=rule.id)
+    ver = _default_filter_version(db)
+
+    async def boom(**kwargs):
+        raise AssertionError("已取消运行不应执行")
+
+    monkeypatch.setattr("app.services.robot_service.call_llm_for_review", boom)
+
+    run = await rt.start_run(
+        db, rt.StartRunRequest(report_id=str(report.id), skill_id=str(ver.skill_id), trigger="api")
+    )
+    await rt.cancel_run(db, str(run.id), user_id=str(uuid.uuid4()))
+    await rt._execute_filter_run(db, run)
+
+    db.refresh(run)
+    db.refresh(issue)
+    assert run.status == "cancelled"  # 不被执行器改写为 running/failed
+    assert issue.ai_suggestion is None
+
+
+async def test_execute_run_item_error_marks_partial(db, llm_key, monkeypatch):
+    """单项复核异常：计数后继续，run 终态 partial；进度 total 从起点即真实。"""
+    fund = seed_fund(db)
+    report = seed_report(db, fund)
+    rule = seed_rule(db, code="R1")
+    bad = seed_issue(db, report, rule_id=rule.id, title="坏问题")
+    good = seed_issue(db, report, rule_id=rule.id, title="好问题")
+    ver = _default_filter_version(db)
+
+    async def flaky(**kwargs):
+        if kwargs["issue_title"] == "坏问题":
+            raise RuntimeError("LLM boom")
+        return {"confirmed": True, "reasoning": "成立", "confidence": 0.9}
+
+    monkeypatch.setattr("app.services.robot_service.call_llm_for_review", flaky)
+
+    run = await rt.start_run(
+        db, rt.StartRunRequest(report_id=str(report.id), skill_id=str(ver.skill_id), trigger="api")
+    )
+    await rt._execute_filter_run(db, run)
+
+    db.refresh(bad)
+    db.refresh(good)
+    assert run.status == "partial"
+    assert run.result_summary["item_errors"] == 1
+    assert run.result_summary["confirmed"] == 1
+    assert bad.ai_suggestion is None  # 异常项不写建议
+    assert good.ai_suggestion == "[通道L复核] 成立"
+    assert run.progress == {"done": 2, "total": 2, "message": "done"}
+
+
 # ---------------------------------------------------------------------------
 # ondemand 开关
 # ---------------------------------------------------------------------------
@@ -487,6 +598,8 @@ async def test_missing_llm_key_pipeline_keeps_issues_and_marks_run(db, no_llm_ke
     run = db.query(AuditSkillRun).filter(AuditSkillRun.trigger == "pipeline").one()
     assert run.status == "failed"
     assert run.result_summary["error_code"] == "llm_key_missing"
+    # 统一约定：error_message 存人类可读消息，机器码只在 result_summary["error_code"]
+    assert run.error_message == "LLM_API_KEY 未配置"
 
 
 async def test_missing_llm_key_execute_run_fails(db, no_llm_key):
