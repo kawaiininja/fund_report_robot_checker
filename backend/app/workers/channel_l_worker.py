@@ -485,7 +485,10 @@ async def run_worker(
             break
 
         now_mono = time.monotonic()
-        # 周期 tick 与认领循环同等防护：瞬时 DB 故障不拖垮 worker 进程
+        # 周期 tick 与认领循环同等防护：瞬时 DB 故障不拖垮 worker 进程。
+        # 已知取舍：tick 只在执行间隙触发 —— 一次长运行会推迟本进程对其他
+        # worker 僵死行的恢复（恢复节奏受执行时长影响）；多副本部署时由
+        # 其他副本的 tick 兜底，单副本时最坏延迟 = 在途运行剩余时长 + tick 间隔
         try:
             if now_mono - last_recovery >= RECOVERY_INTERVAL_SEC:
                 with factory() as db:

@@ -472,9 +472,11 @@ async def cancel_run(
         raise _err(404, "NOT_FOUND", "运行不存在")
     try:
         run = await rt.cancel_run(db, str(run_id), str(current_user.id))
-    except ValueError as e:
-        if "不存在" in str(e):
-            raise _err(404, "NOT_FOUND", "运行不存在")
-        # 已结束（终态竞态）：幂等返回当前状态
+    except ValueError:
+        # cancel_run 的 ValueError 覆盖「不存在」与「已结束」两种；以 get_run
+        # 复读区分（与路由层既有的 None-check 惯例一致，不做字符串匹配）：
+        # 不存在（竞态删除）→ 404；已结束（终态竞态）→ 幂等返回当前状态
         run = await rt.get_run(db, str(run_id))
+        if run is None:
+            raise _err(404, "NOT_FOUND", "运行不存在")
     return _run_out(db, run)

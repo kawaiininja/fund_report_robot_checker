@@ -821,11 +821,30 @@ async def _execute_filter_run(db, run: AuditSkillRun) -> AuditSkillRun:
                 "elapsed_ms": int((time.monotonic() - started) * 1000),
             }
         )
-        run.status = "failed"
-        run.finished_at = _now()
-        run.result_summary = summary
-        run.error_message = message
+        # 条件终态写入（cancel/claim 竞态守卫）：并发 cancel_run 先落定则以其
+        # 为准（rowcount=0），绝不把 cancelled 覆盖成 failed
+        result = db.execute(
+            sa_update(AuditSkillRun)
+            .where(
+                AuditSkillRun.id == run.id,
+                AuditSkillRun.status.in_(("queued", "running")),
+            )
+            .values(
+                status="failed",
+                finished_at=_now(),
+                result_summary=summary,
+                error_message=message,
+            )
+        )
         db.commit()
+        db.refresh(run)
+        if result.rowcount == 0:
+            logger.info(
+                "[ChannelL] 运行终态已被他人写入（不覆盖） run_id=%s status=%s",
+                run.id,
+                run.status,
+            )
+            return run
         logger.warning(
             "[ChannelL] 运行失败 run_id=%s skill_version_id=%s report_id=%s error_code=%s",
             run.id,
@@ -1016,11 +1035,33 @@ async def _execute_filter_run(db, run: AuditSkillRun) -> AuditSkillRun:
     )
     if timed_out:
         summary["timeout"] = True
-    run.result_summary = summary
-    run.progress = {"done": len(kept), "total": len(kept), "message": "done"}
-    run.status = "partial" if (counts["item_errors"] or timed_out) else "succeeded"
-    run.finished_at = _now()
+    final_status = "partial" if (counts["item_errors"] or timed_out) else "succeeded"
+    # 条件终态写入（cancel/claim 竞态守卫）：仅当仍处于活跃态才落
+    # status/finished_at/result_summary/progress；rowcount=0 表示并发 cancel_run
+    # 在最终复读与本次写入之间先落定，以其为准不覆盖 —— 已完成条目效果
+    # （ai_suggestion，autoflush 已带入本事务）仍随 commit 生效
+    result = db.execute(
+        sa_update(AuditSkillRun)
+        .where(
+            AuditSkillRun.id == run.id,
+            AuditSkillRun.status.in_(("queued", "running")),
+        )
+        .values(
+            status=final_status,
+            finished_at=_now(),
+            result_summary=summary,
+            progress={"done": len(kept), "total": len(kept), "message": "done"},
+        )
+    )
     db.commit()
+    db.refresh(run)  # 与库内终态对齐（含他写路径）
+    if result.rowcount == 0:
+        logger.info(
+            "[ChannelL] 运行终态已被他人写入（不覆盖） run_id=%s status=%s",
+            run.id,
+            run.status,
+        )
+        return run
     logger.info(
         "[ChannelL] 运行完成 run_id=%s skill_version_id=%s report_id=%s status=%s "
         "elapsed_ms=%s confirmed=%s rejected=%s unreviewed=%s bypassed_ufa=%s "

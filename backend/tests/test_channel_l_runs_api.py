@@ -237,7 +237,7 @@ def test_create_run_ondemand_disabled_403_no_row(db, clients):
 
     auditor = clients.as_role("auditor", fund_codes=["040008"])
     resp = auditor.post(RUNS, json={"report_id": str(report.id), "slug": "filter-skill"})
-    assert resp.status_code in (400, 403), resp.text
+    assert resp.status_code == 403, resp.text  # kill-switch 语义：启动即禁止
     assert resp.json()["detail"]["code"] == "ONDEMAND_DISABLED"
     assert db.query(AuditSkillRun).count() == 0  # 开关禁用不落行
 
