@@ -34,7 +34,7 @@ from app.models.models import (
 )
 from app.services import channel_l_runtime as rt
 from app.services.rule_models import IssueCandidate
-from tests.conftest import seed_fund, seed_issue, seed_report, seed_rule
+from tests.conftest import _TestingSessionLocal, seed_fund, seed_issue, seed_report, seed_rule
 
 # ---------------------------------------------------------------------------
 # 构造辅助（对齐 test_audit_pipeline_units.py 的 IssueCandidate 构造方式）
@@ -449,6 +449,61 @@ async def test_execute_run_skips_cancelled(db, llm_key, monkeypatch):
     db.refresh(issue)
     assert run.status == "cancelled"  # 不被执行器改写为 running/failed
     assert issue.ai_suggestion is None
+
+
+async def test_execute_run_cancel_mid_loop_keeps_completed(db, llm_key, monkeypatch):
+    """逐项取消合作（spec §4.3 锁定语义）：2/4 完成后取消 ——
+    已完成条目生效（提交落库、全新会话可见），不再派发新 LLM 调用，
+    未派发条目保持未复核，落 cancelled 终态且 progress.done 反映已完成数。"""
+    fund = seed_fund(db)
+    report = seed_report(db, fund)
+    rule = seed_rule(db, code="R1")
+    for i in range(4):
+        seed_issue(db, report, rule_id=rule.id, title=f"问题{i}")
+    ver = _default_filter_version(db)  # 空模板 → 回退 call_llm_for_review 路径
+
+    # 并发度压到 2：取消翻转时后两条尚未取得信号量（保证未派发）
+    monkeypatch.setattr(rt, "_LLM_REVIEW_CONCURRENCY", 2)
+
+    calls: list[dict] = []
+
+    async def review_and_cancel(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 2:
+            # 第 2 条派发时翻转取消。经执行器同一会话提交 —— SQLite 单连接
+            # 测试限制；PG 下由 API 进程 cancel_run 提交，标量复读效果一致
+            await rt.cancel_run(db, str(run.id), user_id="tester")
+        return {"confirmed": True, "reasoning": "成立", "confidence": 0.9}
+
+    monkeypatch.setattr("app.services.robot_service.call_llm_for_review", review_and_cancel)
+
+    run = await rt.start_run(
+        db, rt.StartRunRequest(report_id=str(report.id), skill_id=str(ver.skill_id), trigger="api")
+    )
+    await rt._execute_filter_run(db, run)
+
+    # 翻转后零新增派发
+    assert len(calls) == 2
+
+    db.refresh(run)
+    assert run.status == "cancelled"
+    assert run.finished_at is not None
+    assert run.progress["done"] == 2  # 已完成条目数
+    assert run.progress["total"] == 4
+    assert run.progress["message"] == "cancelled"
+    assert run.result_summary["cancelled"] is True
+    assert run.result_summary["confirmed"] == 2
+    assert run.result_summary["not_dispatched"] == 2
+
+    # 已完成 2 条生效 —— 全新会话可见（已提交）；未派发 2 条保持未复核
+    with _TestingSessionLocal() as fresh:
+        rows = fresh.query(AuditIssue).filter(AuditIssue.report_id == report.id).all()
+        assert len(rows) == 4
+        reviewed = [r for r in rows if r.ai_suggestion is not None]
+        assert len(reviewed) == 2
+        assert {r.ai_suggestion for r in reviewed} == {"[通道L复核] 成立"}
+        # 按需路径永不改 issue.status、永不删除
+        assert all(r.status == "待处理" for r in rows)
 
 
 async def test_execute_run_item_error_marks_partial(db, llm_key, monkeypatch):

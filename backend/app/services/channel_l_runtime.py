@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Literal
 
+from sqlalchemy import select as sa_select
 from sqlalchemy import update as sa_update
 
 from ..core.circuit_breaker import get_audit_breaker
@@ -867,8 +868,22 @@ async def _execute_filter_run(db, run: AuditSkillRun) -> AuditSkillRun:
     counts = {"confirmed": 0, "rejected": 0, "unreviewed": 0, "bypassed_ufa": 0, "item_errors": 0}
     timed_out = False
     semaphore = asyncio.Semaphore(_LLM_REVIEW_CONCURRENCY)
+    cancelled = False
+
+    def _cancel_requested() -> bool:
+        """逐项取消检查（主机制；worker 心跳看门狗为兜底）。
+
+        标量查询绕开 identity map 读最新状态（cancel_run 由其他进程提交亦可见）；
+        no_autoflush 避免每项触发待写 flush，保持廉价（每 item 派发前恰好一次）。
+        """
+        with db.no_autoflush:
+            current = db.execute(
+                sa_select(AuditSkillRun.status).where(AuditSkillRun.id == run.id)
+            ).scalar_one_or_none()
+        return current == "cancelled"
 
     async def _review_issue(issue: AuditIssue) -> None:
+        nonlocal cancelled
         try:
             # 规则解析（含 DB 查询）必须在 per-item 错误处理内：
             # 任何单项失败计数后继续，绝不让异常逃出 gather 把 run 卡在 running
@@ -881,6 +896,12 @@ async def _execute_filter_run(db, run: AuditSkillRun) -> AuditSkillRun:
             rule_description = (getattr(rule_obj, "description", "") or "") if rule_obj else ""
 
             async with semaphore:
+                # 派发前取消检查：已取消则不再派发新 LLM 调用，
+                # 本条目保持未复核（不计入任何结果桶、不写建议）
+                if not cancelled and _cancel_requested():
+                    cancelled = True
+                if cancelled:
+                    return
                 meter["llm_calls"] += 1
                 try:
                     review, usage = await asyncio.wait_for(
@@ -926,6 +947,55 @@ async def _execute_filter_run(db, run: AuditSkillRun) -> AuditSkillRun:
         logger.warning(
             "[ChannelL] 按需复核总超时 (%ss) run_id=%s", _LLM_REVIEW_TIMEOUT_SEC, run.id
         )
+
+    # 终态写入前最后一次复读：取消发生在末次派发检查之后（或全部条目 UFA 绕过、
+    # 未经信号量检查）时，绝不用 succeeded/partial 覆盖 cancelled
+    if not cancelled:
+        cancelled = _cancel_requested()
+
+    if cancelled:
+        # 协作式取消终态（spec §4.3）：已完成条目生效 —— 已写入的 ai_suggestion
+        # 与进度随本次提交落库；未派发条目保持未复核（不计数、不写建议）。
+        # 在途条目（翻转时 LLM 调用未返回）完成后结果保留并计数 —— 即「保留」策略。
+        done = (
+            counts["confirmed"]
+            + counts["rejected"]
+            + counts["unreviewed"]
+            + counts["bypassed_ufa"]
+            + counts["item_errors"]
+        )
+        summary = dict(run.result_summary or {})  # 保留 queued 时写入的 input 范围
+        summary.update(
+            {
+                "total": len(issues),
+                "reviewed_scope": len(kept),
+                "confirmed": counts["confirmed"],
+                "rejected": counts["rejected"],
+                "unreviewed": counts["unreviewed"],
+                "bypassed_ufa": counts["bypassed_ufa"],
+                "item_errors": counts["item_errors"],
+                "not_dispatched": len(kept) - done,
+                "cancelled": True,
+                "llm_calls": meter["llm_calls"],
+                "token_usage": {"prompt": meter["prompt"], "completion": meter["completion"]},
+                "elapsed_ms": int((time.monotonic() - started) * 1000),
+            }
+        )
+        db.refresh(run)  # 终态权威：cancel_run 已写入 cancelled + finished_at
+        run.result_summary = summary
+        run.progress = {"done": done, "total": len(kept), "message": "cancelled"}
+        db.commit()
+        logger.info(
+            "[ChannelL] 运行取消 run_id=%s skill_version_id=%s report_id=%s done=%s/%s "
+            "llm_calls=%s（已完成条目生效，未派发条目保持未复核）",
+            run.id,
+            run.skill_version_id,
+            run.report_id,
+            done,
+            len(kept),
+            meter["llm_calls"],
+        )
+        return run
 
     summary = dict(run.result_summary or {})  # 保留 queued 时写入的 input 范围
     summary.update(
