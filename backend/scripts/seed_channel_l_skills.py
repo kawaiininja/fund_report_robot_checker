@@ -8,10 +8,18 @@
 description/status）→ 完全 no-op；否则追加新版本并发布（旧发布版置 superseded）。
 created_by/updated_by 保持 NULL（系统操作）。本脚本不触碰 audit_channel_l_enabled
 或任何 system_config 键。
+
+版本 ID 治理（LOCKED）：全新库播种时，filter-non-ufa-issues v1 使用固定 UUID
+PIPELINE_FILTER_V1_VERSION_ID（与 audit_pipeline.PIPELINE_FILTER_SKILL_VERSION_ID
+一致），pipeline 生产契约按此固定 ID 绑定，不随 published 指针浮动。
+存量库（v1 已是随机 UUID）不做主键迁移 —— pipeline 解析器在固定 ID 未命中时
+回退 published 指针并告警（见 audit_pipeline._resolve_pipeline_filter_version），
+因此本脚本保持幂等 no-op 即可，绝不改写既有版本行。
 """
 
 import os
 import sys
+import uuid
 from datetime import datetime, timezone
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -102,6 +110,11 @@ def _build_payloads() -> list[SkillMarkdownPayload]:
 # 单一真相源：种子内容与 docs/channel-l/skills/*.md 均由这些 payload 导出
 SKILL_PAYLOADS = _build_payloads()
 
+# pipeline 生产契约（LOCKED）：filter-non-ufa-issues v1 的固定版本 ID。
+# 与 app/services/audit_pipeline.py 的 PIPELINE_FILTER_SKILL_VERSION_ID 必须一致；
+# 改动任一处 = 显式的生产行为升级，需同步另一处。
+PIPELINE_FILTER_V1_VERSION_ID = uuid.UUID("00000000-0000-0000-0000-0000000000f1")
+
 
 def seed_default_channel_l_skills(db: Session) -> None:
     """幂等 upsert 并发布两个默认技能。内容一致时完全 no-op。
@@ -128,7 +141,10 @@ def _upsert_skill(db: Session, p: SkillMarkdownPayload) -> None:
         )
         db.add(skill)
         db.flush()
-        _append_published_version(db, skill, p, now)
+        # 全新库：filter v1 落固定 UUID（pipeline 生产契约绑定）；
+        # 存量库 slug 已存在时不走本分支，保持幂等 no-op。
+        fixed_id = PIPELINE_FILTER_V1_VERSION_ID if p.slug == "filter-non-ufa-issues" else None
+        _append_published_version(db, skill, p, now, version_id=fixed_id)
         return
 
     if skill.mode != p.mode:
@@ -155,7 +171,11 @@ def _upsert_skill(db: Session, p: SkillMarkdownPayload) -> None:
 
 
 def _append_published_version(
-    db: Session, skill: AuditSkill, p: SkillMarkdownPayload, now: datetime
+    db: Session,
+    skill: AuditSkill,
+    p: SkillMarkdownPayload,
+    now: datetime,
+    version_id: uuid.UUID | None = None,
 ) -> None:
     if skill.published_version is not None:
         skill.published_version.state = "superseded"
@@ -165,7 +185,9 @@ def _append_published_version(
         .scalar()
         or 0
     ) + 1
+    version_kwargs = {"id": version_id} if version_id is not None else {}
     version = AuditSkillVersion(
+        **version_kwargs,
         skill_id=skill.id,
         version=next_version,
         state="published",

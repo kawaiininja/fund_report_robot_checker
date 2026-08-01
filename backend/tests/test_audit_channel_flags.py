@@ -89,5 +89,18 @@ class TestChannelFlagWiring:
     def test_channel_l_master_switch(self):
         source = inspect.getsource(run_audit_pipeline)
         assert 'effective_llm_review = channel_flags["l"] and llm_review' in source
-        # _batch_llm_review 必须收到 effective_llm_review 而不是原始 llm_review
-        assert "call_llm_for_review, effective_llm_review," in source
+        # Stage 4 仅在 effective_llm_review 为真时进入共享运行时复核（Task 5 起
+        # 唯一复核循环在 channel_l_runtime；非 effective 走内联全保留 skip 路径）
+        assert "if effective_llm_review:" in source
+        assert "run_filter_for_pipeline(" in source
+        # 生产契约：必须经固定版本 ID 解析器取技能版本（不随 published 指针浮动）
+        assert "_resolve_pipeline_filter_version(db)" in source
+
+    def test_pipeline_filter_skill_version_constant(self):
+        """治理锁定：固定版本 ID 常量与种子脚本的 v1 UUID 一致。"""
+        import uuid
+
+        from app.services.audit_pipeline import PIPELINE_FILTER_SKILL_VERSION_ID
+        from scripts.seed_channel_l_skills import PIPELINE_FILTER_V1_VERSION_ID
+
+        assert uuid.UUID(PIPELINE_FILTER_SKILL_VERSION_ID) == PIPELINE_FILTER_V1_VERSION_ID

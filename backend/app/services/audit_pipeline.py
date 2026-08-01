@@ -23,9 +23,13 @@ from .scanner import update_scan_log_stage
 
 logger = logging.getLogger(__name__)
 
-# ---- LLM 复核并发控制常量 ----
-_LLM_REVIEW_CONCURRENCY = 5      # 最多 5 个并发 LLM 复核请求
-_LLM_REVIEW_TIMEOUT_SEC = 300.0  # 整体 LLM 复核超时 5 分钟
+# ---- 通道 L filter 技能版本治理（LOCKED）----
+# pipeline 生产契约：绑定 filter-non-ufa-issues 的固定系统版本 ID，
+# 不跟随 published_version_id 指针浮动；升级 = 显式代码/配置变更，
+# 普通发布/回滚绝不隐式改变生产行为。每次 pipeline 运行经台账记录
+# 实际执行的 skill_version_id。与 scripts/seed_channel_l_skills.py
+# 的 PIPELINE_FILTER_V1_VERSION_ID 必须保持一致。
+PIPELINE_FILTER_SKILL_VERSION_ID = "00000000-0000-0000-0000-0000000000f1"
 
 # ---- 审核通道开关（system_config 键值；U/B/C fail-open，L fail-closed）----
 _AUDIT_CHANNEL_FLAG_KEYS = {
@@ -102,106 +106,26 @@ def _build_document_tree(sections) -> list[dict]:
     return roots
 
 
-async def _review_single_issue(
-    candidate,
-    structured,
-    rule_obj,
-    call_llm_for_review,
-) -> dict | None:
-    """对单条 IssueCandidate 执行 LLM 复核，返回 review dict 或 None。
+def _resolve_pipeline_filter_version(db):
+    """解析 pipeline 生产契约的 filter 技能版本。
 
-    Returns:
-        None 表示 LLM 明确否决，调用方应跳过该 candidate；
-        dict 包含 confirmed/reasoning/confidence，与 call_llm_for_review 返回值一致。
+    固定 ID（PIPELINE_FILTER_SKILL_VERSION_ID）优先 —— 生产契约路径；
+    未落库时（种子未运行，或存量库 v1 为随机 UUID）回退到
+    filter-non-ufa-issues 的当前 published 指针并告警 —— 仅为不阻断
+    审核的兜底，不改变「升级 = 显式代码变更」的治理约定。
     """
-    section_text = ""
-    for sec in structured.sections:
-        if sec.id == candidate.section_id:
-            section_text = sec.full_text
-            break
+    from ..models.models import AuditSkillVersion
+    from . import channel_l_runtime
 
-    review = await call_llm_for_review(
-        issue_title=candidate.title,
-        issue_description=candidate.description,
-        section_text=section_text,
-        rule_description=rule_obj.description or "",
+    version = db.get(AuditSkillVersion, uuid.UUID(PIPELINE_FILTER_SKILL_VERSION_ID))
+    if version is not None:
+        return version
+    logger.warning(
+        "[Pipeline] 固定 filter 技能版本 %s 未落库，回退 %s 的 published 指针",
+        PIPELINE_FILTER_SKILL_VERSION_ID,
+        channel_l_runtime._DEFAULT_FILTER_SKILL_SLUG,
     )
-    return review
-
-
-async def _batch_llm_review(
-    issue_candidates: list,
-    structured,
-    rule_map: dict,
-    call_llm_for_review,
-    llm_review: bool,
-) -> list[dict]:
-    """批量并发 LLM 复核，返回与 issue_candidates 等长的结果列表。
-
-    每个元素：
-        - None → LLM 明确否决，应跳过
-        - {"ai_suggestion": str, "skip": False} → 应入库
-        - {"ai_suggestion": str, "skip": False, "unreviewed": True} → 未复核但保留
-    """
-    if not llm_review or not settings.LLM_API_KEY:
-        # 不做 LLM 复核，全部保留（skip=False 表示不跳过）
-        return [{"ai_suggestion": None, "skip": False} for _ in issue_candidates]
-
-    semaphore = asyncio.Semaphore(_LLM_REVIEW_CONCURRENCY)
-    results: list[dict | None] = [None] * len(issue_candidates)
-
-    async def _review_with_semaphore(idx: int, candidate) -> None:
-        # Channel U 确定性勾稽结果不做 LLM 否决
-        if candidate.rule_code.startswith("UFA-"):
-            results[idx] = {"ai_suggestion": None, "skip": False}
-            return
-
-        rule_obj = rule_map.get(candidate.rule_code)
-        if not rule_obj:
-            # 无对应规则，不做复核，保留 issue
-            results[idx] = {"ai_suggestion": None, "skip": False}
-            return
-
-        async with semaphore:
-            try:
-                review = await _review_single_issue(
-                    candidate, structured, rule_obj, call_llm_for_review,
-                )
-                confirmed = review.get("confirmed")
-                if confirmed is False:
-                    results[idx] = None  # 标记跳过
-                elif confirmed is None:
-                    ai_suggestion = "[未复核] " + (review.get("reasoning") or "")
-                    results[idx] = {"ai_suggestion": ai_suggestion, "skip": False, "unreviewed": True}
-                else:
-                    ai_suggestion = review.get("reasoning", "")
-                    results[idx] = {"ai_suggestion": ai_suggestion, "skip": False}
-            except Exception:
-                # LLM 失败不阻塞，保留 issue 但无复核建议
-                results[idx] = {"ai_suggestion": None, "skip": False}
-
-    # 构建并发任务
-    tasks = [
-        _review_with_semaphore(i, candidate)
-        for i, candidate in enumerate(issue_candidates)
-    ]
-
-    try:
-        await asyncio.wait_for(
-            asyncio.gather(*tasks),
-            timeout=_LLM_REVIEW_TIMEOUT_SEC,
-        )
-    except asyncio.TimeoutError:
-        logger.warning(
-            f"[Pipeline] LLM 复核总超时 ({_LLM_REVIEW_TIMEOUT_SEC}s)，"
-            f"已完成的部分结果将被保留，未完成的标记为未复核"
-        )
-        # 超时后，results 中仍为 None 的项标记为未复核
-        for i in range(len(results)):
-            if results[i] is None:
-                results[i] = {"ai_suggestion": "[未复核] LLM 复核超时", "skip": False, "unreviewed": True}
-
-    return results
+    return channel_l_runtime._load_default_filter_version(db)
 
 
 def _stamp_issue_origin(
@@ -354,6 +278,7 @@ async def run_audit_pipeline(
     from ..services.extraction import extract_structured_data, validate_extraction_data
     from ..services.rule_models import IssueCandidate
     from ..services.robot_service import call_llm_for_review
+    from ..services import channel_l_runtime
     from ..services.db_validator import run_db_validation
     from ..services.report_template import ReportTemplateRegistry, PreprocessingContext
     from ..services.text_auditor import run_text_audit
@@ -873,10 +798,23 @@ async def run_audit_pipeline(
 
         rule_map = {r.code: r for r in db.query(Rule).all()}
 
-        # 批量并发 LLM 复核
-        review_results = await _batch_llm_review(
-            issue_candidates, structured, rule_map, call_llm_for_review, effective_llm_review,
-        )
+        # 批量并发 LLM 复核 —— 唯一循环在共享运行时 channel_l_runtime，
+        # 本处只负责 effective_llm_review 门与技能版本治理（固定版本 ID 契约）
+        if effective_llm_review:
+            filter_version = _resolve_pipeline_filter_version(db)
+            review_results = await channel_l_runtime.run_filter_for_pipeline(
+                db=db,
+                report_id=str(report.id),
+                candidates=issue_candidates,
+                structured=structured,
+                rule_map=rule_map,
+                created_by=None,
+                trigger="pipeline",
+                skill_version=filter_version,
+                call_llm_for_review=call_llm_for_review,
+            )
+        else:
+            review_results = [{"ai_suggestion": None, "skip": False} for _ in issue_candidates]
 
         from ..services.result_aggregator import persist_pipeline_issues
 

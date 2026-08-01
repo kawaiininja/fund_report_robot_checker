@@ -182,6 +182,12 @@ def test_seed_default_channel_l_skills_idempotent(db):
 
     filt = skills["filter-non-ufa-issues"]
     assert filt.mode == "filter"
+    # 治理锁定（Task 5）：全新库 filter v1 必须使用固定 UUID，
+    # pipeline 生产契约（PIPELINE_FILTER_SKILL_VERSION_ID）按此 ID 绑定
+    from scripts.seed_channel_l_skills import PIPELINE_FILTER_V1_VERSION_ID
+
+    assert filt.published_version.id == PIPELINE_FILTER_V1_VERSION_ID
+    assert filt.published_version.version == 1
     # 留空 → 运行时回退 call_llm_for_review 内置 prompt（spec §2.3 路径 2）
     assert filt.published_version.user_prompt_template == ""
     assert filt.published_version.config["llm"]["max_tokens"] == 2000
