@@ -5,6 +5,7 @@ from datetime import date, datetime
 
 from sqlalchemy import (
     Boolean,
+    CheckConstraint,
     Date,
     DateTime,
     ForeignKey,
@@ -121,6 +122,7 @@ class AuditIssue(Base):
     __table_args__ = (
         Index("ix_audit_issue_severity", "severity"),
         Index("ix_audit_issue_status", "status"),
+        Index("ix_audit_issue_skill_run_id", "skill_run_id"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -153,10 +155,14 @@ class AuditIssue(Base):
     )
     handled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # ---- 新增字段（吸收自 Kimi）----
-    issue_source: Mapped[str | None] = mapped_column(String(20))  # rule / data_validator / ai_audit / manual
+    issue_source: Mapped[str | None] = mapped_column(String(32))  # rule / data_validator / ai_audit / channel_l / manual
     element_type: Mapped[str | None] = mapped_column(String(20))  # data / text / mixed
     task_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("audit_task.id")
+    )
+    # Channel L 溯源：产生该问题的技能运行；留存删除置 NULL（ondelete SET NULL），不级联删 issue
+    skill_run_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("audit_skill_run.id", ondelete="SET NULL")
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
@@ -1412,3 +1418,120 @@ class ReconAccountingDataRule(Base):
 
     def __repr__(self):
         return f"<ReconAccountingDataRule {self.rule_no}>"
+
+
+# ---------------------------------------------------------------------------
+# Channel L 按需机器人技能：版本化技能存储 + 运行台账
+# ---------------------------------------------------------------------------
+
+
+class AuditSkill(Base):
+    """审计技能主表 —— 一个可治理技能，跨版本身份稳定。"""
+    __tablename__ = "audit_skill"
+    __table_args__ = (
+        CheckConstraint("mode IN ('filter', 'discover')", name="ck_audit_skill_mode"),
+        CheckConstraint("status IN ('draft', 'published', 'archived')", name="ck_audit_skill_status"),
+        # slug 格式 ^[a-z0-9-]+$ 由迁移 ck_audit_skill_slug_format 在 PG 强制（SQLite 无正则运算符）
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    slug: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    name: Mapped[str] = mapped_column(String(128), nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False)
+    mode: Mapped[str] = mapped_column(String(16), nullable=False, comment="filter/discover，技能级固定")
+    status: Mapped[str] = mapped_column(String(16), default="draft", comment="draft/published/archived")
+    # 循环外键：audit_skill_version.skill_id → audit_skill.id；
+    # use_alter=True 让 create_all/drop_all 用 ALTER 处理循环；teardown 清表需先 SET NULL（见 conftest 对 unified_rule 的处理）
+    published_version_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("audit_skill_version.id", use_alter=True, name="fk_audit_skill_published_version")
+    )
+    created_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"))
+    updated_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), onupdate=func.now())
+
+    published_version = relationship("AuditSkillVersion", foreign_keys=[published_version_id])
+
+    def __repr__(self):
+        return f"<AuditSkill {self.slug} mode={self.mode} status={self.status}>"
+
+
+class AuditSkillVersion(Base):
+    """技能版本快照 —— 不可变；发布/回滚以版本为单位。"""
+    __tablename__ = "audit_skill_version"
+    __table_args__ = (
+        UniqueConstraint("skill_id", "version", name="uq_audit_skill_version_skill_version"),
+        CheckConstraint(
+            "state IN ('draft', 'try', 'published', 'superseded', 'rolled_back')",
+            name="ck_audit_skill_version_state",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    skill_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("audit_skill.id"), nullable=False
+    )
+    version: Mapped[int] = mapped_column(Integer, nullable=False)  # 每技能从 1 单调递增
+    state: Mapped[str] = mapped_column(String(16), default="draft", comment="draft/try/published/superseded/rolled_back")
+    title: Mapped[str] = mapped_column(String(128), nullable=False)
+    system_prompt: Mapped[str] = mapped_column(Text, nullable=False)  # 可执行 system prompt（真相源）
+    user_prompt_template: Mapped[str] = mapped_column(Text, nullable=False)  # 含占位符模板
+    config: Mapped[dict] = mapped_column(JSONB, nullable=False)  # scope/llm/filter/discover 键
+    changelog: Mapped[str | None] = mapped_column(Text)
+    created_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    skill = relationship("AuditSkill", foreign_keys=[skill_id])
+
+    def __repr__(self):
+        return f"<AuditSkillVersion {self.skill_id} v{self.version} state={self.state}>"
+
+
+class AuditSkillRun(Base):
+    """技能运行台账 —— 一次执行记录；skill_version_id 快照指针指向不可变版本。"""
+    __tablename__ = "audit_skill_run"
+    __table_args__ = (
+        Index("ix_audit_skill_run_report_status", "report_id", "status"),
+        Index("ix_audit_skill_run_created_at", text("created_at DESC")),
+        Index("ix_audit_skill_run_skill_version", "skill_version_id"),
+        CheckConstraint("trigger IN ('robot', 'api', 'pipeline')", name="ck_audit_skill_run_trigger"),
+        CheckConstraint(
+            "status IN ('queued', 'running', 'succeeded', 'partial', 'failed', 'cancelled')",
+            name="ck_audit_skill_run_status",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )  # 对外 run_id
+    skill_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("audit_skill.id"), nullable=False
+    )
+    skill_version_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("audit_skill_version.id"), nullable=False
+    )
+    report_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("report.id"), nullable=False
+    )
+    session_id: Mapped[str | None] = mapped_column(String)  # 机器人会话
+    trigger: Mapped[str] = mapped_column(String(32), nullable=False, comment="robot/api/pipeline")
+    status: Mapped[str] = mapped_column(String(16), default="queued", comment="queued/running/succeeded/partial/failed/cancelled")
+    progress: Mapped[dict] = mapped_column(JSONB, nullable=False)  # {done, total, message}
+    result_summary: Mapped[dict] = mapped_column(JSONB, nullable=False)  # filter 统计 / 新 issue ids / 错误摘要
+    error_message: Mapped[str | None] = mapped_column(Text)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    worker_id: Mapped[str | None] = mapped_column(String(128))  # 当前执行 worker
+    lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))  # worker 租约过期时间
+    attempt_count: Mapped[int] = mapped_column(Integer, default=0)
+    last_heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    def __repr__(self):
+        return f"<AuditSkillRun {self.id} status={self.status}>"
