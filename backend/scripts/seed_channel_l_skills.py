@@ -104,7 +104,11 @@ SKILL_PAYLOADS = _build_payloads()
 
 
 def seed_default_channel_l_skills(db: Session) -> None:
-    """幂等 upsert 并发布两个默认技能。内容一致时完全 no-op。"""
+    """幂等 upsert 并发布两个默认技能。内容一致时完全 no-op。
+
+    注意：本函数会对调用方传入的 session 执行 commit()；调用方不应在同一
+    session 上持有与本函数无关的待提交状态，否则会被一并提交。
+    """
     for payload in SKILL_PAYLOADS:
         _upsert_skill(db, payload)
     db.commit()

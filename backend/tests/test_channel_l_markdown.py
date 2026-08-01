@@ -123,6 +123,43 @@ def test_invalid_slug_rejected():
         parse_skill_markdown(bad)
 
 
+def test_missing_frontmatter_close_rejected():
+    bad = SAMPLE.replace("mode: filter\n---\n", "mode: filter\n")
+    with pytest.raises(ValueError, match="frontmatter"):
+        parse_skill_markdown(bad)
+
+
+def test_missing_config_section_rejected():
+    bad = SAMPLE.split("## Config")[0]
+    with pytest.raises(ValueError, match="config"):
+        parse_skill_markdown(bad)
+
+
+def test_crlf_and_bom_normalized():
+    p_lf = parse_skill_markdown(SAMPLE)
+    p_crlf = parse_skill_markdown("\ufeff" + SAMPLE.replace("\n", "\r\n"))
+    assert p_crlf.slug == p_lf.slug
+    assert p_crlf.system_prompt == p_lf.system_prompt
+    assert p_crlf.user_prompt_template == p_lf.user_prompt_template
+    assert p_crlf.config == p_lf.config
+
+
+def test_duplicate_section_rejected():
+    bad = SAMPLE.replace(
+        "## User Prompt Template", "## System Prompt\nsecond\n\n## User Prompt Template"
+    )
+    with pytest.raises(ValueError, match="System Prompt"):
+        parse_skill_markdown(bad)
+
+
+def test_export_rejects_known_heading_line():
+    """导出守卫：内容行与段标题冲突时拒绝导出（否则再导入会被截断）。"""
+    p = parse_skill_markdown(SAMPLE)
+    p.system_prompt = "line one\n## Config\nline two"
+    with pytest.raises(ValueError, match="system_prompt"):
+        export_skill_markdown(p, version=1)
+
+
 def test_seed_default_channel_l_skills_idempotent(db):
     from app.models.models import AuditSkill, AuditSkillVersion
     from scripts.seed_channel_l_skills import seed_default_channel_l_skills

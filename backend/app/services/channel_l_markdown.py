@@ -166,12 +166,16 @@ def _split_sections(body: str) -> dict[str, str]:
         m = _KNOWN_SECTION_RE.match(line)
         if m:
             if current is not None:
+                if current in sections:
+                    raise ValueError(f"{current}: 重复段落")
                 sections[current] = "\n".join(buf).strip("\n")
             current = m.group(1)
             buf = []
         elif current is not None:
             buf.append(line)
     if current is not None:
+        if current in sections:
+            raise ValueError(f"{current}: 重复段落")
         sections[current] = "\n".join(buf).strip("\n")
     return sections
 
@@ -274,6 +278,17 @@ def _validate_placeholders(mode: str, template: str) -> None:
             )
 
 
+def _reject_known_heading_lines(p: SkillMarkdownPayload) -> None:
+    """导出守卫：内容中若含与已知段标题相同的行，再导入会被当作段边界截断，
+    直接拒绝以保证 round-trip 无损（宁可导出失败，不写不可还原的文件）。"""
+    for field_name in ("description", "system_prompt", "user_prompt_template"):
+        for line in (getattr(p, field_name) or "").split("\n"):
+            if _KNOWN_SECTION_RE.match(line):
+                raise ValueError(
+                    f"{field_name}: 内容行 {line.strip()!r} 与段标题冲突，无法无损导出"
+                )
+
+
 # ---------------------------------------------------------------------------
 # 导出
 # ---------------------------------------------------------------------------
@@ -288,6 +303,7 @@ def export_skill_markdown(skill: Any, version: Any = None) -> str:
     """
     payload = _coerce_payload(skill, version)
     validate_payload(payload)
+    _reject_known_heading_lines(payload)
 
     fm_lines = [f"slug: {payload.slug}", f"name: {payload.name}", f"mode: {payload.mode}"]
     if payload.version is not None:
