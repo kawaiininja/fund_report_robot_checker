@@ -18,7 +18,7 @@ from types import SimpleNamespace
 from datetime import datetime, timezone
 
 from ..core.config import settings
-from ..models.models import AuditSession, Report, Rule
+from ..models.models import AuditSession, AuditSkill, AuditSkillVersion, Report, Rule
 from .scanner import update_scan_log_stage
 
 logger = logging.getLogger(__name__)
@@ -30,6 +30,9 @@ logger = logging.getLogger(__name__)
 # 实际执行的 skill_version_id。与 scripts/seed_channel_l_skills.py
 # 的 PIPELINE_FILTER_V1_VERSION_ID 必须保持一致。
 PIPELINE_FILTER_SKILL_VERSION_ID = "00000000-0000-0000-0000-0000000000f1"
+# pipeline 本地持有的治理常量：默认 filter 技能 slug
+# （与 channel_l_runtime._DEFAULT_FILTER_SKILL_SLUG 同源，避免跨模块私有访问）
+_PIPELINE_FILTER_SKILL_SLUG = "filter-non-ufa-issues"
 
 # ---- 审核通道开关（system_config 键值；U/B/C fail-open，L fail-closed）----
 _AUDIT_CHANNEL_FLAG_KEYS = {
@@ -107,25 +110,52 @@ def _build_document_tree(sections) -> list[dict]:
 
 
 def _resolve_pipeline_filter_version(db):
-    """解析 pipeline 生产契约的 filter 技能版本。
+    """解析 pipeline 生产契约的 filter 技能版本（degrade-safe，绝不抛出）。
 
-    固定 ID（PIPELINE_FILTER_SKILL_VERSION_ID）优先 —— 生产契约路径；
-    未落库时（种子未运行，或存量库 v1 为随机 UUID）回退到
-    filter-non-ufa-issues 的当前 published 指针并告警 —— 仅为不阻断
-    审核的兜底，不改变「升级 = 显式代码变更」的治理约定。
+    - 固定 ID（PIPELINE_FILTER_SKILL_VERSION_ID）优先 —— 生产契约路径；
+    - 未落库时（种子未运行，或存量库 v1 为随机 UUID）回退到
+      filter-non-ufa-issues 的当前 published 指针并告警；
+    - 模板守卫：published 版本带自定义 user_prompt_template 时拒绝回退
+      （自定义模板 = 生产 prompt 变更，必须走固定 ID 显式升级，
+      绝不由 published 指针隐式引入），logger.error 并返回 None；
+    - 任何 DB 异常（如 code-before-migration 部署、audit_skill_version
+      表缺失）→ logger.warning + 返回 None，降级为内置 prompt 路径，
+      pipeline 不因此崩溃（与通道 C 的异常不阻塞口径一致）。
     """
-    from ..models.models import AuditSkillVersion
-    from . import channel_l_runtime
-
-    version = db.get(AuditSkillVersion, uuid.UUID(PIPELINE_FILTER_SKILL_VERSION_ID))
-    if version is not None:
-        return version
-    logger.warning(
-        "[Pipeline] 固定 filter 技能版本 %s 未落库，回退 %s 的 published 指针",
-        PIPELINE_FILTER_SKILL_VERSION_ID,
-        channel_l_runtime._DEFAULT_FILTER_SKILL_SLUG,
-    )
-    return channel_l_runtime._load_default_filter_version(db)
+    try:
+        version = db.get(AuditSkillVersion, uuid.UUID(PIPELINE_FILTER_SKILL_VERSION_ID))
+        if version is not None:
+            return version
+        logger.warning(
+            "[Pipeline] 固定 filter 技能版本 %s 未落库，回退 %s 的 published 指针",
+            PIPELINE_FILTER_SKILL_VERSION_ID,
+            _PIPELINE_FILTER_SKILL_SLUG,
+        )
+        skill = (
+            db.query(AuditSkill)
+            .filter(AuditSkill.slug == _PIPELINE_FILTER_SKILL_SLUG)
+            .first()
+        )
+        if skill is None or skill.published_version_id is None:
+            return None
+        published = db.get(AuditSkillVersion, skill.published_version_id)
+        if published is None:
+            return None
+        if (published.user_prompt_template or "").strip():
+            logger.error(
+                "[Pipeline] %s 的 published 版本 %s 带自定义模板，"
+                "拒绝作为 pipeline 回退版本（升级须改 PIPELINE_FILTER_SKILL_VERSION_ID）",
+                _PIPELINE_FILTER_SKILL_SLUG,
+                published.id,
+            )
+            return None
+        return published
+    except Exception:
+        logger.warning(
+            "[Pipeline] 解析 filter 技能版本失败，降级为内置 prompt 路径（不阻塞审核）",
+            exc_info=True,
+        )
+        return None
 
 
 def _stamp_issue_origin(
@@ -801,9 +831,14 @@ async def run_audit_pipeline(
         # 批量并发 LLM 复核 —— 唯一循环在共享运行时 channel_l_runtime，
         # 本处只负责 effective_llm_review 门与技能版本治理（固定版本 ID 契约）
         if effective_llm_review:
+            # 版本解析单点归 _resolve_pipeline_filter_version（固定 ID + 模板守卫
+            # + degrade-safe）；其 None 结果为权威 —— 以 db=None 调用，阻止
+            # runtime 的 _load_default_filter_version 二次解析（该回退仅服务
+            # 按需路径/测试）。version=None 时 runtime 本就跳过台账写入，
+            # 行为无损，过滤降级走 call_llm_for_review 内置 prompt。
             filter_version = _resolve_pipeline_filter_version(db)
             review_results = await channel_l_runtime.run_filter_for_pipeline(
-                db=db,
+                db=db if filter_version is not None else None,
                 report_id=str(report.id),
                 candidates=issue_candidates,
                 structured=structured,

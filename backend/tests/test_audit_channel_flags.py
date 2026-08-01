@@ -104,3 +104,107 @@ class TestChannelFlagWiring:
         from scripts.seed_channel_l_skills import PIPELINE_FILTER_V1_VERSION_ID
 
         assert uuid.UUID(PIPELINE_FILTER_SKILL_VERSION_ID) == PIPELINE_FILTER_V1_VERSION_ID
+
+
+class TestPipelineFilterVersionResolution:
+    """_resolve_pipeline_filter_version：degrade-safe + 模板守卫 + None 权威。"""
+
+    @staticmethod
+    def _make_published_skill(db, template):
+        import uuid as uuid_mod
+
+        from app.models.models import AuditSkill, AuditSkillVersion
+
+        skill = AuditSkill(
+            id=uuid_mod.uuid4(),
+            slug="filter-non-ufa-issues",
+            name="非 UFA 问题复核",
+            description="test",
+            mode="filter",
+            status="published",
+        )
+        db.add(skill)
+        db.flush()
+        ver = AuditSkillVersion(
+            id=uuid_mod.uuid4(),
+            skill_id=skill.id,
+            version=1,
+            state="published",
+            title="v1",
+            system_prompt="sys",
+            user_prompt_template=template,
+            config={},
+        )
+        db.add(ver)
+        db.flush()
+        skill.published_version_id = ver.id
+        db.commit()
+        return ver
+
+    def test_fixed_id_preferred(self, db):
+        """固定 ID 落库时优先返回，不读 published 指针。"""
+        from app.services.audit_pipeline import (
+            PIPELINE_FILTER_SKILL_VERSION_ID,
+            _resolve_pipeline_filter_version,
+        )
+        from scripts.seed_channel_l_skills import seed_default_channel_l_skills
+
+        seed_default_channel_l_skills(db)
+        version = _resolve_pipeline_filter_version(db)
+        assert version is not None
+        assert str(version.id) == PIPELINE_FILTER_SKILL_VERSION_ID
+
+    def test_fallback_accepts_builtin_prompt_default(self, db):
+        """存量库：固定 ID 缺失时回退 published 指针（空模板 = 内置 prompt 默认技能）。"""
+        from app.services.audit_pipeline import _resolve_pipeline_filter_version
+
+        ver = self._make_published_skill(db, template="")
+        assert _resolve_pipeline_filter_version(db) is not None
+        resolved = _resolve_pipeline_filter_version(db)
+        assert resolved.id == ver.id
+
+    def test_fallback_rejects_custom_template(self, db):
+        """published 版本带自定义模板 → 拒绝隐式引入生产 prompt，返回 None。"""
+        from app.services.audit_pipeline import _resolve_pipeline_filter_version
+
+        self._make_published_skill(db, template="标题: {{issue_title}}")
+        assert _resolve_pipeline_filter_version(db) is None
+
+    def test_db_error_degrades_to_none(self):
+        """DB 异常（如 code-before-migration、表缺失）→ None，绝不抛出。"""
+        from unittest.mock import MagicMock
+
+        from app.services.audit_pipeline import _resolve_pipeline_filter_version
+
+        broken = MagicMock()
+        broken.get.side_effect = RuntimeError("no such table: audit_skill_version")
+        broken.query.side_effect = RuntimeError("db down")
+        assert _resolve_pipeline_filter_version(broken) is None
+
+    async def test_pipeline_path_survives_resolution_failure(self):
+        """resolver None → pipeline 以 db=None 调运行时（None 权威）：
+
+        不触 DB、不发生 runtime 二次解析，过滤降级为全保留，pipeline 存活。
+        """
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from app.services import channel_l_runtime as rt
+
+        candidate = SimpleNamespace(
+            rule_code="R1", severity="warning", section_id="sec1",
+            title="t", description="d", created_at=None,
+        )
+        structured = SimpleNamespace(
+            sections=[SimpleNamespace(id="sec1", full_text="章节内容")]
+        )
+        results = await rt.run_filter_for_pipeline(
+            db=None,  # pipeline 在 resolver 返回 None 时的传法
+            report_id=None,
+            candidates=[candidate],
+            structured=structured,
+            rule_map={},
+            skill_version=None,
+            call_llm_for_review=AsyncMock(),
+        )
+        assert results == [{"ai_suggestion": None, "skip": False}]

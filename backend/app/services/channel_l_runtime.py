@@ -46,7 +46,7 @@ from .robot_service import _sanitize_untrusted_text
 
 logger = logging.getLogger(__name__)
 
-# ---- 并发与超时（与 audit_pipeline._batch_llm_review 一致）----
+# ---- 并发与超时（沿袭 legacy audit_pipeline._batch_llm_review；Task 5 已删除，本模块为唯一实现）----
 _LLM_REVIEW_CONCURRENCY = 5
 _LLM_REVIEW_TIMEOUT_SEC = 300.0
 
@@ -326,7 +326,8 @@ async def _review_candidates(
     review_fn,
     meter: dict,
 ) -> list[dict | None]:
-    """批量并发复核核心循环 —— 结果形状与 audit_pipeline._batch_llm_review 一致：
+    """批量并发复核核心循环 —— pipeline 与按需路径的唯一复核循环（Task 5 起；
+    legacy audit_pipeline._batch_llm_review 已删除，结果形状与其历史契约一致）：
 
     - None → LLM 明确否决（confirmed=false），调用方跳过；
     - {"ai_suggestion": str, "skip": False} → confirmed=true，保留；
@@ -650,7 +651,7 @@ async def run_filter_for_pipeline(
     - 创建 audit_skill_run(trigger=pipeline, status=running)，无 queued 态；
       db / report_id / 技能版本任一缺失时跳过台账写入（不影响过滤结果）；
     - 不做 per-report 活跃锁检查（pipeline 旁路）；
-    - 返回与 audit_pipeline._batch_llm_review 完全一致的结果列表；
+    - 返回与 legacy audit_pipeline._batch_llm_review（Task 5 已删除）一致的结果列表；
     - 缺 LLM key / 熔断打开不使 pipeline 失败（保持今日「跳过/未复核但保留」行为），
       台账记 failed + error_code。
     """
