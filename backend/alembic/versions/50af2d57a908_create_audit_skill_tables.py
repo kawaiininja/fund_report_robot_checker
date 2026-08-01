@@ -110,6 +110,7 @@ def upgrade() -> None:
     op.create_index('ix_audit_skill_run_created_at', 'audit_skill_run', [sa.text('created_at DESC')], unique=False)
     op.create_index('ix_audit_skill_run_report_status', 'audit_skill_run', ['report_id', 'status'], unique=False)
     op.create_index('ix_audit_skill_run_skill_version', 'audit_skill_run', ['skill_version_id'], unique=False)
+    op.create_index('ix_audit_skill_run_skill_id', 'audit_skill_run', ['skill_id'], unique=False)
 
     # 4. 补建循环外键：audit_skill.published_version_id → audit_skill_version.id
     op.create_foreign_key(
@@ -137,7 +138,10 @@ def downgrade() -> None:
     op.drop_index('ix_audit_issue_skill_run_id', table_name='audit_issue')
     op.drop_column('audit_issue', 'skill_run_id')
     op.alter_column('audit_issue', 'issue_source', type_=sa.String(20), comment=None)
+    # comment=None 不会生成 SQL，须显式清除 upgrade 写入的列注释（PG 语法，与本迁移 PG-only 一致）
+    op.execute("COMMENT ON COLUMN audit_issue.issue_source IS NULL")
     op.drop_constraint('fk_audit_skill_published_version', 'audit_skill', type_='foreignkey')
+    op.drop_index('ix_audit_skill_run_skill_id', table_name='audit_skill_run')
     op.drop_index('ix_audit_skill_run_skill_version', table_name='audit_skill_run')
     op.drop_index('ix_audit_skill_run_report_status', table_name='audit_skill_run')
     op.drop_index('ix_audit_skill_run_created_at', table_name='audit_skill_run')

@@ -103,9 +103,11 @@ def _clean_tables():
     """每个测试后清空所有表数据（保留表结构）"""
     yield
     with _test_engine.connect() as conn:
-        # 先 SET NULL 循环外键引用（unified_rule.current_version_id ↔ rule_version.rule_id），
+        # 先 SET NULL 循环外键引用（unified_rule.current_version_id ↔ rule_version.rule_id、
+        # audit_skill.published_version_id ↔ audit_skill_version.skill_id），
         # 避免 SQLite PRAGMA foreign_keys=ON 下 DELETE 互引用数据失败
         conn.execute(text("UPDATE unified_rule SET current_version_id = NULL"))
+        conn.execute(text("UPDATE audit_skill SET published_version_id = NULL"))
         for table in reversed(Base.metadata.sorted_tables):
             conn.execute(table.delete())
         conn.commit()

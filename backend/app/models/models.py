@@ -1499,6 +1499,7 @@ class AuditSkillRun(Base):
         Index("ix_audit_skill_run_report_status", "report_id", "status"),
         Index("ix_audit_skill_run_created_at", text("created_at DESC")),
         Index("ix_audit_skill_run_skill_version", "skill_version_id"),
+        Index("ix_audit_skill_run_skill_id", "skill_id"),
         CheckConstraint("trigger IN ('robot', 'api', 'pipeline')", name="ck_audit_skill_run_trigger"),
         CheckConstraint(
             "status IN ('queued', 'running', 'succeeded', 'partial', 'failed', 'cancelled')",
