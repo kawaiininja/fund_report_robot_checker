@@ -27,7 +27,7 @@ logger = logging.getLogger(__name__)
 _LLM_REVIEW_CONCURRENCY = 5      # 最多 5 个并发 LLM 复核请求
 _LLM_REVIEW_TIMEOUT_SEC = 300.0  # 整体 LLM 复核超时 5 分钟
 
-# ---- 审核通道开关（system_config 键值，fail-open）----
+# ---- 审核通道开关（system_config 键值；U/B/C fail-open，L fail-closed）----
 _AUDIT_CHANNEL_FLAG_KEYS = {
     "u": "audit_channel_u_enabled",
     "b": "audit_channel_b_enabled",
@@ -39,10 +39,11 @@ _AUDIT_CHANNEL_FLAG_KEYS = {
 def _read_channel_flags(db) -> dict[str, bool]:
     """读取审核通道开关。
 
-    只有值明确为 "false"（大小写不敏感、去空白）才关闭；
-    key 缺失、其他值或读取异常一律视为开启（fail-open，审核可用性优先）。
+    U/B/C：只有值明确为 "false"（大小写不敏感、去空白）才关闭（fail-open，审核可用性优先）。
+    L：只有值明确为 "true" 才开启（fail-closed，LLM 复核按需开启）；
+    key 缺失、其他值或读取异常时，U/B/C 默认开、L 默认关。
     """
-    flags = {channel: True for channel in _AUDIT_CHANNEL_FLAG_KEYS}
+    flags = {"u": True, "b": True, "c": True, "l": False}
     try:
         from ..models.models import SystemConfig
 
@@ -53,10 +54,13 @@ def _read_channel_flags(db) -> dict[str, bool]:
         )
         values = {row.key: (row.value or "").strip().lower() for row in rows}
         for channel, key in _AUDIT_CHANNEL_FLAG_KEYS.items():
-            if values.get(key) == "false":
+            raw = values.get(key)
+            if channel == "l":
+                flags[channel] = raw == "true"
+            elif raw == "false":
                 flags[channel] = False
     except Exception:
-        logger.warning("[Pipeline] 读取审核通道开关失败，默认全部开启", exc_info=True)
+        logger.warning("[Pipeline] 读取审核通道开关失败，U/B/C 默认开、L 默认关", exc_info=True)
     return flags
 
 

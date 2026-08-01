@@ -77,7 +77,7 @@ const configLoading = ref(false)
 const channelU = ref(true)
 const channelB = ref(true)
 const channelC = ref(true)
-const channelL = ref(true)
+const channelL = ref(false)
 const channelLoading = ref(false)
 
 // 页面配置管理
@@ -206,7 +206,7 @@ async function loadChannelConfig() {
     channelU.value = (map.audit_channel_u_enabled || '').trim().toLowerCase() !== 'false'
     channelB.value = (map.audit_channel_b_enabled || '').trim().toLowerCase() !== 'false'
     channelC.value = (map.audit_channel_c_enabled || '').trim().toLowerCase() !== 'false'
-    channelL.value = (map.audit_channel_l_enabled || '').trim().toLowerCase() !== 'false'
+    channelL.value = (map.audit_channel_l_enabled || '').trim().toLowerCase() === 'true'
   } catch (e) {
     console.error('加载审核通道配置失败', e)
   } finally {
@@ -958,7 +958,7 @@ async function handleDeleteDict() {
         </div>
         <div class="form-group" style="max-width: 560px; margin-top: 16px;">
           <label style="display: flex; align-items: center; gap: 8px;">
-            <input type="checkbox" v-model="channelL"> 通道 L · LLM 并发复核
+            <input type="checkbox" v-model="channelL"> 通道 L · LLM 并发复核（默认关闭；开启后仍需请求 llm_review=true）
           </label>
           <div style="font-size: 12px; color: var(--text-sub); margin-top: 4px;">对已发现问题做 LLM 二次复核（并发 ≤5、超时 5 分钟）。全局总闸：关闭时任何审核都不做 LLM 复核。</div>
         </div>
