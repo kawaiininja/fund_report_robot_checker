@@ -43,7 +43,7 @@ def _read_channel_flags(db) -> dict[str, bool]:
     L：只有值明确为 "true" 才开启（fail-closed，LLM 复核按需开启）；
     key 缺失、其他值或读取异常时，U/B/C 默认开、L 默认关。
     """
-    flags = {"u": True, "b": True, "c": True, "l": False}
+    flags = {ch: ch != "l" for ch in _AUDIT_CHANNEL_FLAG_KEYS}
     try:
         from ..models.models import SystemConfig
 
@@ -865,7 +865,7 @@ async def run_audit_pipeline(
         # ---- Stage 4: 问题入库 + LLM 并发复核（通道 L，全局总闸 AND 请求级参数）----
         effective_llm_review = channel_flags["l"] and llm_review
         if not channel_flags["l"]:
-            logger.info("[Pipeline] 通道L已禁用（audit_channel_l_enabled=false），跳过 LLM 复核")
+            logger.info('[Pipeline] 通道L未开启（audit_channel_l_enabled 缺失或非 "true"），跳过 LLM 复核')
             update_task_progress(task_id, "llm_review", 1.0, extra={"skipped": True})
         else:
             update_task_progress(task_id, "llm_review", 0.8)
