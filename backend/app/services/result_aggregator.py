@@ -15,6 +15,10 @@ from ..models.models import AuditIssue, AuditTask
 
 logger = logging.getLogger(__name__)
 
+# pipeline 自有来源：仅这些来源的问题允许在 diff/replace 中被消除/删除/覆盖；
+# channel_l（技能发现）、manual（人工登记）等外来来源永不被 pipeline 触碰
+_PIPELINE_OWNED_SOURCES = ("ai_audit", "data_validator", "rule")
+
 
 def _issue_merge_key(issue: Dict[str, Any]) -> tuple:
     return (
@@ -68,7 +72,10 @@ def persist_pipeline_issues(
     rid = report_id if isinstance(report_id, UUID) else UUID(str(report_id))
 
     if mode == "replace":
-        db.query(AuditIssue).filter(AuditIssue.report_id == rid).delete()
+        db.query(AuditIssue).filter(
+            AuditIssue.report_id == rid,
+            AuditIssue.issue_source.in_(_PIPELINE_OWNED_SOURCES),
+        ).delete()
         for issue in issues:
             db.add(_audit_issue_from_dict(rid, issue))
         db.flush()
@@ -82,19 +89,34 @@ def persist_pipeline_issues(
         "description": i.description,
     }): i for i in existing_issues}
     new_keys: set[tuple] = set()
+    skipped_foreign = 0
 
     for issue in issues:
         key = _issue_merge_key(issue)
         new_keys.add(key)
         if key in existing_map:
-            _apply_issue_updates(existing_map[key], issue)
+            existing = existing_map[key]
+            if existing.issue_source not in _PIPELINE_OWNED_SOURCES:
+                # merge key 命中外来来源行：整行跳过，不覆盖 issue_source / highlight_pos 等溯源信息
+                skipped_foreign += 1
+                continue
+            _apply_issue_updates(existing, issue)
         else:
             db.add(_audit_issue_from_dict(rid, issue))
 
     for key, existing in existing_map.items():
-        if key not in new_keys and existing.status == "待处理":
+        if (
+            key not in new_keys
+            and existing.status == "待处理"
+            and existing.issue_source in _PIPELINE_OWNED_SOURCES
+        ):
             existing.status = "已消除"
 
+    if skipped_foreign:
+        logger.info(
+            "persist_pipeline_issues report_id=%s skipped_foreign=%d（merge key 命中外来来源行，已跳过）",
+            rid, skipped_foreign,
+        )
     db.flush()
     return len(issues)
 
@@ -133,6 +155,7 @@ def merge_issues_to_task(
             (i.section or "", i.title, i.severity, i.description or ""): i for i in existing_issues
         }
         new_keys = set()
+        skipped_foreign = 0
 
         for issue in issues:
             desc = issue.get("description", "")
@@ -145,6 +168,10 @@ def merge_issues_to_task(
             new_keys.add(key)
             if key in existing_map:
                 existing = existing_map[key]
+                if existing.issue_source not in _PIPELINE_OWNED_SOURCES:
+                    # 外来来源（channel_l / manual 等）行：整行跳过，不覆盖溯源信息
+                    skipped_foreign += 1
+                    continue
                 existing.description = issue.get("description", "")
                 existing.highlight_pos = issue.get("highlight_pos")
                 existing.issue_source = issue_source
@@ -169,9 +196,13 @@ def merge_issues_to_task(
                 "title": issue.get("title", ""),
             })
 
-        # 对本次未检出但之前存在的问题，标记为"已消除"
+        # 对本次未检出但之前存在的问题，标记为"已消除"（仅 pipeline 自有来源）
         for key, existing in existing_map.items():
-            if key not in new_keys and existing.status == "待处理":
+            if (
+                key not in new_keys
+                and existing.status == "待处理"
+                and existing.issue_source in _PIPELINE_OWNED_SOURCES
+            ):
                 existing.status = "已消除"
 
         task.status = "审核中" if issues else "已完成"
@@ -192,5 +223,6 @@ def merge_issues_to_task(
     return {
         "issues_created": len(created),
         "issues": created,
+        "skipped_foreign": skipped_foreign,
         "status": "completed",
     }

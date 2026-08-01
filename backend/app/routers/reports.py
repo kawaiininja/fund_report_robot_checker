@@ -22,6 +22,7 @@ from ..core.data_access import (
     require_report_access,
 )
 from ..core.database import get_db
+from ..core.rbac import ROLE_HIERARCHY
 from ..core.security import get_current_user, require_role
 from ..models.models import (
     Report, AuditIssue, Fund, AuditSession, Rule, User,
@@ -459,6 +460,16 @@ async def trigger_audit(
 ):
     """触发审核任务（异步执行）"""
     r = require_report_access(db, current_user, report_id)
+
+    # force_rerun 会物理删除 pipeline 旧问题，需 rule_admin 及以上（rank ≥ 3）
+    if (
+        body and body.force_rerun
+        and ROLE_HIERARCHY.get(current_user.role, 0) < ROLE_HIERARCHY["rule_admin"]
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail={"code": "FORCE_RERUN_FORBIDDEN", "message": "强制重跑需要 rule_admin 及以上权限"},
+        )
 
     if r.status == "审核中" and not (body and body.force_rerun):
         raise HTTPException(status_code=409, detail={"code": "AUDIT_IN_PROGRESS", "message": "审核正在进行中"})
