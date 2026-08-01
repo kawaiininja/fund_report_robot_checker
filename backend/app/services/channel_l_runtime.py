@@ -1,0 +1,916 @@
+"""Channel L 共享运行时 —— filter 技能 LLM 循环与运行台账的唯一入口
+
+职责边界（锁定）：
+- prompt 渲染与 LLM 调用只发生在本模块；调用方（pipeline Stage 4 / robot / API）
+  永远看不到 prompt。
+- start_run 只写 queued 台账行，【不在本进程执行】；执行只发生在独立进程
+  channel_l_worker（Task 8），本模块提供 _execute_filter_run(db, run) 供其调用。
+  Task 8 注意：调用 _execute_filter_run 时必须用 worker 自己的 SessionLocal
+  构造会话传入；本函数内部负责状态机推进与 commit。
+- 运行进度不设进程内回调：执行在 worker 进程，进度经 progress JSONB 轮询
+  到达 SSE（Task 10）。
+
+错误码约定（写入 result_summary["error_code"] 与 error_message）：
+- llm_key_missing：LLM_API_KEY 未配置
+- circuit_open：审核熔断器打开（进程本地状态，无跨进程共享）
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+import time
+import uuid as uuid_mod
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any, Literal
+
+from ..core.circuit_breaker import get_audit_breaker
+from ..core.config import settings
+from ..core.llm_client import get_audit_client
+from ..models.models import (
+    AuditIssue,
+    AuditSkill,
+    AuditSkillRun,
+    AuditSkillVersion,
+    Report,
+    Rule,
+    SystemConfig,
+    UnifiedRule,
+)
+from . import robot_service
+from .robot_service import _sanitize_untrusted_text
+
+logger = logging.getLogger(__name__)
+
+# ---- 并发与超时（与 audit_pipeline._batch_llm_review 一致）----
+_LLM_REVIEW_CONCURRENCY = 5
+_LLM_REVIEW_TIMEOUT_SEC = 300.0
+
+# ---- 配置上限（与 channel_l_markdown 校验上限一致）----
+_MAX_PER_ITEM_TIMEOUT_SEC = 300.0
+_MAX_LLM_MAX_TOKENS = 8000
+
+ONDEMAND_FLAG_KEY = "audit_channel_l_ondemand_enabled"
+_DEFAULT_FILTER_SKILL_SLUG = "filter-non-ufa-issues"
+
+_AI_SUGGESTION_PREFIX = "[通道L复核]"
+_AI_SUGGESTION_PREFIX_RE = re.compile(r"^\[通道L[^\]]*\]\s*")
+
+_SEVERITY_RANK = {"danger": 0, "warning": 1, "info": 2}
+
+# filter 占位符白名单（与 channel_l_markdown.FILTER_PLACEHOLDERS 一致）
+_TEMPLATE_PLACEHOLDER_RE = re.compile(
+    r"\{\{\s*(issue_title|issue_description|section_text|rule_description)\s*\}\}"
+)
+
+
+# ---------------------------------------------------------------------------
+# 异常与请求模型
+# ---------------------------------------------------------------------------
+
+
+class ChannelLConflict(Exception):
+    """同一报告已有进行中的按需运行（robot/api 的 queued/running）。"""
+
+    def __init__(self, message: str, active_run_id: str):
+        super().__init__(message)
+        self.active_run_id = active_run_id
+
+
+class ChannelLOndemandDisabled(Exception):
+    """audit_channel_l_ondemand_enabled=false：按需运行被禁用，不落 run 行。"""
+
+
+@dataclass
+class StartRunRequest:
+    report_id: str
+    skill_id: str | None = None
+    slug: str | None = None
+    skill_version_id: str | None = None  # rule_admin 试用版本
+    issue_ids: list[str] | None = None
+    persist: bool = False  # discover 试用
+    trigger: Literal["robot", "api", "pipeline"] = "api"
+    session_id: str | None = None
+    created_by: str | None = None
+    candidates: list | None = None  # pipeline IssueCandidate 列表
+    structured: Any = None  # pipeline 专用（run_filter_for_pipeline）；按需运行在 worker 内从 DB 重建上下文
+    rule_map: dict | None = None  # pipeline 专用；按需运行在 worker 内从 DB 重解析规则
+
+
+# ---------------------------------------------------------------------------
+# 小工具
+# ---------------------------------------------------------------------------
+
+
+def _to_uuid(value):
+    if value is None or isinstance(value, uuid_mod.UUID):
+        return value
+    return uuid_mod.UUID(str(value))
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def read_ondemand_enabled(db) -> bool:
+    """读取 audit_channel_l_ondemand_enabled。
+
+    仅明确 "false"（大小写不敏感、去空白）为禁用；key 缺失、其他值或读取
+    异常均默认开启（fail-open，与 U/B/C 通道开关口径一致）。
+    """
+    try:
+        row = db.query(SystemConfig).filter(SystemConfig.key == ONDEMAND_FLAG_KEY).first()
+    except Exception:
+        logger.warning("[ChannelL] 读取 %s 失败，默认开启", ONDEMAND_FLAG_KEY, exc_info=True)
+        return True
+    if row is None:
+        return True
+    return (row.value or "").strip().lower() != "false"
+
+
+def is_ufa_rule_code(code: str | None) -> bool:
+    """UFA 判定只认真实业务码的 UFA- 前缀。"""
+    return isinstance(code, str) and code.startswith("UFA-")
+
+
+def _lookup_issue_rule(db, issue: AuditIssue):
+    """按 rule_id → Rule，其次 unified_rule_id → UnifiedRule 查找规则行。"""
+    if issue.rule_id:
+        rule = db.query(Rule).filter(Rule.id == issue.rule_id).first()
+        if rule is not None:
+            return rule
+    if issue.unified_rule_id:
+        return db.query(UnifiedRule).filter(UnifiedRule.id == issue.unified_rule_id).first()
+    return None
+
+
+def resolve_issue_rule_code(db, issue: AuditIssue) -> str | None:
+    """已落库 issue 的唯一规则码解析器：rule_id → Rule.code 优先，
+    其次 unified_rule_id → UnifiedRule.code。
+
+    无法解析返回 None —— 绝不把 data_validator 来源或 UUID 当作 UFA，
+    无法解析的规则码也绝不假设为 UFA。
+    """
+    obj = _lookup_issue_rule(db, issue)
+    code = getattr(obj, "code", None) if obj is not None else None
+    return code or None
+
+
+def apply_channel_l_prefix(existing: str | None, reasoning: str) -> str:
+    """幂等写入 [通道L…] 前缀：先剥离旧前缀再写入新内容，重复运行不叠加。"""
+    body = _AI_SUGGESTION_PREFIX_RE.sub("", existing or "").strip()
+    content = (reasoning or "").strip() or body
+    return f"{_AI_SUGGESTION_PREFIX} {content}" if content else _AI_SUGGESTION_PREFIX
+
+
+# ---------------------------------------------------------------------------
+# 配置解析（config.llm / config.scope，数值封顶到系统上限）
+# ---------------------------------------------------------------------------
+
+
+def _resolve_llm_config(version: AuditSkillVersion | None) -> dict:
+    cfg = (version.config or {}) if version is not None else {}
+    llm = cfg.get("llm") or {}
+
+    def _num(value, default, cast):
+        try:
+            return cast(value)
+        except (TypeError, ValueError):
+            return default
+
+    temperature = _num(llm.get("temperature"), 0.1, float)
+    max_tokens = max(1, min(_num(llm.get("max_tokens"), 2000, int), _MAX_LLM_MAX_TOKENS))
+    per_item_timeout = max(
+        1.0, min(_num(llm.get("per_item_timeout_sec"), 30.0, float), _MAX_PER_ITEM_TIMEOUT_SEC)
+    )
+    return {
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        "per_item_timeout_sec": per_item_timeout,
+    }
+
+
+def _resolve_scope_config(version: AuditSkillVersion | None) -> dict:
+    cfg = (version.config or {}) if version is not None else {}
+    scope = cfg.get("scope") or {}
+    max_candidates = scope.get("max_candidates")
+    if isinstance(max_candidates, bool) or not isinstance(max_candidates, int):
+        max_candidates = None
+    if max_candidates is not None and max_candidates <= 0:
+        max_candidates = None
+    return {"max_candidates": max_candidates}
+
+
+def _truncate_candidates(items: list, max_candidates: int | None) -> tuple[list[int], int]:
+    """范围截断：severity（danger>warning>info）再 created_at 升序，保留前 N 个。
+
+    返回 (保留项的原始下标列表, 丢弃数)。候选无 created_at 时保持稳定顺序。
+    """
+    if max_candidates is None or len(items) <= max_candidates:
+        return list(range(len(items))), 0
+
+    def _key(i: int):
+        severity = getattr(items[i], "severity", "") or ""
+        created = getattr(items[i], "created_at", None)
+        # timestamp 化避免 naive/aware datetime 直接比较
+        created_ts = created.timestamp() if created is not None else float("inf")
+        return (_SEVERITY_RANK.get(severity, 3), created_ts, i)
+
+    kept = sorted(range(len(items)), key=_key)[:max_candidates]
+    return sorted(kept), len(items) - len(kept)
+
+
+# ---------------------------------------------------------------------------
+# LLM 调用（渲染与调用只在本模块；两条路径共享清理/限流/封顶/熔断横切层）
+# ---------------------------------------------------------------------------
+
+
+def _render_filter_template(template: str, values: dict[str, str]) -> str:
+    return _TEMPLATE_PLACEHOLDER_RE.sub(lambda m: values.get(m.group(1), ""), template)
+
+
+async def _llm_review_item(
+    *,
+    version: AuditSkillVersion | None,
+    llm_cfg: dict,
+    issue_title: str,
+    issue_description: str,
+    section_text: str,
+    rule_description: str,
+    review_fn,
+) -> tuple[dict, dict]:
+    """单次复核调用，返回 (review, usage)。
+
+    路径 1（user_prompt_template 非空）：本模块按白名单渲染模板，
+    system_prompt 作 system 消息 + 渲染结果作 user 消息，直接调
+    get_audit_client().chat_json()（不经 call_llm_for_review）。
+    路径 2（模板为空/缺失）：薄回退 call_llm_for_review 内置默认 prompt
+    （其签名冻结，原样复用；不可信文本清理由其内部完成）。
+    """
+    template = ((getattr(version, "user_prompt_template", "") or "") if version else "").strip()
+    if template:
+        rendered = _render_filter_template(
+            template,
+            {
+                "issue_title": _sanitize_untrusted_text(issue_title or "", 200),
+                "issue_description": _sanitize_untrusted_text(issue_description or "", 1000),
+                "section_text": _sanitize_untrusted_text(section_text or "", 3000),
+                "rule_description": _sanitize_untrusted_text(rule_description or "无", 1000),
+            },
+        )
+        messages = [
+            {"role": "system", "content": (version.system_prompt or "")},
+            {"role": "user", "content": rendered},
+        ]
+        client = get_audit_client()
+        response = await client.chat_json(
+            messages,
+            temperature=llm_cfg["temperature"],
+            max_tokens=llm_cfg["max_tokens"],
+            timeout=llm_cfg["per_item_timeout_sec"],
+        )
+        data = response.get("data") or {}
+        usage = response.get("usage") or {}
+        if "confirmed" in data:
+            try:
+                confidence = float(data.get("confidence", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                confidence = 0.0
+            review = {
+                "confirmed": data.get("confirmed"),
+                "reasoning": data.get("reasoning", ""),
+                "confidence": confidence,
+            }
+        else:
+            review = {
+                "confirmed": None,
+                "reasoning": "LLM 返回 JSON 缺少 confirmed 字段",
+                "confidence": 0.0,
+            }
+        return review, usage
+
+    review = await review_fn(
+        issue_title=issue_title or "",
+        issue_description=issue_description or "",
+        section_text=section_text or "",
+        rule_description=rule_description or "",
+    )
+    return review, {}
+
+
+def _accumulate_usage(meter: dict, usage: dict) -> None:
+    for out_key, usage_key in (("prompt", "prompt_tokens"), ("completion", "completion_tokens")):
+        try:
+            meter[out_key] += int(usage.get(usage_key) or 0)
+        except (TypeError, ValueError):
+            pass
+
+
+async def _review_candidates(
+    *,
+    candidates: list,
+    structured,
+    rule_map: dict | None,
+    version: AuditSkillVersion | None,
+    review_fn,
+    meter: dict,
+) -> list[dict | None]:
+    """批量并发复核核心循环 —— 结果形状与 audit_pipeline._batch_llm_review 逐字节一致：
+
+    - None → LLM 明确否决（confirmed=false），调用方跳过；
+    - {"ai_suggestion": str, "skip": False} → confirmed=true，保留；
+    - {..., "unreviewed": True} → confirmed=null/超时，保留并标记未复核。
+    """
+    llm_cfg = _resolve_llm_config(version)
+    semaphore = asyncio.Semaphore(_LLM_REVIEW_CONCURRENCY)
+    results: list[dict | None] = [None] * len(candidates)
+
+    section_texts: dict[str, str] = {}
+    for sec in (getattr(structured, "sections", None) or []):
+        sec_id = getattr(sec, "id", None)
+        if sec_id is not None:
+            section_texts[sec_id] = getattr(sec, "full_text", "") or ""
+
+    async def _review_one(idx: int, candidate) -> None:
+        # Channel U 确定性勾稽结果不做 LLM 否决（无条件绕过）
+        if is_ufa_rule_code(getattr(candidate, "rule_code", None)):
+            results[idx] = {"ai_suggestion": None, "skip": False}
+            return
+        rule_obj = (rule_map or {}).get(candidate.rule_code)
+        if not rule_obj:
+            # 无对应规则，不做复核，保留 issue
+            results[idx] = {"ai_suggestion": None, "skip": False}
+            return
+
+        async with semaphore:
+            meter["llm_calls"] += 1
+            try:
+                review, usage = await asyncio.wait_for(
+                    _llm_review_item(
+                        version=version,
+                        llm_cfg=llm_cfg,
+                        issue_title=candidate.title,
+                        issue_description=candidate.description,
+                        section_text=section_texts.get(candidate.section_id, ""),
+                        rule_description=getattr(rule_obj, "description", "") or "",
+                        review_fn=review_fn,
+                    ),
+                    timeout=llm_cfg["per_item_timeout_sec"],
+                )
+                _accumulate_usage(meter, usage)
+            except asyncio.TimeoutError:
+                review = {"confirmed": None, "reasoning": "LLM 复核超时", "confidence": 0.0}
+            except Exception:
+                # LLM 失败不阻塞，保留 issue 但无复核建议
+                results[idx] = {"ai_suggestion": None, "skip": False}
+                return
+
+            confirmed = review.get("confirmed")
+            if confirmed is False:
+                results[idx] = None  # 标记跳过
+            elif confirmed is None:
+                results[idx] = {
+                    "ai_suggestion": "[未复核] " + (review.get("reasoning") or ""),
+                    "skip": False,
+                    "unreviewed": True,
+                }
+            else:
+                results[idx] = {"ai_suggestion": review.get("reasoning", ""), "skip": False}
+
+    tasks = [_review_one(i, candidate) for i, candidate in enumerate(candidates)]
+    try:
+        await asyncio.wait_for(asyncio.gather(*tasks), timeout=_LLM_REVIEW_TIMEOUT_SEC)
+    except asyncio.TimeoutError:
+        logger.warning(
+            "[ChannelL] LLM 复核总超时 (%ss)，已完成部分保留，未完成标记未复核",
+            _LLM_REVIEW_TIMEOUT_SEC,
+        )
+        for i in range(len(results)):
+            if results[i] is None:
+                results[i] = {
+                    "ai_suggestion": "[未复核] LLM 复核超时",
+                    "skip": False,
+                    "unreviewed": True,
+                }
+    return results
+
+
+# ---------------------------------------------------------------------------
+# 台账读写
+# ---------------------------------------------------------------------------
+
+
+def _resolve_skill_version(db, req: StartRunRequest) -> tuple[AuditSkill, AuditSkillVersion]:
+    if req.skill_version_id:
+        version = db.get(AuditSkillVersion, _to_uuid(req.skill_version_id))
+        if version is None:
+            raise ValueError(f"技能版本不存在: {req.skill_version_id}")
+        skill = db.get(AuditSkill, version.skill_id)
+        if skill is None:
+            raise ValueError(f"技能版本 {req.skill_version_id} 对应的技能不存在")
+        return skill, version
+
+    skill = None
+    if req.skill_id:
+        skill = db.get(AuditSkill, _to_uuid(req.skill_id))
+    elif req.slug:
+        skill = db.query(AuditSkill).filter(AuditSkill.slug == req.slug).first()
+    else:
+        raise ValueError("skill_id / slug / skill_version_id 至少提供一个")
+    if skill is None:
+        raise ValueError(f"技能不存在: {req.skill_id or req.slug}")
+    if skill.status != "published" or skill.published_version_id is None:
+        raise ValueError(f"技能未发布: {skill.slug}")
+    version = db.get(AuditSkillVersion, skill.published_version_id)
+    if version is None:
+        raise ValueError(f"技能 {skill.slug} 的发布版本缺失")
+    return skill, version
+
+
+async def start_run(db, req: StartRunRequest) -> AuditSkillRun:
+    """写入 queued 台账行（仅此）；执行 exclusively 在 channel_l_worker（Task 8）。
+
+    - 非 pipeline trigger 先过 ondemand 开关（禁用 → ChannelLOndemandDisabled，不落行）；
+    - per-report 活跃锁：lock check + queued insert 在同一事务内完成，
+      先 SELECT ... FOR UPDATE 锁住报告行（PG 下串行化同报告的并发 start_run；
+      SQLite 忽略 FOR UPDATE 但保持单事务原子性），再查活跃运行并插入；
+    - pipeline trigger 不参与锁检查（pipeline 旁路）。
+    """
+    if req.trigger not in ("robot", "api", "pipeline"):
+        raise ValueError(f"未知 trigger: {req.trigger}")
+    if req.trigger != "pipeline" and not read_ondemand_enabled(db):
+        raise ChannelLOndemandDisabled(
+            f"通道 L 按需运行已禁用（{ONDEMAND_FLAG_KEY}=false）"
+        )
+
+    skill, version = _resolve_skill_version(db, req)
+    report_id = _to_uuid(req.report_id)
+
+    if req.trigger != "pipeline":
+        report = db.query(Report).filter(Report.id == report_id).with_for_update().first()
+        if report is None:
+            db.rollback()
+            raise ValueError(f"报告不存在: {req.report_id}")
+        active = (
+            db.query(AuditSkillRun)
+            .filter(
+                AuditSkillRun.report_id == report_id,
+                AuditSkillRun.status.in_(("queued", "running")),
+                AuditSkillRun.trigger.in_(("robot", "api")),
+            )
+            .first()
+        )
+        if active is not None:
+            db.rollback()  # 释放 FOR UPDATE 行锁
+            raise ChannelLConflict(
+                f"报告 {req.report_id} 已有进行中的通道 L 运行: {active.id}",
+                active_run_id=str(active.id),
+            )
+
+    run = AuditSkillRun(
+        id=uuid_mod.uuid4(),
+        skill_id=skill.id,
+        skill_version_id=version.id,
+        report_id=report_id,
+        session_id=req.session_id,
+        trigger=req.trigger,
+        status="queued",
+        progress={"done": 0, "total": 0, "message": ""},
+        result_summary={
+            "input": {
+                "issue_ids": list(req.issue_ids) if req.issue_ids else None,
+                "persist": bool(req.persist),
+            }
+        },
+        created_by=_to_uuid(req.created_by),
+    )
+    db.add(run)
+    db.commit()
+    db.refresh(run)
+    logger.info(
+        "[ChannelL] 运行已入队 run_id=%s skill_version_id=%s report_id=%s trigger=%s",
+        run.id,
+        version.id,
+        report_id,
+        req.trigger,
+    )
+    return run
+
+
+async def get_run(db, run_id: str) -> AuditSkillRun | None:
+    return db.get(AuditSkillRun, _to_uuid(run_id))
+
+
+async def cancel_run(db, run_id: str, user_id: str) -> AuditSkillRun:
+    run = db.get(AuditSkillRun, _to_uuid(run_id))
+    if run is None:
+        raise ValueError(f"运行不存在: {run_id}")
+    if run.status not in ("queued", "running"):
+        raise ValueError(f"运行已结束，无法取消: status={run.status}")
+    run.status = "cancelled"
+    run.finished_at = _now()
+    db.commit()
+    db.refresh(run)
+    logger.info("[ChannelL] 运行已取消 run_id=%s by=%s", run.id, user_id)
+    return run
+
+
+async def list_runs(
+    db, *, report_id: str | None = None, status: str | None = None, limit: int = 50
+) -> list[AuditSkillRun]:
+    query = db.query(AuditSkillRun)
+    if report_id is not None:
+        query = query.filter(AuditSkillRun.report_id == _to_uuid(report_id))
+    if status is not None:
+        query = query.filter(AuditSkillRun.status == status)
+    try:
+        limit = max(1, min(int(limit), 500))
+    except (TypeError, ValueError):
+        limit = 50
+    return query.order_by(AuditSkillRun.created_at.desc()).limit(limit).all()
+
+
+# ---------------------------------------------------------------------------
+# pipeline 入口（Stage 4 / Task 5）
+# ---------------------------------------------------------------------------
+
+
+def _load_default_filter_version(db) -> AuditSkillVersion | None:
+    if db is None:
+        return None
+    skill = db.query(AuditSkill).filter(AuditSkill.slug == _DEFAULT_FILTER_SKILL_SLUG).first()
+    if skill is None or skill.published_version_id is None:
+        return None
+    return db.get(AuditSkillVersion, skill.published_version_id)
+
+
+def _finish_pipeline_run(
+    db,
+    run: AuditSkillRun | None,
+    *,
+    status: str,
+    error_code: str | None,
+    meter: dict,
+    extra: dict,
+    started: float,
+) -> None:
+    """收尾 pipeline 台账行。只 flush 不 commit —— 事务边界归调用方（pipeline）。"""
+    summary = {
+        "llm_calls": meter["llm_calls"],
+        "token_usage": {"prompt": meter["prompt"], "completion": meter["completion"]},
+        "elapsed_ms": int((time.monotonic() - started) * 1000),
+    }
+    summary.update(extra)
+    if error_code:
+        summary["error_code"] = error_code
+    if run is None:
+        return
+    run.status = status
+    run.finished_at = _now()
+    total = int(extra.get("total") or 0)
+    run.progress = {"done": total, "total": total, "message": status}
+    run.result_summary = summary
+    if error_code:
+        run.error_message = error_code
+    try:
+        db.flush()
+    except Exception:
+        db.rollback()
+        logger.warning("[ChannelL] pipeline 运行台账写入失败（不影响过滤结果）", exc_info=True)
+    logger.info(
+        "[ChannelL] pipeline filter 完成 run_id=%s skill_version_id=%s report_id=%s "
+        "status=%s elapsed_ms=%s llm_calls=%s",
+        run.id,
+        run.skill_version_id,
+        run.report_id,
+        status,
+        summary["elapsed_ms"],
+        meter["llm_calls"],
+    )
+
+
+def _circuit_open_entry(candidate, rule_map: dict | None) -> dict:
+    """熔断打开时的逐项结果，与今日逐项调用失败（confirmed=None）等价。"""
+    if is_ufa_rule_code(getattr(candidate, "rule_code", None)):
+        return {"ai_suggestion": None, "skip": False}
+    if not (rule_map or {}).get(candidate.rule_code):
+        return {"ai_suggestion": None, "skip": False}
+    return {
+        "ai_suggestion": "[未复核] LLM 调用失败：circuit_open",
+        "skip": False,
+        "unreviewed": True,
+    }
+
+
+async def run_filter_for_pipeline(
+    db=None,
+    report_id: str | None = None,
+    candidates: list | None = None,
+    structured: Any = None,
+    rule_map: dict | None = None,
+    created_by: str | None = None,
+    trigger: str = "pipeline",
+    skill_version: AuditSkillVersion | None = None,
+    call_llm_for_review=None,
+) -> list[dict | None]:
+    """Pipeline 专用 filter 入口（Stage 4 / Task 5 接线处）。
+
+    - 创建 audit_skill_run(trigger=pipeline, status=running)，无 queued 态；
+      db / report_id / 技能版本任一缺失时跳过台账写入（不影响过滤结果）；
+    - 不做 per-report 活跃锁检查（pipeline 旁路）；
+    - 返回与 audit_pipeline._batch_llm_review 完全一致的结果列表；
+    - 缺 LLM key / 熔断打开不使 pipeline 失败（保持今日「跳过/未复核但保留」行为），
+      台账记 failed + error_code。
+    """
+    started = time.monotonic()
+    candidates = list(candidates or [])
+    version = skill_version or _load_default_filter_version(db)
+    review_fn = call_llm_for_review or robot_service.call_llm_for_review
+
+    run = None
+    if db is not None and report_id is not None and version is not None:
+        run = AuditSkillRun(
+            id=uuid_mod.uuid4(),
+            skill_id=version.skill_id,
+            skill_version_id=version.id,
+            report_id=_to_uuid(report_id),
+            trigger=trigger,
+            status="running",
+            progress={"done": 0, "total": len(candidates), "message": "running"},
+            result_summary={},
+            started_at=_now(),
+            created_by=_to_uuid(created_by),
+        )
+        db.add(run)
+        try:
+            db.flush()
+        except Exception:
+            db.rollback()
+            logger.warning("[ChannelL] pipeline 运行台账创建失败（不影响过滤结果）", exc_info=True)
+            run = None
+    elif db is not None and report_id is not None and version is None:
+        logger.warning(
+            "[ChannelL] 默认 filter 技能（%s）未发布，跳过 pipeline 台账写入",
+            _DEFAULT_FILTER_SKILL_SLUG,
+        )
+
+    meter = {"llm_calls": 0, "prompt": 0, "completion": 0}
+    scope = _resolve_scope_config(version)
+
+    # 门 1：缺 LLM key —— pipeline 保持今日「跳过复核、全部保留」行为
+    if not getattr(settings, "LLM_API_KEY", ""):
+        results = [{"ai_suggestion": None, "skip": False} for _ in candidates]
+        _finish_pipeline_run(
+            db,
+            run,
+            status="failed",
+            error_code="llm_key_missing",
+            meter=meter,
+            extra={"total": len(candidates), "truncated": False, "dropped": 0},
+            started=started,
+        )
+        return results
+
+    # 门 2：熔断器打开（进程本地）—— 结果与逐项调用失败等价
+    if not get_audit_breaker().allow():
+        results = [_circuit_open_entry(c, rule_map) for c in candidates]
+        _finish_pipeline_run(
+            db,
+            run,
+            status="failed",
+            error_code="circuit_open",
+            meter=meter,
+            extra={"total": len(candidates), "truncated": False, "dropped": 0},
+            started=started,
+        )
+        return results
+
+    kept_idx, dropped = _truncate_candidates(candidates, scope["max_candidates"])
+    kept_set = set(kept_idx)
+    subset = [candidates[i] for i in kept_idx]
+    sub_results = await _review_candidates(
+        candidates=subset,
+        structured=structured,
+        rule_map=rule_map,
+        version=version,
+        review_fn=review_fn,
+        meter=meter,
+    )
+
+    results: list[dict | None] = [None] * len(candidates)
+    for pos, orig_idx in enumerate(kept_idx):
+        results[orig_idx] = sub_results[pos]
+    for i in range(len(candidates)):
+        if i not in kept_set:
+            results[i] = {
+                "ai_suggestion": "[未复核] 超出本次复核条数上限",
+                "skip": False,
+                "unreviewed": True,
+            }
+
+    rejected = sum(1 for r in results if r is None)
+    unreviewed = sum(1 for r in results if r and r.get("unreviewed"))
+    confirmed = len(results) - rejected - unreviewed
+    _finish_pipeline_run(
+        db,
+        run,
+        status="succeeded",
+        error_code=None,
+        meter=meter,
+        extra={
+            "total": len(candidates),
+            "confirmed": confirmed,
+            "rejected": rejected,
+            "unreviewed": unreviewed,
+            "truncated": dropped > 0,
+            "dropped": dropped,
+        },
+        started=started,
+    )
+    return results
+
+
+# ---------------------------------------------------------------------------
+# worker 执行器（Task 8 调用；本任务只提供执行函数，不接任何进程内触发）
+# ---------------------------------------------------------------------------
+
+
+def _load_report_section_texts(db, report_id) -> dict[str, str]:
+    """按需运行的章节上下文重建：从 report.parsed_structure 取 sections。"""
+    report = db.query(Report).filter(Report.id == report_id).first()
+    texts: dict[str, str] = {}
+    parsed = (report.parsed_structure or {}) if report is not None else {}
+    for sec in parsed.get("sections") or []:
+        if isinstance(sec, dict) and sec.get("id"):
+            texts[str(sec["id"])] = sec.get("full_text") or ""
+    return texts
+
+
+async def _execute_filter_run(db, run: AuditSkillRun) -> AuditSkillRun:
+    """filter 运行执行器 —— 仅供独立进程 channel_l_worker（Task 8）调用。
+
+    调用约定（Task 8 必读）：
+    - 必须用 worker 自己的 SessionLocal 构造会话传入；不得在 API 进程内
+      以 asyncio.create_task / BackgroundTasks 触发本函数；
+    - 状态机：queued → running → succeeded / partial / failed，
+      由本函数推进并 commit；
+    - 按需路径对已落库 issue：永不改 audit_issue.status、永不删除，
+      只写 run.result_summary 与（confirmed=true 时的）ai_suggestion。
+    """
+    started = time.monotonic()
+    version = db.get(AuditSkillVersion, run.skill_version_id)
+
+    def _fail(error_code: str, message: str) -> AuditSkillRun:
+        summary = dict(run.result_summary or {})
+        summary.update(
+            {
+                "error_code": error_code,
+                "llm_calls": 0,
+                "token_usage": {"prompt": 0, "completion": 0},
+                "elapsed_ms": int((time.monotonic() - started) * 1000),
+            }
+        )
+        run.status = "failed"
+        run.finished_at = _now()
+        run.result_summary = summary
+        run.error_message = message
+        db.commit()
+        logger.warning(
+            "[ChannelL] 运行失败 run_id=%s skill_version_id=%s report_id=%s error_code=%s",
+            run.id,
+            run.skill_version_id,
+            run.report_id,
+            error_code,
+        )
+        return run
+
+    if not getattr(settings, "LLM_API_KEY", ""):
+        return _fail("llm_key_missing", "LLM_API_KEY 未配置")
+    if not get_audit_breaker().allow():
+        return _fail("circuit_open", "审核熔断器打开")
+
+    run.status = "running"
+    run.started_at = _now()
+    db.commit()
+
+    # ---- 范围：已落库问题（永不改 status、永不删除）----
+    query = db.query(AuditIssue).filter(AuditIssue.report_id == run.report_id)
+    input_scope = (run.result_summary or {}).get("input") or {}
+    issue_ids = input_scope.get("issue_ids") or None
+    if issue_ids:
+        wanted = [_to_uuid(i) for i in issue_ids]
+        query = query.filter(AuditIssue.id.in_(wanted))
+    issues = query.all()
+
+    scope = _resolve_scope_config(version)
+    kept_idx, dropped = _truncate_candidates(issues, scope["max_candidates"])
+    kept = [issues[i] for i in kept_idx]
+
+    section_texts = _load_report_section_texts(db, run.report_id)
+    llm_cfg = _resolve_llm_config(version)
+    review_fn = robot_service.call_llm_for_review
+    meter = {"llm_calls": 0, "prompt": 0, "completion": 0}
+    counts = {"confirmed": 0, "rejected": 0, "unreviewed": 0, "bypassed_ufa": 0, "item_errors": 0}
+    timed_out = False
+    semaphore = asyncio.Semaphore(_LLM_REVIEW_CONCURRENCY)
+
+    async def _review_issue(issue: AuditIssue) -> None:
+        rule_obj = _lookup_issue_rule(db, issue)
+        rule_code = getattr(rule_obj, "code", None) if rule_obj is not None else None
+        # UFA 无条件绕过（与 config.scope.skip_ufa 无关）
+        if is_ufa_rule_code(rule_code):
+            counts["bypassed_ufa"] += 1
+            return
+        rule_description = (getattr(rule_obj, "description", "") or "") if rule_obj else ""
+
+        async with semaphore:
+            meter["llm_calls"] += 1
+            try:
+                review, usage = await asyncio.wait_for(
+                    _llm_review_item(
+                        version=version,
+                        llm_cfg=llm_cfg,
+                        issue_title=issue.title or "",
+                        issue_description=issue.description or "",
+                        section_text=section_texts.get(issue.section or "", ""),
+                        rule_description=rule_description,
+                        review_fn=review_fn,
+                    ),
+                    timeout=llm_cfg["per_item_timeout_sec"],
+                )
+                _accumulate_usage(meter, usage)
+            except asyncio.TimeoutError:
+                review = {"confirmed": None, "reasoning": "LLM 复核超时", "confidence": 0.0}
+            except Exception:
+                counts["item_errors"] += 1
+                logger.warning(
+                    "[ChannelL] 单项复核异常 run_id=%s issue_id=%s",
+                    run.id,
+                    issue.id,
+                    exc_info=True,
+                )
+                return
+
+        confirmed = review.get("confirmed")
+        if confirmed is True:
+            issue.ai_suggestion = apply_channel_l_prefix(
+                issue.ai_suggestion, review.get("reasoning") or ""
+            )
+            counts["confirmed"] += 1
+        elif confirmed is False:
+            counts["rejected"] += 1
+        else:
+            counts["unreviewed"] += 1
+
+    tasks = [_review_issue(issue) for issue in kept]
+    try:
+        await asyncio.wait_for(asyncio.gather(*tasks), timeout=_LLM_REVIEW_TIMEOUT_SEC)
+    except asyncio.TimeoutError:
+        timed_out = True
+        logger.warning(
+            "[ChannelL] 按需复核总超时 (%ss) run_id=%s", _LLM_REVIEW_TIMEOUT_SEC, run.id
+        )
+
+    summary = dict(run.result_summary or {})  # 保留 queued 时写入的 input 范围
+    summary.update(
+        {
+            "total": len(issues),
+            "reviewed_scope": len(kept),
+            "confirmed": counts["confirmed"],
+            "rejected": counts["rejected"],
+            "unreviewed": counts["unreviewed"],
+            "bypassed_ufa": counts["bypassed_ufa"],
+            "item_errors": counts["item_errors"],
+            "truncated": dropped > 0,
+            "dropped": dropped,
+            "llm_calls": meter["llm_calls"],
+            "token_usage": {"prompt": meter["prompt"], "completion": meter["completion"]},
+            "elapsed_ms": int((time.monotonic() - started) * 1000),
+        }
+    )
+    if timed_out:
+        summary["timeout"] = True
+    run.result_summary = summary
+    run.progress = {"done": len(kept), "total": len(issues), "message": "done"}
+    run.status = "partial" if (counts["item_errors"] or timed_out) else "succeeded"
+    run.finished_at = _now()
+    db.commit()
+    logger.info(
+        "[ChannelL] 运行完成 run_id=%s skill_version_id=%s report_id=%s status=%s "
+        "elapsed_ms=%s confirmed=%s rejected=%s unreviewed=%s bypassed_ufa=%s "
+        "item_errors=%s llm_calls=%s",
+        run.id,
+        run.skill_version_id,
+        run.report_id,
+        run.status,
+        summary["elapsed_ms"],
+        counts["confirmed"],
+        counts["rejected"],
+        counts["unreviewed"],
+        counts["bypassed_ufa"],
+        counts["item_errors"],
+        meter["llm_calls"],
+    )
+    return run

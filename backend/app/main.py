@@ -232,12 +232,16 @@ async def health():
 
     # 规则修订号（DB 查询，失败时不影响 health）
     revision = 0
+    # 通道 L 按需开关（缺失或读取失败默认开启）
+    channel_l_ondemand = True
     try:
         from .core.database import SessionLocal
         from .services.rule_version_service import get_current_ruleset_revision
+        from .services.channel_l_runtime import read_ondemand_enabled
         db = SessionLocal()
         try:
             revision = get_current_ruleset_revision(db)
+            channel_l_ondemand = read_ondemand_enabled(db)
         finally:
             db.close()
     except Exception:
@@ -248,6 +252,7 @@ async def health():
         "version": "1.1.0",
         "worker_id": worker_id,
         "ruleset_revision": revision,
+        "channel_l_ondemand_enabled": channel_l_ondemand,
         "rules_loaded": ufa_status.get("loaded", False),
         "rules_source": "db",
         "extract_pipeline": fx_status,
