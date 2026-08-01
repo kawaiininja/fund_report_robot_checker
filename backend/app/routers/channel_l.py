@@ -14,12 +14,15 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import PlainTextResponse
 from sqlalchemy.orm import Session
 
+from ..core.data_access import require_report_access
 from ..core.database import get_db
 from ..core.rbac import ROLE_HIERARCHY
 from ..core.security import get_current_user, require_role
-from ..models.models import AuditSkill, AuditSkillVersion, User
+from ..models.models import AuditSkill, AuditSkillRun, AuditSkillVersion, User
 from ..schemas.channel_l import (
     RollbackRequest,
+    RunCreate,
+    RunOut,
     SkillCreate,
     SkillListOut,
     SkillOut,
@@ -28,6 +31,7 @@ from ..schemas.channel_l import (
     VersionOut,
     VersionPatch,
 )
+from ..services import channel_l_runtime as rt
 from ..services import channel_l_skills as svc
 
 router = APIRouter()
@@ -87,6 +91,62 @@ def _map_service_errors(e: Exception) -> HTTPException:
     if isinstance(e, ValueError):
         return _err(400, "VALIDATION_ERROR", str(e))
     raise e  # pragma: no cover
+
+
+# ---- 按需运行辅助 ----
+
+
+def _get_report_or_404(db: Session, user: User, report_id) -> None:
+    """报告存在性与数据权限检查：不存在与无权访问统一归一化为 404（反枚举）。"""
+    try:
+        require_report_access(db, user, report_id)
+    except HTTPException:
+        raise _err(404, "NOT_FOUND", "报告不存在")
+
+
+def _can_access_run(db: Session, user: User, run: AuditSkillRun) -> bool:
+    """运行可见性：触发者 / rule_admin+ / 对该报告有数据权限的 auditor。"""
+    if run.created_by is not None and str(run.created_by) == str(user.id):
+        return True
+    if _is_rule_admin(user):
+        return True
+    try:
+        require_report_access(db, user, run.report_id)
+    except HTTPException:
+        return False
+    return True
+
+
+def _run_out(db: Session, run: AuditSkillRun, skill: AuditSkill | None = None) -> RunOut:
+    if skill is None:
+        skill = db.get(AuditSkill, run.skill_id)
+    return RunOut(
+        run_id=str(run.id),
+        status=run.status,
+        skill_id=str(run.skill_id),
+        skill_version_id=str(run.skill_version_id),
+        mode=skill.mode if skill is not None else "",
+        report_id=str(run.report_id),
+        trigger=run.trigger,
+        progress=dict(run.progress or {}),
+        result_summary=dict(run.result_summary or {}),
+        error_message=run.error_message,
+        attempt_count=run.attempt_count or 0,
+        created_by=str(run.created_by) if run.created_by else None,
+        created_at=run.created_at.isoformat() if run.created_at else None,
+        started_at=run.started_at.isoformat() if run.started_at else None,
+        finished_at=run.finished_at.isoformat() if run.finished_at else None,
+    )
+
+
+def _runs_out(db: Session, rows: list[AuditSkillRun]) -> list[RunOut]:
+    skill_ids = {r.skill_id for r in rows}
+    skills = (
+        {s.id: s for s in db.query(AuditSkill).filter(AuditSkill.id.in_(skill_ids)).all()}
+        if skill_ids
+        else {}
+    )
+    return [_run_out(db, r, skills.get(r.skill_id)) for r in rows]
 
 
 # ---- 技能 ----
@@ -305,3 +365,116 @@ async def export_skill(
     except (ValueError, svc.SkillNotFound, svc.SkillConflict) as e:
         raise _map_service_errors(e)
     return PlainTextResponse(text, media_type="text/markdown; charset=utf-8")
+
+
+# ---- 按需运行（执行 exclusively 在 channel_l_worker 进程，本路由绝不执行）----
+
+
+@router.post(
+    "/channel-l/runs",
+    response_model=RunOut,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def create_run(
+    body: RunCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_role("auditor")),
+):
+    """创建按需运行：永远 202 queued（绝不同步执行返回终态）。
+
+    - skill_version_id（试用版本）仅 rule_admin+，其余角色传 → 403（路由层强制）；
+    - 报告不存在与无权访问统一 404（反枚举）；
+    - 同报告已有进行中运行 → 409 且 detail.active_run_id 指向该运行。
+    """
+    if body.skill_version_id is not None and not _is_rule_admin(current_user):
+        raise _err(403, "FORBIDDEN", "skill_version_id 仅 rule_admin 及以上可指定（试用版本）")
+    _get_report_or_404(db, current_user, body.report_id)
+    try:
+        run = await rt.start_run(
+            db,
+            rt.StartRunRequest(
+                report_id=body.report_id,
+                skill_id=body.skill_id,
+                slug=body.slug,
+                skill_version_id=body.skill_version_id,
+                issue_ids=body.issue_ids,
+                persist=body.persist,
+                trigger="api",
+                created_by=str(current_user.id),
+            ),
+        )
+    except rt.ChannelLOndemandDisabled as e:
+        raise _err(403, "ONDEMAND_DISABLED", str(e))
+    except rt.ChannelLConflict as e:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "CONFLICT", "message": str(e), "active_run_id": e.active_run_id},
+        )
+    except ValueError as e:
+        raise _err(400, "VALIDATION_ERROR", str(e))
+    return _run_out(db, run)
+
+
+@router.get("/channel-l/runs/{run_id}", response_model=RunOut)
+async def get_run(
+    run_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_role("auditor")),
+):
+    """运行详情：触发者 / rule_admin+ / 对该报告有权的 auditor 可见；其余 404。"""
+    run = await rt.get_run(db, str(run_id))
+    if run is None or not _can_access_run(db, current_user, run):
+        raise _err(404, "NOT_FOUND", "运行不存在")
+    return _run_out(db, run)
+
+
+@router.get("/channel-l/runs", response_model=list[RunOut])
+async def list_runs(
+    report_id: str | None = Query(None),
+    status_filter: str | None = Query(None, alias="status"),
+    limit: int = Query(50),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_role("auditor")),
+):
+    """运行列表：?report_id= 需报告数据权限（404 归一化）；?status= 过滤。
+
+    无 report_id 时 rule_admin+ 全量可见，其余角色仅见本人触发的运行。
+    """
+    if report_id:
+        _get_report_or_404(db, current_user, report_id)
+        rows = await rt.list_runs(db, report_id=report_id, status=status_filter, limit=limit)
+    elif _is_rule_admin(current_user):
+        rows = await rt.list_runs(db, status=status_filter, limit=limit)
+    else:
+        # 先取满上限再按 created_by 过滤，保证过滤后仍有至多 limit 条
+        rows = await rt.list_runs(db, status=status_filter, limit=500)
+        uid = str(current_user.id)
+        clamped = max(1, min(int(limit), 500))
+        rows = [r for r in rows if str(r.created_by) == uid][:clamped]
+    return _runs_out(db, rows)
+
+
+@router.post("/channel-l/runs/{run_id}/cancel", response_model=RunOut)
+async def cancel_run(
+    run_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_role("auditor")),
+):
+    """取消运行：触发者或 rule_admin+；返回取消后或当前状态（幂等）。"""
+    run = await rt.get_run(db, str(run_id))
+    if run is None:
+        raise _err(404, "NOT_FOUND", "运行不存在")
+    is_owner = run.created_by is not None and str(run.created_by) == str(current_user.id)
+    if not is_owner and not _is_rule_admin(current_user):
+        # 不可见的运行不泄露存在性；可见但无权取消 → 403
+        if _can_access_run(db, current_user, run):
+            raise _err(403, "FORBIDDEN", "仅触发者或 rule_admin 及以上可取消运行")
+        raise _err(404, "NOT_FOUND", "运行不存在")
+    try:
+        run = await rt.cancel_run(db, str(run_id), str(current_user.id))
+    except ValueError as e:
+        if "不存在" in str(e):
+            raise _err(404, "NOT_FOUND", "运行不存在")
+        # 已结束（终态竞态）：幂等返回当前状态
+        run = await rt.get_run(db, str(run_id))
+    return _run_out(db, run)

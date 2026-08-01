@@ -27,6 +27,28 @@ services:
     command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 4
     restart: unless-stopped
 
+  # Channel L 按需运行工作进程：认领 audit_skill_run 的 queued 行并执行
+  # （SKIP LOCKED 认领，API 进程绝不执行运行）。
+  # 吞吐旋钮：docker compose -f docker-compose.prod.yml up -d --scale channel-l-worker=3
+  channel-l-worker:
+    build: ./backend
+    command: python -m app.workers.channel_l_worker
+    depends_on:
+      - postgres
+    environment:
+      - DATABASE_URL=postgresql://${POSTGRES_USER:?POSTGRES_USER must be set}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@postgres:5432/auditdb
+      - LLM_API_KEY=${LLM_API_KEY:-}
+      # settings 校验要求：APP_DEBUG=false 时 JWT_SECRET 必须为非默认值（worker 不做鉴权，仅复用配置）
+      - JWT_SECRET=${JWT_SECRET:?JWT_SECRET must be set}
+      - APP_DEBUG=false
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-m", "app.workers.channel_l_worker", "--check"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+
   postgres:
     image: postgres:16
     volumes:
