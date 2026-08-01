@@ -16,7 +16,8 @@ from ..models.models import AuditIssue, AuditTask
 logger = logging.getLogger(__name__)
 
 # pipeline 自有来源：仅这些来源的问题允许在 diff/replace 中被消除/删除/覆盖；
-# channel_l（技能发现）、manual（人工登记）等外来来源永不被 pipeline 触碰
+# channel_l（技能发现）、manual（人工登记）等外来来源永不被 pipeline 触碰。
+# 注意：SQL IN (...) 不含 NULL，issue_source=NULL 的历史行同样永不消除/删除（fail-safe，force_rerun 也清不掉）
 _PIPELINE_OWNED_SOURCES = ("ai_audit", "data_validator", "rule")
 
 

@@ -131,6 +131,18 @@ def test_merge_hit_on_foreign_issue_preserves_provenance(db):
     assert rows[0].highlight_pos == {"start": 1}
 
 
+def test_null_issue_source_survives_diff_and_replace(db):
+    # issue_source=NULL 的历史行不在 IN (...) 范围内：diff 不消除、replace 不删除（fail-safe）
+    r = _report(db)
+    _seed_issue(db, r, title="t1", issue_source=None)
+    persist_pipeline_issues(db, r.id, [], mode="diff")
+    persist_pipeline_issues(db, r.id, [], mode="replace")
+    rows = db.query(AuditIssue).filter(AuditIssue.report_id == r.id).all()
+    assert len(rows) == 1
+    assert rows[0].issue_source is None
+    assert rows[0].status == "待处理"
+
+
 @pytest.fixture()
 def rule_admin_client(db):
     """以 rule_admin 角色访问的 TestClient（用户已入库）"""
