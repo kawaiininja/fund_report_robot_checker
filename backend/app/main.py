@@ -24,6 +24,7 @@ from .routers import page_config
 from .routers import dictionary
 from .routers import metrics
 from .routers import text_audit_config
+from .routers import channel_l
 
 
 @asynccontextmanager
@@ -218,6 +219,7 @@ app.include_router(page_config.router, prefix="/api/page-config", tags=["页面�
 app.include_router(dictionary.router, prefix="/api", tags=["字典管理"])
 app.include_router(metrics.router, prefix="/api", tags=["可观测性"])
 app.include_router(text_audit_config.router, prefix="/api/text-audit-config", tags=["文字审核配置"])
+app.include_router(channel_l.router, prefix="/api", tags=["通道L"])
 
 
 @app.get("/api/health")

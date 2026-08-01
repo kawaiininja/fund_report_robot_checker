@@ -177,6 +177,58 @@ def reviewer_client(db: Session):
 
 
 @pytest.fixture()
+def auditor_client(db: Session):
+    """以 auditor 角色访问的 TestClient（用户已入库）"""
+    real_user = seed_user(db, username="auditor_test", role="auditor")
+
+    def _override_get_db():
+        try:
+            yield db
+        finally:
+            pass
+
+    mock_user = SimpleNamespace(
+        id=real_user.id,
+        username=real_user.username,
+        display_name=real_user.display_name,
+        role=real_user.role,
+        is_active=True,
+        allowed_fund_codes=getattr(real_user, "allowed_fund_codes", None),
+    )
+    app.dependency_overrides[get_db] = _override_get_db
+    app.dependency_overrides[get_current_user] = lambda: mock_user
+    with TestClient(app, raise_server_exceptions=True) as c:
+        yield c
+    app.dependency_overrides.clear()
+
+
+@pytest.fixture()
+def rule_admin_client(db: Session):
+    """以 rule_admin 角色访问的 TestClient（用户已入库）"""
+    real_user = seed_user(db, username="rule_admin_test", role="rule_admin")
+
+    def _override_get_db():
+        try:
+            yield db
+        finally:
+            pass
+
+    mock_user = SimpleNamespace(
+        id=real_user.id,
+        username=real_user.username,
+        display_name=real_user.display_name,
+        role=real_user.role,
+        is_active=True,
+        allowed_fund_codes=getattr(real_user, "allowed_fund_codes", None),
+    )
+    app.dependency_overrides[get_db] = _override_get_db
+    app.dependency_overrides[get_current_user] = lambda: mock_user
+    with TestClient(app, raise_server_exceptions=True) as c:
+        yield c
+    app.dependency_overrides.clear()
+
+
+@pytest.fixture()
 def unauthenticated_client(db: Session):
     """不带认证的 TestClient（仅覆盖 DB）"""
     def _override_get_db():

@@ -1,16 +1,10 @@
 import uuid
 from datetime import date
-from types import SimpleNamespace
 
 import pytest
-from fastapi.testclient import TestClient
 
-from app.core.database import get_db
-from app.core.security import get_current_user
-from app.main import app
 from app.models.models import AuditIssue, Fund, Report
 from app.services.result_aggregator import persist_pipeline_issues
-from tests.conftest import seed_user
 
 
 def _report(db, fund_code="200001"):
@@ -141,32 +135,6 @@ def test_null_issue_source_survives_diff_and_replace(db):
     assert len(rows) == 1
     assert rows[0].issue_source is None
     assert rows[0].status == "待处理"
-
-
-@pytest.fixture()
-def rule_admin_client(db):
-    """以 rule_admin 角色访问的 TestClient（用户已入库）"""
-    real_user = seed_user(db, username="rule_admin_test", role="rule_admin")
-
-    def _override_get_db():
-        try:
-            yield db
-        finally:
-            pass
-
-    mock_user = SimpleNamespace(
-        id=real_user.id,
-        username=real_user.username,
-        display_name=real_user.display_name,
-        role=real_user.role,
-        is_active=True,
-        allowed_fund_codes=getattr(real_user, "allowed_fund_codes", None),
-    )
-    app.dependency_overrides[get_db] = _override_get_db
-    app.dependency_overrides[get_current_user] = lambda: mock_user
-    with TestClient(app, raise_server_exceptions=True) as c:
-        yield c
-    app.dependency_overrides.clear()
 
 
 @pytest.fixture()
