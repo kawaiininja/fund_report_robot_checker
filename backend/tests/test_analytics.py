@@ -242,10 +242,11 @@ class TestSummary:
         today_r = seed_report(db, fund, status="审核完成")
         yesterday_r = seed_report(db, fund, status="审核完成")
         now = datetime.now()
-        today_r.created_at = now.replace(hour=10, minute=0, second=0, microsecond=0)
-        yesterday_r.created_at = (now - timedelta(days=1)).replace(
-            hour=10, minute=0, second=0, microsecond=0
-        )
+        # 时间安全：直接使用 now（必为“今日”且不晚于查询时刻）。
+        # 原实现 now.replace(hour=10) 在 10:00 前运行时会把记录打到未来，
+        # 若端点按 <= now 过滤则漏计，导致 00:00–10:00 窗口内 flake。
+        today_r.created_at = now
+        yesterday_r.created_at = now - timedelta(days=1)
         db.add_all([today_r, yesterday_r])
         db.commit()
 
