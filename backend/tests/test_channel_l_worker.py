@@ -9,7 +9,8 @@
 - 僵死恢复：租约过期 → 重新入队（attempt_count+1）；超过最大次数 → failed
 - 执行异常 → failed + 错误摘要入账 + attempt_count+1
 - 运行中取消 → 停止派发新 LLM 调用，落 cancelled 终态，清租约
-- discover 模式 → 明确的「Task 9 实现」终态失败（占位分发）
+- discover 模式 → 分发到 runtime._execute_discover_run（Task 9 注册）；
+  未注册模式 → unknown_mode 终态失败
 - 留存：删除 >180 天运行，每报告至少保留最新 20 条；
   audit_issue.skill_run_id 随 FK ON DELETE SET NULL 置空（绝不删 issue）
 """
@@ -310,21 +311,28 @@ async def test_execute_cancelled_mid_loop(db, monkeypatch):
     assert run.lease_until is None
 
 
-async def test_execute_discover_mode_fails_not_implemented(db):
-    """discover 分发占位：明确终态失败并注明 Task 9 接入。"""
+async def test_execute_discover_mode_dispatches_to_runtime(db, monkeypatch):
+    """discover 模式分发到 runtime._execute_discover_run（Task 9 注册）。"""
     skill, ver = _make_skill(db, slug="discover-skill", mode="discover")
     report = _make_report(db)
     _make_run(db, skill, ver, report)
     run = wk.claim_next_run(db, "worker-1")
 
+    called = {}
+
+    async def fake_execute(db_, run_):
+        called["run_id"] = run_.id
+        return run_
+
+    monkeypatch.setattr(rt, "_execute_discover_run", fake_execute)
     await wk.execute_claimed_run(
         db, run, "worker-1", session_factory=_TestingSessionLocal
     )
 
+    assert called["run_id"] == run.id
     db.refresh(run)
-    assert run.status == "failed"
-    assert run.result_summary["error_code"] == "discover_not_implemented"
-    assert "Task 9" in (run.error_message or "")
+    assert run.status == "running"  # 执行器替身未推进终态；分发本身已验证
+    assert run.lease_until is None  # 正常收尾清租约
 
 
 # ---------------------------------------------------------------------------

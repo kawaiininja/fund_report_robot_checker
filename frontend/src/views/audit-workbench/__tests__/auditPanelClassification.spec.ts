@@ -96,6 +96,10 @@ describe('classifyIssue', () => {
     expect(classifyIssue(issue({ issueSource: 'ai_audit' }))).toBe('text')
   })
 
+  it('issueSource=channel_l classifies as text (mirrors ai_audit bucket)', () => {
+    expect(classifyIssue(issue({ issueSource: 'channel_l' }))).toBe('text')
+  })
+
   it('issueSource=data_validator classifies as data', () => {
     expect(classifyIssue(issue({ issueSource: 'data_validator' }))).toBe('data')
   })

@@ -146,6 +146,8 @@ export function classifyIssue(issue: Issue): 'text' | 'data' | 'general' | 'unkn
   if (issue.elementType === 'text') return 'text'
   if (issue.elementType === 'data') return 'data'
   if (issue.issueSource === 'ai_audit') return 'text'
+  // 通道 L 技能发现的是章节文字类合规问题，与 ai_audit 同桶
+  if (issue.issueSource === 'channel_l') return 'text'
   if (issue.issueSource === 'data_validator') return 'data'
 
   const ruleCode = resolveIssueRuleCode(issue)

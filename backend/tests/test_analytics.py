@@ -345,7 +345,7 @@ class TestRobotPerformance:
         resp = client.get("/api/analytics/robot-performance")
         assert resp.status_code == 200
         labels = [d["label"] for d in resp.json()["dimensions"]]
-        assert labels == ["数值勾稽", "文字审核", "规则引擎", "人工标注"]
+        assert labels == ["数值勾稽", "文字审核", "规则引擎", "人工标注", "通道 L"]
         for dim in resp.json()["dimensions"]:
             assert dim["value"] >= 50
 

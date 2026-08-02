@@ -25,6 +25,9 @@ ROBOT_DIMENSIONS = [
     {"label": "文字审核", "issue_sources": ["ai_audit"]},
     {"label": "规则引擎", "issue_sources": ["rule"]},
     {"label": "人工标注", "issue_sources": ["manual"]},
+    # 通道 L 技能发现的问题（Task 9）：无 channel_l 问题的旧数据该维度满分，
+    # 与其他通道的既有打分行为一致
+    {"label": "通道 L", "issue_sources": ["channel_l"]},
 ]
 
 

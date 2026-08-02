@@ -5,9 +5,9 @@
 职责（Task 8 锁定）：
 - 认领：SELECT ... FOR UPDATE SKIP LOCKED 取最早 queued 行，同一事务写入
   running + worker_id + lease_until + last_heartbeat_at（多副本互不抢行）；
-- 执行：经 _MODE_EXECUTORS 按技能模式分发；filter 调 runtime._execute_filter_run
-  （本模块绝不渲染 prompt / 不调 LLM client）；discover 由 Task 9 注册执行器，
-  当前为明确的「未实现」终态失败占位；
+- 执行：经 _MODE_EXECUTORS 按技能模式分发；filter 调 runtime._execute_filter_run、
+  discover 调 runtime._execute_discover_run（Task 9 注册；本模块绝不渲染
+  prompt / 不调 LLM client）；
 - 租约：执行期间看门狗协程周期性续租（lease_until / last_heartbeat_at，
   独立会话条件 UPDATE，不干扰执行器会话）；发现运行被取消则取消执行任务
   （asyncio 协作式取消，不杀进程），落 cancelled 终态并清租约；
@@ -163,9 +163,14 @@ async def _run_filter(db, run: AuditSkillRun) -> AuditSkillRun:
     return await rt._execute_filter_run(db, run)
 
 
+async def _run_discover(db, run: AuditSkillRun) -> AuditSkillRun:
+    """discover 执行器：运行时唯一入口（Task 9；调用时动态解析，便于测试替换）。"""
+    return await rt._execute_discover_run(db, run)
+
+
 _MODE_EXECUTORS = {
     "filter": _run_filter,
-    # "discover": Task 9 注册
+    "discover": _run_discover,
 }
 
 
@@ -240,13 +245,6 @@ async def execute_claimed_run(
     mode = (skill.mode or "") if skill is not None else ""
     executor = _MODE_EXECUTORS.get(mode)
     if executor is None:
-        if mode == "discover":
-            return _mark_failed(
-                db,
-                run,
-                "discover_not_implemented",
-                "discover 模式执行器将在 Task 9 接入，本次运行按未实现终止",
-            )
         return _mark_failed(db, run, "unknown_mode", f"技能模式无执行器: {mode!r}")
 
     exec_task = asyncio.create_task(executor(db, run))
