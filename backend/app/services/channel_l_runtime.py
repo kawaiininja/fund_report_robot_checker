@@ -73,6 +73,7 @@ _ERROR_CODE_MESSAGES = {
     "llm_error": "LLM 调用失败",
     "invalid_output": "LLM 输出不符合 issue_candidate_v1（缺少 issues 列表）",
     "all_candidates_rejected": "全部候选未通过 issue_candidate_v1 校验",
+    "no_reviewable_sections": "报告无可审核章节（全部表格锚定或 section_ids 未匹配）",
 }
 
 # filter 占位符白名单（与 channel_l_markdown.FILTER_PLACEHOLDERS 一致）
@@ -87,11 +88,21 @@ _DISCOVER_PLACEHOLDER_RE = re.compile(
 
 # discover 上下文预算与上限（spec §5.2 锁定）
 _DISCOVER_REPORT_META_MAX = 200
+_DISCOVER_CHAPTER_TITLE_MAX = 200
 _DISCOVER_BUNDLE_BUDGET = 60_000
 _DISCOVER_ISSUES_SUMMARY_BUDGET = 10_000
 _DISCOVER_ISSUES_SUMMARY_MAX_ITEMS = 100
 _DISCOVER_ISSUE_TITLE_IN_SUMMARY_MAX = 100
 _DISCOVER_DEFAULT_MAX_NEW_ISSUES = 50
+
+# 不可信区域内的包裹标记转义表：PDF 章节正文 / 已落库问题标题均为不可信内容，
+# 其中字面的【章节结束】等标记会提前闭合不可信区域（二次注入）；包裹前统一转义
+_WRAPPER_MARKER_ESCAPES = (
+    ("【章节开始】", "《章节开始》"),
+    ("【章节结束】", "《章节结束》"),
+    ("【已有问题开始】", "《已有问题开始》"),
+    ("【已有问题结束】", "《已有问题结束》"),
+)
 
 # 不可信材料护栏指令（锁定）：无条件前置到 discover 渲染后的 system prompt，
 # 技能作者无法关闭；措辞与 robot_service.call_llm_for_review 的安全约束对齐。
@@ -1220,15 +1231,26 @@ def _select_discover_chapters(
     return chapters
 
 
+def _escape_wrapper_markers(text: str) -> str:
+    """转义不可信内容中的包裹标记字面量（防二次注入，见 _WRAPPER_MARKER_ESCAPES）。"""
+    for raw, escaped in _WRAPPER_MARKER_ESCAPES:
+        text = text.replace(raw, escaped)
+    return text
+
+
 def _render_section_bundle(chapters: list[dict]) -> tuple[str, int]:
-    """{{section_bundle}}：每章 `## {章节标题}` + 正文（清理 + 截断 3000），
-    正文包【章节开始】/【章节结束】；总预算 60,000 字符，溢出丢弃尾部整章
-    （绝不截断章节本体）。返回 (bundle, dropped_count)。"""
+    """{{section_bundle}}：每章 `## {章节标题}`（截断 200）+ 正文（清理 + 截断
+    3000），正文包【章节开始】/【章节结束】；标题与正文内的包裹标记字面量
+    一律转义；总预算 60,000 字符，溢出丢弃尾部整章（绝不截断章节本体）。
+    返回 (bundle, dropped_count)。"""
     blocks: list[str] = []
     total = 0
     for ch in chapters:
-        body = _sanitize_untrusted_text(ch["body"], _MAX_SECTION_TEXT_LEN)
-        block = f"## {ch['title']}\n【章节开始】\n{body}\n【章节结束】"
+        title = _escape_wrapper_markers(ch["title"][:_DISCOVER_CHAPTER_TITLE_MAX])
+        body = _escape_wrapper_markers(
+            _sanitize_untrusted_text(ch["body"], _MAX_SECTION_TEXT_LEN)
+        )
+        block = f"## {title}\n【章节开始】\n{body}\n【章节结束】"
         if blocks and total + len(block) + 1 > _DISCOVER_BUNDLE_BUDGET:
             break  # 丢弃尾部整章：保留的是前缀章节
         blocks.append(block)
@@ -1252,8 +1274,12 @@ def _render_existing_issues_summary(db, report_id) -> tuple[str, int]:
     lines: list[str] = []
     total = 0
     for issue in issues:  # 新 → 旧；预算耗尽后剩余即最旧，直接丢弃
-        title = (issue.title or "")[:_DISCOVER_ISSUE_TITLE_IN_SUMMARY_MAX]
-        line = f"- [{issue.severity}] {title}（{issue.section or ''}）"
+        # 已落库标题/章节同样不可信：包裹标记字面量一律转义（二次注入面）
+        title = _escape_wrapper_markers(
+            (issue.title or "")[:_DISCOVER_ISSUE_TITLE_IN_SUMMARY_MAX]
+        )
+        section = _escape_wrapper_markers(issue.section or "")
+        line = f"- [{issue.severity}] {title}（{section}）"
         if lines and total + len(line) + 1 > _DISCOVER_ISSUES_SUMMARY_BUDGET:
             break
         lines.append(line)
@@ -1276,9 +1302,8 @@ def _build_discover_context(db, report: Report, section_ids: list | None = None)
     if report is None or (not sections_raw and not raw_text.strip()):
         raise _ReportNotParsed()
 
-    bundle, bundle_dropped = _render_section_bundle(
-        _select_discover_chapters(sections_raw, raw_text, section_ids)
-    )
+    chapters = _select_discover_chapters(sections_raw, raw_text, section_ids)
+    bundle, bundle_dropped = _render_section_bundle(chapters)
     issues_summary, issues_dropped = _render_existing_issues_summary(db, report.id)
 
     warnings: list[str] = []
@@ -1291,10 +1316,15 @@ def _build_discover_context(db, report: Report, section_ids: list | None = None)
             f"已有问题摘要超出 {_DISCOVER_ISSUES_SUMMARY_BUDGET} 字符预算，"
             f"丢弃最旧 {issues_dropped} 条"
         )
+    if not chapters:
+        # 章节元数据存在但无可审核章节（全部表格锚定 / section_ids 未匹配 /
+        # 正文全空）：绝不以空章节区域调 LLM（report_not_parsed 的意图延伸）
+        warnings.append("无可审核章节（全部表格锚定或 section_ids 未匹配）")
     return {
         "report_meta": _render_report_meta(report),
         "section_bundle": bundle,
         "existing_issues_summary": issues_summary,
+        "chapter_count": len(chapters),
         # 章节映射索引：全部报告章节（含未入选/表格锚定章节）均可作为映射目标
         "chapter_index": [
             {"id": str(s.get("id") or ""), "title": s.get("title") or ""}
@@ -1418,6 +1448,14 @@ async def _execute_discover_run(db, run: AuditSkillRun) -> AuditSkillRun:
         return _fail_run(
             db, run, started=started,
             error_code="report_not_parsed", message=_ERROR_CODE_MESSAGES["report_not_parsed"],
+        )
+    if not ctx["chapter_count"]:
+        # 空章节包缺口：元数据存在但无可审核章节 → 失败（不以空章节区域调 LLM）
+        return _fail_run(
+            db, run, started=started,
+            error_code="no_reviewable_sections",
+            message=_ERROR_CODE_MESSAGES["no_reviewable_sections"],
+            extra={"warnings": ctx["warnings"]},
         )
 
     # 运行起点一次性提交：状态 + 进度（单次调用，total=1）
