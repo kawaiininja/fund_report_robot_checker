@@ -22,7 +22,7 @@ from fastapi.testclient import TestClient
 from app.core.database import get_db
 from app.core.security import get_current_user
 from app.main import app
-from app.models.models import AuditSkill, AuditSkillRun, AuditSkillVersion
+from app.models.models import AuditSkill, AuditSkillRun, AuditSkillVersion, RobotChatMessage
 from app.services import robot_channel_l_tools as rct
 from tests.conftest import (
     _TestingSessionLocal,
@@ -160,6 +160,37 @@ def test_list_skills_emits_tool_call(chat_client, db):
     # tool_call 先于 chunk 回答
     types = [e["event"] for e in events]
     assert types.index("tool_call") < types.index("chunk")
+
+
+@pytest.fixture()
+def viewer_client(db):
+    """rank 0（未入 ROLE_HIERARCHY）用户：低于 auditor 门槛。"""
+    user = seed_user(db, username="cl_viewer", role="viewer", allowed_fund_codes=["000072"])
+    mock = SimpleNamespace(
+        id=user.id, username=user.username, display_name=user.display_name,
+        role=user.role, is_active=True, allowed_fund_codes=user.allowed_fund_codes,
+    )
+
+    def _db():
+        yield db
+
+    app.dependency_overrides[get_db] = _db
+    app.dependency_overrides[get_current_user] = lambda: mock
+    with TestClient(app) as c:
+        yield c
+    app.dependency_overrides.clear()
+
+
+def test_list_skills_requires_auditor_role(viewer_client, db):
+    """list_audit_skills 与 start 同一口径：auditor（rank ≥ 1）以下拒绝。"""
+    _make_skill(db)
+
+    events = _post_chat(viewer_client, "通道 L 有哪些技能？")
+
+    assert _events_of(events, "tool_call") == []
+    body = _chunk_text(events)
+    assert "权限" in body
+    assert "非 UFA 问题复核" not in body
 
 
 # ---------------------------------------------------------------------------
@@ -325,6 +356,91 @@ def test_pending_cleared_after_start(chat_client, db):
     with patch("app.services.channel_l_runtime.get_run", new=AsyncMock(return_value=terminal)):
         _post_chat(chat_client, "好的", session_id=sid, report_id=str(report.id))
 
+    assert not rct.has_pending_confirmation(sid)
+
+
+# ---------------------------------------------------------------------------
+# 跨进程提案（多 worker）：提案标记随 assistant 消息落库，缓存清空后仍生效
+# ---------------------------------------------------------------------------
+
+
+def test_confirmed_start_works_across_processes(chat_client, db):
+    """模拟请求落到另一个 worker（进程内缓存为空）：从持久化标记派生提案并启动。"""
+    report = _seed_report(db)
+    skill, _ = _make_skill(db)
+    seed_issue(db, report=report, severity="danger", title="问题1")
+
+    first = _post_chat(chat_client, "用通道 L 复核这份报告", report_id=str(report.id))
+    sid = _session_id(first)
+    # 提案标记绝不进入 SSE chunk 流（只存在于落库内容尾部）
+    assert "channel-l-proposal" not in _chunk_text(first)
+    # 提案标记已随 assistant 预览消息落库
+    persisted = (
+        db.query(RobotChatMessage)
+        .filter(RobotChatMessage.session_id == sid, RobotChatMessage.role == "assistant")
+        .order_by(RobotChatMessage.created_at.desc())
+        .first()
+    )
+    assert persisted is not None and "channel-l-proposal" in persisted.content
+
+    # 第二个 worker：模块级缓存为空，仅靠 DB 标记
+    rct._PENDING.clear()
+
+    terminal = _run_ns(uuid.uuid4(), "succeeded", {"done": 1, "total": 1, "message": "done"}, {"confirmed": 1})
+    with patch("app.services.channel_l_runtime.get_run", new=AsyncMock(return_value=terminal)):
+        events = _post_chat(chat_client, "确认", session_id=sid, report_id=str(report.id))
+
+    started = _events_of(events, "channel_l_started")
+    assert len(started) == 1
+    assert started[0]["data"]["skill_id"] == str(skill.id)
+    assert started[0]["data"]["report_id"] == str(report.id)
+    run = db.get(AuditSkillRun, uuid.UUID(started[0]["data"]["run_id"]))
+    assert run is not None
+    assert run.trigger == "robot"
+    assert run.session_id == sid
+
+
+def test_expired_marker_does_not_start(chat_client, db, monkeypatch):
+    """标记超出 TTL（300s）：即使明确肯定也不启动。"""
+    report = _seed_report(db)
+    _make_skill(db)
+
+    first = _post_chat(chat_client, "用通道 L 复核这份报告", report_id=str(report.id))
+    sid = _session_id(first)
+
+    rct._PENDING.clear()
+    monkeypatch.setattr(rct, "_PENDING_TTL_SEC", -1.0)  # 强制标记已过期
+
+    # 提案过期后「确认」不再是确认回复 → 回退正常聊天路径（隔离真实 LLM/DB）
+    with (
+        patch("app.core.config.settings.LLM_API_KEY", ""),
+        patch("app.core.config.settings.LLM_CHAT_API_KEY", ""),
+        patch("app.services.channel_l_runtime.start_run", new=AsyncMock()) as mock_start,
+        patch("app.routers.robot.SessionLocal", _TestingSessionLocal),
+    ):
+        events = _post_chat(chat_client, "确认", session_id=sid, report_id=str(report.id))
+
+    assert mock_start.await_count == 0
+    assert _events_of(events, "channel_l_started") == []
+    assert not rct.has_pending_confirmation(sid)
+
+
+def test_denial_does_not_start_across_processes(chat_client, db):
+    """第二个 worker 上的否定回复：经持久化标记识别为确认回复，不启动且作废提案。"""
+    report = _seed_report(db)
+    _make_skill(db)
+
+    first = _post_chat(chat_client, "用通道 L 复核这份报告", report_id=str(report.id))
+    sid = _session_id(first)
+    rct._PENDING.clear()
+
+    with patch("app.services.channel_l_runtime.start_run", new=AsyncMock()) as mock_start:
+        events = _post_chat(chat_client, "不用了", session_id=sid, report_id=str(report.id))
+
+    assert mock_start.await_count == 0
+    assert _events_of(events, "channel_l_started") == []
+    assert "已取消" in _chunk_text(events)
+    # 否定回复落库后无标记 → 提案跨进程作废
     assert not rct.has_pending_confirmation(sid)
 
 

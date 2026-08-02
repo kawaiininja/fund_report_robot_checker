@@ -4,9 +4,10 @@
 - 本模块只做参数装配、权限检查与事件转发；filter/discover 的 LLM 循环永远在
   channel_l_runtime / channel_l_worker，本模块绝不复制。
 - SSE 保持单向 server→client：不新增交互式事件类型。确认协议经 chunk 预览
-  + 用户下一条消息完成；pending 提案存进程内字典（按 session_id，TTL 300s）。
-  多进程部署下提案不跨进程共享 —— 与「会话仅为 robot_chat_message 行、无会话
-  对象」的既有形态一致，保持简单。
+  + 用户下一条消息完成；pending 提案以「会话最新一批 assistant 消息携带的
+  机器可读标记（HTML 注释，base64url(JSON)，TTL 300s）」为权威来源 ——
+  多进程（多 uvicorn worker）部署下提案随 robot_chat_message 行跨进程共享；
+  进程内字典仅为快路径缓存，DB 派生状态永远为准。
 - 跨进程进度：worker 写 progress JSONB，本模块（API 进程）只能轮询
   audit_skill_run 行 —— 2s 间隔、变更才推、终态即停、10 分钟封顶、
   连续 3 次读失败停轮询；每次轮询用短生命周期会话。无 LISTEN/NOTIFY，
@@ -18,6 +19,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import re
@@ -133,7 +135,8 @@ def _classify(text: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# 待确认提案（进程内，按 session_id；确认/否定/过期/新话题即清除）
+# 待确认提案（权威来源：会话最新一批 assistant 消息携带的提案标记；
+# 进程内 _PENDING 仅为快路径缓存，多进程部署下以 DB 派生状态为准）
 # ---------------------------------------------------------------------------
 
 
@@ -146,19 +149,114 @@ class _PendingProposal:
     skill_name: str
     mode: str
     report_id: str
-    created_at: float  # time.monotonic
+    ts: float  # time.time() epoch 秒（跨进程统一的 TTL 基准）
 
 
 _PENDING: dict[str, _PendingProposal] = {}
 
+# 提案标记：assistant 预览消息落库时追加在内容尾部。格式为 HTML 注释包裹的
+# base64url(JSON) —— base64 字母表不含 `--`/`<`/`>`，技能名等任意文本都不可能
+# 破坏注释边界；marked 透传 HTML 注释、DOMPurify 默认剥除、浏览器不渲染注释节点，
+# 三重保证下用户不可见。标记只写入持久化内容，绝不进入 SSE chunk 流。
+_PROPOSAL_MARKER_RE = re.compile(r"\n?<!--channel-l-proposal:([A-Za-z0-9_\-=]+)-->\s*$")
 
-def _get_pending(session_id: str, user_id: str | None = None) -> _PendingProposal | None:
-    proposal = _PENDING.get(session_id)
-    if proposal is None:
+
+def _encode_proposal_marker(proposal: _PendingProposal) -> str:
+    payload = {
+        "skill_id": proposal.skill_id,
+        "skill_slug": proposal.skill_slug,
+        "skill_name": proposal.skill_name,
+        "mode": proposal.mode,
+        "report_id": proposal.report_id,
+        "user_id": proposal.user_id,
+        "ts": proposal.ts,
+    }
+    raw = json.dumps(payload, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+    return f"\n<!--channel-l-proposal:{base64.urlsafe_b64encode(raw).decode('ascii')}-->"
+
+
+def _decode_proposal_marker(content: str) -> dict | None:
+    match = _PROPOSAL_MARKER_RE.search(content or "")
+    if match is None:
         return None
-    if time.monotonic() - proposal.created_at > _PENDING_TTL_SEC:
-        _PENDING.pop(session_id, None)
+    try:
+        payload = json.loads(base64.urlsafe_b64decode(match.group(1)).decode("utf-8"))
+    except Exception:
         return None
+    if not isinstance(payload, dict) or not payload.get("skill_id") or not payload.get("report_id"):
+        return None
+    return payload
+
+
+def _load_pending_from_history(db, session_id: str) -> _PendingProposal | None:
+    """从持久化聊天记录派生待确认提案（跨进程权威来源）。
+
+    取会话最新一批 assistant 消息（created_at 并列最大值的全部行；SQLite 秒级
+    精度下预览与后续回复可能同秒）：全部携带同一有效标记才算挂起——任一条无
+    标记即视为已被后续回复作废。读库失败/无标记/过期一律返回 None，
+    宁可丢提案也绝不误启动。
+    """
+    try:
+        rows = (
+            db.query(RobotChatMessage.content, RobotChatMessage.created_at)
+            .filter(
+                RobotChatMessage.session_id == session_id,
+                RobotChatMessage.role == "assistant",
+            )
+            .order_by(RobotChatMessage.created_at.desc())
+            .all()
+        )
+    except Exception:
+        logger.warning("[ChannelL] 读取会话提案标记失败 session_id=%s", session_id, exc_info=True)
+        return None
+    if not rows:
+        return None
+    latest_ts = rows[0].created_at
+    payload = None
+    for content, ts in rows:
+        if ts != latest_ts:
+            break
+        payload = _decode_proposal_marker(content)
+        if payload is None:
+            return None
+    if payload is None:
+        return None
+    try:
+        ts = float(payload.get("ts") or 0)
+    except (TypeError, ValueError):
+        return None
+    if time.time() - ts > _PENDING_TTL_SEC:
+        return None
+    return _PendingProposal(
+        session_id=session_id,
+        user_id=payload.get("user_id"),
+        skill_id=str(payload["skill_id"]),
+        skill_slug=str(payload.get("skill_slug") or ""),
+        skill_name=str(payload.get("skill_name") or ""),
+        mode=str(payload.get("mode") or "filter"),
+        report_id=str(payload["report_id"]),
+        ts=ts,
+    )
+
+
+def _get_pending(
+    session_id: str, user_id: str | None = None, db=None
+) -> _PendingProposal | None:
+    """取待确认提案。传入 db 时以持久化标记为准（多进程安全），并据此回暖/清理
+    进程内缓存；无 db 时退化为进程内缓存（仅供无会话上下文的调用方）。"""
+    if db is not None:
+        proposal = _load_pending_from_history(db, session_id)
+        if proposal is None:
+            _PENDING.pop(session_id, None)  # DB 为准：无标记/已过期 → 清掉陈旧缓存
+            return None
+        _PENDING[session_id] = proposal  # 回暖快路径缓存
+    else:
+        proposal = _PENDING.get(session_id)
+        if proposal is None:
+            return None
+        if time.time() - proposal.ts > _PENDING_TTL_SEC:
+            _PENDING.pop(session_id, None)
+            return None
     if (
         user_id is not None
         and proposal.user_id is not None
@@ -169,13 +267,21 @@ def _get_pending(session_id: str, user_id: str | None = None) -> _PendingProposa
 
 
 def has_pending_confirmation(session_id: str, user_id: str | None = None) -> bool:
-    return _get_pending(session_id, user_id) is not None
+    db = SessionLocal()
+    try:
+        return _get_pending(session_id, user_id, db=db) is not None
+    finally:
+        db.close()
 
 
 def is_confirmation_reply(session_id: str, message: str, user_id: str | None = None) -> bool:
     """路由层用：有待确认提案且本条消息是明确的肯定/否定回复。"""
-    if _get_pending(session_id, user_id) is None:
-        return False
+    db = SessionLocal()
+    try:
+        if _get_pending(session_id, user_id, db=db) is None:
+            return False
+    finally:
+        db.close()
     return _is_affirmative(message) or _is_denial(message)
 
 
@@ -406,7 +512,13 @@ async def _flow_explain(reply_parts: list[str]) -> AsyncIterator[str]:
     yield _sse("chunk", {"content": _EXPLAIN_REPLY})
 
 
-async def _flow_list(msg_db, text: str, reply_parts: list[str]) -> AsyncIterator[str]:
+async def _flow_list(msg_db, text: str, user, reply_parts: list[str]) -> AsyncIterator[str]:
+    # 与 start 工具同一口径：auditor（rank ≥ 1）及以上才允许枚举技能
+    if _level(user) < ROLE_HIERARCHY["auditor"]:
+        reply = "查看通道 L 技能列表需要审核员（auditor）及以上权限。"
+        reply_parts.append(reply)
+        yield _sse("chunk", {"content": reply})
+        return
     yield _sse("thinking", {"step": 2, "label": "查询技能列表", "content": "正在查询已发布的通道 L 技能..."})
     mode = None
     if any(k in text for k in ("发现", "挖掘")):
@@ -542,7 +654,7 @@ async def _flow_propose(msg_db, session_id: str, report_id: str | None, user, te
         skill_name=skill.name,
         mode=skill.mode,
         report_id=str(report_id),
-        created_at=time.monotonic(),
+        ts=time.time(),
     ))
     reply = (
         f"我将对「{label}」启动通道 L **{_MODE_LABELS.get(skill.mode, skill.mode)}**，"
@@ -657,7 +769,7 @@ async def handle_channel_l_chat(
         yield _sse("thinking", {"step": 1, "label": "识别为通道 L 请求", "content": "正在判断通道 L 意图（解释/列表/启动/查询/取消）..."})
 
         text = _normalize(message)
-        pending = _get_pending(session_id, str(user_id) if user_id is not None else None)
+        pending = _get_pending(session_id, str(user_id) if user_id is not None else None, db=msg_db)
         if pending is not None:
             if _is_affirmative(message):
                 _clear_pending(session_id)
@@ -675,7 +787,7 @@ async def handle_channel_l_chat(
         if pending is None and not reply_parts:
             intent = _classify(text)
             if intent == "list":
-                async for line in _flow_list(msg_db, text, reply_parts):
+                async for line in _flow_list(msg_db, text, user, reply_parts):
                     yield line
             elif intent == "get":
                 async for line in _flow_get(msg_db, message, report_id, user, reply_parts):
@@ -691,7 +803,13 @@ async def handle_channel_l_chat(
                     yield line
 
         if reply_parts:
-            _save_message(msg_db, session_id, "assistant", "".join(reply_parts), user_id)
+            content = "".join(reply_parts)
+            # 提案仍挂起（刚由 _flow_propose 创建）→ 落库内容尾部追加提案标记，
+            # 使其他 worker 进程能从聊天记录派生同一提案。标记不进 SSE chunk 流。
+            proposal = _PENDING.get(session_id)
+            if proposal is not None:
+                content += _encode_proposal_marker(proposal)
+            _save_message(msg_db, session_id, "assistant", content, user_id)
     finally:
         msg_db.close()
     yield _sse("done", {"session_id": session_id})
