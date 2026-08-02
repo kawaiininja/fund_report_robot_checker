@@ -36,6 +36,14 @@ vi.mock('@/api/pageConfig', () => ({
   reorderModules: vi.fn()
 }))
 
+vi.mock('@/api/channelL', () => ({
+  listSkills: vi.fn().mockResolvedValue({ total: 0, items: [] }),
+  listVersions: vi.fn().mockResolvedValue([]),
+  importSkillMarkdown: vi.fn(),
+  exportSkill: vi.fn(),
+  listRuns: vi.fn().mockResolvedValue([])
+}))
+
 const mountChannelsTab = async (
   configItems: { key: string; value: string }[]
 ): Promise<VueWrapper> => {

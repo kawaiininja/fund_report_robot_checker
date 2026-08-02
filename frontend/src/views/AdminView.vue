@@ -311,7 +311,8 @@ async function handleExportSkill(skill: ChannelLSkill) {
     a.href = url
     a.download = `${skill.slug || skill.skillId}.md`
     a.click()
-    URL.revokeObjectURL(url)
+    // 延迟回收：同步 revoke 在旧版 Firefox 可能中断下载
+    setTimeout(() => URL.revokeObjectURL(url), 0)
   } catch (e: any) {
     toast?.error?.(extractErrorMessage(e, '导出失败'))
   }
@@ -1099,7 +1100,7 @@ async function handleDeleteDict() {
       <div class="card-header">
         <span class="card-title">审文技能（通道 L）</span>
         <div class="action-btns">
-          <select v-model="skillStatusFilter" @change="loadChannelLSkills" style="padding: 4px 8px; border: 1px solid var(--border); border-radius: 4px; font-size: 12px;">
+          <select v-model="skillStatusFilter" :disabled="skillsLoading" aria-label="技能状态筛选" @change="loadChannelLSkills" style="padding: 4px 8px; border: 1px solid var(--border); border-radius: 4px; font-size: 12px;">
             <option value="">全部状态</option>
             <option value="published">published</option>
             <option value="draft">draft</option>
@@ -1148,6 +1149,7 @@ async function handleDeleteDict() {
         <textarea
           v-model="importMarkdown"
           class="form-textarea"
+          aria-label="技能 Markdown 内容"
           style="width: 100%; min-height: 120px; box-sizing: border-box;"
           placeholder="粘贴技能 Markdown 全文；校验失败整包拒绝，不产生部分写入"
         ></textarea>
@@ -1160,7 +1162,7 @@ async function handleDeleteDict() {
       <div style="padding: 20px; border-top: 1px solid var(--border);">
         <div style="font-weight: 600; margin-bottom: 8px;">按需运行台账</div>
         <div style="display: flex; gap: 8px; margin-bottom: 12px;">
-          <input v-model="runReportId" class="form-input" style="max-width: 360px;" placeholder="报告 ID（留空查询全部可见运行）" />
+          <input v-model="runReportId" class="form-input" aria-label="运行台账报告 ID" style="max-width: 360px;" placeholder="报告 ID（留空查询全部可见运行）" />
           <button class="btn btn-sm" :disabled="runsLoading" @click="handleListRuns">{{ runsLoading ? '查询中...' : '查询' }}</button>
         </div>
         <div class="table-container">
