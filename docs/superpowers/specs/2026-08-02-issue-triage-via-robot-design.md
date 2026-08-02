@@ -3,6 +3,7 @@
 - 日期：2026-08-02
 - 状态：已批准
 - 修订：2026-08-02 合并评审结论——P2：`ai_suggestion` 回写改数据库层原子拼接（§3.4，含 NULL 拼接陷阱的 COALESCE 兜底）、证据区隔离与抗注入约束（§3.3）；P3：复合句路由优先级锁定（§3.1）+ 对应测试用例（§5.2）、频率限制显式列为非目标（§1.4）
+- 修订（第二轮）：2026-08-02 路由清单对齐——§3.1 第 2 条"其他明确意图"与第 3 条全集对齐（补 get/提案确认回复，防止"问进度"误判为诊断追问）；事实修正——`diff_value` 仅含差值简述，左值/右值取自 description（§1.1/§3.2）；打磨项落地——suffix 换行分隔（§3.4）、LLM 非预期结构降级（§5.1）、点名解析算法定义（§3.6）
 - 范围：审文机器人新增 diagnose 意图 + 轻量同步诊断服务（方案 A）；问题中心"问机器人"入口；首期仅支持数值勾稽类问题（通道 U/B）
 
 ## 1. 背景、问题、目标与非目标
@@ -17,7 +18,7 @@
 
 | 数据 | 位置 | 内容 |
 |------|------|------|
-| 问题详情 | `audit_issue` | title / description / diff_value（expected vs actual，`format_ufa_issue_diff` 产出）/ section / issue_source |
+| 问题详情 | `audit_issue` | title / description（含左值/右值等差异明细）/ diff_value（差值简述或状态文本，`format_ufa_issue_diff` 产出，见 `ufa/issue_presentation.py:72`）/ section / issue_source |
 | 规则定义 | `unified_rule` + `rule_version` | code / name / description / engine_ref（公式）；snapshot 版本快照 |
 | 提取底稿 | `ufa_field_value` | raw_value / numeric_value + **source_table_index / source_row / source_col 来源坐标** |
 
@@ -91,7 +92,7 @@ audit store: robotPanelIssueId ──→ sendRobotChat(预设话术)
 路由优先级（在 `robot.py` 现有意图识别之前插入）：
 
 1. `body.issue_id` 存在 → 直进 `_flow_diagnose`（跳过意图分类，预设话术天然命中）。
-2. 会话存在活动诊断标记且消息不命中其他明确意图（通道 L 启动/列表/取消、报告统计查询优先）→ 作为该问题追问，进 `_flow_diagnose`（follow-up 模式）。
+2. 会话存在活动诊断标记且消息不命中其他明确意图（**第 3 条全集 + 报告统计查询**，即：通道 L start/list/get/cancel、提案确认回复、报告统计查询）→ 作为该问题追问，进 `_flow_diagnose`（follow-up 模式）。注意 `_GET_MARKERS` 含"进度/状态"（`robot_channel_l_tools.py:76`）：用户问"进度怎么样"必须命中 get 路由而非误判为诊断追问——诊断 LLM 不掌握运行进度。
 3. 消息命中通道 L 明确意图（start/list/get/cancel、提案确认回复）→ 走现有通道 L 路由。
 4. 消息命中 diagnose 意图标记词（"排查/定位/为什么报/分析一下这个问题"等）→ 进 `_flow_diagnose`（点名解析模式）。
 5. 其余走现有路由不变。
@@ -105,7 +106,7 @@ audit store: robotPanelIssueId ──→ sendRobotChat(预设话术)
 - **问题**：title / description / severity / section / diff_value / issue_source
 - **规则**：经 `unified_rule_id` / `rule_version_id` 关联 `UnifiedRule`（code / name / description / engine_ref 公式）+ `RuleVersion.snapshot`；兼容期 `rule_id` 旧链路透出为次要信息
 - **提取底稿**：`ufa_field_value` 中该问题相关字段（按问题关联的 UFA 地址/类别匹配）——raw_value / numeric_value / source_table_index / source_row / source_col
-- **勾稽差异**：diff_value 已含 expected vs actual
+- **勾稽差异**：diff_value 为差值简述（`format_ufa_issue_diff` 产出，仅"差值: X"或状态文本，**不含** expected/actual）；左值/右值等明细取自 description——两者都进证据包
 
 **校验前置**：问题须存在、属当前用户可见报告、`issue_source ∈ {rule, data_validator}`；不满足 → 确定性提示，不调 LLM。
 
@@ -122,7 +123,7 @@ audit store: robotPanelIssueId ──→ sendRobotChat(预设话术)
 
 首轮诊断流结束后（follow-up 不回写）：
 
-- 将结论**追加**写入 `issue.ai_suggestion`，格式：`[通道L排查 YYYY-MM-DD] {根因分类}：{结论摘要}`；既有内容保留在前。
+- 将结论**追加**写入 `issue.ai_suggestion`，格式：`[通道L排查 YYYY-MM-DD] {根因分类}：{结论摘要}`；既有内容保留在前。suffix 以换行开头，与既有内容分行，避免追加文本紧贴旧内容。
 - **原子性**：回写使用数据库层拼接（`UPDATE audit_issue SET ai_suggestion = COALESCE(ai_suggestion, '') || :suffix WHERE id = :id`），禁止读-改-写，避免与管线重审等并发写互相覆盖。注意 `ai_suggestion` 可空且多数行为 NULL，SQL `NULL || :suffix` 结果为 NULL，必须用 `COALESCE` 兜底，否则回写静默失效。
 - 回写失败仅记日志，不影响对话（与现有消息落库失败口径一致）。
 
@@ -140,7 +141,7 @@ audit store: robotPanelIssueId ──→ sendRobotChat(预设话术)
 diagnose 意图命中但无 `issue_id` 时：
 
 1. 需 `report_id` 上下文（无则提示先去问题中心或绑定报告）。
-2. 从消息文本提取关键词，匹配该报告问题列表标题。
+2. 解析算法：消息归一化（去空白、小写）后，对当前报告问题列表的 title 做**包含匹配**（消息包含标题连续片段 ≥4 字，或标题包含消息中的关键词段），按命中数分三种情况。
 3. 唯一命中 → 进诊断；多候选 → 列出编号供选择（下一轮回复数字即选中）；零命中 → 确定性提示。
 
 ---
@@ -178,6 +179,7 @@ diagnose 意图命中但无 `issue_id` 时：
 | 问题类型不支持（文本类 / manual） | 确定性提示"首期仅支持数值勾稽类问题排查" |
 | 证据包缺数据（无关联规则 / 无底稿） | 降级调 LLM，prompt 标注缺失项（§3.2） |
 | LLM 调用失败/超时 | 复用 `_call_llm_stream` 既有异常口径：chunk 返回"排查服务暂时不可用"，**不回写** `ai_suggestion` |
+| LLM 返回非预期结构（无法解析根因分类） | 降级：不强行解析，分类按"无法判定"记录，模型原文照常输出给用户；回写内容为"无法判定"+ 原文摘要 |
 | 回写 `ai_suggestion` 失败 | 仅记日志，不影响对话 |
 | 追问时问题已被删除 | 确定性提示并清除诊断标记，退回通用路由 |
 
