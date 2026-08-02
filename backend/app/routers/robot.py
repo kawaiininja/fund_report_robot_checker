@@ -15,6 +15,7 @@ from ..core.database import get_db, SessionLocal
 from ..core.security import get_current_user
 from ..models.models import RobotChatMessage, Report, AuditIssue, User
 from ..services import kg_service
+from ..services import robot_channel_l_tools
 from ..services.audit_metrics import compute_recent_audit_quality
 from ..services.robot_service import (
     OUT_OF_SCOPE_REPLY,
@@ -168,6 +169,20 @@ async def robot_chat(
     async def event_stream():
         # session event
         yield f"event: session\ndata: {json.dumps({'session_id': session_id})}\n\n"
+
+        # 通道 L 工具编排（锁定 heuristic FIRST；含待确认提案的肯定/否定回复）。
+        # 命中后由工具层全权产出事件序列（含结尾 done），本路由不再追加事件。
+        if robot_channel_l_tools.looks_like_channel_l_intent(
+            body.message
+        ) or robot_channel_l_tools.is_confirmation_reply(session_id, body.message, user_id):
+            async for line in robot_channel_l_tools.handle_channel_l_chat(
+                session_id=session_id,
+                message=body.message,
+                report_id=body.report_id,
+                user=current_user,
+            ):
+                yield line
+            return
 
         # 第 1 步：语义理解
         yield f"event: thinking\ndata: {json.dumps({'step': 1, 'label': '语义理解', 'content': '正在理解您的问题意图，提取检索关键词...'})}\n\n"

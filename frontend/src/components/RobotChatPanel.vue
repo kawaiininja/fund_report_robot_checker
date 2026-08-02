@@ -69,6 +69,18 @@ function renderMarkdown(content: string): string {
   return DOMPurify.sanitize(marked.parse(content, { async: false }))
 }
 
+// 通道 L 运行状态标签（内联状态条）
+function channelLStatusText(status: string): string {
+  const labels: Record<string, string> = {
+    running: '运行中',
+    succeeded: '已完成',
+    partial: '部分完成',
+    failed: '失败',
+    cancelled: '已取消',
+  }
+  return labels[status] || status
+}
+
 const quickChips = [
   '这份报告有什么问题？',
   '净值增长率是否异常？',
@@ -319,6 +331,22 @@ onUnmounted(() => {
           <div v-else class="m-bubble" :class="{ thinking: msg.thinking }">{{ msg.content }}</div>
         </div>
       </template>
+      <div
+        v-if="auditStore.robotChannelL"
+        class="channel-l-status"
+        :class="`st-${auditStore.robotChannelL.status}`"
+        role="status"
+        aria-live="polite"
+      >
+        <span class="cls-dot" aria-hidden="true"></span>
+        <span class="cls-text">
+          通道 L · {{ channelLStatusText(auditStore.robotChannelL.status) }}
+          <template v-if="auditStore.robotChannelL.total > 0">
+            {{ auditStore.robotChannelL.done }}/{{ auditStore.robotChannelL.total }}
+          </template>
+          {{ auditStore.robotChannelL.message }}
+        </span>
+      </div>
       <div v-if="auditStore.robotMessages.length === 0" class="robot-welcome">
         <div class="welcome-avatar">🤖</div>
         <div>你好！我是审文，你的定期报告审核助手。有什么需要我帮忙的吗？</div>
@@ -699,6 +727,65 @@ onUnmounted(() => {
   background: var(--primary);
   color: white;
   border-top-right-radius: 2px;
+}
+
+/* 通道 L 运行内联状态条 */
+.channel-l-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 4px 0 12px 36px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  font-size: 12px;
+  background: #EEF2FF;
+  color: #4338CA;
+  border: 1px solid #E0E7FF;
+}
+
+.channel-l-status .cls-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+}
+
+.channel-l-status.st-running .cls-dot {
+  animation: cls-pulse 1s ease-in-out infinite;
+}
+
+.channel-l-status.st-succeeded {
+  background: #ECFDF5;
+  color: #047857;
+  border-color: #D1FAE5;
+}
+
+.channel-l-status.st-partial {
+  background: #FFFBEB;
+  color: #B45309;
+  border-color: #FEF3C7;
+}
+
+.channel-l-status.st-failed {
+  background: #FEF2F2;
+  color: #B91C1C;
+  border-color: #FEE2E2;
+}
+
+.channel-l-status.st-cancelled {
+  background: #F3F4F6;
+  color: #4B5563;
+  border-color: #E5E7EB;
+}
+
+@keyframes cls-pulse {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.3;
+  }
 }
 
 /* 助手 markdown 渲染样式（v-html 内容需 :deep 穿透 scoped） */

@@ -1,0 +1,384 @@
+"""机器人 · 通道 L 工具编排 SSE 契约测试（Task 10）
+
+锁定语义：
+- start 流程事件序：tool_call → channel_l_started → (progress) → channel_l_done
+  → chunk → done，各事件 JSON 形状符合 spec §4.2
+- 解释型问题（「通道 L 是什么」）绝不启动运行
+- 未确认不启动：先发 chunk 预览（技能/范围/预计候选数），start_run 不被调用；
+  下一条消息明确肯定才启动；否定不启动
+- 未绑定报告 → 引导绑定 chunk，不启动
+- 轮询到终态即停；进度未变化不发空 channel_l_progress
+- 有待确认提案时的无关消息不被通道 L 路径劫持（回退正常路由）
+"""
+
+import json
+import uuid
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.core.database import get_db
+from app.core.security import get_current_user
+from app.main import app
+from app.models.models import AuditSkill, AuditSkillRun, AuditSkillVersion
+from app.services import robot_channel_l_tools as rct
+from tests.conftest import (
+    _TestingSessionLocal,
+    seed_fund,
+    seed_issue,
+    seed_report,
+    seed_user,
+)
+
+
+# ---------------------------------------------------------------------------
+# 构造辅助
+# ---------------------------------------------------------------------------
+
+
+def _post_chat(client, message: str, **extra) -> list[dict]:
+    """读取 SSE 流，返回事件列表"""
+    payload = {"message": message, **extra}
+    events = []
+    with client.stream("POST", "/api/robot/chat", json=payload) as resp:
+        assert resp.status_code == 200
+        event = None
+        for line in resp.iter_lines():
+            if line.startswith("event: "):
+                event = line[len("event: "):]
+            elif line.startswith("data: ") and event:
+                events.append({"event": event, "data": json.loads(line[len("data: "):])})
+                event = None
+    return events
+
+
+@pytest.fixture()
+def chat_client(db):
+    user = seed_user(db, username="cl_user", role="auditor", allowed_fund_codes=["000072"])
+    mock = SimpleNamespace(
+        id=user.id, username=user.username, display_name=user.display_name,
+        role=user.role, is_active=True, allowed_fund_codes=user.allowed_fund_codes,
+    )
+
+    def _db():
+        yield db
+
+    app.dependency_overrides[get_db] = _db
+    app.dependency_overrides[get_current_user] = lambda: mock
+    with TestClient(app) as c:
+        yield c
+    app.dependency_overrides.clear()
+
+
+@pytest.fixture(autouse=True)
+def _fast_tools(monkeypatch):
+    """隔离 pending 状态；加速轮询；工具层会话走测试库。"""
+    rct._PENDING.clear()
+    monkeypatch.setattr(rct, "_POLL_INTERVAL_SEC", 0.01)
+    monkeypatch.setattr(rct, "SessionLocal", _TestingSessionLocal)
+    yield
+    rct._PENDING.clear()
+
+
+def _make_skill(db, slug="filter-non-ufa-issues", mode="filter", name="非 UFA 问题复核"):
+    skill = AuditSkill(
+        id=uuid.uuid4(), slug=slug, name=name, description="d",
+        mode=mode, status="published",
+    )
+    db.add(skill)
+    db.flush()
+    ver = AuditSkillVersion(
+        id=uuid.uuid4(), skill_id=skill.id, version=1, state="published",
+        title="v1", system_prompt="sys", user_prompt_template="{{issue_title}}", config={},
+    )
+    db.add(ver)
+    db.flush()
+    skill.published_version_id = ver.id
+    db.commit()
+    db.refresh(skill)
+    db.refresh(ver)
+    return skill, ver
+
+
+def _seed_report(db, code="000072"):
+    fund = seed_fund(db, code=code, name=f"基金{code}")
+    return seed_report(db, fund)
+
+
+def _events_of(events, name):
+    return [e for e in events if e["event"] == name]
+
+
+def _chunk_text(events):
+    return "".join(e["data"]["content"] for e in _events_of(events, "chunk"))
+
+
+def _session_id(events):
+    return _events_of(events, "session")[0]["data"]["session_id"]
+
+
+def _run_ns(run_id, status, progress, summary):
+    return SimpleNamespace(
+        id=run_id, status=status, progress=progress, result_summary=summary,
+        skill_id=uuid.uuid4(), skill_version_id=uuid.uuid4(), report_id=uuid.uuid4(),
+        created_by=None, error_message=None,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 解释型问题：绝不启动运行
+# ---------------------------------------------------------------------------
+
+
+def test_explain_intent_never_starts_run(chat_client, db):
+    report = _seed_report(db)
+    _make_skill(db)
+
+    with patch("app.services.channel_l_runtime.start_run", new=AsyncMock()) as mock_start:
+        events = _post_chat(chat_client, "通道 L 是什么？", report_id=str(report.id))
+
+    assert mock_start.await_count == 0
+    assert _events_of(events, "channel_l_started") == []
+    assert _events_of(events, "tool_call") == []
+    body = _chunk_text(events)
+    assert "通道 L" in body
+    assert _events_of(events, "done"), events
+
+
+def test_list_skills_emits_tool_call(chat_client, db):
+    _make_skill(db)
+
+    events = _post_chat(chat_client, "通道 L 有哪些技能？")
+
+    tool_calls = _events_of(events, "tool_call")
+    assert len(tool_calls) == 1
+    assert tool_calls[0]["data"]["tool"] == "list_audit_skills"
+    assert "tool_call_id" in tool_calls[0]["data"]
+    assert "非 UFA 问题复核" in _chunk_text(events)
+    # tool_call 先于 chunk 回答
+    types = [e["event"] for e in events]
+    assert types.index("tool_call") < types.index("chunk")
+
+
+# ---------------------------------------------------------------------------
+# 确认协议：未确认不启动，确认才启动，否定不启动
+# ---------------------------------------------------------------------------
+
+
+def test_start_without_affirmative_emits_preview_only(chat_client, db):
+    report = _seed_report(db)
+    skill, _ = _make_skill(db)
+    seed_issue(db, report=report, severity="danger", title="问题1")
+    seed_issue(db, report=report, severity="warning", title="问题2")
+
+    with patch("app.services.channel_l_runtime.start_run", new=AsyncMock()) as mock_start:
+        events = _post_chat(
+            chat_client, "用通道 L 复核这份报告", report_id=str(report.id)
+        )
+
+    assert mock_start.await_count == 0
+    assert _events_of(events, "channel_l_started") == []
+    body = _chunk_text(events)
+    assert "确认" in body
+    assert "非 UFA 问题复核" in body
+    assert "2 条" in body
+    assert _events_of(events, "done"), events
+    # 提案已挂起，等待下一条消息确认
+    assert rct.has_pending_confirmation(_session_id(events))
+
+
+def test_denial_does_not_start(chat_client, db):
+    report = _seed_report(db)
+    _make_skill(db)
+
+    first = _post_chat(chat_client, "用通道 L 复核这份报告", report_id=str(report.id))
+    sid = _session_id(first)
+
+    with patch("app.services.channel_l_runtime.start_run", new=AsyncMock()) as mock_start:
+        events = _post_chat(chat_client, "不用了", session_id=sid, report_id=str(report.id))
+
+    assert mock_start.await_count == 0
+    assert _events_of(events, "channel_l_started") == []
+    assert "已取消" in _chunk_text(events)
+    assert not rct.has_pending_confirmation(sid)
+
+
+def test_no_bound_report_guides_binding(chat_client, db):
+    _make_skill(db)
+
+    with patch("app.services.channel_l_runtime.start_run", new=AsyncMock()) as mock_start:
+        events = _post_chat(chat_client, "用通道 L 复核一下")
+
+    assert mock_start.await_count == 0
+    assert _events_of(events, "channel_l_started") == []
+    assert "审核工作台" in _chunk_text(events)
+
+
+def test_unrelated_message_not_hijacked_with_pending(chat_client, db):
+    """有待确认提案时，无关消息回退正常路由（不被通道 L 路径劫持）。"""
+    report = _seed_report(db)
+    _make_skill(db)
+
+    first = _post_chat(chat_client, "用通道 L 复核这份报告", report_id=str(report.id))
+    sid = _session_id(first)
+
+    with (
+        patch("app.core.config.settings.LLM_API_KEY", ""),
+        patch("app.core.config.settings.LLM_CHAT_API_KEY", ""),
+        patch("app.services.channel_l_runtime.start_run", new=AsyncMock()) as mock_start,
+        patch("app.routers.robot.SessionLocal", _TestingSessionLocal),
+    ):
+        events = _post_chat(chat_client, "今天天气怎么样", session_id=sid)
+
+    assert mock_start.await_count == 0
+    assert _events_of(events, "channel_l_started") == []
+    # 正常 Mock 回复路径（未配置 LLM key）
+    assert "LLM_API_KEY" in _chunk_text(events)
+
+
+# ---------------------------------------------------------------------------
+# start 流程：事件序 + 形状 + 轮询终止
+# ---------------------------------------------------------------------------
+
+
+def test_confirmed_start_full_event_sequence(chat_client, db):
+    """确认后：tool_call → channel_l_started → progress(仅变更) → channel_l_done → chunk → done"""
+    report = _seed_report(db)
+    skill, ver = _make_skill(db)
+    seed_issue(db, report=report, severity="danger", title="问题1")
+
+    first = _post_chat(chat_client, "用通道 L 复核这份报告", report_id=str(report.id))
+    sid = _session_id(first)
+
+    summary = {"total": 2, "reviewed_scope": 2, "confirmed": 1, "rejected": 1, "unreviewed": 0}
+    # 轮询序列：0/2 → 1/2 → 1/2（重复，不推）→ succeeded（终态即停）
+    seq = [
+        ("running", {"done": 0, "total": 2, "message": "running"}, {}),
+        ("running", {"done": 1, "total": 2, "message": "running"}, {}),
+        ("running", {"done": 1, "total": 2, "message": "running"}, {}),
+        ("succeeded", {"done": 2, "total": 2, "message": "done"}, summary),
+    ]
+
+    async def _fake_get_run(_db, run_id):
+        status, progress, result_summary = seq.pop(0)
+        return _run_ns(uuid.UUID(run_id), status, progress, result_summary)
+
+    with patch("app.services.channel_l_runtime.get_run", new=AsyncMock(side_effect=_fake_get_run)):
+        events = _post_chat(chat_client, "确认", session_id=sid, report_id=str(report.id))
+
+    types = [e["event"] for e in events]
+    # 事件序断言
+    assert types[0] == "session"
+    i_tool = types.index("tool_call")
+    i_started = types.index("channel_l_started")
+    i_done = types.index("channel_l_done")
+    i_chunk = types.index("chunk")
+    i_final_done = len(types) - 1 - types[::-1].index("done")
+    assert i_tool < i_started < i_done < i_chunk < i_final_done
+
+    # tool_call 形状
+    tool = _events_of(events, "tool_call")[0]["data"]
+    assert tool["tool"] == "start_channel_l_run"
+    assert tool["arguments"]["report_id"] == str(report.id)
+    assert tool["tool_call_id"]
+
+    # channel_l_started 形状（真实 start_run 落库，trigger=robot）
+    started = _events_of(events, "channel_l_started")[0]["data"]
+    assert started["skill_id"] == str(skill.id)
+    assert started["skill_version_id"] == str(ver.id)
+    assert started["mode"] == "filter"
+    assert started["report_id"] == str(report.id)
+    run_id = started["run_id"]
+
+    # 进度仅在变化时推送（0/2、1/2 两次；重复的 1/2 不推）
+    progress_events = _events_of(events, "channel_l_progress")
+    assert [(p["data"]["done"], p["data"]["total"]) for p in progress_events] == [(0, 2), (1, 2)]
+    assert all(p["data"]["run_id"] == run_id for p in progress_events)
+
+    # channel_l_done 形状与终态
+    done_evt = _events_of(events, "channel_l_done")[0]["data"]
+    assert done_evt["run_id"] == run_id
+    assert done_evt["status"] == "succeeded"
+    assert done_evt["result_summary"]["confirmed"] == 1
+
+    # 自然语言总结在 channel_l_done 之后、done 之前
+    body = _chunk_text(events)
+    assert "确认 1 条" in body and "否决 1 条" in body
+
+    # 台账：真实 start_run 落库（trigger=robot，session_id 关联）
+    run = db.get(AuditSkillRun, uuid.UUID(run_id))
+    assert run is not None
+    assert run.trigger == "robot"
+    assert run.session_id == sid
+
+
+def test_pending_cleared_after_start(chat_client, db):
+    report = _seed_report(db)
+    _make_skill(db)
+
+    first = _post_chat(chat_client, "用通道 L 复核这份报告", report_id=str(report.id))
+    sid = _session_id(first)
+
+    terminal = _run_ns(uuid.uuid4(), "succeeded", {"done": 1, "total": 1, "message": "done"}, {"confirmed": 1})
+    with patch("app.services.channel_l_runtime.get_run", new=AsyncMock(return_value=terminal)):
+        _post_chat(chat_client, "好的", session_id=sid, report_id=str(report.id))
+
+    assert not rct.has_pending_confirmation(sid)
+
+
+# ---------------------------------------------------------------------------
+# get / cancel 工具
+# ---------------------------------------------------------------------------
+
+
+def _seed_run(db, report, skill, ver, user_id, status="running"):
+    run = AuditSkillRun(
+        id=uuid.uuid4(), skill_id=skill.id, skill_version_id=ver.id,
+        report_id=report.id, trigger="robot", status=status,
+        progress={"done": 1, "total": 3, "message": "running"},
+        result_summary={}, created_by=user_id,
+    )
+    db.add(run)
+    db.commit()
+    db.refresh(run)
+    return run
+
+
+def test_get_run_status_via_chat(chat_client, db):
+    report = _seed_report(db)
+    skill, ver = _make_skill(db)
+    run = _seed_run(db, report, skill, ver, _current_user_id(db), status="running")
+
+    events = _post_chat(chat_client, "复核跑得怎么样了", report_id=str(report.id))
+
+    tool_calls = _events_of(events, "tool_call")
+    assert len(tool_calls) == 1
+    assert tool_calls[0]["data"]["tool"] == "get_channel_l_run"
+    assert tool_calls[0]["data"]["arguments"]["run_id"] == str(run.id)
+    body = _chunk_text(events)
+    assert "运行中" in body
+    assert "1/3" in body
+
+
+def test_cancel_run_via_chat(chat_client, db):
+    report = _seed_report(db)
+    skill, ver = _make_skill(db)
+    run = _seed_run(db, report, skill, ver, _current_user_id(db), status="running")
+
+    events = _post_chat(
+        chat_client, f"取消通道 L 运行 {run.id}", report_id=str(report.id)
+    )
+
+    tool_calls = _events_of(events, "tool_call")
+    assert len(tool_calls) == 1
+    assert tool_calls[0]["data"]["tool"] == "cancel_channel_l_run"
+    assert "已取消" in _chunk_text(events)
+    db.refresh(run)
+    assert run.status == "cancelled"
+
+
+def _current_user_id(db):
+    from app.models.models import User
+    return db.query(User).filter(User.username == "cl_user").first().id

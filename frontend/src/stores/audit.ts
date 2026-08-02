@@ -32,6 +32,15 @@ interface ChatMessage {
   thinking?: boolean
 }
 
+/** 通道 L 运行进度（由 channel_l_* SSE 事件驱动，对话面板内联状态条） */
+interface ChannelLProgress {
+  runId: string
+  status: 'running' | 'succeeded' | 'partial' | 'failed' | 'cancelled'
+  done: number
+  total: number
+  message: string
+}
+
 const ROBOT_SESSION_KEY = 'robot_session_id'
 
 interface AuditStage {
@@ -70,6 +79,8 @@ export const useAuditStore = defineStore('audit', () => {
   const robotSessions = ref<RobotSession[]>([])
   /** 审核工作台面板四维统计（严重/警告/提示/跳过），供「这份报告有什么问题」对齐面板 */
   const robotPanelIssueStats = ref<RobotIssueStats | null>(null)
+  /** 当前对话内通道 L 运行进度（null = 无运行） */
+  const robotChannelL = ref<ChannelLProgress | null>(null)
 
   // 加载状态
   const loading = ref(false)
@@ -241,6 +252,7 @@ export const useAuditStore = defineStore('audit', () => {
     }
     robotMessages.value.push({ role: 'user', content: message })
     robotLoading.value = true
+    robotChannelL.value = null
     robotAbortController = new AbortController()
 
     let fullReply = ''
@@ -267,6 +279,34 @@ export const useAuditStore = defineStore('audit', () => {
                 lastMsg.content = fullReply
               } else {
                 robotMessages.value.push({ role: 'assistant', content: fullReply })
+              }
+              break
+            case 'tool_call':
+              // 工具调用事件仅透传；UI 由 channel_l_* 结构化事件驱动
+              break
+            case 'channel_l_started':
+              robotChannelL.value = {
+                runId: event.data.run_id,
+                status: 'running',
+                done: 0,
+                total: 0,
+                message: '已启动',
+              }
+              break
+            case 'channel_l_progress':
+              // 进度事件只发生在终态前，status 恒为 running
+              robotChannelL.value = {
+                runId: event.data.run_id,
+                status: 'running',
+                done: event.data.done,
+                total: event.data.total,
+                message: event.data.message,
+              }
+              break
+            case 'channel_l_done':
+              // 终态：继续等待 chunk 总结与 done 事件（robotLoading 由 done 收尾）
+              if (robotChannelL.value && robotChannelL.value.runId === event.data.run_id) {
+                robotChannelL.value = { ...robotChannelL.value, status: event.data.status }
               }
               break
             case 'done':
@@ -297,6 +337,7 @@ export const useAuditStore = defineStore('audit', () => {
     stopRobotChat()
     robotSessionId.value = null
     robotMessages.value = []
+    robotChannelL.value = null
     localStorage.removeItem(ROBOT_SESSION_KEY)
   }
 
@@ -400,6 +441,7 @@ export const useAuditStore = defineStore('audit', () => {
     robotLoading,
     robotSessions,
     robotPanelIssueStats,
+    robotChannelL,
     loading,
     error,
     issuesError,
