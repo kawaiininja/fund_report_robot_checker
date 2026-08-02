@@ -96,6 +96,11 @@ _DENIAL_WORDS = frozenset({
 })
 
 
+# 否定前置守卫：「不用复核了」类表述不得落入 start（否定优先于启动关键词）。
+# 特意不含单字「别」——「识别/级别/个别」等常见词会造成误判。
+_NEGATION_MARKERS = ("不用", "不需要", "不要", "不必", "无需", "先不", "暂不", "算了")
+
+
 def _normalize(text: str) -> str:
     return re.sub(r"\s+", "", (text or "").lower())
 
@@ -129,6 +134,8 @@ def _classify(text: str) -> str:
         return "list"
     if any(m in text for m in _EXPLAIN_MARKERS):
         return "explain"
+    if any(m in text for m in _NEGATION_MARKERS):
+        return "explain"
     if any(m in text for m in _START_MARKERS):
         return "start"
     return "explain"
@@ -153,12 +160,26 @@ class _PendingProposal:
 
 
 _PENDING: dict[str, _PendingProposal] = {}
+_PENDING_MAX_SIZE = 1000  # 进程内缓存上限（防御性；正常每会话至多 1 条）
 
 # 提案标记：assistant 预览消息落库时追加在内容尾部。格式为 HTML 注释包裹的
 # base64url(JSON) —— base64 字母表不含 `--`/`<`/`>`，技能名等任意文本都不可能
 # 破坏注释边界；marked 透传 HTML 注释、DOMPurify 默认剥除、浏览器不渲染注释节点，
 # 三重保证下用户不可见。标记只写入持久化内容，绝不进入 SSE chunk 流。
-_PROPOSAL_MARKER_RE = re.compile(r"\n?<!--channel-l-proposal:([A-Za-z0-9_\-=]+)-->\s*$")
+# 提案标记本体；识别提案仅在「内容尾部」锚定（我方落库永远追加在末尾），
+# 剥除则不锚定（清理 LLM 上下文/历史输出时，中途被复述的标记一并去除）。
+_PROPOSAL_MARKER_BODY = r"<!--channel-l-proposal:([A-Za-z0-9_\-=]+)-->"
+_PROPOSAL_MARKER_RE = re.compile(r"\n?" + _PROPOSAL_MARKER_BODY + r"\s*$")
+_PROPOSAL_MARKER_ANYWHERE_RE = re.compile(r"\s*" + _PROPOSAL_MARKER_BODY)
+
+# 提案派生查询上限：一轮对话只写 1 条 assistant 行，同秒时间戳的并列批大小受
+# 顺序 HTTP 往返约束（预览 + 紧随的回复，实际 ≤ 3）；5 已留足余量，避免全表扫。
+_PENDING_LOOKUP_LIMIT = 5
+
+
+def strip_proposal_marker(content: str) -> str:
+    """剔除内容中的提案标记（对 LLM 上下文与历史 API 输出不可见）。"""
+    return _PROPOSAL_MARKER_ANYWHERE_RE.sub("", content or "")
 
 
 def _encode_proposal_marker(proposal: _PendingProposal) -> str:
@@ -204,6 +225,7 @@ def _load_pending_from_history(db, session_id: str) -> _PendingProposal | None:
                 RobotChatMessage.role == "assistant",
             )
             .order_by(RobotChatMessage.created_at.desc())
+            .limit(_PENDING_LOOKUP_LIMIT)  # 只需最新一批并列行；绝不全量扫历史
             .all()
         )
     except Exception:
@@ -286,6 +308,15 @@ def is_confirmation_reply(session_id: str, message: str, user_id: str | None = N
 
 
 def _set_pending(proposal: _PendingProposal) -> None:
+    # 写入时顺带清扫，进程内缓存绝无界增长：过期条目（epoch ts + TTL）即时移除；
+    # 仍达上限则按 ts 逐出最旧（正常流程每会话至多 1 条，上限纯防御）。
+    now = time.time()
+    for sid, entry in list(_PENDING.items()):
+        if now - entry.ts > _PENDING_TTL_SEC:
+            _PENDING.pop(sid, None)
+    while len(_PENDING) >= _PENDING_MAX_SIZE:
+        oldest = min(_PENDING, key=lambda k: _PENDING[k].ts)
+        _PENDING.pop(oldest, None)
     _PENDING[proposal.session_id] = proposal
 
 
@@ -602,6 +633,10 @@ async def _flow_cancel(msg_db, message: str, report_id: str | None, user, reply_
         run = await rt.get_run(msg_db, str(run.id))
         label = _STATUS_LABELS.get(run.status, run.status) if run is not None else "未知"
         reply = f"运行 {run.id if run else ''} 已结束（{label}），无需取消。"
+    except Exception:
+        # 瞬态故障（DB 抖动等）：错误落 chunk、流正常收尾，绝不让 SSE 生成器中途崩溃
+        logger.exception("[ChannelL] 取消运行异常 run_id=%s", run.id)
+        reply = "取消通道 L 运行时出现异常，请稍后重试。"
     reply_parts.append(reply)
     yield _sse("chunk", {"content": reply})
 
@@ -714,6 +749,13 @@ async def _flow_start_confirmed(msg_db, session_id: str, proposal: _PendingPropo
         return
     except ValueError as e:
         reply = f"无法启动通道 L 运行：{e}"
+        reply_parts.append(reply)
+        yield _sse("chunk", {"content": reply})
+        return
+    except Exception:
+        # 瞬态故障（DB 抖动等）：错误落 chunk、流正常收尾，绝不让 SSE 生成器中途崩溃
+        logger.exception("[ChannelL] 启动运行异常 session_id=%s", session_id)
+        reply = "启动通道 L 运行时出现异常，请稍后重试。"
         reply_parts.append(reply)
         yield _sse("chunk", {"content": reply})
         return

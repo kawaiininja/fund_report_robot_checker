@@ -373,6 +373,7 @@ export const useAuditStore = defineStore('audit', () => {
     robotSessionId.value = sessionId
     localStorage.setItem(ROBOT_SESSION_KEY, sessionId)
     robotMessages.value = []
+    robotChannelL.value = null
     await _loadSessionMessages(sessionId)
   }
 

@@ -12,6 +12,7 @@
 """
 
 import json
+import time
 import uuid
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -442,6 +443,145 @@ def test_denial_does_not_start_across_processes(chat_client, db):
     assert "已取消" in _chunk_text(events)
     # 否定回复落库后无标记 → 提案跨进程作废
     assert not rct.has_pending_confirmation(sid)
+
+
+# ---------------------------------------------------------------------------
+# 提案标记卫生：绝不外泄（历史 API / LLM 上下文）；否定表述不出预览；
+# 瞬态故障不崩流；进程内缓存有界
+# ---------------------------------------------------------------------------
+
+
+def test_history_endpoint_strips_proposal_marker(chat_client, db):
+    """落库内容带标记，但 /robot/history 输出必须剥除（机器状态不外泄）。"""
+    report = _seed_report(db)
+    _make_skill(db)
+
+    first = _post_chat(chat_client, "用通道 L 复核这份报告", report_id=str(report.id))
+    sid = _session_id(first)
+    # sanity：落库行确实带标记
+    persisted = (
+        db.query(RobotChatMessage)
+        .filter(RobotChatMessage.session_id == sid, RobotChatMessage.role == "assistant")
+        .order_by(RobotChatMessage.created_at.desc())
+        .first()
+    )
+    assert persisted is not None and "channel-l-proposal" in persisted.content
+
+    resp = chat_client.get(f"/api/robot/history/{sid}")
+    assert resp.status_code == 200
+    contents = [m["content"] for m in resp.json()["messages"]]
+    assert contents, "历史消息不应为空"
+    assert all("channel-l-proposal" not in c for c in contents)
+    # 剥除而非清空：预览正文仍在
+    assert any("请回复" in c for c in contents)
+
+
+def test_llm_history_strips_proposal_marker(chat_client, db):
+    """构建 LLM history_dicts 时剥除标记（省 token；模型无从复述伪造标记）。"""
+    report = _seed_report(db)
+    _make_skill(db)
+
+    first = _post_chat(chat_client, "用通道 L 复核这份报告", report_id=str(report.id))
+    sid = _session_id(first)
+
+    captured: dict = {}
+
+    def _fake_general_chat(message, history=None):
+        captured["history"] = history
+
+        async def _gen():
+            yield "好的"
+
+        return _gen()
+
+    # 无关消息回退正常聊天路径 → _call_llm_stream 读取会话历史
+    with (
+        patch("app.core.config.settings.LLM_API_KEY", "test-key"),
+        patch("app.routers.robot.SessionLocal", _TestingSessionLocal),
+        patch(
+            "app.routers.robot.understand_query",
+            new=AsyncMock(return_value={
+                "project_related": False, "query_type": "general",
+                "intent": "闲聊", "keywords": [],
+            }),
+        ),
+        patch("app.routers.robot.stream_general_chat", side_effect=_fake_general_chat),
+    ):
+        _post_chat(chat_client, "今天天气怎么样", session_id=sid)
+
+    history = captured.get("history") or []
+    assert history, "LLM 应收到会话历史"
+    assert all("channel-l-proposal" not in m["content"] for m in history)
+    assert any("请回复" in m["content"] for m in history)
+
+
+def test_negated_start_intent_shows_no_preview(chat_client, db):
+    """「不用复核了」：否定守卫优先于启动关键词 —— 不出预览、不挂提案、不启动。"""
+    report = _seed_report(db)
+    _make_skill(db)
+
+    with patch("app.services.channel_l_runtime.start_run", new=AsyncMock()) as mock_start:
+        events = _post_chat(chat_client, "不用复核了", report_id=str(report.id))
+
+    assert mock_start.await_count == 0
+    assert _events_of(events, "tool_call") == []
+    body = _chunk_text(events)
+    assert "请回复" not in body  # 确认预览未出现
+    assert not rct.has_pending_confirmation(_session_id(events))
+
+
+def test_start_run_transient_error_yields_error_chunk(chat_client, db):
+    """start_run 抛非领域异常（如 DB 抖动）：错误落 chunk、done 正常收尾。"""
+    report = _seed_report(db)
+    _make_skill(db)
+
+    first = _post_chat(chat_client, "用通道 L 复核这份报告", report_id=str(report.id))
+    sid = _session_id(first)
+
+    with patch(
+        "app.services.channel_l_runtime.start_run",
+        new=AsyncMock(side_effect=RuntimeError("db connection reset")),
+    ):
+        events = _post_chat(chat_client, "确认", session_id=sid, report_id=str(report.id))
+
+    assert _events_of(events, "channel_l_started") == []
+    assert "请稍后重试" in _chunk_text(events)
+    assert _events_of(events, "done"), events  # 流正常收尾
+
+
+def test_cancel_run_transient_error_yields_error_chunk(chat_client, db):
+    """cancel_run 抛非领域异常：错误落 chunk、done 正常收尾。"""
+    report = _seed_report(db)
+    skill, ver = _make_skill(db)
+    run = _seed_run(db, report, skill, ver, _current_user_id(db), status="running")
+
+    with patch(
+        "app.services.channel_l_runtime.cancel_run",
+        new=AsyncMock(side_effect=RuntimeError("db connection reset")),
+    ):
+        events = _post_chat(
+            chat_client, f"取消通道 L 运行 {run.id}", report_id=str(report.id)
+        )
+
+    assert "请稍后重试" in _chunk_text(events)
+    assert _events_of(events, "done"), events
+    db.refresh(run)
+    assert run.status == "running"  # 未误置为 cancelled
+
+
+def test_pending_cache_bounded():
+    """进程内缓存写入时清扫过期条目并按上限逐出最旧（绝不无界增长）。"""
+    rct._PENDING.clear()
+    base = time.time()
+    for i in range(rct._PENDING_MAX_SIZE + 10):
+        rct._set_pending(rct._PendingProposal(
+            session_id=f"s{i}", user_id=None, skill_id="sk", skill_slug="sk",
+            skill_name="n", mode="filter", report_id="r", ts=base + i * 0.001,
+        ))
+    assert len(rct._PENDING) <= rct._PENDING_MAX_SIZE
+    assert "s0" not in rct._PENDING  # 最旧已被逐出
+    assert f"s{rct._PENDING_MAX_SIZE + 9}" in rct._PENDING  # 最新保留
+    rct._PENDING.clear()
 
 
 # ---------------------------------------------------------------------------

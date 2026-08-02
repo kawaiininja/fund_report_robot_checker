@@ -394,7 +394,8 @@ async def get_chat_history(
             {
                 "id": str(m.id),
                 "role": m.role,
-                "content": m.content,
+                # 提案标记只是机器状态，绝不外泄给前端渲染/用户
+                "content": robot_channel_l_tools.strip_proposal_marker(m.content),
                 "created_at": m.created_at.isoformat() if m.created_at else None,
             }
             for m in reversed(messages)
@@ -486,7 +487,11 @@ async def _call_llm_stream(
         .all()
     )
     history = list(reversed(history))
-    history_dicts = [{"role": h.role, "content": h.content} for h in history]
+    # 提案标记绝不进入 LLM 上下文（省 token，也避免模型复述伪造标记）
+    history_dicts = [
+        {"role": h.role, "content": robot_channel_l_tools.strip_proposal_marker(h.content)}
+        for h in history
+    ]
 
     if reply_kind == "data":
         stream = stream_data_chat(message, data_report or {}, history=history_dicts)
