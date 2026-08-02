@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { mount, VueWrapper } from '@vue/test-utils'
 import AdminView from '../AdminView.vue'
-import { getSystemConfig } from '@/api/admin'
+import { getSystemConfig, updateSystemConfig } from '@/api/admin'
 
 // Mock dependencies（与 AdminView.spec.ts 约定一致）
 vi.mock('@/api/admin', () => ({
@@ -115,5 +115,69 @@ describe('AdminView 审核通道：L fail-closed / U·B·C fail-open', () => {
     const wrapper = await mountChannelsTab([])
     const label = wrapper.findAll('label').find((l) => l.text().includes('通道 L'))
     expect(label!.text()).toContain('默认关闭')
+  })
+})
+
+describe('AdminView 审核通道：L 按需触发子开关（audit_channel_l_ondemand_enabled）', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+  })
+
+  it('key 缺失：勾选（缺省开启）', async () => {
+    const wrapper = await mountChannelsTab([])
+    expect(isChannelChecked(wrapper, '允许审文机器人按需触发通道 L')).toBe(true)
+  })
+
+  it('值为 "false"：未勾选', async () => {
+    const wrapper = await mountChannelsTab([
+      { key: 'audit_channel_l_ondemand_enabled', value: 'false' }
+    ])
+    expect(isChannelChecked(wrapper, '允许审文机器人按需触发通道 L')).toBe(false)
+  })
+
+  it('值为 "true"：勾选', async () => {
+    const wrapper = await mountChannelsTab([
+      { key: 'audit_channel_l_ondemand_enabled', value: 'true' }
+    ])
+    expect(isChannelChecked(wrapper, '允许审文机器人按需触发通道 L')).toBe(true)
+  })
+
+  it('取消勾选并保存：经 system_config 写入 "false" 字符串', async () => {
+    const wrapper = await mountChannelsTab([])
+    const label = wrapper
+      .findAll('label')
+      .find((l) => l.text().includes('允许审文机器人按需触发通道 L'))
+    await label!.find('input[type="checkbox"]').setValue(false)
+
+    const saveBtn = wrapper.findAll('button').find((b) => b.text().includes('保存'))
+    expect(saveBtn).toBeDefined()
+    await saveBtn!.trigger('click')
+    await new Promise((resolve) => setTimeout(resolve, 10))
+
+    expect(updateSystemConfig).toHaveBeenCalledWith(
+      expect.arrayContaining([
+        expect.objectContaining({ key: 'audit_channel_l_ondemand_enabled', value: 'false' }),
+      ]),
+    )
+  })
+
+  it('勾选并保存：经 system_config 写入 "true" 字符串', async () => {
+    const wrapper = await mountChannelsTab([
+      { key: 'audit_channel_l_ondemand_enabled', value: 'false' }
+    ])
+    const label = wrapper
+      .findAll('label')
+      .find((l) => l.text().includes('允许审文机器人按需触发通道 L'))
+    await label!.find('input[type="checkbox"]').setValue(true)
+
+    const saveBtn = wrapper.findAll('button').find((b) => b.text().includes('保存'))
+    await saveBtn!.trigger('click')
+    await new Promise((resolve) => setTimeout(resolve, 10))
+
+    expect(updateSystemConfig).toHaveBeenCalledWith(
+      expect.arrayContaining([
+        expect.objectContaining({ key: 'audit_channel_l_ondemand_enabled', value: 'true' }),
+      ]),
+    )
   })
 })
