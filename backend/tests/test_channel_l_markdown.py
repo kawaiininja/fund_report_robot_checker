@@ -62,6 +62,18 @@ def test_seed_payloads_round_trip():
         assert p2.config == p.config
 
 
+def test_discover_seed_prompt_severity_enum_matches_schema():
+    """种子 discover prompt 的 severity 枚举必须落在 issue_candidate_v1 合法值
+    （danger/warning/info）—— 写 error 会让 LLM 产出被运行时校验器拒项
+    （生产影响：最严重的发现被静默丢弃）。"""
+    from scripts.seed_channel_l_skills import DISCOVER_SYSTEM_PROMPT, SKILL_PAYLOADS
+
+    assert '"severity": "danger/warning/info"' in DISCOVER_SYSTEM_PROMPT
+    assert "error/warning/info" not in DISCOVER_SYSTEM_PROMPT
+    disc = next(p for p in SKILL_PAYLOADS if p.slug == "discover-section-issues")
+    assert disc.system_prompt == DISCOVER_SYSTEM_PROMPT
+
+
 def test_invalid_json_rejected():
     bad = SAMPLE.replace('"skip_ufa": true', "not-json")
     with pytest.raises(ValueError, match="config"):

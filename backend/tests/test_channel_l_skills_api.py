@@ -224,6 +224,26 @@ def test_published_version_immutable(rule_admin_client):
     assert resp.status_code == 409
 
 
+def test_try_version_immutable(rule_admin_client, db):
+    """spec §3.4（进入 try 即冻结）：try 版本内容 PATCH → 409（仅 draft 可编辑）。"""
+    import uuid as _uuid
+
+    from app.models.models import AuditSkillVersion
+
+    skill = _create_skill(rule_admin_client)
+    sid = skill["id"]
+    v = _versions(rule_admin_client, sid)[0]
+    # 等效于 rule_admin 试用运行冻结（runtime start_run: draft → try）
+    ver = db.get(AuditSkillVersion, _uuid.UUID(v["id"]))
+    ver.state = "try"
+    db.commit()
+
+    resp = rule_admin_client.patch(
+        f"{BASE}/{sid}/versions/{v['id']}", json={"system_prompt": "new sys"}
+    )
+    assert resp.status_code == 409
+
+
 def test_draft_version_editable(rule_admin_client):
     skill = _create_skill(rule_admin_client)
     sid = skill["id"]

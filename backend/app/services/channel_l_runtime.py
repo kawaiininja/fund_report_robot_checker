@@ -512,6 +512,14 @@ async def start_run(db, req: StartRunRequest) -> AuditSkillRun:
     skill, version = _resolve_skill_version(db, req)
     report_id = _to_uuid(req.report_id)
 
+    # spec §3.4（锁定：进入 try 即冻结）：rule_admin 显式指定版本的试用运行，
+    # 将 draft 版本推进为 try，与 queued 台账行同一事务提交 —— 此后
+    # audit_skill_run.skill_version_id 指向的内容不可再改（patch_version 仅
+    # 接受 draft）。幂等：已 try → no-op；published/superseded/rolled_back
+    # 本就不是可编辑 draft，保持不动。路由层已将 skill_version_id 限定 rule_admin。
+    if req.skill_version_id and version.state == "draft":
+        version.state = "try"
+
     if req.trigger != "pipeline":
         report = db.query(Report).filter(Report.id == report_id).with_for_update().first()
         if report is None:
@@ -951,7 +959,7 @@ async def _execute_filter_run(db, run: AuditSkillRun) -> AuditSkillRun:
     kept = [issues[i] for i in kept_idx]
 
     # 运行起点一次性提交：状态 + 真实 total（SSE 轮询不再看到 0/0）；
-    # 此后 done 的推进节奏由 Task 8 心跳负责，完成时推进到位
+    # 此后每条目完成时由 _advance_item_progress 推进 done（spec §4.3-1）
     if run.status == "queued":
         run.status = "running"
         run.started_at = _now()
@@ -979,8 +987,42 @@ async def _execute_filter_run(db, run: AuditSkillRun) -> AuditSkillRun:
             ).scalar_one_or_none()
         return current == "cancelled"
 
+    done_progress = 0
+
+    def _advance_item_progress() -> None:
+        """每条目至多一次写库（spec §4.3-1 锁定）：完成一条推进一次 done。
+
+        - 条件 UPDATE 仅当运行仍 running 才落进度：rowcount=0（并发 cancel_run
+          先落定）不复活已取消运行，与终态条件写入同一竞态守卫 idiom；
+        - 短 commit 让 SSE 2s 轮询看到 0 < done < total 的中间值（已完成条目
+          的 ai_suggestion 随同事务落库，与协作式取消「已完成生效」语义一致）；
+        - 进度写失败只回滚本轮事务并告警 —— 绝不让异常逃出 gather 把 run 卡在
+          running（与单项复核错误处理同一约定）。
+        """
+        nonlocal done_progress
+        done_progress += 1
+        try:
+            db.execute(
+                sa_update(AuditSkillRun)
+                .where(AuditSkillRun.id == run.id, AuditSkillRun.status == "running")
+                .values(
+                    progress={"done": done_progress, "total": len(kept), "message": "running"}
+                )
+            )
+            db.commit()
+        except Exception:
+            db.rollback()
+            logger.warning(
+                "[ChannelL] 进度写入失败（继续运行） run_id=%s done=%s",
+                run.id,
+                done_progress,
+                exc_info=True,
+            )
+
     async def _review_issue(issue: AuditIssue) -> None:
         nonlocal cancelled
+        # 本条是否完成（计入任一结果桶）：取消翻转后未派发的条目不算完成，不推进进度
+        completed = False
         try:
             # 规则解析（含 DB 查询）必须在 per-item 错误处理内：
             # 任何单项失败计数后继续，绝不让异常逃出 gather 把 run 卡在 running
@@ -989,6 +1031,7 @@ async def _execute_filter_run(db, run: AuditSkillRun) -> AuditSkillRun:
             # UFA 无条件绕过（与 config.scope.skip_ufa 无关）
             if is_ufa_rule_code(rule_code):
                 counts["bypassed_ufa"] += 1
+                completed = True
                 return
             rule_description = (getattr(rule_obj, "description", "") or "") if rule_obj else ""
 
@@ -1027,14 +1070,19 @@ async def _execute_filter_run(db, run: AuditSkillRun) -> AuditSkillRun:
                 counts["rejected"] += 1
             else:
                 counts["unreviewed"] += 1
+            completed = True
         except Exception:
             counts["item_errors"] += 1
+            completed = True
             logger.warning(
                 "[ChannelL] 单项复核异常 run_id=%s issue_id=%s",
                 run.id,
                 issue.id,
                 exc_info=True,
             )
+        finally:
+            if completed:
+                _advance_item_progress()
 
     tasks = [_review_issue(issue) for issue in kept]
     try:
@@ -1458,7 +1506,9 @@ async def _execute_discover_run(db, run: AuditSkillRun) -> AuditSkillRun:
             extra={"warnings": ctx["warnings"]},
         )
 
-    # 运行起点一次性提交：状态 + 进度（单次调用，total=1）
+    # 运行起点一次性提交：状态 + 进度（单次调用，total=1）。
+    # discover 整个 run 即一个条目（单次 LLM 调用），进度 0/1 → 1/1 在终态
+    # 一次推进到位 —— 符合每条目至多一次写库（spec §4.3-1），无中间值可观测。
     if run.status == "queued":
         run.status = "running"
         run.started_at = _now()

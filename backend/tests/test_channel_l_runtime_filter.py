@@ -23,6 +23,7 @@ import uuid
 from types import SimpleNamespace
 
 import pytest
+from sqlalchemy import select as sa_select
 
 from app.core.circuit_breaker import CircuitBreaker
 from app.models.models import (
@@ -537,6 +538,48 @@ async def test_execute_run_item_error_marks_partial(db, llm_key, monkeypatch):
     assert run.progress == {"done": 2, "total": 2, "message": "done"}
 
 
+async def test_execute_run_writes_progress_per_item(db, llm_key, monkeypatch):
+    """每条目至多一次写库（spec §4.3-1 锁定）：多条目运行中 progress.done
+    单调推进，且至少一个 0 < done < total 的中间值落库可被 SSE 轮询观测。"""
+    fund = seed_fund(db)
+    report = seed_report(db, fund)
+    rule = seed_rule(db, code="R1")
+    for i in range(3):
+        seed_issue(db, report, rule_id=rule.id, title=f"问题{i}")
+    ver = _default_filter_version(db)
+
+    # 并发压到 1：逐项完成，快照序列确定
+    monkeypatch.setattr(rt, "_LLM_REVIEW_CONCURRENCY", 1)
+
+    run = await rt.start_run(
+        db, rt.StartRunRequest(report_id=str(report.id), skill_id=str(ver.skill_id), trigger="api")
+    )
+    run_id = run.id
+
+    snapshots: list[int] = []
+
+    async def review_and_snapshot(**kwargs):
+        # 每条目复核期间快照库内进度（标量查询绕开 identity map，与执行器同会话
+        # —— SQLite 单连接测试限制；PG 下 SSE 由另一进程轮询，语义一致）
+        with db.no_autoflush:
+            progress = db.execute(
+                sa_select(AuditSkillRun.progress).where(AuditSkillRun.id == run_id)
+            ).scalar_one()
+        snapshots.append(progress["done"])
+        return {"confirmed": True, "reasoning": "成立", "confidence": 0.9}
+
+    monkeypatch.setattr("app.services.robot_service.call_llm_for_review", review_and_snapshot)
+
+    await rt._execute_filter_run(db, run)
+
+    db.refresh(run)
+    assert run.status == "succeeded"
+    assert run.progress == {"done": 3, "total": 3, "message": "done"}
+    # 第 N 条派发时库内 done == N-1：逐项单调推进且经过中间值（修复前恒为 [0, 0, 0]）
+    assert snapshots == [0, 1, 2]
+    assert any(0 < d < 3 for d in snapshots)
+
+
 # ---------------------------------------------------------------------------
 # ondemand 开关
 # ---------------------------------------------------------------------------
@@ -800,3 +843,101 @@ def test_health_exposes_ondemand_flag(client):
     data = resp.json()
     assert "channel_l_ondemand_enabled" in data
     assert data["channel_l_ondemand_enabled"] is True  # 缺省/读取失败均默认开
+
+
+# ---------------------------------------------------------------------------
+# try 版本冻结（spec §3.4 锁定：进入 try 即冻结）
+# ---------------------------------------------------------------------------
+
+
+def _make_draft_version(db, *, slug="filter-draft-skill"):
+    """造一个 draft 状态的 filter 技能 + v1 draft 版本（未发布）。"""
+    skill = AuditSkill(
+        id=uuid.uuid4(),
+        slug=slug,
+        name="草稿技能",
+        description="test",
+        mode="filter",
+        status="draft",
+    )
+    db.add(skill)
+    db.flush()
+    ver = AuditSkillVersion(
+        id=uuid.uuid4(),
+        skill_id=skill.id,
+        version=1,
+        state="draft",
+        title="v1",
+        system_prompt="你是复核专家",
+        user_prompt_template="",
+        config={
+            "scope": {"skip_ufa": True, "max_candidates": 200},
+            "llm": {"temperature": 0.1, "max_tokens": 2000, "per_item_timeout_sec": 30},
+            "filter": {
+                "on_confirmed_false": "skip_persist",
+                "on_confirmed_null": "keep_unreviewed",
+            },
+        },
+    )
+    db.add(ver)
+    db.flush()
+    db.commit()
+    db.refresh(ver)
+    return ver
+
+
+async def test_try_run_freezes_draft_version(db):
+    """rule_admin 显式 skill_version_id 试用运行：draft → try（与 queued 台账同事务）。"""
+    fund = seed_fund(db)
+    report = seed_report(db, fund)
+    ver = _make_draft_version(db)
+
+    run = await rt.start_run(
+        db,
+        rt.StartRunRequest(
+            report_id=str(report.id), skill_version_id=str(ver.id), trigger="api"
+        ),
+    )
+    assert run.skill_version_id == ver.id
+    db.refresh(ver)
+    assert ver.state == "try"
+
+
+async def test_try_run_idempotent_and_published_untouched(db):
+    """重复试用同一版本 → 保持 try；显式运行 published 版本 → 保持 published。"""
+    fund = seed_fund(db)
+    report = seed_report(db, fund)
+    draft_ver = _make_draft_version(db)
+
+    run1 = await rt.start_run(
+        db,
+        rt.StartRunRequest(
+            report_id=str(report.id), skill_version_id=str(draft_ver.id), trigger="api"
+        ),
+    )
+    db.refresh(draft_ver)
+    assert draft_ver.state == "try"
+
+    # 第二次试用同一版本（先取消释放 per-report 活跃锁）→ 幂等 no-op
+    await rt.cancel_run(db, str(run1.id), user_id="tester")
+    run2 = await rt.start_run(
+        db,
+        rt.StartRunRequest(
+            report_id=str(report.id), skill_version_id=str(draft_ver.id), trigger="api"
+        ),
+    )
+    db.refresh(draft_ver)
+    assert draft_ver.state == "try"
+    assert run2.skill_version_id == draft_ver.id
+
+    # published 版本显式运行：状态不动（published 本就不是可编辑 draft）
+    pub_ver = _default_filter_version(db)
+    await rt.cancel_run(db, str(run2.id), user_id="tester")
+    await rt.start_run(
+        db,
+        rt.StartRunRequest(
+            report_id=str(report.id), skill_version_id=str(pub_ver.id), trigger="api"
+        ),
+    )
+    db.refresh(pub_ver)
+    assert pub_ver.state == "published"
