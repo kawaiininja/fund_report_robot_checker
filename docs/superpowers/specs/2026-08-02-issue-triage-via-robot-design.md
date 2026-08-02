@@ -2,7 +2,7 @@
 
 - 日期：2026-08-02
 - 状态：已批准
-- 修订：2026-08-02 合并评审结论——P2：`ai_suggestion` 回写改数据库层原子拼接（§3.4）、证据区隔离与抗注入约束（§3.3）；P3：复合句路由优先级锁定（§3.1）+ 对应测试用例（§5.2）、频率限制显式列为非目标（§1.4）
+- 修订：2026-08-02 合并评审结论——P2：`ai_suggestion` 回写改数据库层原子拼接（§3.4，含 NULL 拼接陷阱的 COALESCE 兜底）、证据区隔离与抗注入约束（§3.3）；P3：复合句路由优先级锁定（§3.1）+ 对应测试用例（§5.2）、频率限制显式列为非目标（§1.4）
 - 范围：审文机器人新增 diagnose 意图 + 轻量同步诊断服务（方案 A）；问题中心"问机器人"入口；首期仅支持数值勾稽类问题（通道 U/B）
 
 ## 1. 背景、问题、目标与非目标
@@ -123,7 +123,7 @@ audit store: robotPanelIssueId ──→ sendRobotChat(预设话术)
 首轮诊断流结束后（follow-up 不回写）：
 
 - 将结论**追加**写入 `issue.ai_suggestion`，格式：`[通道L排查 YYYY-MM-DD] {根因分类}：{结论摘要}`；既有内容保留在前。
-- **原子性**：回写使用数据库层拼接（`UPDATE audit_issue SET ai_suggestion = ai_suggestion || :suffix WHERE id = :id`），禁止读-改-写，避免与管线重审等并发写互相覆盖。
+- **原子性**：回写使用数据库层拼接（`UPDATE audit_issue SET ai_suggestion = COALESCE(ai_suggestion, '') || :suffix WHERE id = :id`），禁止读-改-写，避免与管线重审等并发写互相覆盖。注意 `ai_suggestion` 可空且多数行为 NULL，SQL `NULL || :suffix` 结果为 NULL，必须用 `COALESCE` 兜底，否则回写静默失效。
 - 回写失败仅记日志，不影响对话（与现有消息落库失败口径一致）。
 
 ### 3.5 诊断上下文标记（追问路由支撑）
@@ -185,7 +185,7 @@ diagnose 意图命中但无 `issue_id` 时：
 
 **后端（pytest）**：
 
-- `issue_triage_service`：证据包装配（有关联规则 / 无规则 / 多字段底稿）、prompt 渲染快照、结论回写追加语义（不覆盖已有 `ai_suggestion`）、根因分类解析
+- `issue_triage_service`：证据包装配（有关联规则 / 无规则 / 多字段底稿）、prompt 渲染快照、结论回写追加语义（不覆盖已有 `ai_suggestion`；含 `ai_suggestion` 为 NULL 的首次回写，验证 COALESCE 兜底不丢结论）、根因分类解析
 - 路由层：带 `issue_id` 直进诊断、diagnose 意图分类、追问标记的派生/作废（参照现有提案标记测试）、不支持类型拦截、点名解析（唯一/多候选/零命中）
 - 复合句优先级：同时命中通道 L 运行意图与 diagnose 意图的消息（如"复核一下这个问题，为什么报它"）须走通道 L 路由（§3.1）
 - LLM mock 沿用现有 `stream_*_chat` 测试的 mock 点
