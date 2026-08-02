@@ -15,6 +15,7 @@ from ..core.database import get_db, SessionLocal
 from ..core.security import get_current_user
 from ..models.models import RobotChatMessage, Report, AuditIssue, User
 from ..services import kg_service
+from ..services import robot_channel_l_tools
 from ..services.audit_metrics import compute_recent_audit_quality
 from ..services.robot_service import (
     OUT_OF_SCOPE_REPLY,
@@ -168,6 +169,20 @@ async def robot_chat(
     async def event_stream():
         # session event
         yield f"event: session\ndata: {json.dumps({'session_id': session_id})}\n\n"
+
+        # 通道 L 工具编排（锁定 heuristic FIRST；含待确认提案的肯定/否定回复）。
+        # 命中后由工具层全权产出事件序列（含结尾 done），本路由不再追加事件。
+        if robot_channel_l_tools.looks_like_channel_l_intent(
+            body.message
+        ) or robot_channel_l_tools.is_confirmation_reply(session_id, body.message, user_id):
+            async for line in robot_channel_l_tools.handle_channel_l_chat(
+                session_id=session_id,
+                message=body.message,
+                report_id=body.report_id,
+                user=current_user,
+            ):
+                yield line
+            return
 
         # 第 1 步：语义理解
         yield f"event: thinking\ndata: {json.dumps({'step': 1, 'label': '语义理解', 'content': '正在理解您的问题意图，提取检索关键词...'})}\n\n"
@@ -379,7 +394,8 @@ async def get_chat_history(
             {
                 "id": str(m.id),
                 "role": m.role,
-                "content": m.content,
+                # 提案标记只是机器状态，绝不外泄给前端渲染/用户
+                "content": robot_channel_l_tools.strip_proposal_marker(m.content),
                 "created_at": m.created_at.isoformat() if m.created_at else None,
             }
             for m in reversed(messages)
@@ -471,7 +487,11 @@ async def _call_llm_stream(
         .all()
     )
     history = list(reversed(history))
-    history_dicts = [{"role": h.role, "content": h.content} for h in history]
+    # 提案标记绝不进入 LLM 上下文（省 token，也避免模型复述伪造标记）
+    history_dicts = [
+        {"role": h.role, "content": robot_channel_l_tools.strip_proposal_marker(h.content)}
+        for h in history
+    ]
 
     if reply_kind == "data":
         stream = stream_data_chat(message, data_report or {}, history=history_dicts)

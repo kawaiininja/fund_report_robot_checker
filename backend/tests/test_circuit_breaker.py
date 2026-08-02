@@ -163,20 +163,25 @@ async def test_chat_stream_records_success_and_failure(monkeypatch):
 
 def test_audit_and_chat_breakers_are_independent():
     """审核熔断器与对话熔断器互不影响"""
-    from app.core.circuit_breaker import get_audit_breaker, get_chat_breaker
+    from app.core.circuit_breaker import get_audit_breaker, get_chat_breaker, reset_llm_breaker
 
-    audit = get_audit_breaker()
-    chat = get_chat_breaker()
+    # 单例测试必须自带隔离：前后重置，避免污染/被污染（进程内其他测试共享单例）。
+    reset_llm_breaker()
+    try:
+        audit = get_audit_breaker()
+        chat = get_chat_breaker()
 
-    # 初始状态均为 closed
-    assert audit.state == "closed"
-    assert chat.state == "closed"
+        # 初始状态均为 closed
+        assert audit.state == "closed"
+        assert chat.state == "closed"
 
-    # 审核熔断器连续失败 → 打开
-    for _ in range(5):
-        audit.record_failure()
-    assert audit.state == "open"
+        # 审核熔断器连续失败 → 打开
+        for _ in range(5):
+            audit.record_failure()
+        assert audit.state == "open"
 
-    # 对话熔断器不受影响，仍然 closed
-    assert chat.state == "closed"
-    assert chat.allow() is True
+        # 对话熔断器不受影响，仍然 closed
+        assert chat.state == "closed"
+        assert chat.allow() is True
+    finally:
+        reset_llm_breaker()

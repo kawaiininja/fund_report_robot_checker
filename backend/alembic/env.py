@@ -43,6 +43,10 @@ from app.models.models import (  # noqa: F401 — ensure all models are imported
     ReconCrossRule,
     ReconAuditReportRule,
     ReconAccountingDataRule,
+    # Channel L 技能存储
+    AuditSkill,
+    AuditSkillVersion,
+    AuditSkillRun,
 )
 
 config = context.config

@@ -269,6 +269,22 @@ def is_report_issue_question(message: str) -> bool:
     return "这份报告" in text and "问题" in text
 
 
+# 通道 L 关键词（锁定 heuristic FIRST）：归一化（去空白、小写）后匹配
+_CHANNEL_L_HINTS = ("通道l", "复核", "复审", "审一遍")
+
+
+def is_channel_l_intent(message: str) -> bool:
+    """启发式（关键词层）：消息是否可能涉及通道 L 工具编排。
+
+    「通道 L 是什么」类解释型问题同样命中 —— 是否真正启动运行由
+    robot_channel_l_tools 的意图细分与确认协议决定（解释永不启动）。
+    """
+    text = re.sub(r"\s+", "", (message or "").lower())
+    if not text:
+        return False
+    return any(h in text for h in _CHANNEL_L_HINTS)
+
+
 def normalize_issue_stats(raw: dict | None) -> dict[str, int]:
     """统一四维统计字段（与前端审核面板口径一致）。"""
     raw = raw or {}

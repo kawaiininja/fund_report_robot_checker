@@ -77,10 +77,20 @@ class TestH1_ArchitectureRefactor:
             f"reports.py 仍有 {source_lines} 行，预期 < 800 行（原 1211 行）"
         )
 
-    def test_batch_llm_review_exists(self):
-        """_batch_llm_review 并发复核函数应在 audit_pipeline.py 中"""
-        from app.services.audit_pipeline import _batch_llm_review
-        assert callable(_batch_llm_review)
+    def test_pipeline_filter_via_shared_runtime(self):
+        """Stage 4 复核循环唯一实现：channel_l_runtime.run_filter_for_pipeline
+
+        Task 5 起 _batch_llm_review/_review_single_issue 已删除，
+        pipeline 与按需路径共用运行时的唯一 LLM 复核循环。
+        """
+        import app.services.audit_pipeline as pipeline_module
+        from app.services.channel_l_runtime import run_filter_for_pipeline
+
+        assert callable(run_filter_for_pipeline)
+        assert not hasattr(pipeline_module, "_batch_llm_review"), (
+            "_batch_llm_review 应已迁移到 channel_l_runtime，禁止双循环并存"
+        )
+        assert not hasattr(pipeline_module, "_review_single_issue")
 
 
 # ============================================================
@@ -88,7 +98,12 @@ class TestH1_ArchitectureRefactor:
 # ============================================================
 
 class TestH2_ConcurrentLLMReview:
-    """验证 LLM 复核使用 asyncio.gather + Semaphore + 超时"""
+    """验证 LLM 复核使用 asyncio.gather + Semaphore + 超时
+
+    Task 5 起复核循环唯一实现迁移至 channel_l_runtime.run_filter_for_pipeline，
+    本组测试经该入口验证并发/否决/未复核/超时语义（skill_version=None →
+    空模板路径，直接调传入的 review_fn，与旧 _batch_llm_review 行为一致）。
+    """
 
     @pytest.fixture
     def mock_structured(self):
@@ -125,17 +140,20 @@ class TestH2_ConcurrentLLMReview:
     @pytest.mark.asyncio
     async def test_concurrent_review_faster_than_serial(self, mock_candidates, mock_structured, mock_rule_map):
         """并发复核应比串行快（10 个 issue × 0.1s/个，串行需 1s，并发 < 0.5s）"""
-        from app.services.audit_pipeline import _batch_llm_review
+        from app.services.channel_l_runtime import run_filter_for_pipeline
 
         async def slow_review(**kwargs):
             await asyncio.sleep(0.1)
             return {"confirmed": True, "reasoning": "确认", "confidence": 0.9}
 
-        with patch("app.services.audit_pipeline.settings") as mock_settings:
+        with patch("app.services.channel_l_runtime.settings") as mock_settings:
             mock_settings.LLM_API_KEY = "test-key"
             start = time.monotonic()
-            results = await _batch_llm_review(
-                mock_candidates, mock_structured, mock_rule_map, slow_review, llm_review=True,
+            results = await run_filter_for_pipeline(
+                candidates=mock_candidates,
+                structured=mock_structured,
+                rule_map=mock_rule_map,
+                call_llm_for_review=slow_review,
             )
             elapsed = time.monotonic() - start
 
@@ -150,15 +168,18 @@ class TestH2_ConcurrentLLMReview:
     @pytest.mark.asyncio
     async def test_confirmed_false_skipped(self, mock_candidates, mock_structured, mock_rule_map):
         """LLM 明确否决（confirmed=False）的 issue 应返回 None 标记跳过"""
-        from app.services.audit_pipeline import _batch_llm_review
+        from app.services.channel_l_runtime import run_filter_for_pipeline
 
         async def reject_review(**kwargs):
             return {"confirmed": False, "reasoning": "误报", "confidence": 0.9}
 
-        with patch("app.services.audit_pipeline.settings") as mock_settings:
+        with patch("app.services.channel_l_runtime.settings") as mock_settings:
             mock_settings.LLM_API_KEY = "test-key"
-            results = await _batch_llm_review(
-                mock_candidates, mock_structured, mock_rule_map, reject_review, llm_review=True,
+            results = await run_filter_for_pipeline(
+                candidates=mock_candidates,
+                structured=mock_structured,
+                rule_map=mock_rule_map,
+                call_llm_for_review=reject_review,
             )
 
         for r in results:
@@ -167,15 +188,18 @@ class TestH2_ConcurrentLLMReview:
     @pytest.mark.asyncio
     async def test_confirmed_none_marked_unreviewed(self, mock_candidates, mock_structured, mock_rule_map):
         """LLM 返回 confirmed=None 时应标记为未复核"""
-        from app.services.audit_pipeline import _batch_llm_review
+        from app.services.channel_l_runtime import run_filter_for_pipeline
 
         async def unreviewed_review(**kwargs):
             return {"confirmed": None, "reasoning": "调用失败", "confidence": 0.0}
 
-        with patch("app.services.audit_pipeline.settings") as mock_settings:
+        with patch("app.services.channel_l_runtime.settings") as mock_settings:
             mock_settings.LLM_API_KEY = "test-key"
-            results = await _batch_llm_review(
-                mock_candidates, mock_structured, mock_rule_map, unreviewed_review, llm_review=True,
+            results = await run_filter_for_pipeline(
+                candidates=mock_candidates,
+                structured=mock_structured,
+                rule_map=mock_rule_map,
+                call_llm_for_review=unreviewed_review,
             )
 
         for r in results:
@@ -186,15 +210,18 @@ class TestH2_ConcurrentLLMReview:
     @pytest.mark.asyncio
     async def test_no_rule_no_review(self, mock_structured):
         """无对应规则的 candidate 不做复核，直接保留"""
-        from app.services.audit_pipeline import _batch_llm_review
+        from app.services.channel_l_runtime import run_filter_for_pipeline
 
         candidate = MagicMock()
         candidate.rule_code = "NONEXISTENT"
 
-        with patch("app.services.audit_pipeline.settings") as mock_settings:
+        with patch("app.services.channel_l_runtime.settings") as mock_settings:
             mock_settings.LLM_API_KEY = "test-key"
-            results = await _batch_llm_review(
-                [candidate], mock_structured, {}, AsyncMock(), llm_review=True,
+            results = await run_filter_for_pipeline(
+                candidates=[candidate],
+                structured=mock_structured,
+                rule_map={},
+                call_llm_for_review=AsyncMock(),
             )
 
         assert len(results) == 1
@@ -203,12 +230,21 @@ class TestH2_ConcurrentLLMReview:
 
     @pytest.mark.asyncio
     async def test_llm_review_disabled(self, mock_candidates, mock_structured, mock_rule_map):
-        """llm_review=False 时跳过复核，所有 issue 保留"""
-        from app.services.audit_pipeline import _batch_llm_review
+        """复核未开启（缺 LLM key）时跳过复核，所有 issue 保留
 
-        results = await _batch_llm_review(
-            mock_candidates, mock_structured, mock_rule_map, AsyncMock(), llm_review=False,
-        )
+        pipeline 侧 effective_llm_review=False 的 skip 路径为内联全保留；
+        本测试覆盖运行时等价门：缺 LLM_API_KEY → 全部保留且不失败。
+        """
+        from app.services.channel_l_runtime import run_filter_for_pipeline
+
+        with patch("app.services.channel_l_runtime.settings") as mock_settings:
+            mock_settings.LLM_API_KEY = ""
+            results = await run_filter_for_pipeline(
+                candidates=mock_candidates,
+                structured=mock_structured,
+                rule_map=mock_rule_map,
+                call_llm_for_review=AsyncMock(),
+            )
 
         assert len(results) == len(mock_candidates)
         for r in results:
@@ -218,7 +254,7 @@ class TestH2_ConcurrentLLMReview:
     @pytest.mark.asyncio
     async def test_semaphore_limits_concurrency(self, mock_structured, mock_rule_map):
         """Semaphore 应限制并发数不超过 _LLM_REVIEW_CONCURRENCY"""
-        from app.services.audit_pipeline import _batch_llm_review, _LLM_REVIEW_CONCURRENCY
+        from app.services.channel_l_runtime import _LLM_REVIEW_CONCURRENCY, run_filter_for_pipeline
 
         max_concurrent = 0
         current_concurrent = 0
@@ -238,10 +274,13 @@ class TestH2_ConcurrentLLMReview:
             c.section_id = "sec1"
             candidates.append(c)
 
-        with patch("app.services.audit_pipeline.settings") as mock_settings:
+        with patch("app.services.channel_l_runtime.settings") as mock_settings:
             mock_settings.LLM_API_KEY = "test-key"
-            await _batch_llm_review(
-                candidates, mock_structured, mock_rule_map, tracking_review, llm_review=True,
+            await run_filter_for_pipeline(
+                candidates=candidates,
+                structured=mock_structured,
+                rule_map=mock_rule_map,
+                call_llm_for_review=tracking_review,
             )
 
         assert max_concurrent <= _LLM_REVIEW_CONCURRENCY, (
@@ -251,7 +290,7 @@ class TestH2_ConcurrentLLMReview:
     @pytest.mark.asyncio
     async def test_timeout_marks_unreviewed(self, mock_candidates, mock_structured, mock_rule_map):
         """整体超时后，未完成的 review 应标记为未复核"""
-        from app.services.audit_pipeline import _batch_llm_review
+        from app.services.channel_l_runtime import run_filter_for_pipeline
 
         # 模拟超慢的 LLM 调用（远超超时时间）
         async def timeout_review(**kwargs):
@@ -259,11 +298,14 @@ class TestH2_ConcurrentLLMReview:
             return {"confirmed": True, "reasoning": "OK", "confidence": 0.9}
 
         # 用很短的超时来快速测试
-        with patch("app.services.audit_pipeline.settings") as mock_settings, \
-             patch("app.services.audit_pipeline._LLM_REVIEW_TIMEOUT_SEC", 0.2):
+        with patch("app.services.channel_l_runtime.settings") as mock_settings, \
+             patch("app.services.channel_l_runtime._LLM_REVIEW_TIMEOUT_SEC", 0.2):
             mock_settings.LLM_API_KEY = "test-key"
-            results = await _batch_llm_review(
-                mock_candidates, mock_structured, mock_rule_map, timeout_review, llm_review=True,
+            results = await run_filter_for_pipeline(
+                candidates=mock_candidates,
+                structured=mock_structured,
+                rule_map=mock_rule_map,
+                call_llm_for_review=timeout_review,
             )
 
         # 超时后，未完成的应标记为未复核
@@ -273,7 +315,7 @@ class TestH2_ConcurrentLLMReview:
     @pytest.mark.asyncio
     async def test_single_llm_failure_does_not_block_others(self, mock_structured, mock_rule_map):
         """单个 LLM 复核异常不应阻塞其他 issue"""
-        from app.services.audit_pipeline import _batch_llm_review
+        from app.services.channel_l_runtime import run_filter_for_pipeline
 
         call_count = 0
 
@@ -286,10 +328,13 @@ class TestH2_ConcurrentLLMReview:
 
         candidates = [MagicMock(rule_code="R001", section_id="sec1") for _ in range(5)]
 
-        with patch("app.services.audit_pipeline.settings") as mock_settings:
+        with patch("app.services.channel_l_runtime.settings") as mock_settings:
             mock_settings.LLM_API_KEY = "test-key"
-            results = await _batch_llm_review(
-                candidates, mock_structured, mock_rule_map, partially_failing_review, llm_review=True,
+            results = await run_filter_for_pipeline(
+                candidates=candidates,
+                structured=mock_structured,
+                rule_map=mock_rule_map,
+                call_llm_for_review=partially_failing_review,
             )
 
         # 所有 candidate 都应有结果（异常的不应阻塞）

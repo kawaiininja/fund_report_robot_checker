@@ -22,13 +22,52 @@ export interface DoneData {
   session_id: string
 }
 
-export type RobotChatEventData = SessionData | ThinkingData | ChunkData | DoneData
+export interface ToolCallData {
+  tool: string
+  arguments: Record<string, unknown>
+  tool_call_id: string
+}
+
+export interface ChannelLStartedData {
+  run_id: string
+  skill_id: string
+  skill_version_id: string
+  mode: string
+  report_id: string
+}
+
+export interface ChannelLProgressData {
+  run_id: string
+  done: number
+  total: number
+  message: string
+}
+
+export interface ChannelLDoneData {
+  run_id: string
+  status: 'succeeded' | 'partial' | 'failed' | 'cancelled'
+  result_summary: Record<string, unknown>
+}
+
+export type RobotChatEventData =
+  | SessionData
+  | ThinkingData
+  | ChunkData
+  | DoneData
+  | ToolCallData
+  | ChannelLStartedData
+  | ChannelLProgressData
+  | ChannelLDoneData
 
 export type RobotChatEvent =
   | { type: 'session'; data: SessionData }
   | { type: 'thinking'; data: ThinkingData }
   | { type: 'chunk'; data: ChunkData }
   | { type: 'done'; data: DoneData }
+  | { type: 'tool_call'; data: ToolCallData }
+  | { type: 'channel_l_started'; data: ChannelLStartedData }
+  | { type: 'channel_l_progress'; data: ChannelLProgressData }
+  | { type: 'channel_l_done'; data: ChannelLDoneData }
 
 export interface RobotIssueStats {
   danger: number
@@ -69,6 +108,8 @@ export async function sendRobotMessage(
 
   const decoder = new TextDecoder()
   let buffer = ''
+  // event 名跨 read 保持：event:/data: 两行可能落在不同的流块中
+  let currentEvent = ''
 
   while (true) {
     const { done, value } = await reader.read()
@@ -78,7 +119,6 @@ export async function sendRobotMessage(
     const lines = buffer.split('\n')
     buffer = lines.pop() || ''
 
-    let currentEvent = ''
     for (const line of lines) {
       if (line.startsWith('event: ')) {
         currentEvent = line.slice(7).trim()
