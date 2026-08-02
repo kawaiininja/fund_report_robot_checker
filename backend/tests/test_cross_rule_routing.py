@@ -493,3 +493,145 @@ def test_cross_scope_skips_annual_anchored_equality_on_semi():
         meta=_meta(report_type="年报", period="2024"),
     )
     assert [r.rule_no for r in active] == ["199", "517"]
+
+
+def test_empty_arts_annual_vs_mid_inferred_as_annual_only():
+    """Untagged 7.1…=中报_… must not run on 季报 (empty arts ≠ all types)."""
+    engine = _engine()
+    store = UFAStore()
+    store.add(
+        ExtractedField(
+            table_name="7.1 资产负债表",
+            item="其中：股票投资",
+            period="上年度",
+            raw_value="1",
+            numeric_value=Decimal("1"),
+            ufa="7.1 资产负债表_其中：股票投资_上年度",
+        )
+    )
+    rules = [
+        ReconciliationRule(
+            formula="7.1 资产负债表_其中：股票投资_上年度 = 中报_6.1 资产负债表_其中：股票投资_上年度",
+            rule_no="205",
+            rule_sheet="跨期勾稽",
+        ),
+        ReconciliationRule(
+            formula=(
+                "7.4.7.2 交易性金融资产_股票_公允价值上年度"
+                " = 中报_6.1 资产负债表_其中：股票投资_上年度"
+            ),
+            rule_no="206",
+            rule_sheet="跨期勾稽",
+            applicable_report_types=["年报"],
+        ),
+    ]
+    active, _, skipped_hist = engine._filter_rules_for_context(
+        rules=rules,
+        scope="cross",
+        current_store=store,
+        available_prefixes={"中报"},
+        meta=_meta(report_type="季报", period="2024Q1"),
+    )
+    assert active == []
+    assert {r.rule_no for r, _ in skipped_hist} == {"205", "206"}
+    assert all("报告类型" in reason for _, reason in skipped_hist)
+
+    annual_store = UFAStore()
+    annual_store.add(
+        ExtractedField(
+            table_name="7.1 资产负债表",
+            item="其中：股票投资",
+            period="上年度",
+            raw_value="1",
+            numeric_value=Decimal("1"),
+            ufa="7.1 资产负债表_其中：股票投资_上年度",
+        )
+    )
+    active, _, skipped_hist = engine._filter_rules_for_context(
+        rules=rules,
+        scope="cross",
+        current_store=annual_store,
+        available_prefixes={"中报"},
+        meta=_meta(report_type="年报", period="2024"),
+    )
+    # 205 is evaluable; 206 needs 7.4.7.2 table which this fixture omits.
+    assert [r.rule_no for r in active] == ["205"]
+    assert not any(r.rule_no == "205" for r, _ in skipped_hist)
+
+
+def test_cross_scope_keeps_semi_self_prefixed_cross_rule():
+    """G-中报 生成规则的 中报_ 是本期自身前缀，不是缺失的历史报告。
+
+    2024 中报 cross run 里 34 条 G-中报 跨期规则全部被误跳为
+    「历史报告缺失，缺失前缀: 中报」——cross scope 的 needed_prefixes
+    未像 current scope 那样排除 self_canonical。本期前缀应视为天然可用。
+    """
+    engine = _engine()
+    store = UFAStore()
+    store.add(
+        ExtractedField(
+            table_name="7.1 期末基金资产组合情况",
+            item="合计",
+            period="占基金总资产的比例",
+            raw_value="1",
+            numeric_value=Decimal("1"),
+            ufa="7.1 期末基金资产组合情况_合计_占基金总资产的比例",
+        )
+    )
+    rules = [
+        ReconciliationRule(
+            formula=(
+                "中报_7.1 期末基金资产组合情况_合计_占基金总资产的比例"
+                " = 去年报_8.1 期末基金资产组合情况_合计_占基金总资产的比例"
+            ),
+            rule_no="G-中报-192",
+            rule_sheet="跨期勾稽",
+            applicable_report_types=["中报"],
+        ),
+    ]
+    active, _, skipped_hist = engine._filter_rules_for_context(
+        rules=rules,
+        scope="cross",
+        current_store=store,
+        available_prefixes={"去年年报"},
+        meta=_meta(report_type="中报", period="2024"),
+    )
+    assert [r.rule_no for r in active] == ["G-中报-192"]
+    assert skipped_hist == []
+
+
+def test_cross_scope_still_skips_when_true_history_missing():
+    """排除本期前缀后，真实历史前缀缺失仍须跳过。"""
+    engine = _engine()
+    store = UFAStore()
+    store.add(
+        ExtractedField(
+            table_name="7.1 期末基金资产组合情况",
+            item="合计",
+            period="占基金总资产的比例",
+            raw_value="1",
+            numeric_value=Decimal("1"),
+            ufa="7.1 期末基金资产组合情况_合计_占基金总资产的比例",
+        )
+    )
+    rules = [
+        ReconciliationRule(
+            formula=(
+                "中报_7.1 期末基金资产组合情况_合计_占基金总资产的比例"
+                " = 去年报_8.1 期末基金资产组合情况_合计_占基金总资产的比例"
+            ),
+            rule_no="G-中报-192",
+            rule_sheet="跨期勾稽",
+            applicable_report_types=["中报"],
+        ),
+    ]
+    active, _, skipped_hist = engine._filter_rules_for_context(
+        rules=rules,
+        scope="cross",
+        current_store=store,
+        available_prefixes=set(),
+        meta=_meta(report_type="中报", period="2024"),
+    )
+    assert active == []
+    assert [r.rule_no for r, _ in skipped_hist] == ["G-中报-192"]
+    assert "去年年报" in skipped_hist[0][1]

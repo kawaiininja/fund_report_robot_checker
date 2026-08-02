@@ -1,7 +1,7 @@
 <!-- AGENTS.md — 定期报告数字员工 -->
 # AGENTS.md — This file provides guidance to CodeBuddy when working with code in this repository.
 
-> **定期报告数字员工**：面向公募基金定期报告（季报/半年报/年报）的智能审核与辅助修订系统。前后端分离（FastAPI + Vue 3），核心管线为 DOCX/PDF 解析 → 结构化数据抽取 → 规则引擎（A/B/U 通道）+ LLM 文本审核（C 通道）→ 问题生成与修复建议。
+> **定期报告数字员工**：面向公募基金定期报告（季报/半年报/年报）的智能审核与辅助修订系统。前后端分离（FastAPI + Vue 3），核心管线为 DOCX/PDF 解析 → 结构化数据抽取 → 规则引擎（U/B 通道，A 已退役）+ LLM 文本审核（C 通道）+ 通道 L 技能化 LLM 审核 → 问题生成与修复建议。
 
 > 本文档面向 AI 编程助手（CodeBuddy / Cursor / Copilot 等均适用）。如果你刚接触本项目，请通读全文后再动手改代码。
 
@@ -11,9 +11,9 @@
 
 > 如果你是 AI 编程助手，先读这 5 条建立全局认知，再按需深入各章节。
 
-- **项目本质**：公募基金定期报告智能审核系统。FastAPI + Vue 3 前后端分离。核心管线：DOCX/PDF 解析 → 结构化数据抽取 → 规则引擎（U/B 通道）+ LLM 文本审核（C 通道）→ 问题生成与修复建议。
+- **项目本质**：公募基金定期报告智能审核系统。FastAPI + Vue 3 前后端分离。核心管线：DOCX/PDF 解析 → 结构化数据抽取 → 规则引擎（U/B 通道）+ LLM 文本审核（C 通道）+ 通道 L 技能化 LLM 审核 → 问题生成与修复建议。
 - **关键入口**：`app/main.py`（lifespan 启动钩子）、`app/services/audit_pipeline.py`（审核主流程）、`frontend/src/views/audit-workbench/`（工作台）。
-- **核心不变量**：通道 A（DSL / `@register_rule`）已退役不可用；数值审核走通道 U + B；`fund_extractor` 在 `backend/src/` 需 PYTHONPATH 注入；`.env` 禁止覆盖；LLM 实际指向 Moonshot 非 OpenAI。
+- **核心不变量**：通道 A（DSL / `@register_rule`）已退役不可用；数值审核走通道 U + B；LLM 复核走通道 L（`channel_l_runtime` 唯一入口 + 独立 worker 执行）；`fund_extractor` 在 `backend/src/` 需 PYTHONPATH 注入；`.env` 禁止覆盖；LLM 实际指向 Moonshot 非 OpenAI。
 - **最易踩坑**：`APP_DEBUG` 非 `DEBUG`；docker-compose 需先 export 三个变量；同步 Session 可能阻塞事件循环；已应用的 Alembic 迁移禁止修改。
 - **改代码前必查**：§12 任务→必改文件矩阵（定位所有需改文件）+ §14 检查清单（RBAC/schema/sanitize/通道 A 误用）。
 
@@ -69,7 +69,7 @@ npm run dev                                   # 端口 5173，自动代理 /api 
 
 访问 http://localhost:5173 即可使用。
 
-生产 TLS 终结与 Redis 密码见 [`docs/deploy-tls.md`](../docs/deploy-tls.md)。
+生产 TLS 终结与 Redis 密码见 [`docs/deploy-tls.md`](docs/deploy-tls.md)。
 
 **关闭**：后端/前端各自 `Ctrl+C`；容器侧 `docker stop audit-postgres audit-redis`（独立容器）或 `docker-compose stop`（compose 容器，保留数据卷），`docker-compose down -v` 清空数据库。
 
@@ -141,7 +141,8 @@ python scripts/validate_single_channel_coverage.py # 验证单通道覆盖率
 python scripts/verify_channel_u_highlight.py # 验证高亮回填
 python scripts/backfill_channel_u_highlights.py # 批量回填高亮数据
 python scripts/seed_page_modules.py         # 初始化 page_module_registry 种子（迁移 013）
-python scripts/ensure_ufa_rules_db.py       # 把 UFA Excel 规则导入 DB（RULE_SOURCE=db）
+python scripts/ensure_ufa_rules_db.py       # 把 UFA Excel 规则导入 DB（DB-only 模式的导入入口）
+python scripts/seed_channel_l_skills.py     # 初始化通道 L 内置技能种子
 python scripts/migrate_extraction_rules_sheets.py  # 提取规则 Excel sheet 结构迁移
 python scripts/migrate_recon_remove_seq_column.py  # 勾稽规则表去除 seq 列
 python scripts/recon_diagnostic.py          # 勾稽诊断
@@ -176,9 +177,9 @@ python scripts/run_channel_u_diagnostic.py  # 通道 U 诊断
 - 审核流水线数值通道已退役通道 A（DSL/`@register_rule`）；硬勾稽走通道 U，库校验走通道 B。`UnifiedRule` / Rules 页仍用于规则治理与分类，勿假设 `run_rules` 会在审核中自动执行。历史 `issue_source=rule` 问题保留展示为「规则引擎（历史）」。说明见 [`docs/channel-a-retirement.md`](docs/channel-a-retirement.md)。
 - 同步 Session 与 `asyncio.to_thread()` 混用，DB 操作可能运行在事件循环中，长查询会阻塞循环——注意放入线程池或控制时长。
 - `docs/字段映射与勾稽校验对应方案.md` 已引入 UFA 统一字段地址中间层，桥接勾稽规则四层定位式与提取结果扁平列名；修改抽取/勾稽字段时先查该文档。
-- 应用启动时（`main.py` lifespan）会调用 `services/ufa/rules_manager.py` 加载 UFA 钩稽规则；规则目录由 `UFA_RULES_DIR` 指定，解析失败默认仅打印警告，置 `UFA_RULES_FAIL_FAST=true` 则启动中止。
+- 应用启动时（`main.py` lifespan）会调用 `services/ufa/rules_manager.py` 加载 UFA 钩稽规则；当前为 **DB-only 模式**（`RULE_SOURCE`/`UFA_RULES_DIR` 已从 Settings 移除，Excel/legacy 路径已弃用），解析失败默认仅打印警告，置 `UFA_RULES_FAIL_FAST=true` 则启动中止。
 - `.codebuddy/` 目录存储项目相关数据（团队协作/记忆等），不是临时缓存，禁止删除。
-- `.env` 中 `SCAN_WATCH_DIR` / `SCAN_TARGET_DIR` / `UFA_RULES_DIR` 为本机绝对路径，换环境或新实例须确认这些路径存在或置空，否则扫描器/UFA 规则加载会异常。
+- `.env` 中 `SCAN_WATCH_DIR` / `SCAN_TARGET_DIR` 为本机绝对路径，换环境或新实例须确认这些路径存在或置空，否则文件扫描器会异常。（`UFA_RULES_DIR` 已从应用配置移除，仅 `scripts/recon_diagnostic.py` 等诊断脚本通过 `os.environ.get()` 读取，不影响应用主路径。）
 - `fund_extractor` 包位于 `backend/src/`（非 `backend/app/`），直接 `import` 会报 `ModuleNotFoundError`；运行时由 `fund_extractor_bridge.py` 的 `ensure_fund_extractor_path()` 注入 `PYTHONPATH`。CLI 调用须确保 `backend/src` 在 `PYTHONPATH` 中。
 - **关键执行时序**：`main.py` 第 3-4 行在模块加载最顶部（早于所有其他 import）执行 `ensure_fund_extractor_path()`，这是 app 内任何位置 `import fund_extractor.*` 不报错的根本前提。直接单独 import 某个 service 文件（绕过 main.py）时需自行先调用此函数。
 
@@ -196,7 +197,7 @@ python scripts/run_channel_u_diagnostic.py  # 通道 U 诊断
 
 ## 规则统一治理（策略 A）
 
-> ⚠️ 本章节描述的统一规则治理为进行中工作：相关迁移脚本与服务文件（`011_create_unified_rule_tables`、`rule_execution_dispatcher.py`、`rule_registry_service.py` 等）已在版本控制中跟踪，仍处于迭代修改状态。reconciliation 引擎迁移工作（原在 `feature/audit-panel-classification` 分支进行，已合入 `main`）——原 `ufa/reconciliation/` 子目录（9 个文件）已删除，勾稽执行引擎迁移至 `fund_extractor/reconciliation/`（通过 `pg_data_loader.py` 桥接）。新环境落地前勿假设 DB 已应用统一规则表迁移——需先执行 `alembic upgrade head` 与 `backend/scripts/rule_migration/` 下的导入脚本。
+> 统一规则治理已完成落地：相关迁移脚本与服务文件（`011_create_unified_rule_tables`、`rule_execution_dispatcher.py`、`rule_registry_service.py` 等）均在版本控制中。reconciliation 引擎已从 `feature/audit-panel-classification` 分支合入 `main`——原 `ufa/reconciliation/` 子目录（9 个文件）已删除，勾稽执行引擎迁移至 `fund_extractor/reconciliation/`（通过 `pg_data_loader.py` 桥接）。UFA 规则加载为 **DB-only 模式**（`RULE_SOURCE`/`UFA_RULES_DIR` 已从 Settings 移除）。新环境落地前需先执行 `alembic upgrade head` 与 `backend/scripts/rule_migration/` 下的导入脚本。
 
 > 依据 `docs/规则统一治理实施方案-策略A.md`，四类规则（分类/抽取/比对/一致性校验）从"代码+DB+Excel 三处孤立"收敛为"DB 单一真相源 + Excel 作为导入源 + 统一执行调度"。
 
@@ -226,11 +227,11 @@ python scripts/run_channel_u_diagnostic.py  # 通道 U 诊断
 | 版本管理 | `services/rule_version_service.py` | 快照/差异/回滚/发布状态机/审批/`ruleset_revision` |
 | 统一调度 | `services/rule_execution_dispatcher.py` | 按 `engine_type` 路由，batch 排序/异常隔离/去重/`result_hash` |
 | 多 worker 同步 | `services/worker_sync_service.py` | Redis pub/sub + 心跳表 + 一致性检查 |
-| UFA DB 优先 | `services/ufa/rules_manager.py` | `RULE_SOURCE=db/excel/legacy`，DB 失败 fallback 内置规则 |
+| UFA 规则加载 | `services/ufa/rules_manager.py` | DB-only 模式（`RULE_SOURCE`/`UFA_RULES_DIR` 已移除），DB 失败时 fallback 内置规则 |
 
 ### 关键环境变量
 
-`RULE_SOURCE`（默认 `db`）、`UFA_RULES_DIR`（默认空）、`UFA_RULES_FAIL_FAST`（默认 `false`）的完整定义见 §10「关键环境变量」表。
+`UFA_RULES_FAIL_FAST`（默认 `false`）的完整定义见 §10「关键环境变量」表。（`RULE_SOURCE` 与 `UFA_RULES_DIR` 已从 Settings 移除，UFA 规则加载为 DB-only 模式。）
 
 ### 迁移脚本（`backend/scripts/rule_migration/`）
 
@@ -284,6 +285,7 @@ python scripts/run_channel_u_diagnostic.py  # 通道 U 诊断
 - `docs/report_scanner_plan.md` — 文件扫描器设计计划。
 - `backend/config/reconciliation_rules.yaml` — 钩稽比对规则配置（`reconciliation` 路由消费）。
 - `.cursor/agents/delivery-code-reviewer.md` — 交付验收代码评审 agent（48 项检查清单 + 本仓库专项高危链路指引：`audit_pipeline.py` / `channel_u_service.py` / `rbac.py` / `sanitize.ts` / `llm_client.py`），`/code-review` 时使用。
+- `.github/copilot-instructions.md` → `.github/instructions/mermaid.instructions.md` — AI 绘图约定：用户要求创建/编辑/可视化图表时，须遵循 Mermaid 工作流（生成 `.mmd` 文件 → 校验语法 → 预览），勿直接输出 ASCII 图。
 
 ---
 
@@ -427,6 +429,8 @@ frontend/src/
 - `/api/formula-editor` — 公式编辑器（勾稽公式在线编辑/校验）
 - `/api/dictionary` — 字典管理（角色/数据权限范围等下拉选项元数据 CRUD，迁移 `014_add_dictionary_table`）
 - `/api/metrics` — 可观测性指标（Prometheus text 格式，需 admin 角色；由 `core/metrics.py` 提供）
+- `/api/text-audit-config` — 文字审核配置（通道 C 审核参数/提示词配置）
+- `/api/channel-l` — 通道 L 技能治理（内嵌于 `/api` 前缀，路由内部以 `/channel-l/...` 起头：`/skills/*` 技能 CRUD/版本/回滚/导入导出 + `/runs/*` 按需运行/取消）
 - `/api/health` — 公开健康检查（返回 `worker_id` / `ruleset_revision` / UFA 规则来源与计数 / extract pipeline 状态 / `parse_errors` 数量）
 
 > **约定**：路由前缀存在两种模式——多数派为 `app.include_router(x.router, prefix="/api")`（路由内部以 `/<resource>` 起头）；少数嵌套写法 `prefix="/api/<x>"`。**新增路由统一采用多数派写法**；仅当与已有嵌套前缀同领域时才跟随嵌套写法。路由清单见 `main.py` 的 `include_router` 调用。
@@ -457,6 +461,7 @@ frontend/src/
 构建与测试命令见顶部 **Quick Reference**，此处仅列 Quick Reference 未覆盖的约定：
 
 - **Lint/格式化**：项目未配置 ruff、black、flake8、ESLint、Prettier 等工具，也无相关脚本；代码风格靠人工约束。
+- **前端 npm scripts**：仅支持 `dev`/`build`/`preview`/`test`/`test:watch`，无 `lint`/`format` 脚本。
 - **类型检查**：前端通过 `vue-tsc -b` 在 `npm run build` 时强制执行。
 - **后端依赖锁定**：`requirements-lock.txt` 提供可复现安装；`requirements.txt` 为最低版本约束，改依赖后需重新生成 lock。
 
@@ -659,16 +664,17 @@ const { issues, selectedIssue, handleSelectIssue } = useAuditWorkbench()
 | `SCAN_PROCESSED_DIR` | 已废弃，等同 `SCAN_TARGET_DIR` | 空 |
 | `SCAN_INTERVAL_SECONDS` | 扫描间隔 | 60 |
 | `APP_DEBUG` | 调试模式 | `false` |
-| `UFA_RULES_DIR` | UFA 钩稽规则目录（空则仅加载内置规则） | 空 |
 | `UFA_RULES_FAIL_FAST` | 启动时 UFA 规则解析失败是否中止启动 | `false` |
 | `CORS_ORIGINS` | 允许的跨域来源 | `["http://localhost:5173", "http://localhost:5174"]` |
-| `RULE_SOURCE` | UFA 规则加载来源 | `db`（可选：`excel`、`legacy`） |
+| `KG_DOCS_DIR` | 审文对话知识图谱文档目录（空则默认 `<repo_root>/docs/agents`） | 空 |
 
 > **重要注意**：`config.py` 实际读取的调试字段是 `APP_DEBUG`（通过 `@field_validator` 支持字符串 `"true"/"1"/"yes"` 转布尔）。`.env.example` 与 `README.md` 已统一使用 `APP_DEBUG=true`；若从旧文档复制配置仍写 `DEBUG=true` 将不生效。
 
 > **当前 `.env` 实际配置**：LLM provider 为 Moonshot（`LLM_API_BASE=https://api.moonshot.cn/v1`，`LLM_MODEL=kimi-k2.6`）；`LLM_CHAT_*` 留空，故对话模型回退到审核模型。修改 LLM 相关代码或排查 AI 功能时，注意 provider 是 Moonshot 而非上方表格中的 OpenAI 默认值。
 
 > **安全提示**：生产环境必须将 `APP_DEBUG` 设为 `false`，并将 `JWT_SECRET` 替换为强随机密钥。`config.py` 会在非调试环境下校验并拒绝使用默认弱密钥。
+
+> **已移除的配置项**：`RULE_SOURCE` 与 `UFA_RULES_DIR` 已从 `config.py` Settings 移除，UFA 规则加载为 DB-only 模式。部分诊断脚本（`scripts/recon_diagnostic.py` 等）仍通过 `os.environ.get()` 读取 `UFA_RULES_DIR` 用于可选的 Excel 对比，不影响应用主路径。
 
 ---
 
@@ -718,9 +724,11 @@ const { issues, selectedIssue, handleSelectIssue } = useAuditWorkbench()
 
 1. **数据库连接测试** — `SELECT 1` 探活，失败仅打印警告不中止。
 2. **页面模块注册表同步** — 调用 `scripts.seed_page_modules.seed_modules()`，即使 DB 已有数据也会重新同步 `page_module_registry`。修改种子数据后重启即可生效。
-3. **UFA 规则加载** — `services/ufa/rules_manager.py` 按 `RULE_SOURCE`（db/excel/legacy）加载钩稽规则；`UFA_RULES_FAIL_FAST=true` 时解析失败会中止启动，否则仅打印警告。
-4. **文件夹扫描器**（可选）— `SCAN_WATCH_DIR` 非空时 `await start_scan_loop()`（运行在 lifespan 事件循环内，非独立线程；长扫描会阻塞事件循环）。
-5. **页面配置定期清理任务** — 启动时先执行一次，之后每 24h 清理过期草稿（`clean_expired_drafts`）与 90 天前的变更日志（`clean_old_change_logs`）。关闭时取消该 asyncio task。
+3. **UFA 规则加载** — `services/ufa/rules_manager.py` 以 DB-only 模式加载钩稽规则（启动日志为 `UFA rules loaded from DB`）；`UFA_RULES_FAIL_FAST=true` 时解析失败会中止启动，否则仅打印警告。
+4. **规则热重载监听** — `worker_sync_service.start_reload_listener()`：Redis 广播优先，降级 30s 轮询 `ruleset_revision`；不启动则运行中的进程永远使用启动时的规则快照（纯 DB 变更感知不到）。
+5. **文件夹扫描器**（可选）— `SCAN_WATCH_DIR` 非空时 `await start_scan_loop()`（运行在 lifespan 事件循环内，非独立线程；长扫描会阻塞事件循环）。
+6. **重投被重启打断的流水线** — `extraction_pipeline.resume_interrupted_pipelines()`：内存中排队的提取/审核任务随进程丢失，启动时自动重投。
+7. **页面配置定期清理任务** — 启动时先执行一次，之后每 24h 清理过期草稿（`clean_expired_drafts`）与 90 天前的变更日志（`clean_old_change_logs`）。关闭时取消该 asyncio task。
 
 ### 端到端数据流
 
@@ -741,7 +749,7 @@ const { issues, selectedIssue, handleSelectIssue } = useAuditWorkbench()
         （通道A 已退役：原 DSL / @register_rule 空转，不再参与审核流水线）
       子任务T（文字，依赖LLM）:
         通道C text_auditor.run_text_audit — LLM 逐章节审核
-  → LLM 批量并发复核 _batch_llm_review（Semaphore=5, timeout=300s；confirmed=False 则跳过不入库）
+  → LLM 批量并发复核 channel_l_runtime.run_filter_for_pipeline（通道 L filter 技能；开关 audit_channel_l_enabled，未开启则跳过；Semaphore=5, timeout=300s；confirmed=False 则跳过不入库）
   → result_aggregator.persist_pipeline_issues（diff 模式保留已处理问题状态；force_rerun 时用 replace 全量替换）
   → audit_issue 落库
   → update_task_progress / update_scan_log_stage 记录各阶段进度
@@ -752,6 +760,7 @@ const { issues, selectedIssue, handleSelectIssue } = useAuditWorkbench()
 - **DOCX 双路径**：新路径为 `docx_preprocessor → docx_html_converter → docx_numbering`（修/转/算三模块协同，保留段落样式/内联格式/表格/合并单元格/图片）；旧"纯文本→Markdown→HTML"二次转换已弃用但仍存于 `extraction.py`/`parser.py`/`preprocessor.py`。PDF 仍用 `pdfplumber` 提文本后走 Markdown→HTML。
 - **数值稽核**：硬勾稽以通道 U（UFA 公式 AST）为主，通道 B 做库内跨期/阈值等；原通道 A（`rules_engine.run_rules` + DSL/`@register_rule`）已从审核流水线移除。`UnifiedRule` / Rules 页 / dry-run API 仍保留作规则治理，不自动进审核。
 - **双 LLM 策略**：审核模型 `get_audit_client`（高精度低温度，JSON 稳定）；对话模型 `get_chat_client`（低延迟流式，未配置则回退审核模型）。
+- **通道 L（技能化 LLM 审核）**：`services/channel_l_runtime.py` 是 filter 技能 LLM 循环与运行台账的唯一入口（prompt 渲染与 LLM 调用只发生在该模块；原 `audit_pipeline._batch_llm_review` 已删除并入）。流水线内经 `run_filter_for_pipeline` 复核（开关 `audit_channel_l_enabled`）；按需运行只写 queued 台账，由独立 worker 进程执行：`python -m app.workers.channel_l_worker`（compose 服务 `channel-l-worker`，开关 `audit_channel_l_ondemand_enabled`），进度经 `progress` JSONB 轮询到 SSE。技能治理（CRUD/版本/回滚/Markdown 导入导出）见 `channel_l_skills.py` / `channel_l_markdown.py` 与 `routers/channel_l.py`；robot 侧意图识别见 `robot_service.is_channel_l_intent` + `robot_channel_l_tools.py`；设计文档见 `docs/channel-l/`；内置技能种子见 `scripts/seed_channel_l_skills.py`。
 - **文件扫描器**：`SCAN_WATCH_DIR` 非空时启动扫描循环；文件名优先严格格式 `{基金代码}_{报告类型}_{其余信息}.pdf/.docx`，否则关键词模糊匹配（命中 `年度报告`/`半年度报告`/`季度报告` 等）；基金代码缺失时按名称子串匹配库，仍失败用 `UNKNOWN` 占位以确保入库触发流水线。
 - **钩稽比对**：`routers/reconciliation.py` 跨报告交叉比对，配置见 `backend/config/reconciliation_rules.yaml`；字段映射经 UFA 中间层（见 `docs/字段映射与勾稽校验对应方案.md`）。
 - **独立抽取 CLI**：`backend/src/fund_extractor/`，入口 `python -m fund_extractor.cli extract-only ...`，纯规则单通道提取输出 SQLite/JSON。注意：该包位于 `backend/src/` 下，需确保该目录在 `PYTHONPATH` 中（`fund_extractor_bridge.py` 的 `ensure_fund_extractor_path()` 负责运行时注入）。
@@ -761,7 +770,7 @@ const { issues, selectedIssue, handleSelectIssue } = useAuditWorkbench()
 `backend/app/services/ufa/` 是"通道 U"的底稿提取与确定性勾稽核心。跨文件协作链路：
 
 ```
-rules_manager.py        ← 启动入口（main.py lifespan 调用），DB 优先 → Excel fallback → 内置规则
+rules_manager.py        ← 启动入口（main.py lifespan 调用），DB-only 模式 → DB 失败时 fallback 内置规则
   │   load_at_startup() 加载规则；status() 暴露来源/计数/错误
   ↓
 config/                 ← UFA Excel 规则解析（6 个 *.py）：把四层定位式（文档类型→表→行→列）解析为 AST
@@ -828,6 +837,7 @@ Views（各页面组件）
 | 新增 LLM Prompt | `services/prompts/` + `text_auditor.py` 或 `robot_service.py` |
 | 修改 LLM 调用方式 | `core/llm_client.py` → `core/circuit_breaker.py`（熔断配套）→ `services/text_auditor.py` / `robot_service.py`（调用方）→ `.env`（如有 provider 变更） |
 | 新增钩稽规则 | `backend/config/reconciliation_rules.yaml` + `routers/reconciliation.py` |
+| 新增/修改通道 L 技能 | `services/channel_l_skills.py`（治理）+ `services/channel_l_runtime.py`（LLM 循环）+ `app/workers/channel_l_worker.py`（按需执行）+ `routers/channel_l.py`；内置技能种子改 `scripts/seed_channel_l_skills.py` |
 
 #### 具体文件路径示例（以"新增后端 API 端点"为例）
 
@@ -877,9 +887,9 @@ frontend/src/api/dictionary.ts   # 前端 API 层 + mapDictionary()
 
 #### 4. 启动时 UFA 规则加载失败？
 
-- 检查 `UFA_RULES_DIR` 环境变量路径是否存在（须为绝对路径）
-- 查看启动日志中的 UFA 规则来源与计数（`/api/health` 端点可查）
-- 设置 `UFA_RULES_FAIL_FAST=true` 让解析失败立刻中止启动，定位具体错误文件
+- 查看 `/api/health` 端点的 UFA 规则来源与计数、`parse_errors` 数量（排查首选）
+- UFA 规则加载为 DB-only 模式；若规则计数为 0，执行 `python scripts/ensure_ufa_rules_db.py` 将 Excel 规则导入 DB 后重启
+- 设置 `UFA_RULES_FAIL_FAST=true` 让解析失败立刻中止启动，定位具体错误
 
 #### 5. 数据库迁移冲突？
 

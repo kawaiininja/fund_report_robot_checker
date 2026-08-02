@@ -123,7 +123,7 @@ async def list_audit_logs(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_role("admin", "reviewer")),
 ):
-    """审计日志列表（管理员/审核员）"""
+    """操作日志列表（管理员/审核员）"""
     query = db.query(AuditLog)
     if user_id:
         query = query.filter(AuditLog.user_id == user_id)

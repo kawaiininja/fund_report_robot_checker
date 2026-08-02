@@ -1,6 +1,7 @@
 """Phase 6D orchestration for reconciliation runs."""
 
 import logging
+from dataclasses import replace
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
@@ -145,13 +146,24 @@ class ReconciliationEngine:
         current_store = self.data_loader.load_store(extract_run_id)
         history_runs = {}
         if scope in {"cross", "all"}:
-            prefixes = self._extract_cross_period_prefixes(rule.formula for rule in rule_list)
+            # 本期自身前缀（中报_/1季度报_…）不是历史，解析历史 run 时排除，
+            # 否则中报 run 会把「中报_」绑到去年中报，与本期别名冲突。
+            self_canonical = self._self_period_canonical_prefixes(meta)
+            prefixes = (
+                self._extract_cross_period_prefixes(rule.formula for rule in rule_list)
+                - self_canonical
+            )
             history_runs = self.data_loader.resolve_cross_period_runs(meta, prefixes)
             prefixed_run_ids = {
                 prefix: history.run_id
                 for prefix, history in history_runs.items()
             }
             store = self.data_loader.load_combined_store(extract_run_id, prefixed_run_ids)
+            # 本期字段挂上自身前缀别名（中报_…），G-中报 等生成规则的
+            # 当前侧才能命中；历史字段已带前缀，不会被重复挂名。
+            store = self._with_self_period_aliases(
+                store, self._self_period_prefix_tokens(meta),
+            )
         else:
             # 季报/中报当期公式常写成「一季报_… / 中报_…」；把本期字段别名挂上
             # 对应前缀，才能在 current scope 命中无前缀的提取结果。
@@ -169,6 +181,7 @@ class ReconciliationEngine:
             establish_date=establish_date,
             fund_type=resolved_fund_type,
             is_new_fund=is_new_fund,
+            history_metas=history_runs,
         )
 
         recon_run_id = self.sink.begin_reconciliation_run(extract_run_id, scope=scope)
@@ -379,7 +392,13 @@ class ReconciliationEngine:
         rt_l = rt.lower()
         period = meta.period or ""
 
-        if rt in {"中报"} or rt_l in {"semi", "semiannual"} or "中报" in rt:
+        # Check 中报/半年报 before 年报: "年报" is a substring of "半年报".
+        if (
+            rt in {"中报", "半年报"}
+            or rt_l in {"semi", "semiannual"}
+            or "中报" in rt
+            or "半年" in rt
+        ):
             return {"中报"}
         if rt in {"年报"} or rt_l in {"annual", "yearly"} or "年报" in rt:
             # Annual current formulas are unprefixed.
@@ -480,6 +499,7 @@ class ReconciliationEngine:
         establish_date: date | None = None,
         fund_type: str = "",
         is_new_fund: bool = False,
+        history_metas: dict[str, ExtractionRunMeta] | None = None,
     ) -> tuple[list[ReconciliationRule], list[ReconciliationRule], list[tuple[ReconciliationRule, str]]]:
         """Filter rules applicable to the current context.
 
@@ -500,7 +520,14 @@ class ReconciliationEngine:
         skipped_missing_history: list[tuple[ReconciliationRule, str]] = []
         routed_foreign_internal = 0
         for rule in rules:
-            if report_type and not rule.is_applicable_for_report(report_type, report_quarter):
+            # Untagged cross rules default to "all types"; infer annual-only when
+            # formula is clearly 年报当期侧 vs 中报_ 历史（避免季报误跑中报锚定公式）。
+            check_rule = rule
+            if not rule.applicable_report_types:
+                inferred = self._infer_applicable_report_types(rule.formula)
+                if inferred:
+                    check_rule = replace(rule, applicable_report_types=inferred)
+            if report_type and not check_rule.is_applicable_for_report(report_type, report_quarter):
                 if scope in {"cross", "all"}:
                     skipped_missing_history.append(
                         (rule, "规则不适用本期报告类型，跳过")
@@ -537,15 +564,39 @@ class ReconciliationEngine:
                     continue
                 # 滚动窗口跨期等值无业务意义（过去N月/年随报告期平移）。
                 # skip_cross 元数据 + 引擎自动识别双保险；不含「自合同生效起至今」。
-                if rule.skip_cross or self._same_rolling_window_across_periods(
-                    rule.formula, needed_prefixes
-                ):
+                # 例外：历史报告与本期基准日相同（中报 vs 同年2季度报、年报 vs 同年
+                # 4季度报，基准日均为 06-30/12-31）时滚动窗口完全一致，等值有业务
+                # 意义（同基准日跨报告一致性勾稽），放行执行。
+                if rule.skip_cross:
                     skipped_missing_history.append(
                         (rule, "不适用跨期比对（公式涉及滚动窗口指标，不同报告期计算窗口不同）")
                     )
                     continue
-                if not needed_prefixes.issubset(available_prefixes):
-                    missing = needed_prefixes - available_prefixes
+                if self._same_rolling_window_across_periods(
+                    rule.formula, needed_prefixes
+                ):
+                    window_history = needed_prefixes - self_canonical
+                    resolved_history = window_history & available_prefixes
+                    if not window_history:
+                        skipped_missing_history.append(
+                            (rule, "不适用跨期比对（公式涉及滚动窗口指标，不同报告期计算窗口不同）")
+                        )
+                        continue
+                    if resolved_history == window_history and not (
+                        self._rolling_window_same_period_end(
+                            window_history, meta, history_metas
+                        )
+                    ):
+                        skipped_missing_history.append(
+                            (rule, "不适用跨期比对（公式涉及滚动窗口指标，不同报告期计算窗口不同）")
+                        )
+                        continue
+                    # 历史未解析齐全时落到下方 missing-history 分支，给出更准确原因
+                # 本期自身前缀（中报_/1季度报_…）由本期提取结果承接，
+                # 不属于历史依赖；仅真实历史前缀缺失才跳过。
+                needed_history = needed_prefixes - self_canonical
+                if not needed_history.issubset(available_prefixes):
+                    missing = needed_history - available_prefixes
                     reason = f"历史报告缺失，跳过跨期勾稽（缺失前缀: {', '.join(sorted(missing))}）"
                     if is_new_fund:
                         skipped_for_new_fund.append(rule)
@@ -586,6 +637,39 @@ class ReconciliationEngine:
             )
         return result, skipped_for_new_fund, skipped_missing_history
 
+    _ANNUAL_CURRENT_CHAPTER_RE = re.compile(
+        r"^(?:7\.(?:1|2|3|4)(?:\b|\.)|8\.\d)"
+    )
+
+    def _infer_applicable_report_types(self, formula: str) -> list[str]:
+        """Infer report-type tags for untagged rules from formula shape.
+
+        Empty ``applicable_report_types`` historically means "all types", which
+        lets annual-anchored mid-year history formulas (``7.1…=中报_…``) run on
+        季报. When the current side uses annual chapters/period labels and the
+        history side references ``中报_``, restrict to 年报 (matching explicitly
+        tagged siblings such as UFA-206).
+        """
+        if not formula or "中报_" not in formula:
+            return []
+        refs = self._formula_field_refs(formula)
+        if not refs:
+            return []
+        cross_tokens = self._all_cross_period_prefix_tokens()
+        unprefixed = [
+            ref for ref in refs
+            if (ref.split("_", 1)[0] if "_" in ref else "") not in cross_tokens
+        ]
+        if not unprefixed:
+            return []
+        if any(self._ANNUAL_CURRENT_CHAPTER_RE.match(ref) for ref in unprefixed):
+            return ["年报"]
+        if any(self._ANNUAL_PERIOD_SUFFIX_RE.search(ref) for ref in unprefixed):
+            return ["年报"]
+        if any(self._GLUED_PRIOR_PERIOD_SUFFIX_RE.search(ref) for ref in unprefixed):
+            return ["年报"]
+        return []
+
     # 分离式标签（…_上年度，期间前有下划线）：中报/季报的 3.1、7.4.x 等表
     # 根本没有这些列，一律跳过年报专用跨期勾稽。
     _ANNUAL_PERIOD_SUFFIX_RE = re.compile(
@@ -620,7 +704,10 @@ class ReconciliationEngine:
         rt = (meta.report_type or "").strip()
         if not rt:
             return False
-        if rt in {"年报"} or "年报" in rt or rt.lower() in {"annual", "yearly"}:
+        # 半年报 contains 年报 as substring — treat as non-annual.
+        if rt in {"中报", "半年报"} or "中报" in rt or "半年" in rt:
+            pass  # fall through to annual-period checks
+        elif rt in {"年报"} or "年报" in rt or rt.lower() in {"annual", "yearly"}:
             return False
         cross_tokens = self._all_cross_period_prefix_tokens()
         for ref in refs:
@@ -695,6 +782,54 @@ class ReconciliationEngine:
         if not left_wins or not right_wins:
             return False
         return set(left_wins) == set(right_wins)
+
+    @staticmethod
+    def _meta_period_end(meta: ExtractionRunMeta | None) -> date | None:
+        """报告基准日（期末日）：年报→12-31，中报→06-30，季报→按 Qn 推季度末。"""
+        if meta is None:
+            return None
+        year_m = re.search(r"(20\d{2}|19\d{2})", meta.period or "")
+        if not year_m:
+            return None
+        year = int(year_m.group(1))
+        rt = (meta.report_type or "").strip()
+        rt_l = rt.lower()
+        # 先判中报/半年报：「年报」是「半年报」的子串
+        if (
+            rt in {"中报", "半年报"}
+            or rt_l in {"semi", "semiannual"}
+            or "中报" in rt
+            or "半年" in rt
+        ):
+            return date(year, 6, 30)
+        if rt in {"年报"} or rt_l in {"annual", "yearly"} or "年报" in rt:
+            return date(year, 12, 31)
+        quarter = ReconciliationEngine._meta_quarter(meta)
+        if quarter in {1, 2, 3, 4}:
+            month, day = {1: (3, 31), 2: (6, 30), 3: (9, 30), 4: (12, 31)}[quarter]
+            return date(year, month, day)
+        return None
+
+    def _rolling_window_same_period_end(
+        self,
+        needed_history: set[str],
+        meta: ExtractionRunMeta | None,
+        history_metas: dict[str, ExtractionRunMeta] | None,
+    ) -> bool:
+        """所有引用的历史报告与本期基准日相同（如 中报2024 vs 季报2024Q2，
+        均为 06-30）时返回 True：此时滚动窗口完全一致，跨报告等值有业务意义。
+        任一基准日缺失或不同则返回 False（维持原跳过行为）。"""
+        if not needed_history:
+            return False
+        self_end = self._meta_period_end(meta)
+        if self_end is None:
+            return False
+        for prefix in needed_history:
+            h_meta = (history_metas or {}).get(prefix)
+            h_end = self._meta_period_end(h_meta) if h_meta is not None else None
+            if h_end is None or h_end != self_end:
+                return False
+        return True
 
     def _resolve_establish_date(
         self,

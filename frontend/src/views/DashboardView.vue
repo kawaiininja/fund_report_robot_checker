@@ -4,7 +4,7 @@
  * 增强版：完整流程监控 + 系统动态 + 数据源状态 + 审文工作日记
  * 已对接真实 API，对照原型前端页面设计.html还原
  */
-import { ref, computed, onMounted, inject } from 'vue'
+import { ref, computed, onMounted, onUnmounted, inject } from 'vue'
 import { useRouter } from 'vue-router'
 import { useAppStore } from '@/stores/app'
 import { getDashboard, getSummary } from '@/api/analytics'
@@ -249,8 +249,7 @@ function handleViewAll() {
   router.push('/issues')
 }
 
-onMounted(async () => {
-  loading.value = true
+async function loadDashboardData() {
   try {
     const [dashboardData, summaryData, reportsData, issuesData] = await Promise.allSettled([
       getDashboard(),
@@ -381,7 +380,10 @@ onMounted(async () => {
     // 获取审文工作日记
     try {
       const diaryEntries = await getRobotDiary()
-      robotDiary.value = diaryEntries.map(e => ({ ...e, expanded: false }))
+      robotDiary.value = diaryEntries.map(e => {
+        const prev = robotDiary.value.find(d => d.time === e.time && d.content === e.content)
+        return { ...e, expanded: prev?.expanded ?? false }
+      })
     } catch {
       // 日记加载失败不影响主流程
     }
@@ -394,12 +396,43 @@ onMounted(async () => {
       // 状态获取失败不影响主流程
     }
 
-    // 获取扫描日志
-    await loadScanLogs(1)
+    // 获取扫描日志（保留当前页码，避免刷新重置分页）
+    await loadScanLogs(scanLogPage.value)
   } catch (e) {
     console.error('加载仪表盘数据失败', e)
+  }
+}
+
+// 自动刷新：每 5 秒静默刷新，页面不可见时跳过
+let refreshTimer: ReturnType<typeof setInterval> | null = null
+let refreshInFlight = false
+const REFRESH_INTERVAL_MS = 5000
+
+onMounted(async () => {
+  loading.value = true
+  try {
+    await loadDashboardData()
   } finally {
     loading.value = false
+  }
+
+  refreshTimer = setInterval(async () => {
+    if (refreshInFlight || document.hidden) return
+    refreshInFlight = true
+    try {
+      await loadDashboardData()
+    } catch (e) {
+      console.error('刷新仪表盘数据失败', e)
+    } finally {
+      refreshInFlight = false
+    }
+  }, REFRESH_INTERVAL_MS)
+})
+
+onUnmounted(() => {
+  if (refreshTimer) {
+    clearInterval(refreshTimer)
+    refreshTimer = null
   }
 })
 

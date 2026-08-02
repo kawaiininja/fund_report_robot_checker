@@ -203,7 +203,7 @@ class _ExpressionParser:
         return FunctionCall(name=name, args=args)
 
     def _validate_function_args(self, name: str, args: list[Expression]) -> None:
-        expected = {"ROUND": (2, 2), "SUM": (1, 1), "MIN": (2, None)}[name]
+        expected = {"ROUND": (2, 2), "SUM": (1, None), "MIN": (2, None)}[name]
         min_args, max_args = expected
         if len(args) < min_args or (max_args is not None and len(args) > max_args):
             if max_args is None:

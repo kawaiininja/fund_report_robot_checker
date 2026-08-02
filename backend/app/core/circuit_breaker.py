@@ -1,7 +1,7 @@
 """In-process circuit breaker for outbound LLM calls.
 
 Provides two independent breakers — one for the audit/extraction model
-(deepseek) and one for the chat model (kimi) — so that failures in one
+(deepseek) and one for the chat model (deepseek) — so that failures in one
 provider do not block the other.
 """
 
@@ -88,7 +88,7 @@ def get_audit_breaker() -> CircuitBreaker:
 
 
 def get_chat_breaker() -> CircuitBreaker:
-    """对话模型熔断器（kimi 等）"""
+    """对话模型熔断器（deepseek 等）"""
     global _chat_breaker
     if _chat_breaker is None:
         _chat_breaker = CircuitBreaker(name="llm_chat")

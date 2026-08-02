@@ -72,15 +72,32 @@ def parse_line_value(line: str) -> float | None:
         return None
 
 
+def parse_line_value_first(line: str) -> float | None:
+    """取行内首个数值（本期末/本年度），与 parse_line_value（取末位=上年度末）相对。
+    资产负债表/净资产变动表通常本期末在前、上年度末在后，取首位能得本期数据。"""
+    nums = re.findall(r"([\-\d,]+(?:\.\d+)?)", line)
+    if not nums:
+        return None
+    try:
+        return float(nums[0].replace(",", ""))
+    except ValueError:
+        return None
+
+
 def extract_balance_sheet_totals(text: str) -> dict[str, float | None]:
+    """提取资产负债表关键合计数。
+
+    资产负债表"X 合计"行通常含两列：本期末 + 上年度末。本函数返回本期末值，
+    与原"取最后一列（上年度末）"行为不同 — 多源比对 G-023 等业务需要的是本期末。
+    """
     total_assets = total_liabilities = total_equity = None
     for line in text.split("\n"):
         if "资产总计" in line and "负债" not in line:
-            total_assets = parse_line_value(line)
+            total_assets = parse_line_value_first(line)
         elif "负债合计" in line:
-            total_liabilities = parse_line_value(line)
+            total_liabilities = parse_line_value_first(line)
         elif "净资产合计" in line or "所有者权益合计" in line:
-            total_equity = parse_line_value(line)
+            total_equity = parse_line_value_first(line)
     return {
         "total_assets": total_assets,
         "total_liabilities": total_liabilities,

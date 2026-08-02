@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, nextTick, watch, onMounted, onUnmounted } from 'vue'
+import { ref, computed, nextTick, watch, onMounted, onUnmounted } from 'vue'
 import { marked } from 'marked'
 import DOMPurify from 'dompurify'
 import { useAppStore } from '@/stores/app'
@@ -14,13 +14,81 @@ const showHistory = ref(false)
 const pendingDeleteId = ref<string | null>(null)
 const deletingSessionId = ref<string | null>(null)
 const historyError = ref('')
+const sessionsLoading = ref(false)
+const collapsedDates = ref<Set<string>>(new Set())
 
-function toggleHistory() {
+// ---- 日期分组 ----
+
+function formatDateKey(iso: string | null): string {
+  if (!iso) return 'unknown'
+  const d = new Date(iso)
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+}
+
+function formatDateLabel(dateKey: string): string {
+  if (dateKey === 'unknown') return '未知日期'
+  const [y, m, d] = dateKey.split('-').map(Number)
+  const today = new Date()
+  const todayKey = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`
+  if (dateKey === todayKey) return '今天'
+  const yesterday = new Date(today)
+  yesterday.setDate(yesterday.getDate() - 1)
+  const yesterdayKey = `${yesterday.getFullYear()}-${String(yesterday.getMonth() + 1).padStart(2, '0')}-${String(yesterday.getDate()).padStart(2, '0')}`
+  if (dateKey === yesterdayKey) return '昨天'
+  if (y === today.getFullYear()) return `${m}月${d}日`
+  return `${y}年${m}月${d}日`
+}
+
+const groupedSessions = computed(() => {
+  const sessions = [...auditStore.robotSessions].sort((a, b) => {
+    const at = a.last_active_at ? new Date(a.last_active_at).getTime() : 0
+    const bt = b.last_active_at ? new Date(b.last_active_at).getTime() : 0
+    return bt - at
+  })
+  const map = new Map<string, typeof sessions>()
+  for (const s of sessions) {
+    const key = formatDateKey(s.last_active_at)
+    if (!map.has(key)) map.set(key, [])
+    map.get(key)!.push(s)
+  }
+  const groups = Array.from(map.entries()).map(([dateKey, sessions]) => ({
+    dateKey,
+    dateLabel: formatDateLabel(dateKey),
+    sessions,
+  }))
+  groups.sort((a, b) => b.dateKey.localeCompare(a.dateKey))
+  return groups
+})
+
+function initCollapsedGroups() {
+  const groups = groupedSessions.value
+  collapsedDates.value = new Set(groups.slice(1).map((g) => g.dateKey))
+}
+
+function toggleGroup(dateKey: string) {
+  const next = new Set(collapsedDates.value)
+  if (next.has(dateKey)) {
+    next.delete(dateKey)
+  } else {
+    next.add(dateKey)
+  }
+  collapsedDates.value = next
+}
+
+async function toggleHistory() {
   showHistory.value = !showHistory.value
   pendingDeleteId.value = null
   historyError.value = ''
   if (showHistory.value) {
-    auditStore.loadRobotSessions()
+    sessionsLoading.value = true
+    try {
+      await auditStore.loadRobotSessions()
+      initCollapsedGroups()
+    } catch (e: any) {
+      historyError.value = e?.response?.data?.detail || e?.message || '加载历史会话失败'
+    } finally {
+      sessionsLoading.value = false
+    }
   }
 }
 
@@ -360,35 +428,89 @@ onUnmounted(() => {
         </div>
         <div v-if="historyError" class="d-error">{{ historyError }}</div>
         <div class="d-list">
-          <div
-            v-for="s in auditStore.robotSessions"
-            :key="s.session_id"
-            class="d-item"
-            :class="{ current: s.session_id === auditStore.robotSessionId }"
-            @click.stop="pickSession(s.session_id)"
-          >
-            <div class="d-item-main">
-              <div class="d-title">{{ s.title }}</div>
-              <div class="d-meta">{{ formatSessionTime(s.last_active_at) }} · {{ s.message_count }}条</div>
-            </div>
-            <button
-              type="button"
-              class="d-del"
-              :class="{ confirm: pendingDeleteId === s.session_id }"
-              :disabled="deletingSessionId === s.session_id"
-              :title="pendingDeleteId === s.session_id ? '再次点击确认删除' : '删除会话'"
-              @click.stop="removeSession(s.session_id)"
-            >
-              {{
-                deletingSessionId === s.session_id
-                  ? '删除中'
-                  : pendingDeleteId === s.session_id
-                    ? '确认?'
-                    : '删除'
-              }}
-            </button>
+          <div v-if="sessionsLoading" class="d-loading">
+            <div class="d-loading-spinner"></div>
+            <span>加载中...</span>
           </div>
-          <div v-if="auditStore.robotSessions.length === 0" class="d-empty">暂无历史会话</div>
+          <div v-else-if="groupedSessions.length === 0" class="d-empty">暂无历史会话</div>
+          <template v-else>
+            <div
+              v-for="group in groupedSessions"
+              :key="group.dateKey"
+              class="d-group"
+            >
+              <div
+                class="d-group-head"
+                role="button"
+                tabindex="0"
+                :aria-expanded="!collapsedDates.has(group.dateKey)"
+                :aria-label="`${group.dateLabel} 分组，${group.sessions.length} 个会话`"
+                @click.stop="toggleGroup(group.dateKey)"
+                @keydown.enter.stop="toggleGroup(group.dateKey)"
+                @keydown.space.prevent.stop="toggleGroup(group.dateKey)"
+              >
+                <svg
+                  class="d-group-arrow"
+                  :class="{ collapsed: collapsedDates.has(group.dateKey) }"
+                  viewBox="0 0 24 24"
+                  width="12"
+                  height="12"
+                  aria-hidden="true"
+                >
+                  <path d="M9 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"></path>
+                </svg>
+                <span class="d-group-label">{{ group.dateLabel }}</span>
+                <span class="d-group-count">{{ group.sessions.length }}</span>
+              </div>
+              <div v-show="!collapsedDates.has(group.dateKey)" class="d-group-body">
+                <div
+                  v-for="s in group.sessions"
+                  :key="s.session_id"
+                  class="d-item"
+                  :class="{ current: s.session_id === auditStore.robotSessionId }"
+                  @click.stop="pickSession(s.session_id)"
+                >
+                  <div class="d-item-main">
+                    <div class="d-title">{{ s.title }}</div>
+                    <div class="d-meta">{{ formatSessionTime(s.last_active_at) }} · {{ s.message_count }}条</div>
+                  </div>
+                  <button
+                    type="button"
+                    class="d-del"
+                    :class="{ confirm: pendingDeleteId === s.session_id }"
+                    :disabled="deletingSessionId === s.session_id"
+                    :title="pendingDeleteId === s.session_id ? '再次点击确认删除' : '删除会话'"
+                    :aria-label="pendingDeleteId === s.session_id ? '再次点击确认删除' : '删除会话'"
+                    @click.stop="removeSession(s.session_id)"
+                  >
+                    <svg
+                      v-if="deletingSessionId !== s.session_id && pendingDeleteId !== s.session_id"
+                      class="d-del-icon"
+                      xmlns="http://www.w3.org/2000/svg"
+                      width="14"
+                      height="14"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="2"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                      aria-hidden="true"
+                    >
+                      <polyline points="3 6 5 6 21 6"></polyline>
+                      <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path>
+                      <path d="M10 11v6"></path>
+                      <path d="M14 11v6"></path>
+                      <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"></path>
+                    </svg>
+                    <span v-else>{{
+                      deletingSessionId === s.session_id ? '删除中' : '确认?'
+                    }}</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </template>
         </div>
       </div>
     </transition>
@@ -618,6 +740,16 @@ onUnmounted(() => {
   padding: 4px 8px;
   border-radius: 4px;
   cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 36px;
+  transition: all 0.2s ease;
+}
+
+.history-drawer .d-del .d-del-icon {
+  display: block;
+  flex-shrink: 0;
 }
 
 .history-drawer .d-del:hover {
@@ -650,6 +782,96 @@ onUnmounted(() => {
   text-align: center;
   color: var(--text-sub);
   font-size: 13px;
+}
+
+/* 加载态 */
+.history-drawer .d-loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 40px 16px;
+  color: var(--text-sub);
+  font-size: 13px;
+}
+
+.history-drawer .d-loading-spinner {
+  width: 16px;
+  height: 16px;
+  border: 2px solid var(--border);
+  border-top-color: var(--robot, #6366F1);
+  border-radius: 50%;
+  animation: d-spin 0.6s linear infinite;
+}
+
+@keyframes d-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* 日期分组 */
+.history-drawer .d-group {
+  border-bottom: 1px solid var(--border);
+}
+
+.history-drawer .d-group:last-child {
+  border-bottom: none;
+}
+
+.history-drawer .d-group-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 16px;
+  background: #F9FAFB;
+  cursor: pointer;
+  user-select: none;
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  transition: background 0.15s ease;
+}
+
+.history-drawer .d-group-head:hover {
+  background: #F3F4F6;
+}
+
+.history-drawer .d-group-head:focus-visible {
+  outline: 2px solid var(--robot, #6366F1);
+  outline-offset: -2px;
+}
+
+.history-drawer .d-group-arrow {
+  flex-shrink: 0;
+  color: var(--text-sub);
+  transition: transform 0.2s ease;
+  transform: rotate(90deg);
+}
+
+.history-drawer .d-group-arrow.collapsed {
+  transform: rotate(0deg);
+}
+
+.history-drawer .d-group-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-sub);
+}
+
+.history-drawer .d-group-count {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--text-sub);
+  background: #E5E7EB;
+  border-radius: 8px;
+  padding: 1px 7px;
+  min-width: 16px;
+  text-align: center;
+}
+
+.history-drawer .d-group-body .d-item {
+  padding-left: 28px;
 }
 
 .robot-chat-body {

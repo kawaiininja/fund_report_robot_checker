@@ -51,6 +51,8 @@ class Section(BaseModel):
     parent_id: str | None = None
     children_ids: list[str] = []
     page_number: int = 0
+    # 来源段落索引（DOCX 管线由 _identify_sections 直接给出，用于跳过文本匹配）
+    line_index: int | None = None
 
 
 class Stage3Output(BaseModel):

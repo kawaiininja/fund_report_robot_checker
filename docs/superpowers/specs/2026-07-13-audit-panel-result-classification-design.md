@@ -52,7 +52,7 @@ Channel U 的通过和跳过结果继续写入 `ufa_reconciliation_result`，但
 
 ### 4.2 后端读取
 
-UFA 稽核结果接口支持显式 `scope=current|cross`，并返回稳定结果 ID。前端分别加载当期和跨期数据。
+UFA 稽核结果接口支持显式 `scope=current|cross`，并返回稳定结果 ID。前端分别加载当期和跨期数据。（2026-07-31 评审决议：后端枚举保留已有的第三个取值 `audit`，属既有行为，不在本需求范围内；前端只请求 current/cross 两个值。）
 
 现有 legacy 跨期接口继续保留。前端将两种跨期结果规范化后合并展示，以来源和稳定键去重。
 

@@ -152,11 +152,17 @@ def run_channel_u(
     registry = rules_manager.get_fund_registry()
     matched_table_names = pipeline_summary.get("matched_table_names", [])
     raw_text = report.raw_text or ""
+    section_titles = [
+        s.get("title", "")
+        for s in (report.parsed_structure or {}).get("sections", [])
+        if isinstance(s, dict)
+    ]
     issues.extend(
         _missing_collection_table_issues(
             fund_code, report_type, extracted_fields, registry,
             matched_table_names=matched_table_names,
             raw_text=raw_text,
+            section_titles=section_titles,
         )
     )
 
@@ -483,6 +489,7 @@ def _missing_collection_table_issues(
     registry,
     matched_table_names: list[str] | None = None,
     raw_text: str = "",
+    section_titles: list[str] | None = None,
 ) -> list[IssueCandidate]:
     """Compare fund registry collection list vs extracted standard table names.
 
@@ -491,6 +498,10 @@ def _missing_collection_table_issues(
     missing. Additionally, when the raw_text is available, we check whether
     the table name appears in the report content — if it does, the table
     exists but has no extractable data (e.g. "无"), and we skip the issue.
+
+    ``section_titles`` 兜底：raw_text 由 sections.full_text 拼接而成，"无。"章节
+    正文只贡献 2 字符，章节标题不进 raw_text，导致 bare_name 查不到。需额外
+    对照章节标题列表，命中也跳过（章节存在但内容为空）。
     """
     if not registry or not fund_code or not registry.has_fund(fund_code):
         return []
@@ -527,12 +538,16 @@ def _missing_collection_table_issues(
         norm = normalize_collected_table(table_name, report_type)
         matched = normalize_collected_table_fuzzy(table_name, report_type, extracted_categories)
         if not matched:
-            # Fallback: check if table name appears in raw text (indicates
+            # Fallback 1: check if table name appears in raw text (indicates
             # table exists but has "无" content, not a true extraction gap)
-            if raw_text:
-                bare_name = table_name.split(" ", 1)[-1] if " " in table_name else table_name
-                if bare_name and bare_name in raw_text:
-                    continue  # Table exists in report but is empty
+            bare_name = table_name.split(" ", 1)[-1] if " " in table_name else table_name
+            if raw_text and bare_name and bare_name in raw_text:
+                continue  # Table exists in report but is empty
+            # Fallback 2: check section titles — "无。"章节正文只有 2 字符，
+            # raw_text 不含章节标题，需在标题列表中查找
+            if section_titles and bare_name:
+                if any(bare_name in (t or "") for t in section_titles):
+                    continue
             issues.append(IssueCandidate(
                 rule_code="UFA-SCOPE-MISSING",
                 severity="warning",
@@ -600,7 +615,8 @@ def _period_for_report(report: Report) -> str:
 
 
 def _to_ufa_report_type(report_type: str) -> str:
-    value = (report_type or "").strip().lower()
+    raw = (report_type or "").strip()
+    value = raw.lower()
     mapping = {
         "annual": "年报",
         "yearly": "年报",
@@ -613,4 +629,13 @@ def _to_ufa_report_type(report_type: str) -> str:
     }
     if value in mapping:
         return mapping[value]
-    return report_type or ""
+    # Chinese labels (and 半年报 before 年报 — "年报" is a substring of "半年报")
+    if raw in {"半年报", "半年度报告"} or "半年" in raw:
+        return "中报"
+    if raw in {"中报"}:
+        return "中报"
+    if raw in {"年报", "年度报告"}:
+        return "年报"
+    if raw in {"季报", "一季报", "二季报", "三季报", "四季报"} or "季报" in raw:
+        return "季报"
+    return raw

@@ -241,9 +241,12 @@ def _fill_from_sections(data: StandardizedReportData, sections: list[dict]) -> N
             continue
         text = sec.get("full_text", "")
         for line in text.split("\n"):
-            if "期末" in line and ("净资产" in line or "所有者权益" in line):
+            # 仅匹配"本期期末"行（本期表）。sections full_text 顺序：本期表在前、
+            # 上年度可比期间表在后。取第一个匹配即跳出，避免被后者覆盖导致时点错位。
+            if "本期期末" in line and ("净资产" in line or "所有者权益" in line):
                 from app.services.rule_utils import parse_line_value
                 v = parse_line_value(line)
                 if v is not None:
                     data.equity_changes.closing_net_assets = v
+                    break
         break

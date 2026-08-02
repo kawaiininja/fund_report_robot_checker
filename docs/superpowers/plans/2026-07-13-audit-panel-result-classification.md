@@ -10,6 +10,8 @@
 
 **Execution constraint:** Work in the current workspace because the feature depends on extensive uncommitted UFA work already present. Do not reset, replace, or broadly reformat those edits. Repository policy forbids automatic commits unless the user explicitly requests them, so this plan uses test checkpoints instead of commit steps.
 
+**Baseline note (2026-07-31 review):** Parts of Tasks 1–4 already exist in the uncommitted workspace (`IssueCandidate.issue_source`/`element_type`, `_stamp_issue_origin`, scoped UFA API with stable IDs, `getAllIssues`, and a first-cut `auditPanelClassification.ts`). Treat those steps as verification-first: the new tests may pass immediately — use them to confirm the existing behavior matches this plan, and fix the divergences called out in the review notes below.
+
 ---
 
 ## File map
@@ -97,6 +99,13 @@ def test_reconciliation_results_only_create_actionable_issues():
             message="不一致",
         ),
         UFAReconciliationResult(
+            rule_code="FORMULA-1",
+            rule_name="公式异常",
+            status="formula_parse_failed",
+            severity="warning",
+            message="公式无法解析",
+        ),
+        UFAReconciliationResult(
             rule_code="UNKNOWN-1",
             rule_name="未知状态",
             status="unexpected",
@@ -107,7 +116,9 @@ def test_reconciliation_results_only_create_actionable_issues():
 
     issues = _reconciliation_results_to_issues(rows)
 
-    assert [item.rule_code for item in issues] == ["FAIL-1", "UNKNOWN-1"]
+    # formula_parse_failed must produce an issue: the design requires
+    # "失败、公式异常和需要人工处理的异常才生成问题项".
+    assert [item.rule_code for item in issues] == ["FAIL-1", "FORMULA-1", "UNKNOWN-1"]
     assert all(item.issue_source == "data_validator" for item in issues)
     assert all(item.element_type == "data" for item in issues)
 ```
@@ -151,7 +162,7 @@ for row in rows:
         continue
 ```
 
-Remove the `is_pass` title/severity branch. Construct each remaining candidate with:
+Remove the `is_pass` title/severity branch. The existing `_RECON_SKIP_STATUSES` set (`channel_u_service.py:433`) also contains `formula_parse_failed` — remove it so formula anomalies generate issues, as the design requires. The Step 1 test pins this. Construct each remaining candidate with:
 
 ```python
 recon_detail["scope"] = getattr(getattr(row, "run", None), "scope", "current")
@@ -301,6 +312,8 @@ if element_type is None and issue_source == "data_validator":
 
 Pass `issue_source` and `element_type` into `AuditIssue`. Keep the fallback for historical/custom Channel U codes.
 
+Also persist `candidate.rule_code` into the `highlight_pos` payload (`pos["rule_code"] = candidate.rule_code`) for every candidate. Today only `recon_detail` is written into `highlight_pos` (`audit_pipeline.py:257-258`), so text-rule codes (`TEXT-…`) never reach the frontend and the design's "历史数据可按 TEXT- 规则码回退" fallback is unreachable. `highlight_pos` is JSONB — no schema change. Cover this with an assertion in the Step 1 tests, and have the frontend read it as another `ruleCode` source in `issueRuleCode`.
+
 - [ ] **Step 5: Verify backend audit tests**
 
 Run:
@@ -356,6 +369,8 @@ cd backend && pytest tests/test_ufa_reconciliations_api.py -v
 Expected: FAIL because scope is hard-coded to current and response rows omit IDs.
 
 - [ ] **Step 3: Add typed scope and response fields**
+
+> **Scope union (2026-07-31 review):** the workspace already exposes `Literal["current", "cross", "audit"]` in three places — the response model (`reconciliation.py:110`), this route's query param (`:381`), and the export endpoint (`:517`). Keep the three-value union: dropping `"audit"` changes existing behavior outside this feature's scope. The snippets below show `Literal["current", "cross"]` for brevity — apply them as additive changes on top of the existing union. The frontend only ever requests `current`/`cross`, so the frontend `UfaReconciliationScope` type stays two-valued. Also add the export endpoint (`/ufa-reconciliations/export`, which shares the scope param and row mapping) to this task's regression coverage.
 
 Use:
 
@@ -771,6 +786,35 @@ describe('buildAuditPanelModel', () => {
 
     expect(model.issues.filter(item => item.ruleCode === 'UFA-1')).toHaveLength(1)
   })
+
+  it('does not merge rows that share a ruleCode across locations', () => {
+    const model = buildAuditPanelModel({
+      issues: [
+        issue({ id: 'a', issueSource: 'data_validator', section: 'table_1', reconDetail: { ruleCode: 'UFA-1', status: 'failed' } }),
+        issue({ id: 'b', issueSource: 'data_validator', section: 'table_2', reconDetail: { ruleCode: 'UFA-1', status: 'failed' } }),
+      ],
+      comparisons: [],
+      current: [],
+      cross: [],
+    })
+
+    expect(model.issues.filter(item => item.ruleCode === 'UFA-1')).toHaveLength(2)
+  })
+
+  it('keeps tab badges consistent with their lists', () => {
+    const model = buildAuditPanelModel({
+      issues: [issue({ id: 't1', elementType: 'text' })],
+      comparisons: [comparison({ stableKey: 'm1', matchState: 'mismatch' })],
+      current: [ufa({ id: 'f1', status: 'failed' }), ufa({ id: 'p1', status: 'pass' })],
+      cross: [],
+    })
+    const counts = Object.fromEntries(model.tabs.map(tab => [tab.key, tab.count]))
+
+    expect(counts.issues).toBe(model.issues.length)
+    expect(counts.text).toBe(model.text.length)
+    expect(counts.compare).toBe(1)
+    expect(counts.current).toBe(1)
+  })
 })
 ```
 
@@ -875,7 +919,7 @@ export function filterUfaReconciliations(
 
 - [ ] **Step 4: Implement deterministic issue classification**
 
-Use this precedence:
+Use this precedence (`'general'` = 无来源元数据的普通审核问题，属有效记录；`'unknown'` = 携带了来源元数据但无法识别 → 按设计 §2.4 标记“未分类”):
 
 ```typescript
 export function classifyIssue(issue: Issue): 'text' | 'data' | 'general' | 'unknown' {
@@ -896,14 +940,26 @@ Build findings with safe labels and canonical keys. The implementation should fo
 
 ```typescript
 function issueRuleCode(issue: Issue): string {
-  return issue.reconDetail?.ruleCode || issue.highlightPos?.recon?.ruleCode || ''
+  return (
+    issue.reconDetail?.ruleCode ||
+    issue.highlightPos?.recon?.ruleCode ||
+    // persisted by Task 2 for candidates without recon_detail (e.g. TEXT- rules)
+    (issue.highlightPos as { rule_code?: string } | null)?.rule_code ||
+    ''
+  )
 }
 
 function canonicalKey(finding: PanelFinding): string {
   if (finding.ruleCode && finding.ruleCode !== 'UNKNOWN') {
     const detail = finding.original as Issue
     const scope = detail.reconDetail?.scope || detail.highlightPos?.recon?.scope || finding.source
-    return `${scope}:${finding.ruleCode}`
+    // 设计 §6：稳定键 = 来源 + scope + ruleCode + 定位字段。缺定位字段会把
+    // 同 ruleCode 不同表/章节的记录错误合并，静默丢失记录。
+    const locator =
+      detail.section ||
+      (finding.original as { field?: string }).field ||
+      ''
+    return `${scope}:${finding.ruleCode}:${locator}`
   }
   return finding.stableKey
 }
@@ -940,7 +996,9 @@ function findingFromUfa(
     ruleCode: row.ruleCode || 'UNKNOWN',
     title: row.ruleName || '未命名规则',
     description: row.message || '暂无详情',
-    severity: row.severity === 'danger' ? 'danger' : 'warning',
+    severity: (['danger', 'warning', 'info', 'skip'].includes(row.severity)
+      ? row.severity
+      : 'warning') as PanelFinding['severity'],
     status: row.status || 'invalid',
     dataQuality: row.id && row.ruleCode && row.status ? 'valid' : 'invalid',
     original: row,
@@ -1067,6 +1125,18 @@ it('distinguishes empty, filtered-empty, and error', () => {
   expect(resolvePanelResourceStatus({ loading: false, error: '请求失败', total: 2, visible: 2 }))
     .toBe('error')
 })
+
+it('keeps sibling tab data when one request fails', async () => {
+  // Mock the API module so getUfaReconciliations(rid, 'cross') rejects while
+  // every other request resolves with one row. Shape the loader as small
+  // per-tab request functions so this is unit-testable.
+  const panel = await loadPanelResources('report-1')
+
+  expect(panel.crossError.value).toBeTruthy()
+  expect(panel.currentError.value).toBeNull()
+  expect(panel.ufaCurrentResults.value).toHaveLength(1)
+  expect(panel.crossResults.value).toHaveLength(0)
+})
 ```
 
 - [ ] **Step 2: Run and verify RED**
@@ -1094,6 +1164,11 @@ export function resolvePanelResourceStatus(input: {
   if (input.visible === 0) return 'filtered-empty'
   return 'ready'
 }
+
+/** 设计 §5：当期/跨期需区分“无结果”与“全部通过”。 */
+export function isAllPassed(rows: Array<{ status?: string | null }>): boolean {
+  return rows.length > 0 && rows.every(row => !isActionableStatus(row.status))
+}
 ```
 
 - [ ] **Step 4: Add independent data/error/loading state**
@@ -1120,7 +1195,7 @@ getReconciliationMatrix(rid)
 getCrossPeriod(rid)
 ```
 
-Normalize UFA cross rows and legacy cross rows into the existing cross display shape with `stableKey` and `source`.
+Normalize UFA cross rows and legacy cross rows into the existing cross display shape with `stableKey` and `source`, then merge them into a single `crossResults` computed list — this is the name Step 5 feeds into the panel model. Per design §4.2 ("以来源和稳定键去重"), dedupe across the two sources: when a UFA-cross row and a legacy-cross row identify the same rule/field, keep the UFA row (it carries a backend ID) and count the collision for the invalid-notice. Cover the merge/dedup with a unit test.
 
 - [ ] **Step 5: Build one computed panel model**
 
@@ -1225,7 +1300,7 @@ For each specialized tab, render in this order:
 </div>
 ```
 
-Use source-specific text for “无上期报告” where the legacy cross API provides that reason.
+Use source-specific text for “无上期报告” where the legacy cross API provides that reason. When the active filter hides every row because they all passed (`isAllPassed`), render “全部通过” instead of the generic filtered-empty message, so the cross/current tabs distinguish 无上期报告 / 无结果 / 全部通过 per design §5.
 
 - [ ] **Step 4: Use stable keys and safe fields**
 
@@ -1242,6 +1317,10 @@ to:
 ```
 
 Render absent values as `—`, unknown statuses with the danger/anomaly style, and an invalid-count notice above otherwise valid rows.
+
+- [ ] **Step 4b: Verify the card display hierarchy (design §7)**
+
+Result cards in every specialized tab must render, in order: (1) status label, rule name, rule code; (2) left value, right value, diff or key summary; (3) source, section, and rule type; (4) formula, error message, or suggestion — with `—` for missing values and the existing color variables. Where the current view already renders these, pin the structure with a component test so the model refactor cannot silently regress it.
 
 - [ ] **Step 5: Render comparison columns from source IDs**
 
@@ -1287,7 +1366,7 @@ cd backend && pytest \
   -v
 ```
 
-Expected: PASS.
+Expected: PASS, including the `/ufa-reconciliations/export` scope cases added in Task 3.
 
 - [ ] **Step 2: Run frontend regression set**
 

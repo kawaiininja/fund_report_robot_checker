@@ -15,8 +15,8 @@ from ..core.config import settings
 logger = logging.getLogger(__name__)
 
 # 相关性得分阈值：低于该值视为知识图谱中未检索到内容
-_RETRIEVE_THRESHOLD = 0.08
-_MAX_CHUNKS = 4
+_RETRIEVE_THRESHOLD = 0.12
+_MAX_CHUNKS = 3
 _MAX_CHUNK_TEXT_LEN = 2500
 
 _STOPWORDS = {
@@ -26,6 +26,41 @@ _STOPWORDS = {
     # 时间/闲聊泛词：二字滑窗分词会把它们切成高 IDF bigram，需显式排除
     "今天", "今日", "昨天", "昨日", "明天", "现在", "天气",
 }
+
+# 同义词/缩写映射——对 LLM 提取的关键词做语义扩展，弥补纯字面匹配的召回缺口
+_SYNONYMS: dict[str, list[str]] = {
+    "勾稽": ["校验", "核对", "比对", "reconciliation"],
+    "校验": ["勾稽", "核对", "比对"],
+    "提取": ["抽取", "extract"],
+    "抽取": ["提取", "extract"],
+    "审核": ["审查", "检查", "audit"],
+    "规则": ["规则引擎", "rule"],
+    "通道": ["channel"],
+    "工作台": ["workbench"],
+    "报表": ["报告", "report"],
+    "报告": ["报表", "report"],
+    "附注": ["备注", "注释", "note"],
+    "净值": ["净资产", "netvalue"],
+    "净资产": ["净值", "netvalue"],
+    "基金": ["fund"],
+    "问题": ["issue", "缺陷"],
+    "严重": ["danger", "高危"],
+    "警告": ["warning", "告警"],
+    "提示": ["info", "提醒"],
+    "跳过": ["skip", "忽略"],
+    "UFA": ["统一字段地址", "unifiedfield"],
+    "流水线": ["管线", "pipeline"],
+}
+
+
+def _expand_keywords(keywords: list[str]) -> list[str]:
+    """对关键词做同义词扩展，弥补纯字面匹配的语义召回缺口。"""
+    expanded = list(keywords)
+    for kw in keywords:
+        for key, syns in _SYNONYMS.items():
+            if key in kw:
+                expanded.extend(syns)
+    return expanded
 
 
 @dataclass
@@ -146,7 +181,7 @@ def retrieve(
     idf = _idf_map(chunks)
     query_tokens = {t for t in _tokenize(message) if t not in _STOPWORDS}
     kw_tokens: set[str] = set()
-    for kw in keywords or []:
+    for kw in _expand_keywords(keywords or []):
         kw_tokens |= _tokenize(kw)
     kw_tokens -= _STOPWORDS
 

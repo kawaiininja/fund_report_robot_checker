@@ -153,6 +153,9 @@ class ReconciliationRules:
                     excluded_fund_types=list(excluded_types),
                     applicable_fund_codes=list(meta.get("applicable_fund_codes", [])),
                     excluded_fund_codes=list(meta.get("excluded_fund_codes", [])),
+                    applicable_report_types=list(
+                        applicable_report_types or meta.get("applicable_report_types", [])
+                    ),
                     remark=str(meta.get("remark", "")) or "; ".join(applicable_report_types),
                 ))
 

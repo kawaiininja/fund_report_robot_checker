@@ -90,6 +90,7 @@ def _build_sections_from_docx(parse_result: dict, paragraphs: list[LogicalParagr
                 level=sec["level"],
                 parent_id=sec.get("parent_id"),
                 page_number=1,
+                line_index=sec.get("line_index"),
             ))
         return sections
 
@@ -109,7 +110,7 @@ def _build_sections_from_docx(parse_result: dict, paragraphs: list[LogicalParagr
     ]
 
     sections = []
-    for para in paragraphs:
+    for para_idx, para in enumerate(paragraphs):
         text = para.text.strip()
         if not text:
             continue
@@ -165,6 +166,7 @@ def _build_sections_from_docx(parse_result: dict, paragraphs: list[LogicalParagr
                 level=level,
                 parent_id=None,
                 page_number=1,
+                line_index=para_idx,
             ))
 
     # 未识别到任何章节
@@ -198,19 +200,29 @@ def _build_stage4_output(
 ) -> Stage4Output:
     """构建 Stage4Output，将段落分配到章节"""
 
-    # 章节标题对应的段落索引（使用 startswith 匹配，因为段落可能包含标题+正文）
+    # 章节标题对应的段落索引
+    # 优先使用 line_index（来自 _identify_sections / 回退正则识别，直接对应段落位置），
+    # 跳过文本匹配 — 章节标题带 display_number（如 "§1"）而段落文本不带，
+    # 文本匹配易被目录页同名字段劫持或完全失败，导致章节错位 / 顺序颠倒。
     section_para_indices = {}
-    for i, para in enumerate(paragraphs):
-        text = para.text.strip()
-        if not text:
-            continue
-        for sec in sections:
-            if sec.id in section_para_indices:
-                continue  # 已匹配
-            title = sec.title.strip()
-            if text == title or text.startswith(title):
-                section_para_indices[sec.id] = i
-                break
+    for sec in sections:
+        if sec.line_index is not None and 0 <= sec.line_index < len(paragraphs):
+            section_para_indices[sec.id] = sec.line_index
+
+    # 对没有 line_index 的章节，回退到文本匹配
+    unmatched = [s for s in sections if s.id not in section_para_indices]
+    if unmatched:
+        for i, para in enumerate(paragraphs):
+            text = para.text.strip()
+            if not text:
+                continue
+            for sec in unmatched:
+                if sec.id in section_para_indices:
+                    continue  # 已匹配
+                title = sec.title.strip()
+                if text == title or text.startswith(title):
+                    section_para_indices[sec.id] = i
+                    break
 
     if not section_para_indices and sections:
         chunk_size = max(1, len(paragraphs) // len(sections))

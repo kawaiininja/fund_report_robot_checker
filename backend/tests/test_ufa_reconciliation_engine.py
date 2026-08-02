@@ -781,3 +781,76 @@ def test_compounding_continuity_rule_fails_inconsistent_data():
     formula = f"(1 + {si}) / (1 + 去年报_{si}) - 1 = {m6}"
     result = FormulaEvaluator(tolerance=Decimal("0.05")).evaluate_formula(formula, store)
     assert result.status == "failed"
+
+
+def test_engine_cross_scope_evaluates_semi_self_prefixed_rule(db):
+    """G-中报 生成规则在中报 cross run 中必须真正评估，而非误跳「缺失前缀: 中报」。
+
+    2024 中报（ae0df05e）实跑：UFA-G-中报-192 被 skip「缺失前缀: 中报」，
+    年报编号 UFA-192 重复跑出 pass。修复后 中报_ 挂本期别名参与评估。
+    """
+    from app.models.models import UFAExtractionRun, UFAFieldValue, UFAReconciliationResult
+
+    fund = seed_fund(db, code="001071")
+    semi = seed_report(db, fund=fund, report_type="semi")
+    annual = seed_report(db, fund=fund, report_type="annual")
+
+    semi_run = UFAExtractionRun(
+        report_id=semi.id, fund_code="001071", report_type="中报",
+        period="2024", source_file="semi.docx", status="success",
+    )
+    annual_run = UFAExtractionRun(
+        report_id=annual.id, fund_code="001071", report_type="年报",
+        period="2023", source_file="annual.docx", status="success",
+    )
+    db.add_all([semi_run, annual_run])
+    db.flush()
+
+    db.add(UFAFieldValue(
+        run_id=semi_run.id, report_id=semi.id, category="7.1",
+        ufa_address="7.1 期末基金资产组合情况_合计_占基金总资产的比例",
+        label="合计", raw_value="1.0000", numeric_value=Decimal("1"),
+        extra={"table_name": "7.1 期末基金资产组合情况", "project": "合计",
+               "period_label": "占基金总资产的比例",
+               "ufa": "7.1 期末基金资产组合情况_合计_占基金总资产的比例"},
+    ))
+    db.add(UFAFieldValue(
+        run_id=annual_run.id, report_id=annual.id, category="8.1",
+        ufa_address="8.1 期末基金资产组合情况_合计_占基金总资产的比例",
+        label="合计", raw_value="1.0000", numeric_value=Decimal("1"),
+        extra={"table_name": "8.1 期末基金资产组合情况", "project": "合计",
+               "period_label": "占基金总资产的比例",
+               "ufa": "8.1 期末基金资产组合情况_合计_占基金总资产的比例"},
+    ))
+    db.flush()
+
+    engine = ReconciliationEngine(
+        data_loader=PostgresDataLoader(db),
+        sink=PostgresReconciliationSink(db, semi.id),
+    )
+    summary = engine.reconcile_run(
+        extract_run_id=str(semi_run.id),
+        rules=[
+            ReconciliationRule(
+                formula=(
+                    "中报_7.1 期末基金资产组合情况_合计_占基金总资产的比例"
+                    " = 去年报_8.1 期末基金资产组合情况_合计_占基金总资产的比例"
+                ),
+                rule_no="G-中报-192",
+                rule_sheet="跨期勾稽",
+                applicable_report_types=["中报"],
+            ),
+        ],
+        scope="cross",
+    )
+    engine.close()
+
+    assert summary.rules_passed == 1
+    assert summary.rules_skipped == 0
+    row = (
+        db.query(UFAReconciliationResult)
+        .filter_by(run_id=summary.recon_run_id)
+        .one()
+    )
+    assert row.status == "pass"
+    assert "缺失前缀" not in (row.message or "")

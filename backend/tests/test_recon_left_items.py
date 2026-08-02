@@ -61,3 +61,29 @@ class TestResolveLeftItems:
 
     def test_no_fields_returns_empty(self):
         assert resolve_left_items("A = B", []) == []
+
+    def test_share_suffix_token_resolves_share_first_key(self):
+        """UFA-10 场景：公式 token 份额尾缀，提取键份额段首。
+
+        空 store 下 formula_alias 的 3.1 份额重排分支被 _field_keys 守卫
+        短路，token 原样返回导致定位失败；灌入真实字段键后应能命中。
+        """
+        fields = [_field("3.1 主要会计数据和财务指标_（份额二）_期末可供分配利润_本年度")]
+        items = resolve_left_items(
+            "3.1 主要会计数据和财务指标_期末可供分配利润_本年度（份额二） = "
+            "MIN(7.4.7.8 未分配利润（份额二）_本期末_未分配利润合计, "
+            "7.4.7.8 未分配利润（份额二）_本期末_已实现部分)",
+            fields,
+        )
+        assert [i["ufa_key"] for i in items] == [
+            "3.1 主要会计数据和财务指标_（份额二）_期末可供分配利润_本年度"
+        ]
+
+    def test_history_prefix_token_still_skipped(self):
+        """跨期前缀指向历史报告字段，不得误定位到当前报告同名字段。"""
+        fields = [_field("3.1 主要会计数据和财务指标_（份额二）_期末可供分配利润_上年度")]
+        items = resolve_left_items(
+            "去年报_3.1 主要会计数据和财务指标_期末可供分配利润_上年度（份额二） = B",
+            fields,
+        )
+        assert items == []

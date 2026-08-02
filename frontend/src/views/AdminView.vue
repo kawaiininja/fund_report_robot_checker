@@ -1,8 +1,8 @@
 <script setup lang="ts">
 /**
  * 系统管理
- * 增强版：4个Tab + 数据源配置 + 审计日志 + 模板管理 + 新增用户弹窗 + 数据源测试/配置弹窗
- * 已对接真实 API（用户列表 + 审计日志）
+ * 增强版：4个Tab + 数据源配置 + 操作日志 + 模板管理 + 新增用户弹窗 + 数据源测试/配置弹窗
+ * 已对接真实 API（用户列表 + 操作日志）
  */
 import { ref, onMounted, watch } from 'vue'
 import { listUsers, updateUser, listAuditLogs, getSystemConfig, updateSystemConfig } from '@/api/admin'
@@ -32,7 +32,7 @@ const logPage = ref(1)
 const userTotal = ref(0)
 const logTotal = ref(0)
 
-// 审计日志筛选
+// 操作日志筛选
 const logFilter = ref({
   action: '',
   search: '',
@@ -166,7 +166,7 @@ async function loadAuditLogs() {
     }))
     logTotal.value = data.total || 0
   } catch (e) {
-    console.error('加载审计日志失败', e)
+    console.error('加载操作日志失败', e)
   } finally {
     loading.value = false
   }
@@ -827,7 +827,7 @@ async function handleDeleteDict() {
     <div class="tab-bar" style="margin-bottom: 20px;">
       <span class="tab-item" :class="{ active: activeTab === 'users' }" @click="activeTab = 'users'">👥 用户管理</span>
       <span class="tab-item" :class="{ active: activeTab === 'datasource' }" @click="activeTab = 'datasource'">🔌 数据源配置</span>
-      <span class="tab-item" :class="{ active: activeTab === 'logs' }" @click="activeTab = 'logs'">📜 审计日志</span>
+      <span class="tab-item" :class="{ active: activeTab === 'logs' }" @click="activeTab = 'logs'">📜 操作日志</span>
       <span class="tab-item" :class="{ active: activeTab === 'scanner' }" @click="activeTab = 'scanner'">📂 文件夹扫描</span>
       <span class="tab-item" :class="{ active: activeTab === 'sysconfig' }" @click="activeTab = 'sysconfig'">⚙️ 全局配置</span>
       <span class="tab-item" :class="{ active: activeTab === 'pageconfig' }" @click="activeTab = 'pageconfig'">🛠️ 页面配置管理</span>
@@ -916,10 +916,10 @@ async function handleDeleteDict() {
       </div>
     </div>
 
-    <!-- 审计日志 -->
+    <!-- 操作日志 -->
     <div v-if="activeTab === 'logs'" class="card">
       <div class="card-header">
-        <span class="card-title">审计日志 ({{ logTotal }})</span>
+        <span class="card-title">操作日志 ({{ logTotal }})</span>
         <div class="action-btns">
           <select v-model="logFilter.action" @change="loadAuditLogs" style="padding: 4px 8px; border: 1px solid var(--border); border-radius: 4px; font-size: 12px;">
             <option value="">全部操作</option><option>trigger_audit</option><option>upload_report</option><option>update_issue_status</option><option>create_rule</option><option>toggle_rule</option>
@@ -941,7 +941,7 @@ async function handleDeleteDict() {
           </thead>
           <tbody>
             <tr v-if="auditLogs.length === 0">
-              <td colspan="5" style="text-align: center; color: var(--text-sub); padding: 40px;">暂无审计日志</td>
+              <td colspan="5" style="text-align: center; color: var(--text-sub); padding: 40px;">暂无操作日志</td>
             </tr>
             <tr v-for="log in auditLogs" :key="log.id">
               <td><span class="mono">{{ log.time }}</span></td>

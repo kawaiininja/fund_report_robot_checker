@@ -163,6 +163,8 @@ channelL.value = (map.audit_channel_l_enabled || '').trim().toLowerCase() === 't
 
 Copy near checkbox: `通道 L · LLM 并发复核（默认关闭；开启后仍需请求 llm_review=true）`.
 
+Existing-config preservation (spec §2.1): no migration or seed inserts `audit_channel_l_enabled` (missing key already means OFF); if the key already exists as `"true"` in production, respect it — never overwrite. The seed script (Task 3) must not touch this key.
+
 - [ ] **Step 4: Run tests — expect pass**
 
 ```bash
@@ -309,6 +311,10 @@ EOF
 
 Import validation must enforce the spec §3.2 length limits before any write: `name` ≤128, `description` ≤5000, `title` ≤128, `system_prompt` ≤10,000, `user_prompt_template` ≤10,000, `changelog` ≤2,000 chars, serialized `config` ≤16 KB, and the uploaded Markdown file ≤64 KB total. Any violation → reject the whole payload (`ValueError` → 400 at the API layer) naming the offending field; never truncate-and-write. Add a test that an oversized `system_prompt` is rejected.
 
+Validation beyond length (spec §3.2 / §3.2.1, locked): import must also validate config structure (`scope` / `llm` / `filter` / `discover` keys with expected types), reject unknown payload fields, and enforce the placeholder whitelist per mode — filter: `{{issue_title}}`, `{{issue_description}}`, `{{section_text}}`, `{{rule_description}}`; discover: `{{report_meta}}`, `{{section_bundle}}`, `{{existing_issues_summary}}`. An unknown `{{...}}` placeholder or an unexpected field → reject the whole payload (`ValueError` → 400) naming the offender. Add tests: unknown placeholder rejected; unknown frontmatter/config field rejected.
+
+Config caps (spec §3.2 / §5.5, locked): `config.llm.temperature` / `max_tokens` / `per_item_timeout_sec` may tune below system limits but never above (hard caps: per-item timeout and total timeout ≤300s, `max_tokens` within the audit-client ceiling). Over-cap values → reject 400 naming the field at authoring time (import/create/iterate/publish); do not silently clamp. The runtime enforces the same caps defensively at execution.
+
 - [ ] **Step 1: Failing round-trip test**
 
 ```python
@@ -409,14 +415,14 @@ class StartRunRequest:
     session_id: str | None = None
     created_by: str | None = None
     candidates: list | None = None  # pipeline IssueCandidate list
-    structured: Any = None
-    rule_map: dict | None = None
+    structured: Any = None          # pipeline-only (run_filter_for_pipeline); on-demand runs rebuild context from DB in the worker
+    rule_map: dict | None = None    # pipeline-only; on-demand runs re-resolve rules from DB
     # NOTE: no progress callback — execution lives in the channel_l_worker process;
     # progress reaches SSE via `progress` JSONB polling (Task 10), not in-process callbacks.
 
 async def start_run(db, req: StartRunRequest) -> AuditSkillRun
-    # inserts queued row; enforces ondemand flag + per-report lock;
-    # schedules _execute_run; returns run (status queued|running)
+    # inserts queued row only; enforces ondemand flag + per-report lock;
+    # returns run (status "queued") — execution happens exclusively in channel_l_worker (Task 8)
 
 async def get_run(db, run_id: str) -> AuditSkillRun | None
 async def cancel_run(db, run_id: str, user_id: str) -> AuditSkillRun
@@ -440,11 +446,17 @@ async def run_filter_for_pipeline(
 
 Filter rules per spec §5.1. Read `audit_channel_l_ondemand_enabled` for non-pipeline triggers (missing → True). Pipeline trigger skips that key (already gated by dual flag).
 
+Scope truncation (spec §3.2.1, locked): when candidates exceed `config.scope.max_candidates`, sort by `severity` (`danger` > `warning` > `info`) then `created_at` ascending, truncate to the limit, and record `truncated: true` plus the dropped count in `result_summary`.
+
 On-demand `ai_suggestion` writes must be idempotent (spec §5.1): strip any existing `[通道L…]` prefix before appending the new one, so repeated runs never stack prefixes. Add a test that two consecutive runs leave exactly one prefix.
 
 Cost observability (spec §7.1, locked): every run records `llm_calls` (LLM call count) and `token_usage` (`prompt`/`completion` tokens, when the client exposes them) in `result_summary`. Applies to both filter and discover paths.
 
-The runtime must expose one resolver for persisted issues (`rule_id → Rule.code`, then `unified_rule_id → UnifiedRule.code` where applicable) so UFA bypass is based only on a real `UFA-` business code. It must not treat `data_validator` or a UUID as evidence of UFA.
+Run logging (spec §7.1): every run logs `run_id`, `skill_version_id`, `report_id`, elapsed time, and per-item success/failure counts; never write full report text into info-level logs.
+
+Failure error codes (spec §7.1 / §5.5, locked): missing LLM key → run `failed` with error code `llm_key_missing` (API surfaces 503/422 with a clear message; the pipeline dual-gate path keeps today's "skip review, keep issues" behavior); worker-side circuit breaker open → run `failed` with error code `circuit_open`, and the robot `chunk` says so plainly. The breaker is process-local: API (including pipeline Stage 4) and `channel_l_worker` processes count and trip independently; `/api/health` reflects only the API process; no shared breaker state via Redis/DB.
+
+The runtime must expose one resolver for persisted issues (`rule_id → Rule.code`, then `unified_rule_id → UnifiedRule.code` where applicable) so UFA bypass is based only on a real `UFA-` business code. It must not treat `data_validator` or a UUID as evidence of UFA. Unresolvable rule codes are never assumed to be UFA. UFA bypass is unconditional (spec §3.2.1, locked): the runtime bypasses `UFA-` prefixed codes even when `config.scope.skip_ufa` is `false`.
 
 The non-pipeline executor must use its own `SessionLocal`; it must not retain the request-scoped session after returning 202. Startup recovery must mark stale `running` records failed or requeue them according to the chosen execution policy.
 
@@ -511,7 +523,14 @@ async def test_ondemand_ignores_pipeline_running(db, monkeypatch):
 
 - [ ] **Step 3: Implement runtime filter + queue/lock**
 
-Move concurrency/timeout logic from `_batch_llm_review` / `_review_single_issue` into runtime. Use skill templates when present; else fall back to `call_llm_for_review`.
+Move concurrency/timeout logic from `_batch_llm_review` / `_review_single_issue` into runtime.
+
+LLM call path (spec §2.3, locked — rendering and calling live only in the runtime; callers never see prompts):
+
+1. `user_prompt_template` non-empty → runtime renders it against the §3.2.1 placeholder whitelist, sends `system_prompt` as the system message and the rendered template as the user message, and calls `get_audit_client().chat_json()` **directly** — not via `call_llm_for_review`.
+2. `user_prompt_template` empty/missing → thin fallback to `call_llm_for_review`'s existing default prompt (reuse without changing its signature).
+3. Both paths share the same cross-cutting layer: `_sanitize_untrusted_text` on untrusted input, `temperature` / `max_tokens` / `per_item_timeout_sec` from `config.llm` capped at system limits, the concurrency semaphore + 300s total timeout, and the circuit breaker.
+4. `call_llm_for_review`'s signature is frozen — never add a `system_prompt` parameter. Template rendering has exactly one entry point (the runtime), so robot and pipeline can never grow separate prompt loops.
 
 `ChannelLConflict` exception with `active_run_id` attribute.
 
@@ -692,7 +711,7 @@ EOF
   - auditor+: list/get published
   - rule_admin+: create, patch, versions, publish, rollback, import, export
 - Immutability: PATCH on non-draft version → 409
-- Payload validation (spec §3.2, locked): create/iterate/publish enforce the same length limits as Markdown import (Task 3) — over-limit → 400 naming the field, whole payload rejected, no truncate-and-write
+- Payload validation (spec §3.2, locked): create/iterate/publish enforce the same validation as Markdown import (Task 3) — length limits, config structure, placeholder whitelist, unknown-field rejection — over-limit/invalid → 400 naming the field, whole payload rejected, no truncate-and-write
 
 - [ ] **Step 1: Failing API tests**
 
@@ -716,7 +735,14 @@ Use existing `client` / role fixtures from `conftest.py`; add `rule_admin` user 
 
 - [ ] **Step 2: Implement service + router + register**
 
-Publish/rollback and next-version allocation must lock the parent skill row in one transaction; the unique `(skill_id, version)` constraint is the final concurrency guard. A published pointer may only target a valid published/superseded version.
+Lifecycle state machine (spec §3.4, locked — implement exactly):
+
+- States: `draft` (the only editable state) → `try` (content frozen once any try run exists) → `published` → `superseded` / `rolled_back`. No `try → draft` path; changes to a frozen version always create a new higher `version`.
+- Publish: target version → `published`; the previous production version → `superseded`; write `audit_skill.published_version_id` and `status=published`.
+- Rollback: target may be any historical `published` / `superseded` / `rolled_back` version of the same skill; target → `published` (`published_at` refreshed to the rollback time, changelog records "rollback from v{n}"); the replaced current `published` → `rolled_back`.
+- `superseded` and `rolled_back` are behaviorally equivalent (historical read-only, cannot be triggered, valid rollback targets); they differ only in audit meaning (`superseded` = replaced by a new publish, `rolled_back` = replaced by a rollback).
+- Multiple `try` versions may coexist; creating a new version never changes existing `try` states. Skill `archived` → all historical versions read-only.
+- Concurrency: publish/rollback/next-version allocation run in a **single transaction** — `SELECT ... FOR UPDATE` on the `audit_skill` row → re-read state inside the lock → validate the target belongs to this skill and is in a legal state → update the replaced version → update the target version → write the pointer. A target that is no longer legal after the in-lock re-read → 409. The unique `(skill_id, version)` constraint is the final concurrency guard.
 
 ```python
 # main.py
@@ -761,6 +787,7 @@ EOF
 - `POST /api/channel-l/runs` → 202 `{run_id, status, skill_id, skill_version_id, mode, report_id}`
 - Conflict → 409 `{detail, active_run_id}`
 - `GET /api/channel-l/runs/{run_id}`, `GET /api/channel-l/runs`, `POST .../cancel`
+- `skill_version_id` in the run request is honored only for `rule_admin+` (try runs, spec §3.4); the route layer returns 403 when a lesser role passes it — do not rely on the `StartRunRequest` comment as the enforcement point.
 - Background execution: persist `queued` before returning 202. The dedicated `channel_l_worker` claims jobs from PostgreSQL with `FOR UPDATE SKIP LOCKED`, uses a fresh `SessionLocal`, records terminal exceptions, heartbeats its lease, and recovers queued/stale-running rows. No API-process task is used.
 - Cancel cooperation (spec §4.3, locked): `cancel` only sets `cancelled` — no process kill. Claim pre-check never executes a `queued` row already `cancelled`; during `running`, the worker re-reads run status on every item loop and lease heartbeat, stops dispatching new LLM calls on `cancelled`, keeps completed items, and writes terminal `cancelled` (worst-case latency one per-item cycle).
 - On-demand kill-switch (spec §5.5-4, locked): at claim time the worker re-reads `audit_channel_l_ondemand_enabled`; if disabled, the claimed `queued` run goes straight to `failed` with error code `ondemand_disabled` (no hang). `running` runs are not interrupted.
@@ -880,6 +907,7 @@ EOF
 - Tools: `list_audit_skills`, `start_channel_l_run`, `get_channel_l_run`, `cancel_channel_l_run`
 - SSE events (JSON data as spec §4.2): `tool_call`, `channel_l_started`, `channel_l_progress`, `channel_l_done` then `chunk` summary then `done`
 - Intent: heuristic first (keywords 复核/审一遍/通道L/skill 名) → candidate tool path, then distinguish explain/list/start/get/cancel intents; require `report_id` bound for execution. “通道 L 是什么” must not start a run, and discover requires explicit confirmation.
+- Confirmation protocol (spec §6.3, locked): SSE stays one-way server→client — no new interactive event types. Before any discover `start_run` the robot sends a `chunk` naming the skill, scope, and estimated candidate count, then waits; only an explicit affirmative in the user's **next message** (是/确认/开始 etc.) triggers the run. Denial or no timely confirmation → do not start. `thinking` may cover lightweight steps ("正在选择技能") but never replaces the structured `channel_l_*` events.
 
 Routing sketch in `robot.py` after session event:
 
@@ -1034,6 +1062,10 @@ EOF
 | Worker restart and retry limit | Task 8 (lease recovery tests) |
 | `audit_issue.skill_run_id` provenance column + `ON DELETE SET NULL` (spec §7.3-9) | Task 2 (migration) + Task 9 (writes) |
 | Payload length limits, over-limit 400 whole-payload reject (spec §3.2) | Task 3 (import) + Task 7 (CRUD) |
+| Lifecycle state machine — `superseded`/`rolled_back` semantics, rollback target any historical state, single-tx skill-row lock + 409, try coexistence (spec §3.4) | Task 7 |
+| LLM call path — template render → direct `chat_json`, empty-template fallback, `call_llm_for_review` signature frozen (spec §2.3) | Task 4 |
+| `max_candidates` truncation — severity/`created_at` sort + `truncated` flag (spec §3.2.1) | Task 4 |
+| Placeholder whitelist + unknown-field rejection (spec §3.2 / §3.2.1) | Task 3 (import) + Task 7 (CRUD) |
 | Pipeline skill version governance — fixed system version ID (spec §2.3) | Task 5 |
 | `ai_suggestion` prefix idempotency (spec §5.1) | Task 4 |
 | Cancel worker cooperation (spec §4.3) | Task 8 (claim/heartbeat checks + tests) |
@@ -1043,6 +1075,13 @@ EOF
 | Discover context assembly budgets + injection guard (spec §5.2) | Task 9 |
 | `issue_candidate_v1` full 5-field schema + constraints + `rejected_count` (spec §3.2.1) | Task 9 |
 | `llm_calls` / `token_usage` cost observability (spec §7.1) | Task 4 + Task 9 |
+| Config caps reject-over-limit at authoring (spec §3.2 / §5.5) | Task 3 (import) + Task 7 (CRUD) |
+| `skip_ufa` unconditional UFA bypass (spec §3.2.1) | Task 4 |
+| Error codes `llm_key_missing` / `circuit_open`; process-local breaker (spec §7.1 / §5.5) | Task 4 |
+| Run logging fields, no full report text in info logs (spec §7.1) | Task 4 |
+| Discover confirmation protocol — `chunk` preview + next-message consent (spec §6.3) | Task 10 |
+| Existing `audit_channel_l_enabled=true` never overwritten (spec §2.1) | Task 1 |
+| `skill_version_id` rule_admin gate enforced at route layer (spec §3.4) | Task 8 |
 
 **Placeholder scan:** no TBD/TODO left in task steps; signatures named above.
 

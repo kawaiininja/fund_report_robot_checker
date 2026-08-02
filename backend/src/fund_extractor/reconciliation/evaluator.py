@@ -347,7 +347,14 @@ class FormulaEvaluator:
                 raise FormulaEvaluationError("invalid ROUND precision") from exc
 
         if name == "SUM":
-            return self._eval_sum(expr.args[0], store, missing, blank, placeholder)
+            # 单参数：保留"自动兄弟份额求和"语义（_eval_sum 内部按份额前缀聚合所有兄弟字段）。
+            # 多参数：用户显式列出求和项，逐项精确求值后相加；不再走兄弟求和，避免重复计数。
+            if len(expr.args) == 1:
+                return self._eval_sum(expr.args[0], store, missing, blank, placeholder)
+            return sum(
+                (self._eval(arg, store, missing, blank, placeholder) for arg in expr.args),
+                Decimal("0"),
+            )
 
         if name == "MIN":
             values = [self._eval(arg, store, missing, blank, placeholder) for arg in expr.args]

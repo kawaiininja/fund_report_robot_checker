@@ -241,17 +241,10 @@ def reconciliation_matrix(
             status="pass" if approx_eq(calc, nav_end, abs_tol=0.1) else "fail",
         ))
 
-    eq_end = std.equity_changes.closing_net_assets
-    if eq_end is not None and bs_equity is not None:
-        rows.append(MatrixRow(
-            rule_code="G-023",
-            field="净资产变动表期末",
-            left={"source": "equity_changes", "field": "closing_net_assets", "value": eq_end},
-            right={"source": "balance_sheet", "field": "total_equity", "value": bs_equity},
-            delta=eq_end - bs_equity,
-            status="pass" if approx_eq(eq_end, bs_equity, abs_tol=1.0) else "fail",
-        ))
-
+    # G-023 已迁移至 UFA 当期勾稽规则 264（recon_audit_detail）：
+    #   中报_6.1 资产负债表_净资产合计_本期末 = 中报_6.3 净资产变动表_四、本期期末净资产_净资产合计本年度
+    # UFA 引擎直接读 ufa_field_value，取值权威且时点一致；多源比对走 _fill_from_sections
+    # 兜底，曾把"上年度可比期间"期末误当本期期末导致 fail。故此处不再重复检查。
     port = std.portfolio.total_fair_value
     assets = std.balance_sheet.total_assets
     if port and assets:

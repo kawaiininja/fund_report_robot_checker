@@ -120,6 +120,46 @@ def _same_field_path_ignoring_share(left: str, right: str) -> bool:
     return _strip_share_markers(left) == _strip_share_markers(right)
 
 
+def _is_return_diff_equation(left: str, right: str) -> bool:
+    """豁免"业绩表现差额 = 份额净值增长率 - 业绩比较基准收益率"钩稽模式。
+
+    左侧是收益率/标准差之差（A - B），右侧字段名含"业绩表现差额"或
+    "业绩表现标准差差额"。这类规则是基金报告"超额收益"的标准钩稽，
+    左右指标表面不同但业务上一致，不应判为 metric_mismatch。
+    """
+    if "业绩表现差额" not in right and "业绩表现标准差差额" not in right:
+        return False
+    if "-" not in left:
+        return False
+    has_fund_metric = any(kw in left for kw in ("份额净值增长率", "累计净值增长率"))
+    has_bench_metric = "业绩比较基准收益率" in left
+    return has_fund_metric and has_bench_metric
+
+
+def _is_total_vs_subordinate_sum(left: str, right: str) -> bool:
+    """豁免"父级总额 = SUM(子级份额)"钩稽模式。
+
+    例：左 `..._报告期末基金份额总额_（份额一）`，
+        右 `SUM(..._报告期末下属分级基金的份额总额_（份额一）, ..._报告期末下属分级基金的份额总额_（份额二）)`。
+    左侧 stem 等于右侧 SUM 参数 stem 去掉"下属分级"的形式，且 SUM 内所有参数
+    strip 份额标记后指向同一字段。此类规则左右份额数量本就不同，属合法钩稽。
+    """
+    right_stripped = right.strip()
+    if not right_stripped.upper().startswith("SUM(") or not right_stripped.endswith(")"):
+        return False
+    inner = right_stripped[right_stripped.find("(") + 1:-1]
+    parts = [p.strip() for p in inner.split(",") if p.strip()]
+    if not parts:
+        return False
+    stems = {_strip_share_markers(p) for p in parts}
+    if len(stems) != 1:
+        return False
+    subordinate_stem = next(iter(stems))
+    left_stem = _strip_share_markers(left)
+    # 子级 "..._下属分级基金的份额总额" 对应 父级 "..._基金份额总额"
+    return left_stem == subordinate_stem.replace("下属分级基金的", "基金")
+
+
 def validate_formula_semantics(
     formula: str,
     rule_no: str = "",
@@ -175,7 +215,12 @@ def validate_formula_semantics(
 
     left_metrics = _extract_metric_labels(left)
     right_metrics = _extract_metric_labels(right)
-    if left_metrics and right_metrics and set(left_metrics) != set(right_metrics):
+    if (
+        left_metrics
+        and right_metrics
+        and set(left_metrics) != set(right_metrics)
+        and not _is_return_diff_equation(left, right)
+    ):
         warnings.append({
             "rule_no": rule_no,
             "rule_sheet": rule_sheet,
@@ -195,6 +240,7 @@ def validate_formula_semantics(
                 left, right, left_codes, right_codes
             )
             and not _same_field_path_ignoring_share(left, right)
+            and not _is_total_vs_subordinate_sum(left, right)
         ):
             warnings.append({
                 "rule_no": rule_no,

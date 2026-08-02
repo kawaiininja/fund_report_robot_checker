@@ -20,6 +20,32 @@ def _norm(key: str) -> str:
     return re.sub(r"\s+", " ", key or "").strip()
 
 
+# 自期间前缀：公式 token 常带"一季报_X"等前缀指向当前报告字段，
+# 但 ufa_field_value.ufa_address 不含此前缀。定位时需剥离兜底。
+# 跨期前缀（去年报/前年报/去年年报/前年年报）不在此列：它们指向历史报告字段，
+# 当前报告的 by_key 中本就没有，剥也无用。
+_SELF_PERIOD_PREFIXES = (
+    "一季报",
+    "二季报",
+    "三季报",
+    "四季报",
+    "1季度报",
+    "2季度报",
+    "3季度报",
+    "4季度报",
+    "中报",
+)
+
+
+def _strip_self_period_prefix(token: str) -> str | None:
+    """剥掉 token 的自期间前缀，返回剩余部分；不匹配返回 None。"""
+    for prefix in _SELF_PERIOD_PREFIXES:
+        head = f"{prefix}_"
+        if token.startswith(head):
+            return token[len(head):]
+    return None
+
+
 def collect_left_tokens(formula: str) -> list[str]:
     """收集公式等号左侧的 FieldRef token（按出现顺序去重）。解析失败返回 []。"""
     try:
@@ -56,18 +82,31 @@ def resolve_left_items(formula: str, fields: Iterable) -> list[dict]:
 
     from fund_extractor.ufa.store import UFAStore  # 延迟导入，避免无依赖场景代价
 
-    alias_store = UFAStore()  # 仅用于 formula_alias（前缀/PREFIX_MAP 别名）
     by_key: dict[str, object] = {}
     for f in fields:
         key = _norm(f.ufa_address)
         if key not in by_key:
             by_key[key] = f
 
+    # formula_alias 的份额重排/期间别名/章节重映射等分支以 _field_keys 为守卫，
+    # 空 store 下永不命中（如 UFA-10：3.1 份额尾缀 token 原样返回 → 定位失败）。
+    # 灌入与引擎求值同一份字段键，使定位解析与求值解析保持一致。
+    alias_store = UFAStore()
+    alias_store._field_keys = set(by_key)
+
     items: list[dict] = []
     for token in tokens:
-        field = by_key.get(_norm(token))
+        norm_token = _norm(token)
+        field = by_key.get(norm_token)
         if field is None:
-            field = by_key.get(_norm(alias_store.formula_alias(token)))
+            field = by_key.get(_norm(alias_store.formula_alias(norm_token)))
+        if field is None:
+            # 剥自期间前缀兜底：季报公式常带 "一季报_" 前缀，但 ufa_address 无前缀
+            stripped = _strip_self_period_prefix(norm_token)
+            if stripped:
+                field = by_key.get(stripped)
+                if field is None:
+                    field = by_key.get(_norm(alias_store.formula_alias(stripped)))
         if field is None:
             continue
         items.append({

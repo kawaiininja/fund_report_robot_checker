@@ -100,3 +100,7 @@ backend/alembic/versions/__pycache__/
 
 # ===== Git worktrees =====
 .worktrees/
+backend/backups/
+
+# ===== IDE local config =====
+.claude/
