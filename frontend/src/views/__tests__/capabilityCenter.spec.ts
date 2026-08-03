@@ -175,3 +175,32 @@ describe('能力中心 审核通道：L 按需触发子开关（audit_channel_l_
     )
   })
 })
+
+describe('能力中心：导航与路由接入', () => {
+  beforeEach(async () => {
+    const { createPinia, setActivePinia } = await import('pinia')
+    setActivePinia(createPinia())
+  })
+
+  it('navItems 中能力中心位于规则引擎与知识库管理之间', async () => {
+    const { useAppStore } = await import('@/stores/app')
+    const names = useAppStore().navItems.map((n) => n.name)
+    const idxRules = names.indexOf('Rules')
+    const idxCapability = names.indexOf('CapabilityCenter')
+    const idxKb = names.indexOf('KnowledgeBase')
+    expect(idxCapability).toBeGreaterThan(-1)
+    expect(idxRules).toBeLessThan(idxCapability)
+    expect(idxCapability).toBeLessThan(idxKb)
+    const item = useAppStore().navItems[idxCapability]
+    expect(item).toMatchObject({ path: '/capabilities', title: '能力中心', icon: '🧩' })
+  })
+
+  it('路由 /capabilities 存在且要求 admin 角色', async () => {
+    const { default: router } = await import('@/router/index')
+    const record = router.getRoutes().find((r) => r.name === 'CapabilityCenter')
+    expect(record).toBeDefined()
+    expect(record!.path).toBe('/capabilities')
+    expect(record!.meta.requiredRole).toBe('admin')
+    expect(record!.meta.title).toBe('能力中心')
+  })
+})

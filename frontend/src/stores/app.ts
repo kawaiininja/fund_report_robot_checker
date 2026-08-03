@@ -29,6 +29,7 @@ export const useAppStore = defineStore('app', () => {
     { name: 'Issues', path: '/issues', title: '问题中心', icon: '⚠️' },
     { name: 'Docs', path: '/docs', title: '文档库', icon: '📚' },
     { name: 'Rules', path: '/rules', title: '规则引擎', icon: '📐' },
+    { name: 'CapabilityCenter', path: '/capabilities', title: '能力中心', icon: '🧩' },
     { name: 'KnowledgeBase', path: '/knowledge-base', title: '知识库管理', icon: '🧠' },
     { name: 'Analytics', path: '/analytics', title: '统计分析', icon: '📈' },
     { name: 'Admin', path: '/admin', title: '系统管理', icon: '⚙️' },

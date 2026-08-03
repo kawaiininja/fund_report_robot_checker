@@ -74,6 +74,12 @@ const router = createRouter({
       redirect: { path: '/rules', query: { tab: 'formulaEditor' } },
     },
     {
+      path: '/capabilities',
+      name: 'CapabilityCenter',
+      component: () => import('@/views/CapabilityCenterView.vue'),
+      meta: { title: '能力中心', icon: '🧩', requiredRole: 'admin' },
+    },
+    {
       path: '/knowledge-base',
       name: 'KnowledgeBase',
       component: () => import('@/views/KnowledgeBaseView.vue'),
