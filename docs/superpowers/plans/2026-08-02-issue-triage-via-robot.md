@@ -107,7 +107,7 @@ def _report(db, code="000072"):
 
 def _rule(db, code="R-TEST", engine_ref="left == right"):
     rule = UnifiedRule(
-        id=uuid.uuid4(), rule_kind="recon", code=code, name="测试勾稽规则",
+        id=uuid.uuid4(), rule_kind="reconciliation", code=code, name="测试勾稽规则",
         description="左右应相等", severity="warning", enabled=True,
         status="active", source="db", engine_type="ufa_ast", engine_ref=engine_ref,
     )
@@ -118,8 +118,8 @@ def _rule(db, code="R-TEST", engine_ref="left == right"):
 
 def _field_value(db, report, address="UFA.NAV.TOTAL", label="资产净值", raw="1,234.56"):
     run = UFAExtractionRun(
-        id=uuid.uuid4(), fund_code="000072", report_type="季报",
-        period="2026Q2", source_file="t.docx", status="success",
+        id=uuid.uuid4(), report_id=report.id, fund_code="000072",
+        report_type="季报", period="2026Q2", source_file="t.docx", status="success",
     )
     db.add(run)
     db.flush()
@@ -607,6 +607,8 @@ class TestStream:
 
 注：`backend/pytest.ini` 已配置 `asyncio_mode = auto`，异步测试函数无需 `@pytest.mark.asyncio` 标记（上文 `import pytest` 仅为惯例，可不导入）。
 
+**失败文案口径（评审决议）**：统一为 `（LLM 调用失败：…）`／`（LLM 异常：…）`——复用 `stream_general_chat` 既有口径（spec §5.1 的"排查服务暂时不可用"字面已同步修订为该口径）。此前缀同时是 Task 5 回写守卫 `full.startswith("（LLM")` 的判定依据，不得改动字面。
+
 - [ ] **Step 2: 运行确认失败**
 
 Run: `cd backend && python -m pytest tests/test_issue_triage_service.py::TestStream -v`
@@ -721,6 +723,10 @@ class TestTriageMarkers:
     def test_intent_markers(self):
         assert rct.looks_like_triage_intent("排查一下这个问题") is True
         assert rct.looks_like_triage_intent("为什么会报这条") is True
+        assert rct.looks_like_triage_intent("分析一下这个问题为什么报") is True
+        assert rct.looks_like_triage_intent("定位这个问题的根因") is True
+        # 防劫持：裸「分析/定位」不命中（data_query、原文定位类消息不受影响）
+        assert rct.looks_like_triage_intent("分析一下最近的审核质量") is False
         assert rct.looks_like_triage_intent("今天天气怎么样") is False
 ```
 
@@ -747,7 +753,16 @@ _TRIAGE_INTENT_MARKERS = ("排查", "为什么报", "为何会报", "根因", "�
 
 
 def looks_like_triage_intent(message: str) -> bool:
-    return any(m in _normalize(message) for m in _TRIAGE_INTENT_MARKERS)
+    """诊断意图启发式。单词标记 + 组合规则（防劫持）：
+
+    - 「分析/定位」单独出现太宽（会劫持 data_query「分析审核质量」、原文定位类
+      「定位这段文字」），须与「问题」共现才命中（对齐 spec §3.1 的示例
+      「分析一下这个问题」「定位」）。
+    """
+    text = _normalize(message)
+    if any(m in text for m in _TRIAGE_INTENT_MARKERS):
+        return True
+    return (("分析" in text) or ("定位" in text)) and "问题" in text
 
 
 def strip_internal_markers(content: str) -> str:
@@ -1504,6 +1519,8 @@ b) `frontend/src/stores/audit.ts`——在 `robotPanelIssueStats` 声明旁新�
     robotPanelIssueTitle.value = null
 ```
 
+`resetState()`（audit.ts:401，与 `robotPanelIssueStats.value = null` 同处）同样追加上述两行清理——切换报告/重置时绑定不得残留。
+
 store 的 return 对象中导出 `robotPanelIssueId`、`robotPanelIssueTitle`、`setRobotPanelIssueId`。
 
 - [ ] **Step 4: 运行确认通过**
@@ -1527,6 +1544,7 @@ git commit -m "feat(triage): 前端 store 透传 issue_id 至机器人聊天"
 - Modify: `frontend/src/views/IssuesView.vue`（按钮 + handler）
 - Modify: `frontend/src/components/RobotChatPanel.vue`（上下文胶囊 + 样式）
 - Test: `frontend/src/views/__tests__/issuesViewTriage.spec.ts`（新建）
+- Test: `frontend/src/components/__tests__/RobotChatPanel.spec.ts`（新建，胶囊组件级用例，对齐 spec §5.2）
 
 **Interfaces:**
 - Consumes: Task 7 的 `setRobotPanelIssueId` / `robotPanelIssueId` / `robotPanelIssueTitle`;`appStore.robotChatOpen` / `toggleRobotChat`;`auditStore.sendRobotChat`
@@ -1654,18 +1672,80 @@ header 区块（`.h-actions` 所在容器之后、`robot-chat-body` 之前）新
 }
 ```
 
-- [ ] **Step 6: 运行测试 + 类型检查 + 构建**
+- [ ] **Step 6: 写胶囊组件级测试（对齐 spec §5.2「上下文胶囊显示/清除」）**
 
-Run: `cd frontend && npx vitest run src/views/__tests__/issuesViewTriage.spec.ts src/stores/__tests__/audit.spec.ts`
+新建 `frontend/src/components/__tests__/RobotChatPanel.spec.ts`：
+
+```ts
+import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { setActivePinia, createPinia } from 'pinia'
+import { mount } from '@vue/test-utils'
+
+// store 模块级 import 的全部 api 模块都需 mock（与 audit.spec.ts 同集合）
+vi.mock('@/api/robot', () => ({
+  sendRobotMessage: vi.fn(),
+  getChatHistory: vi.fn().mockResolvedValue({ messages: [] }),
+  getChatSessions: vi.fn().mockResolvedValue({ sessions: [] }),
+  deleteChatSession: vi.fn(),
+}))
+vi.mock('@/api/report', () => ({
+  getReport: vi.fn(),
+  getReportContent: vi.fn(),
+  getAllIssues: vi.fn(),
+  triggerAudit: vi.fn(),
+  getTaskProgress: vi.fn(),
+}))
+vi.mock('@/api/issue', () => ({
+  updateIssueStatus: vi.fn(),
+}))
+vi.mock('@/api/analytics', () => ({
+  getSummary: vi.fn(),
+}))
+
+import RobotChatPanel from '@/components/RobotChatPanel.vue'
+import { useAuditStore } from '@/stores/audit'
+
+describe('RobotChatPanel – 排查上下文胶囊', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    localStorage.clear()
+    vi.clearAllMocks()
+  })
+
+  it('未绑定问题时不显示胶囊', () => {
+    const wrapper = mount(RobotChatPanel)
+    expect(wrapper.find('.triage-context').exists()).toBe(false)
+  })
+
+  it('绑定问题后显示胶囊，点 ✕ 清除绑定', async () => {
+    const store = useAuditStore()
+    store.setRobotPanelIssueId('issue-1', '净值披露不一致')
+    const wrapper = mount(RobotChatPanel)
+    await wrapper.vm.$nextTick()
+    const capsule = wrapper.find('.triage-context')
+    expect(capsule.exists()).toBe(true)
+    expect(capsule.text()).toContain('净值披露不一致')
+    await wrapper.find('.triage-clear').trigger('click')
+    expect(store.robotPanelIssueId).toBeNull()
+    expect(wrapper.find('.triage-context').exists()).toBe(false)
+  })
+})
+```
+
+注：IssuesView 按钮本身不做整页挂载测试——按钮的显示条件与话术已抽到 `issuesViewTriage.ts` 纯函数全覆盖，点击行为（设 store + 开面板 + 发送）由 store 测试与端到端冒烟兜底；这是有意的范围取舍，避免为薄组件维护重型挂载 mocks。
+
+- [ ] **Step 7: 运行测试 + 类型检查 + 构建**
+
+Run: `cd frontend && npx vitest run src/views/__tests__/issuesViewTriage.spec.ts src/components/__tests__/RobotChatPanel.spec.ts src/stores/__tests__/audit.spec.ts`
 Expected: 全部 PASS
 
 Run: `cd frontend && npm run build`（或项目既有的 typecheck 命令）
 Expected: 构建/类型检查通过
 
-- [ ] **Step 7: Commit**
+- [ ] **Step 8: Commit**
 
 ```bash
-git add frontend/src/views/issuesViewTriage.ts frontend/src/views/__tests__/issuesViewTriage.spec.ts frontend/src/views/IssuesView.vue frontend/src/components/RobotChatPanel.vue
+git add frontend/src/views/issuesViewTriage.ts frontend/src/views/__tests__/issuesViewTriage.spec.ts frontend/src/components/__tests__/RobotChatPanel.spec.ts frontend/src/views/IssuesView.vue frontend/src/components/RobotChatPanel.vue
 git commit -m "feat(triage): 问题中心问机器人入口与聊天面板排查上下文胶囊"
 ```
 
