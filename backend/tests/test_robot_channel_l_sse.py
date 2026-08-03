@@ -671,7 +671,11 @@ class TestTriageMarkers:
 
     def test_strip_internal_markers_removes_both(self):
         triage = rct.encode_triage_context_marker("i-1", "r-1", "u-1")
-        assert rct.strip_internal_markers(f"正文{triage}") == "正文"
+        proposal = rct._encode_proposal_marker(rct._PendingProposal(
+            session_id="s-1", user_id="u-1", skill_id="sk-1", skill_slug="test",
+            skill_name="测试技能", mode="filter", report_id="r-1", ts=time.time(),
+        ))
+        assert rct.strip_internal_markers(f"正文{triage}{proposal}") == "正文"
 
     def test_active_triage_from_history(self, db):
         self._seed_u1(db)

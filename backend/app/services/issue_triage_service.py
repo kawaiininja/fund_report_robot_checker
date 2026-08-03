@@ -170,7 +170,9 @@ def render_diagnosis_messages(
 
 
 _ROOT_CAUSE_RE = re.compile(
-    r"根因分类[:：]\s*(公式错误|提取程序疑似\s*bug|数据真实差异|规则配置问题|无法判定)"
+    r"根因分类[:：]\s*("
+    + "|".join(r"\s*".join(map(re.escape, c)) for c in ROOT_CAUSE_CATEGORIES)
+    + r")"
 )
 
 

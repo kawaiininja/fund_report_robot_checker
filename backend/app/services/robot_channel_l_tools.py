@@ -1008,7 +1008,8 @@ def _load_triage_history(db, session_id: str, user_id, limit: int = 10) -> list[
     q = db.query(RobotChatMessage).filter(RobotChatMessage.session_id == session_id)
     if user_id is not None:
         q = q.filter(RobotChatMessage.user_id == user_id)
-    rows = q.order_by(RobotChatMessage.created_at.desc()).limit(limit).all()
+    # 先取 limit+1 条，再剔除最后一条（刚落库的本轮 user 消息），保证历史窗口仍为 limit 条。
+    rows = q.order_by(RobotChatMessage.created_at.desc()).limit(limit + 1).all()
     return [
         {"role": r.role, "content": strip_internal_markers(r.content)}
         for r in reversed(rows)

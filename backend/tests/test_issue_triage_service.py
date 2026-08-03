@@ -3,6 +3,8 @@
 import uuid
 
 import pytest
+from sqlalchemy.orm import Query
+
 from app.core.llm_client import LLMClientError
 from app.models.models import RuleVersion, UFAExtractionRun, UFAFieldValue, UnifiedRule
 from app.services import issue_triage_service as ts
@@ -168,11 +170,13 @@ class TestWriteback:
         report = _report(db)
         issue = seed_issue(db, report, issue_source="rule", ai_suggestion="旧内容")
         monkeypatch.setattr(
-            db, "query",
+            Query, "update",
             lambda *a, **k: (_ for _ in ()).throw(RuntimeError("db down")),
         )
         ok = ts.append_triage_conclusion(db, issue.id, "公式错误", "reply")
         assert ok is False
+        db.refresh(issue)
+        assert issue.ai_suggestion == "旧内容"
 
 
 class _FakeClient:

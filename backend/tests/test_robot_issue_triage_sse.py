@@ -183,6 +183,8 @@ class TestRoutingPriority:
         issue = seed_issue(db, report, issue_source="rule", title="净值披露不一致")
         events = _post_chat(chat_client, "你好", issue_id=str(issue.id))
         assert "根因分类" in _chunk_text(events)
+        db.refresh(issue)
+        assert "[通道L排查" in issue.ai_suggestion
 
     def test_compound_sentence_prefers_channel_l(self, chat_client, db, fake_llm):
         """「复核+为什么报」复合句走通道 L（start 意图），不进诊断。"""
@@ -210,4 +212,5 @@ class TestRoutingPriority:
         )
         text = _chunk_text(events2)
         assert "根因分类" not in text
+        assert "按审核面板「问题」统计（与面板四维一致）" in text
         assert len(fake_llm) == 1  # 只有第一轮诊断调了 LLM
