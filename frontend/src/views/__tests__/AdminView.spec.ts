@@ -55,4 +55,15 @@ describe('AdminView.vue', () => {
     expect(tableHtml).toContain('Module 1')
     expect(tableHtml).toContain('mod1')
   })
+
+  it('tab 栏不再包含「审核通道」与「审文技能」入口', () => {
+    const wrapper = mount(AdminView, {
+      global: {
+        provide: { toast: { success: vi.fn(), error: vi.fn() } }
+      }
+    })
+    const tabTexts = wrapper.findAll('.tab-item').map((t) => t.text())
+    expect(tabTexts.some((t) => t.includes('审核通道'))).toBe(false)
+    expect(tabTexts.some((t) => t.includes('审文技能'))).toBe(false)
+  })
 })
