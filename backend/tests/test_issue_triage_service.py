@@ -1,7 +1,9 @@
-"""问题排查定位服务 · 纯层测试（证据包/prompt/分类解析/点名匹配）"""
+"""问题排查定位服务 · 纯层测试（证据包/prompt/分类解析/点名匹配/流式诊断）"""
 
 import uuid
 
+import pytest
+from app.core.llm_client import LLMClientError
 from app.models.models import RuleVersion, UFAExtractionRun, UFAFieldValue, UnifiedRule
 from app.services import issue_triage_service as ts
 from tests.conftest import seed_fund, seed_issue, seed_report
@@ -171,3 +173,37 @@ class TestWriteback:
         )
         ok = ts.append_triage_conclusion(db, issue.id, "公式错误", "reply")
         assert ok is False
+
+
+class _FakeClient:
+    def __init__(self, chunks=None, error=None):
+        self._chunks = chunks or []
+        self._error = error
+        self.calls = []
+
+    async def chat_stream(self, messages, **kwargs):
+        self.calls.append({"messages": messages, "kwargs": kwargs})
+        if self._error:
+            raise self._error
+        for c in self._chunks:
+            yield c
+
+
+class TestStream:
+    async def test_streams_chunks(self, monkeypatch):
+        fake = _FakeClient(chunks=["根因分类：公式错误\n", "依据：左值少了跨期项。"])
+        monkeypatch.setattr(ts, "get_chat_client", lambda: fake)
+        out = ""
+        async for chunk in ts.stream_issue_triage([{"role": "user", "content": "x"}]):
+            out += chunk
+        assert "根因分类：公式错误" in out
+        kwargs = fake.calls[0]["kwargs"]
+        assert "temperature" in kwargs and "max_tokens" in kwargs and "timeout" in kwargs
+
+    async def test_llm_error_yields_failure_text(self, monkeypatch):
+        fake = _FakeClient(error=LLMClientError("boom"))
+        monkeypatch.setattr(ts, "get_chat_client", lambda: fake)
+        out = ""
+        async for chunk in ts.stream_issue_triage([{"role": "user", "content": "x"}]):
+            out += chunk
+        assert out.startswith("（LLM")

@@ -13,6 +13,8 @@ from datetime import datetime, timezone
 from sqlalchemy import func as sa_func
 from sqlalchemy.orm import Session
 
+from app.core.llm_client import LLMClientError, get_chat_client
+from app.services.channel_l_runtime import _resolve_llm_config
 from app.models.models import AuditIssue, RuleVersion, UFAFieldValue, UnifiedRule
 
 logger = logging.getLogger(__name__)
@@ -224,3 +226,22 @@ def append_triage_conclusion(db: Session, issue_id, classification: str, reply: 
         db.rollback()
         logger.warning("[Triage] ai_suggestion 回写失败 issue_id=%s", issue_id, exc_info=True)
         return False
+
+
+async def stream_issue_triage(messages: list[dict]):
+    """诊断 LLM 流式调用；配置复用通道 L 默认值。异常转为文本块（与 stream_general_chat 同口径）。"""
+    cfg = _resolve_llm_config(None)
+    try:
+        client = get_chat_client()
+        async for chunk_text in client.chat_stream(
+            messages,
+            temperature=cfg["temperature"],
+            max_tokens=cfg["max_tokens"],
+            timeout=cfg["per_item_timeout_sec"],
+        ):
+            if chunk_text:
+                yield chunk_text
+    except LLMClientError as e:
+        yield f"（LLM 调用失败：{e}）"
+    except Exception as e:
+        yield f"（LLM 异常：{e}）"
