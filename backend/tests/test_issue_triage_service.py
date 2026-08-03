@@ -141,3 +141,33 @@ class TestResolveByTitle:
         seed_issue(db, report, issue_source="rule", title="净值披露不一致")
         issue, candidates = ts.resolve_issue_by_title(db, report.id, "随便说点别的什么")
         assert issue is None and candidates == []
+
+
+class TestWriteback:
+    def test_append_to_null_field(self, db):
+        report = _report(db)
+        issue = seed_issue(db, report, issue_source="rule")  # ai_suggestion=None
+        ok = ts.append_triage_conclusion(db, issue.id, "公式错误", "根因分类：公式错误\n依据：左值少了跨期项。")
+        assert ok is True
+        db.refresh(issue)
+        assert issue.ai_suggestion is not None
+        assert "[通道L排查" in issue.ai_suggestion
+        assert "公式错误" in issue.ai_suggestion
+
+    def test_append_preserves_existing(self, db):
+        report = _report(db)
+        issue = seed_issue(db, report, issue_source="rule", ai_suggestion="既有建议内容")
+        ts.append_triage_conclusion(db, issue.id, "无法判定", "模型回复原文")
+        db.refresh(issue)
+        assert issue.ai_suggestion.startswith("既有建议内容")
+        assert "\n[通道L排查" in issue.ai_suggestion
+
+    def test_failure_returns_false_and_keeps_data(self, db, monkeypatch):
+        report = _report(db)
+        issue = seed_issue(db, report, issue_source="rule", ai_suggestion="旧内容")
+        monkeypatch.setattr(
+            db, "query",
+            lambda *a, **k: (_ for _ in ()).throw(RuntimeError("db down")),
+        )
+        ok = ts.append_triage_conclusion(db, issue.id, "公式错误", "reply")
+        assert ok is False

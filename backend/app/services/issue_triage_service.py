@@ -6,11 +6,16 @@
 """
 
 import json
+import logging
 import re
+from datetime import datetime, timezone
 
+from sqlalchemy import func as sa_func
 from sqlalchemy.orm import Session
 
 from app.models.models import AuditIssue, RuleVersion, UFAFieldValue, UnifiedRule
+
+logger = logging.getLogger(__name__)
 
 TRIAGE_SUPPORTED_SOURCES = frozenset({"rule", "data_validator"})
 
@@ -201,3 +206,21 @@ def resolve_issue_by_title(
     if len(matched) == 1:
         return matched[0], []
     return None, matched
+
+
+def append_triage_conclusion(db: Session, issue_id, classification: str, reply: str) -> bool:
+    """原子追加回写：DB 层 COALESCE 拼接，禁读-改-写；失败仅记日志返回 False。"""
+    summary = re.sub(r"\s+", " ", (reply or "").strip())[:200]
+    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    suffix = f"\n[通道L排查 {stamp}] {classification}：{summary}"
+    try:
+        db.query(AuditIssue).filter(AuditIssue.id == issue_id).update(
+            {AuditIssue.ai_suggestion: sa_func.coalesce(AuditIssue.ai_suggestion, "") + suffix},
+            synchronize_session=False,
+        )
+        db.commit()
+        return True
+    except Exception:
+        db.rollback()
+        logger.warning("[Triage] ai_suggestion 回写失败 issue_id=%s", issue_id, exc_info=True)
+        return False
