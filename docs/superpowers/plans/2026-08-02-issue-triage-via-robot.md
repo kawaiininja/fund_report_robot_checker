@@ -749,7 +749,7 @@ _TRIAGE_MARKER_ANYWHERE_RE = re.compile(r"\n?<!--issue-triage:[A-Za-z0-9_\-=]+--
 # 追问路由是只读轻操作，TTL 宽于提案确认（24h）
 _TRIAGE_TTL_SEC = 86400
 
-_TRIAGE_INTENT_MARKERS = ("排查", "为什么报", "为何会报", "根因", "定位一下", "定位下")
+_TRIAGE_INTENT_MARKERS = ("排查", "为什么报", "为什么会报", "为何会报", "根因", "定位一下", "定位下")
 
 
 def looks_like_triage_intent(message: str) -> bool:
