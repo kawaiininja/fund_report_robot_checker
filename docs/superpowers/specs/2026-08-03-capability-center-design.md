@@ -58,31 +58,37 @@
 - tab 栏两项：`🚦 审核通道`（默认激活）、`🤖 审文技能`。
 - 从 AdminView 完整搬迁：
   - 审核通道：`channelU/channelB/channelC/channelL/channelLOndemand/channelLoading`、`loadChannelConfig` / `handleSaveChannels`（含 fail-open/fail-closed 解析语义）、模板区块。
-  - 审文技能：`skills/skillsLoading/skillStatusFilter/skillVersionNumbers/importMarkdown/importLoading/runReportId/runs/runsLoading`、`loadChannelLSkills/handleImportSkill/handleExportSkill/handleListRuns/formatTime/skillStatusClass/runStatusClass/formatProgress/extractErrorMessage`、`channelL` API import、模板区块（列表 + 导入 + 运行台账）。
+  - 审文技能：`skills/skillsLoading/skillStatusFilter/skillVersionNumbers/importMarkdown/importLoading/runReportId/runs/runsLoading`、`loadChannelLSkills/handleImportSkill/handleExportSkill/handleListRuns/formatTime/skillStatusClass/runStatusClass/formatProgress/extractErrorMessage`、`channelL` API import（**含类型 import `ChannelLSkill` / `ChannelLRun`**）、模板区块（列表 + 导入 + 运行台账）。
   - `watch(activeTab)` 懒加载：channels → `loadChannelConfig`；skills → `loadChannelLSkills`；mounted 加载 channels（默认 tab）。
-- 所需 scoped 样式（`.mono/.action-btns/.form-row/.form-label/.form-input/.form-select/.form-textarea`）一并复制，避免视觉回归。
+  - 保持与 AdminView 一致的重复加载行为：channels/skills 两个分支**不加** `length === 0` 守卫（现状如此，功能不变原则；AdminView 中 users/logs 有守卫是另一套逻辑，不照搬）。
+- scoped 样式只复制实际使用的 4 个：`.mono`、`.action-btns`、`.form-textarea`、`.form-input`。
+  - 依据：`.tab-bar/.tab-item/.btn/.card/.card-header/.card-title/.tag/.table-container` 均为全局样式（`styles/components.css`）；`.form-container/.form-group` 在全工程无样式定义（纯标记类，class 名照搬即可，无需样式）；`.form-row/.form-label/.form-select` 两个 tab 模板均未使用。
 
 ### 4. `frontend/src/views/AdminView.vue` 瘦身
 
 - 删除 tab 栏中「🚦 审核通道」「🤖 审文技能」两项及对应模板区块。
-- 删除上述两模块专属脚本与 `channelL` API import；`getSystemConfig/updateSystemConfig` 保留（全局配置 tab 仍在用）。
+- 删除上述两模块专属脚本与 `channelL` API import（含 `ChannelLSkill`/`ChannelLRun` 类型 import）；`getSystemConfig/updateSystemConfig` 保留（全局配置 tab 仍在用）。
+- `extractErrorMessage`/`formatTime` 经核对仅被 skills 相关函数引用（AdminView 其余错误处理为 3 处内联逻辑：handleEditUser/handleSaveDict/handleDeleteDict，不调用该函数），可整体删除；AdminView 的 3 处内联保持原样，**不抽公共 util**（避免扩大改动面，YAGNI）。
 - `watch(activeTab)` 移除 `channels`/`skills` 分支。
-- 其余 6 个 tab 零改动；`extractErrorMessage`/`formatTime` 若在 AdminView 无其他引用则一并删除。
+- 其余 6 个 tab 零改动。
 
 ### 5. 测试
 
-- `frontend/src/views/__tests__/adminChannelL.spec.ts`：挂载目标改为 `CapabilityCenterView`，三组用例（L fail-closed / U·B·C fail-open / L 按需子开关）断言不变。
-- 新增轻量断言（可并入该 spec 或 AdminView.spec.ts）：AdminView tab 栏不再含「审核通道/审文技能」；CapabilityCenterView 含两个 tab。
-- `AdminView.spec.ts` 预期不受影响。
+- `frontend/src/views/__tests__/adminChannelL.spec.ts` **重命名**为 `capabilityCenter.spec.ts`：挂载目标改为 `CapabilityCenterView`；三组用例（L fail-closed / U·B·C fail-open / L 按需子开关）断言不变。
+- 清理冗余 mock：新页面只依赖 `@/api/admin`（`getSystemConfig`/`updateSystemConfig`）与 `@/api/channelL`，删除现有 spec 中对 `@/api/dictionary`、`@/api/scanner`、`@/api/pageConfig` 的 mock。
+- 新增轻量断言（并入该 spec）：AdminView tab 栏不再含「审核通道/审文技能」；CapabilityCenterView 含两个 tab。
+- `AdminView.spec.ts` 不受影响，依据：其唯一用例只测 pageconfig tab 的模块加载与渲染，与待删代码无交集。
 
 ## 不做的事
 
 - 后端零改动（接口与 RBAC 不动）。
-- 不加旧路径重定向（tab 无 URL 深链，无兼容负担）。
-- 不抽取共享组件（无复用方，YAGNI）。
+- 不加旧路径重定向与新页 tab 深链（现状 tab 无 URL 深链，无兼容负担；RulesView 虽有 `?tab=` 先例，本次保持行为不变，如需要可后续单独迭代）。
+- 不抽取共享组件 / 公共 util（无复用方，YAGNI）。
+- 不给 channels/skills 的 tab 切换加重复加载守卫（保持现状行为）。
 - 不改其他页面与文档。
 
 ## 验证
 
 1. `cd frontend && npx vitest run` 相关 spec 全绿。
-2. 手工核对：admin 用户导航在「规则引擎」与「知识库管理」之间出现「🧩 能力中心」；进入后两 tab 功能与迁移前一致；系统管理页不再含两模块入口；非 admin 角色访问 `/capabilities` 被守卫重定向到 `/dashboard`。
+2. `cd frontend && npm run build` 通过——build 脚本含 `vue-tsc -b` 类型检查，可捕获 vitest（esbuild，不做类型检查）漏掉的未使用变量/类型错误（新文件 import、AdminView 删除后的残留引用）。
+3. 手工核对：admin 用户导航在「规则引擎」与「知识库管理」之间出现「🧩 能力中心」；进入后两 tab 功能与迁移前一致；系统管理页不再含两模块入口；非 admin 角色访问 `/capabilities` 被守卫重定向到 `/dashboard`。
