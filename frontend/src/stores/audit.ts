@@ -79,6 +79,9 @@ export const useAuditStore = defineStore('audit', () => {
   const robotSessions = ref<RobotSession[]>([])
   /** 审核工作台面板四维统计（严重/警告/提示/跳过），供「这份报告有什么问题」对齐面板 */
   const robotPanelIssueStats = ref<RobotIssueStats | null>(null)
+  /** 当前对话绑定的排查问题 ID 与标题 */
+  const robotPanelIssueId = ref<string | null>(null)
+  const robotPanelIssueTitle = ref<string | null>(null)
   /** 当前对话内通道 L 运行进度（null = 无运行） */
   const robotChannelL = ref<ChannelLProgress | null>(null)
 
@@ -244,6 +247,11 @@ export const useAuditStore = defineStore('audit', () => {
     robotPanelIssueStats.value = stats
   }
 
+  function setRobotPanelIssueId(id: string | null, title: string | null = null) {
+    robotPanelIssueId.value = id
+    robotPanelIssueTitle.value = id ? title : null
+  }
+
   async function sendRobotChat(message: string) {
     const trimmed = message.trim()
     if (trimmed === DAILY_BRIEF_PROMPT) {
@@ -316,6 +324,7 @@ export const useAuditStore = defineStore('audit', () => {
         },
         robotAbortController.signal,
         robotPanelIssueStats.value,
+        robotPanelIssueId.value,
       )
     } catch (e: any) {
       if (e?.name === 'AbortError') {
@@ -338,6 +347,8 @@ export const useAuditStore = defineStore('audit', () => {
     robotSessionId.value = null
     robotMessages.value = []
     robotChannelL.value = null
+    robotPanelIssueId.value = null
+    robotPanelIssueTitle.value = null
     localStorage.removeItem(ROBOT_SESSION_KEY)
   }
 
@@ -415,6 +426,8 @@ export const useAuditStore = defineStore('audit', () => {
     robotSessionId.value = null
     robotMessages.value = []
     robotPanelIssueStats.value = null
+    robotPanelIssueId.value = null
+    robotPanelIssueTitle.value = null
     localStorage.removeItem(ROBOT_SESSION_KEY)
     stopRobotChat()
     loading.value = false
@@ -442,6 +455,8 @@ export const useAuditStore = defineStore('audit', () => {
     robotLoading,
     robotSessions,
     robotPanelIssueStats,
+    robotPanelIssueId,
+    robotPanelIssueTitle,
     robotChannelL,
     loading,
     error,
@@ -454,6 +469,7 @@ export const useAuditStore = defineStore('audit', () => {
     startAudit,
     handleIssue,
     setRobotPanelIssueStats,
+    setRobotPanelIssueId,
     sendRobotChat,
     generateDailyBrief,
     stopRobotChat,

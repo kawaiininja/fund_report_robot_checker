@@ -134,3 +134,45 @@ describe('useAuditStore – loadIssues', () => {
     expect(store.issuesError).toBeNull()
   })
 })
+
+describe('useAuditStore – robotPanelIssueId（问题排查）', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+  })
+
+  it('sendRobotChat 透传 issue_id 给 sendRobotMessage', async () => {
+    const { sendRobotMessage } = await import('@/api/robot')
+    vi.mocked(sendRobotMessage).mockResolvedValueOnce(undefined)
+    const store = useAuditStore()
+    store.setRobotPanelIssueId('issue-1', '净值披露不一致')
+    await store.sendRobotChat('排查一下这个问题：净值披露不一致')
+    expect(sendRobotMessage).toHaveBeenCalledWith(
+      null, null,
+      '排查一下这个问题：净值披露不一致',
+      expect.any(Function),
+      expect.any(Object),
+      null,
+      'issue-1',
+    )
+  })
+
+  it('默认 issueId 为 null', async () => {
+    const { sendRobotMessage } = await import('@/api/robot')
+    vi.mocked(sendRobotMessage).mockResolvedValueOnce(undefined)
+    const store = useAuditStore()
+    await store.sendRobotChat('普通问题')
+    expect(sendRobotMessage).toHaveBeenCalledWith(
+      null, null, '普通问题',
+      expect.any(Function), expect.any(Object), null, null,
+    )
+  })
+
+  it('setRobotPanelIssueId(null) 清除绑定与标题', () => {
+    const store = useAuditStore()
+    store.setRobotPanelIssueId('issue-1', '净值披露不一致')
+    store.setRobotPanelIssueId(null)
+    expect(store.robotPanelIssueId).toBeNull()
+    expect(store.robotPanelIssueTitle).toBeNull()
+  })
+})

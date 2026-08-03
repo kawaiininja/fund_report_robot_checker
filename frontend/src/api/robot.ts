@@ -83,6 +83,7 @@ export async function sendRobotMessage(
   onEvent: (event: RobotChatEvent) => void,
   signal?: AbortSignal,
   issueStats?: RobotIssueStats | null,
+  issueId?: string | null,
 ): Promise<void> {
   // 原生 fetch 不走 axios 拦截器；用 fetchWithAuth 在 401 时刷新 token 并重试
   const response = await fetchWithAuth('/api/robot/chat', {
@@ -95,6 +96,7 @@ export async function sendRobotMessage(
       report_id: reportId || undefined,
       message,
       issue_stats: issueStats || undefined,
+      issue_id: issueId || undefined,
     }),
     signal,
   })
