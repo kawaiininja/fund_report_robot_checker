@@ -61,14 +61,14 @@
   - 审文技能：`skills/skillsLoading/skillStatusFilter/skillVersionNumbers/importMarkdown/importLoading/runReportId/runs/runsLoading`、`loadChannelLSkills/handleImportSkill/handleExportSkill/handleListRuns/formatTime/skillStatusClass/runStatusClass/formatProgress/extractErrorMessage`、`channelL` API import（**含类型 import `ChannelLSkill` / `ChannelLRun`**）、模板区块（列表 + 导入 + 运行台账）。
   - `watch(activeTab)` 懒加载：channels → `loadChannelConfig`；skills → `loadChannelLSkills`；mounted 加载 channels（默认 tab）。
   - 保持与 AdminView 一致的重复加载行为：channels/skills 两个分支**不加** `length === 0` 守卫（现状如此，功能不变原则；AdminView 中 users/logs 有守卫是另一套逻辑，不照搬）。
-- scoped 样式只复制实际使用的 4 个：`.mono`、`.action-btns`、`.form-textarea`、`.form-input`。
+- scoped 样式只复制实际使用的 4 个：`.mono`、`.action-btns`、`.form-textarea`、`.form-input`。**这 4 个 scoped 样式不可省略**：`.form-input`/`.form-textarea` 在全局 `styles/components.css:262-274` 有同名定义，AdminView 的 scoped 版本是**覆盖**关系（padding/border-radius/focus 效果不同），省略后新页面回落全局样式 → 视觉回归；`.mono`/`.action-btns` 无全局定义，省略则直接丢失样式。
   - 依据：`.tab-bar/.tab-item/.btn/.card/.card-header/.card-title/.tag/.table-container` 均为全局样式（`styles/components.css`）；`.form-container/.form-group` 在全工程无样式定义（纯标记类，class 名照搬即可，无需样式）；`.form-row/.form-label/.form-select` 两个 tab 模板均未使用。
 
 ### 4. `frontend/src/views/AdminView.vue` 瘦身
 
 - 删除 tab 栏中「🚦 审核通道」「🤖 审文技能」两项及对应模板区块。
 - 删除上述两模块专属脚本与 `channelL` API import（含 `ChannelLSkill`/`ChannelLRun` 类型 import）；`getSystemConfig/updateSystemConfig` 保留（全局配置 tab 仍在用）。
-- `extractErrorMessage`/`formatTime` 经核对仅被 skills 相关函数引用（AdminView 其余错误处理为 3 处内联逻辑：handleEditUser/handleSaveDict/handleDeleteDict，不调用该函数），可整体删除；AdminView 的 3 处内联保持原样，**不抽公共 util**（避免扩大改动面，YAGNI）。
+- `extractErrorMessage`/`formatTime` 经核对仅被 skills 相关函数引用，可整体删除。AdminView 其余错误处理均为内联、不调用该函数：其中 3 处与 `extractErrorMessage` 完全同构（两行式 `detail` 归一化：handleEditUser:449 / handleSaveDict:802 / handleDeleteDict:818），另有 10 处简化单行写法（直接 `detail?.message || fallback`，pageconfig 与 scanner 相关函数），逻辑不同构。以上 13 处内联全部保持原样，**不抽公共 util**（避免扩大改动面，YAGNI）。
 - `watch(activeTab)` 移除 `channels`/`skills` 分支。
 - 其余 6 个 tab 零改动。
 
