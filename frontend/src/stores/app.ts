@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import { login as apiLogin, logout as apiLogout, getCurrentUser } from '@/api/auth'
+import { getScannerStatus } from '@/api/scanner'
 
 interface NavItem {
   name: string
@@ -42,6 +43,19 @@ export const useAppStore = defineStore('app', () => {
 
   function updateRobotPosition(left: number, top: number) {
     robotPosition.value = { left, top }
+  }
+
+  // 批量处理流程监控任务运行状态（扫描器运行中 = 在线，已停止 = 离线）
+  const batchRunning = ref(false)
+
+  async function refreshBatchStatus() {
+    if (!isLoggedIn.value) return
+    try {
+      const status = await getScannerStatus()
+      batchRunning.value = status.running
+    } catch {
+      // 状态获取失败保持当前值
+    }
   }
 
   // 侧边栏折叠
@@ -112,6 +126,8 @@ export const useAppStore = defineStore('app', () => {
     initUser,
     robotPosition,
     updateRobotPosition,
+    batchRunning,
+    refreshBatchStatus,
     sidebarCollapsed,
     toggleSidebar,
     setSidebarCollapsed,

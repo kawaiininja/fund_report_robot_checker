@@ -149,4 +149,4 @@ docker-compose down -v       # 停止容器并删除数据卷（清空数据库�
 
 > 生产环境须将 `APP_DEBUG` 设为 `false`，并更换强随机 `JWT_SECRET`。
 >
-> 完整环境变量列表（含 `RULE_SOURCE`、`UFA_RULES_DIR`、`CORS_ORIGINS` 等 23 项）见 [AGENTS.md §10](AGENTS.md#10-关键环境变量)。
+> 完整环境变量列表见 [AGENTS.md §10](AGENTS.md#10-关键环境变量)。（`RULE_SOURCE` 与 `UFA_RULES_DIR` 已从 Settings 移除，UFA 规则加载为 DB-only 模式。）

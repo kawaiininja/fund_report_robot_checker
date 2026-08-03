@@ -6,7 +6,7 @@
  */
 import { ref, onMounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { listReports, uploadReports, exportReports, downloadReport, triggerAudit, getTaskProgress, clearAllData, deleteReport } from '@/api/report'
+import { listReports, listReportPeriodYears, uploadReports, exportReports, downloadReport, triggerAudit, getTaskProgress, clearAllData, deleteReport } from '@/api/report'
 import { uploadAccountFiles, listAccountFields, clearAccountFields } from '@/api/accountData'
 import { uploadAuditFiles, listAuditFields, clearAuditFields, downloadAuditExport } from '@/api/auditData'
 import { useAuditStore } from '@/stores/audit'
@@ -47,6 +47,18 @@ const filters = ref({
 
 const reports = ref<any[]>([])
 const total = ref(0)
+
+// 报告期筛选：年份选项由后端按库中实际数据动态生成，随数据增加自动扩展
+const periodYears = ref<number[]>([])
+
+async function loadPeriodYears() {
+  try {
+    periodYears.value = await listReportPeriodYears()
+  } catch {
+    // 获取失败回退到当前支持的年份范围，不影响列表主流程
+    periodYears.value = [2026, 2025, 2024, 2023]
+  }
+}
 
 const selectAll = ref(false)
 
@@ -107,14 +119,19 @@ function versionClass(version: string) {
 
 async function loadReports() {
   loading.value = true
+  // 并行刷新年份选项：报告增删后筛选选项自动同步（不阻塞列表加载）
+  loadPeriodYears()
   try {
     const params: any = {
       page: currentPage.value,
       pageSize: pageSize.value,
     }
     if (filters.value.status) params.status = filters.value.status
-    if (filters.value.type) params.report_type = filters.value.type
-    if (filters.value.fundCode) params.fund_code = filters.value.fundCode
+    if (filters.value.type) params.reportType = filters.value.type
+    if (filters.value.fundCode) params.fundCode = filters.value.fundCode
+    if (filters.value.fundType) params.fundType = filters.value.fundType
+    if (filters.value.issueLevel) params.issueLevel = filters.value.issueLevel
+    if (filters.value.period) params.period = filters.value.period
     const data = await listReports(params)
     reports.value = data.items.map(r => ({
       ...r,
@@ -139,13 +156,24 @@ async function loadReports() {
 }
 
 onMounted(() => {
+  loadPeriodYears()
   loadReports()
 })
 
-watch(() => [filters.value.status, filters.value.type], () => {
-  currentPage.value = 1
-  loadReports()
-})
+// 下拉筛选统一监听：任一变化重置到第一页并重新查询（fundCode 输入框由 查询/回车 触发）
+watch(
+  () => [
+    filters.value.status,
+    filters.value.type,
+    filters.value.fundType,
+    filters.value.issueLevel,
+    filters.value.period,
+  ],
+  () => {
+    currentPage.value = 1
+    loadReports()
+  },
+)
 
 function goToAudit(reportId: string) {
   router.push(`/audit?reportId=${reportId}`)
@@ -607,11 +635,11 @@ async function doDownloadAudit(kind: 'fields' | 'raw' | 'selective' | 'compress'
 
       <div class="filter-bar">
         <input v-model="filters.fundCode" type="text" placeholder="搜索基金代码/名称..." class="filter-input" @keyup.enter="loadReports" />
-        <select v-model="filters.type" @change="loadReports">
+        <select v-model="filters.type">
           <option value="">全部类型</option>
-          <option>季报</option>
-          <option>半年报</option>
-          <option>年报</option>
+          <option value="quarterly">季报</option>
+          <option value="semi">半年报</option>
+          <option value="annual">年报</option>
         </select>
         <select v-model="filters.fundType">
           <option value="">全部基金类型</option>
@@ -629,13 +657,11 @@ async function doDownloadAudit(kind: 'fields' | 'raw' | 'selective' | 'compress'
         </select>
         <select v-model="filters.issueLevel">
           <option value="">全部问题等级</option>
-          <option>严重</option><option>警告</option><option>提示</option><option>无问题</option>
+          <option value="danger">严重</option><option value="warning">警告</option><option value="info">提示</option><option value="none">无问题</option>
         </select>
-        <select v-model="filters.period" @change="loadReports">
+        <select v-model="filters.period">
           <option value="">全部报告期</option>
-          <option>2026Q1</option>
-          <option>2025Q4</option>
-          <option>2025年中</option>
+          <option v-for="y in periodYears" :key="y" :value="String(y)">{{ y }}年</option>
         </select>
         <button class="btn btn-sm btn-primary" @click="loadReports">查询</button>
         <button class="btn btn-sm" @click="filters = { type: '', status: '', fundCode: '', period: '', fundType: '', issueLevel: '' }; loadReports()">↺ 重置</button>

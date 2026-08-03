@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { ref, watch, computed, inject, onMounted } from 'vue'
+import { ref, watch, computed, inject, onMounted, onUnmounted } from 'vue'
+import { storeToRefs } from 'pinia'
 import { useRoute, useRouter } from 'vue-router'
 import { useAppStore } from '@/stores/app'
 import { listReports } from '@/api/report'
@@ -13,9 +14,38 @@ const route = useRoute()
 const router = useRouter()
 const appStore = useAppStore()
 
+// 批量处理流程监控任务运行状态（驱动品牌区在线/离线指示灯）
+const { batchRunning } = storeToRefs(appStore)
+
+let batchStatusTimer: ReturnType<typeof setInterval> | null = null
+
+// 顶部 pill：正在审核中的报告数量
+const auditingCount = ref(0)
+
+async function refreshAuditingCount() {
+  if (!appStore.isLoggedIn) return
+  try {
+    const res = await listReports({ status: '审核中', page: 1, pageSize: 1 })
+    auditingCount.value = res.total
+  } catch {
+    // 获取失败保持当前值
+  }
+}
+
 // 在 App 挂载时显式初始化用户信息（替代 store 模块顶层调用，避免 SSR/测试副作用）
 onMounted(() => {
   appStore.initUser()
+  // 同步批量处理任务状态与审核中数量，并每 30s 轮询（未登录时自动跳过）
+  appStore.refreshBatchStatus()
+  refreshAuditingCount()
+  batchStatusTimer = setInterval(() => {
+    appStore.refreshBatchStatus()
+    refreshAuditingCount()
+  }, 30000)
+})
+
+onUnmounted(() => {
+  if (batchStatusTimer) clearInterval(batchStatusTimer)
 })
 
 const isLoginPage = computed(() => route.path === '/login')
@@ -164,7 +194,15 @@ async function handleChangePassword() {
         <div class="r-avatar">🤖</div>
         <div class="brand-text">
           <div class="r-name">审文 · 数字员工</div>
-          <div class="r-sub">● 在线 · 定期报告审核机器人</div>
+          <div class="r-sub">定期报告审核机器人</div>
+          <div class="r-status">
+            <span class="status-item" :title="batchRunning ? '批量处理流程监控任务运行中' : '批量处理流程监控任务已停止'">
+              <span class="status-dot" :class="batchRunning ? 'status-dot-green-on' : 'status-dot-off'"></span>在线
+            </span>
+            <span class="status-item" :title="batchRunning ? '批量处理流程监控任务运行中' : '批量处理流程监控任务已停止'">
+              <span class="status-dot" :class="batchRunning ? 'status-dot-off' : 'status-dot-red-on'"></span>离线
+            </span>
+          </div>
         </div>
       </div>
       <nav class="nav-menu">
@@ -195,7 +233,7 @@ async function handleChangePassword() {
           <div class="breadcrumb"><span>{{ (route.meta.title as string) || '仪表盘' }}</span></div>
           <div class="robot-status-pill" @click="appStore.toggleRobotChat" title="点击与审文对话">
             <div class="dot-avatar">🤖</div>
-            <div class="p-text">审文 <small>正在审核 3 份</small></div>
+            <div class="p-text">审文 <small>正在审核 {{ auditingCount }} 份</small></div>
           </div>
         </div>
         <div class="header-right">
@@ -395,6 +433,41 @@ async function handleChangePassword() {
   font-size: 11px;
   color: #A5F3FC;
   margin-top: 3px;
+}
+
+.robot-brand .r-status {
+  display: flex;
+  gap: 12px;
+  margin-top: 4px;
+  font-size: 11px;
+  color: #A5F3FC;
+}
+
+.robot-brand .status-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.robot-brand .status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  transition: background 0.25s ease, box-shadow 0.25s ease;
+}
+
+.robot-brand .status-dot-off {
+  background: rgba(255, 255, 255, 0.3);
+}
+
+.robot-brand .status-dot-green-on {
+  background: #10B981;
+  box-shadow: 0 0 6px rgba(16, 185, 129, 0.9);
+}
+
+.robot-brand .status-dot-red-on {
+  background: #EF4444;
+  box-shadow: 0 0 6px rgba(239, 68, 68, 0.9);
 }
 
 @keyframes robot-breath {

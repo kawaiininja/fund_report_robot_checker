@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from fastapi import APIRouter, BackgroundTasks, Depends, Form, HTTPException, Query, UploadFile, File, Request
 from fastapi.responses import FileResponse, StreamingResponse
-from sqlalchemy import or_, func as sa_func
+from sqlalchemy import or_, case, func as sa_func
 from sqlalchemy.orm import Session, joinedload, defer
 from pydantic import BaseModel as _PydBaseModel
 
@@ -93,11 +93,23 @@ async def delete_report(
     )
 
 
+# 报告类型筛选分组：兼容主链路英文代码与种子数据中文标签
+REPORT_TYPE_GROUPS: dict[str, list[str]] = {
+    "quarterly": ["q1", "q2", "q3", "q4", "季报"],
+    "annual": ["annual", "年报"],
+    "semi": ["semi", "半年报", "中报"],
+}
+
+
 @router.get("/reports", response_model=ReportListOut)
 async def list_reports(
     status: str | None = None,
     fund_id: str | None = None,
     fund_code: str | None = None,
+    report_type: str | None = None,
+    fund_type: str | None = None,
+    issue_level: str | None = None,
+    period: str | None = None,
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     db: Session = Depends(get_db),
@@ -109,19 +121,58 @@ async def list_reports(
         query = query.filter(Report.status == status)
     if fund_id:
         query = query.filter(Report.fund_id == fund_id)
-    if fund_code:
-        like = f"%{fund_code}%"
-        query = query.join(Fund, Report.fund_id == Fund.id).filter(
-            or_(Fund.code.ilike(like), Fund.name.ilike(like))
-        )
-        codes = allowed_fund_codes_for(current_user)
+    if report_type:
+        group = REPORT_TYPE_GROUPS.get(report_type, [report_type])
+        query = query.filter(Report.report_type.in_(group))
+    if period:
+        if re.fullmatch(r"\d{4}", period):
+            # 年份筛选：匹配 period_end 落在该年的所有报告
+            query = query.filter(sa_func.extract("year", Report.period_end) == int(period))
+        else:
+            try:
+                # 兼容精确日期格式（YYYY-MM-DD）
+                period_date = datetime.strptime(period, "%Y-%m-%d").date()
+                query = query.filter(Report.period_end == period_date)
+            except ValueError:
+                pass  # 非法格式忽略该条件
+
+    # Fund 相关条件统一一次 join：fund_code 模糊 / fund_type 等值 / 数据权限白名单
+    codes = allowed_fund_codes_for(current_user)
+    if fund_code or fund_type or codes is not None:
+        query = query.join(Fund, Report.fund_id == Fund.id)
+        if fund_code:
+            like = f"%{fund_code}%"
+            query = query.filter(or_(Fund.code.ilike(like), Fund.name.ilike(like)))
+        if fund_type:
+            query = query.filter(Fund.type == fund_type)
         if codes is not None:
             if not codes:
                 query = query.filter(False)
             else:
                 query = query.filter(Fund.code.in_(codes))
-    else:
-        query = filter_reports_query(query, current_user)
+
+    # 问题等级筛选：按报告的最高问题严重度（danger>warning>info>无问题）
+    if issue_level in ("danger", "warning", "info", "none"):
+        sev_rank = case(
+            (AuditIssue.severity == "danger", 3),
+            (AuditIssue.severity == "warning", 2),
+            (AuditIssue.severity == "info", 1),
+            else_=0,
+        )
+        max_sev_subq = (
+            db.query(
+                AuditIssue.report_id.label("rid"),
+                sa_func.max(sev_rank).label("max_rank"),
+            )
+            .group_by(AuditIssue.report_id)
+            .subquery()
+        )
+        query = query.outerjoin(max_sev_subq, Report.id == max_sev_subq.c.rid)
+        if issue_level == "none":
+            query = query.filter(or_(max_sev_subq.c.rid.is_(None), max_sev_subq.c.max_rank == 0))
+        else:
+            rank_map = {"danger": 3, "warning": 2, "info": 1}
+            query = query.filter(max_sev_subq.c.max_rank == rank_map[issue_level])
 
     total = query.count()
     items = query.order_by(Report.created_at.desc()).offset((page - 1) * page_size).limit(page_size).all()
@@ -219,6 +270,25 @@ async def get_current_auditing_report(
         )
         r = query.order_by(Report.created_at.desc()).first()
     return {"report_id": str(r.id) if r else None}
+
+
+@router.get("/reports/period-years")
+async def list_period_years(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """返回库中实际存在的报告期年份（倒序去重），供报告期筛选动态生成选项。
+
+    受数据权限约束：受限用户仅返回其可见基金的年份。
+    """
+    query = db.query(sa_func.extract("year", Report.period_end).label("yr"))
+    codes = allowed_fund_codes_for(current_user)
+    if codes is not None:
+        if not codes:
+            return {"years": []}
+        query = query.join(Fund, Report.fund_id == Fund.id).filter(Fund.code.in_(codes))
+    years = sorted({int(r.yr) for r in query.distinct().all() if r.yr is not None}, reverse=True)
+    return {"years": years}
 
 
 @router.get("/reports/{report_id}", response_model=ReportOut)

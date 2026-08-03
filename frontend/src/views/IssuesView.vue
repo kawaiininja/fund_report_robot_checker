@@ -169,7 +169,7 @@ function handleReview(issue: any) {
   })
 }
 
-// 问机器人：打开机器人面板并发送排查话术
+// 问AI：打开机器人面板并发送排查话术
 function handleAskRobot(issue: any) {
   auditStore.setRobotPanelIssueId(issue.id, issue.title)
   if (!appStore.robotChatOpen) appStore.toggleRobotChat()
@@ -325,16 +325,16 @@ async function handleExport() {
               <td>
                 <div class="action-btns">
                   <button class="btn btn-sm" @click="handleReview(issue)">复核</button>
+                  <template v-if="issue.status === '待处理'">
+                    <button class="btn btn-sm" @click="handleStatusUpdate(issue.id, '已确认')">确认</button>
+                    <button class="btn btn-sm" @click="handleStatusUpdate(issue.id, '已忽略')">忽略</button>
+                  </template>
                   <button
                     class="btn btn-sm"
                     :disabled="!isTriageSupported(issue.issueSource)"
                     :title="isTriageSupported(issue.issueSource) ? '调用通道L大模型排查此问题' : '暂不支持排查该类问题'"
                     @click="handleAskRobot(issue)"
-                  >🤖 问机器人</button>
-                  <template v-if="issue.status === '待处理'">
-                    <button class="btn btn-sm" @click="handleStatusUpdate(issue.id, '已确认')">确认</button>
-                    <button class="btn btn-sm" @click="handleStatusUpdate(issue.id, '已忽略')">忽略</button>
-                  </template>
+                  >问AI</button>
                 </div>
               </td>
             </tr>

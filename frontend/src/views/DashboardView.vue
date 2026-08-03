@@ -5,13 +5,14 @@
  * 已对接真实 API，对照原型前端页面设计.html还原
  */
 import { ref, computed, onMounted, onUnmounted, inject } from 'vue'
+import { storeToRefs } from 'pinia'
 import { useRouter } from 'vue-router'
 import { useAppStore } from '@/stores/app'
 import { getDashboard, getSummary } from '@/api/analytics'
 import { listReports } from '@/api/report'
 import { listIssues } from '@/api/issue'
 import { getRobotDiary } from '@/api/robot'
-import { getScannerStatus, startScanner, stopScanner } from '@/api/scanner'
+import { startScanner, stopScanner } from '@/api/scanner'
 import { triggerScan, getScanLogs, updateScanClassification } from '@/api/scan_task'
 import { sanitizeChatHtml } from '@/utils/sanitize'
 
@@ -170,8 +171,8 @@ async function submitClassify() {
 
 const loading = ref(false)
 
-// 批量任务运行状态
-const batchRunning = ref(false)
+// 批量任务运行状态（全局共享：侧边栏品牌区状态指示灯同源）
+const { batchRunning } = storeToRefs(appStore)
 const batchLoading = ref(false)
 
 /** 防抖锁：防止操作进行中重复触发 */
@@ -388,13 +389,8 @@ async function loadDashboardData() {
       // 日记加载失败不影响主流程
     }
 
-    // 获取扫描器运行状态
-    try {
-      const scannerStatus = await getScannerStatus()
-      batchRunning.value = scannerStatus.running
-    } catch {
-      // 状态获取失败不影响主流程
-    }
+    // 获取扫描器运行状态（同步到全局 store）
+    await appStore.refreshBatchStatus()
 
     // 获取扫描日志（保留当前页码，避免刷新重置分页）
     await loadScanLogs(scanLogPage.value)

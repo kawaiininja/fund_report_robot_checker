@@ -545,7 +545,7 @@ frontend/src/
 ### 前端测试
 
 - **测试框架**：Vitest + jsdom + `@vue/test-utils`。
-- **配置**：`frontend/vitest.config.ts`，`environment: 'jsdom'`，`globals: true`。
+- **配置**：`frontend/vitest.config.ts`，`environment: 'jsdom'`，`globals: true`（单测内无需 `import { describe, it, expect }`，直接使用即可）。
 - **现有测试文件**（`search_file *.spec.ts` 可即时发现新增）：
   - `frontend/src/api/__tests__/client.spec.ts`
   - `frontend/src/api/__tests__/rule.spec.ts`

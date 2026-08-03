@@ -216,6 +216,10 @@ export async function listReports(params?: {
   status?: string
   fundId?: string
   fundCode?: string
+  reportType?: string
+  fundType?: string
+  issueLevel?: string
+  period?: string
   page?: number
   pageSize?: number
 }): Promise<ReportListResponse> {
@@ -223,6 +227,10 @@ export async function listReports(params?: {
   if (params?.status) queryParams.status = params.status
   if (params?.fundId) queryParams.fund_id = params.fundId
   if (params?.fundCode) queryParams.fund_code = params.fundCode
+  if (params?.reportType) queryParams.report_type = params.reportType
+  if (params?.fundType) queryParams.fund_type = params.fundType
+  if (params?.issueLevel) queryParams.issue_level = params.issueLevel
+  if (params?.period) queryParams.period = params.period
   if (params?.page) queryParams.page = params.page
   if (params?.pageSize) queryParams.page_size = params.pageSize
 
@@ -233,6 +241,12 @@ export async function listReports(params?: {
     pageSize: res.data.page_size,
     items: (res.data.items || []).map(mapReport),
   }
+}
+
+/** 报告期筛选：库中实际存在的年份（倒序），随数据自动扩展 */
+export async function listReportPeriodYears(): Promise<number[]> {
+  const res = await client.get('/reports/period-years')
+  return (res.data.years || []).map(Number)
 }
 
 export async function getReport(id: string): Promise<Report> {
