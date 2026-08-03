@@ -174,3 +174,40 @@ class TestPointName:
         events = _post_chat(chat_client, "排查一下完全不相关的东西", report_id=str(report.id))
         assert "没有命中" in _chunk_text(events)
         assert fake_llm == []
+
+
+class TestRoutingPriority:
+    def test_explicit_issue_id_bypasses_intent(self, chat_client, db, fake_llm):
+        """消息无意图关键词，仅凭 issue_id 也进诊断。"""
+        report = _report(db)
+        issue = seed_issue(db, report, issue_source="rule", title="净值披露不一致")
+        events = _post_chat(chat_client, "你好", issue_id=str(issue.id))
+        assert "根因分类" in _chunk_text(events)
+
+    def test_compound_sentence_prefers_channel_l(self, chat_client, db, fake_llm):
+        """「复核+为什么报」复合句走通道 L（start 意图），不进诊断。"""
+        report = _report(db)
+        issue = seed_issue(db, report, issue_source="rule", title="净值披露不一致")
+        events = _post_chat(
+            chat_client, "复核一下这个问题，为什么报它",
+            report_id=str(report.id),
+        )
+        thinking_labels = [e["data"]["label"] for e in events if e["event"] == "thinking"]
+        assert "识别为通道 L 请求" in thinking_labels
+        assert fake_llm == []
+        db.refresh(issue)
+        assert issue.ai_suggestion is None
+
+    def test_report_stats_question_skips_triage(self, chat_client, db, fake_llm):
+        """活动诊断标记存在时，报告统计问题仍走确定性统计。"""
+        report = _report(db)
+        issue = seed_issue(db, report, issue_source="rule", title="净值披露不一致")
+        events = _post_chat(chat_client, "排查一下", issue_id=str(issue.id))
+        session_id = [e for e in events if e["event"] == "session"][0]["data"]["session_id"]
+        events2 = _post_chat(
+            chat_client, "这份报告有什么问题",
+            session_id=session_id, report_id=str(report.id),
+        )
+        text = _chunk_text(events2)
+        assert "根因分类" not in text
+        assert len(fake_llm) == 1  # 只有第一轮诊断调了 LLM
