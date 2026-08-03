@@ -638,3 +638,69 @@ def test_cancel_run_via_chat(chat_client, db):
 def _current_user_id(db):
     from app.models.models import User
     return db.query(User).filter(User.username == "cl_user").first().id
+
+
+# ---------------------------------------------------------------------------
+# 诊断上下文标记（问题排查 · Task 4）
+# ---------------------------------------------------------------------------
+
+
+class TestTriageMarkers:
+    @staticmethod
+    def _seed_u1(db):
+        from app.core.security import get_password_hash
+        from app.models.models import User
+        if db.get(User, "u-1") is None:
+            db.add(User(
+                id="u-1", username="u1", display_name="u1", role="viewer",
+                password_hash=get_password_hash("x"), is_active=True,
+            ))
+            db.commit()
+
+    def test_roundtrip_context_marker(self):
+        marker = rct.encode_triage_context_marker("i-1", "r-1", "u-1")
+        payload = rct._decode_triage_marker(f"正文{marker}")
+        assert payload["kind"] == "triage"
+        assert payload["issue_id"] == "i-1"
+
+    def test_roundtrip_selection_marker(self):
+        marker = rct.encode_triage_selection_marker(["i-1", "i-2"], "r-1", "u-1")
+        payload = rct._decode_triage_marker(f"正文{marker}")
+        assert payload["kind"] == "triage-select"
+        assert payload["issue_ids"] == ["i-1", "i-2"]
+
+    def test_strip_internal_markers_removes_both(self):
+        triage = rct.encode_triage_context_marker("i-1", "r-1", "u-1")
+        assert rct.strip_internal_markers(f"正文{triage}") == "正文"
+
+    def test_active_triage_from_history(self, db):
+        self._seed_u1(db)
+        from app.models.models import RobotChatMessage
+        marker = rct.encode_triage_context_marker("i-1", "r-1", "u-1")
+        db.add(RobotChatMessage(session_id="s-t", role="user", content="排查", user_id="u-1"))
+        db.add(RobotChatMessage(session_id="s-t", role="assistant", content=f"结论{marker}", user_id="u-1"))
+        db.commit()
+        active = rct.get_active_triage("s-t", "u-1", db=db)
+        assert active is not None and active["kind"] == "triage"
+
+    def test_active_triage_invalidated_by_newer_unmarked_reply(self, db):
+        import time as _time
+        self._seed_u1(db)
+        from app.models.models import RobotChatMessage
+        marker = rct.encode_triage_context_marker("i-1", "r-1", "u-1")
+        db.add(RobotChatMessage(session_id="s-t2", role="assistant", content=f"结论{marker}", user_id="u-1"))
+        db.commit()
+        # 构造一条更晚的无标记 assistant 消息
+        later = RobotChatMessage(session_id="s-t2", role="assistant", content="新话题", user_id="u-1")
+        db.add(later)
+        db.commit()
+        assert rct.get_active_triage("s-t2", "u-1", db=db) is None
+
+    def test_intent_markers(self):
+        assert rct.looks_like_triage_intent("排查一下这个问题") is True
+        assert rct.looks_like_triage_intent("为什么会报这条") is True
+        assert rct.looks_like_triage_intent("分析一下这个问题为什么报") is True
+        assert rct.looks_like_triage_intent("定位这个问题的根因") is True
+        # 防劫持：裸「分析/定位」不命中（data_query、原文定位类消息不受影响）
+        assert rct.looks_like_triage_intent("分析一下最近的审核质量") is False
+        assert rct.looks_like_triage_intent("今天天气怎么样") is False

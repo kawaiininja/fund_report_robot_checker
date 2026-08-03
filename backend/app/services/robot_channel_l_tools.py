@@ -325,6 +325,128 @@ def _clear_pending(session_id: str) -> None:
 
 
 # ---------------------------------------------------------------------------
+# 诊断上下文标记（问题排查追问路由；与提案标记同持久化模式，DB 为权威来源）
+# ---------------------------------------------------------------------------
+
+_TRIAGE_MARKER_RE = re.compile(r"<!--issue-triage:([A-Za-z0-9_\-=]+)-->")
+_TRIAGE_MARKER_ANYWHERE_RE = re.compile(r"\n?<!--issue-triage:[A-Za-z0-9_\-=]+-->")
+# 追问路由是只读轻操作，TTL 宽于提案确认（24h）
+_TRIAGE_TTL_SEC = 86400
+
+_TRIAGE_INTENT_MARKERS = ("排查", "为什么报", "为什么会报", "为何会报", "根因", "定位一下", "定位下")
+
+
+def looks_like_triage_intent(message: str) -> bool:
+    """诊断意图启发式。单词标记 + 组合规则（防劫持）：
+
+    - 「分析/定位」单独出现太宽（会劫持 data_query「分析审核质量」、原文定位类
+      「定位这段文字」），须与「问题」共现才命中（对齐 spec §3.1 的示例
+      「分析一下这个问题」「定位」）。
+    """
+    text = _normalize(message)
+    if any(m in text for m in _TRIAGE_INTENT_MARKERS):
+        return True
+    return (("分析" in text) or ("定位" in text)) and "问题" in text
+
+
+def strip_internal_markers(content: str) -> str:
+    """剔除全部内部标记（提案 + 诊断），供 LLM 上下文与历史 API 输出使用。"""
+    return _TRIAGE_MARKER_ANYWHERE_RE.sub("", strip_proposal_marker(content or ""))
+
+
+def _encode_triage_marker(payload: dict) -> str:
+    raw = json.dumps(payload, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+    return f"\n<!--issue-triage:{base64.urlsafe_b64encode(raw).decode('ascii')}-->"
+
+
+def encode_triage_context_marker(issue_id: str, report_id: str | None, user_id) -> str:
+    return _encode_triage_marker({
+        "kind": "triage", "issue_id": issue_id, "report_id": report_id,
+        "user_id": str(user_id) if user_id is not None else None, "ts": time.time(),
+    })
+
+
+def encode_triage_selection_marker(issue_ids: list[str], report_id: str | None, user_id) -> str:
+    return _encode_triage_marker({
+        "kind": "triage-select", "issue_ids": issue_ids, "report_id": report_id,
+        "user_id": str(user_id) if user_id is not None else None, "ts": time.time(),
+    })
+
+
+def _decode_triage_marker(content: str) -> dict | None:
+    match = _TRIAGE_MARKER_RE.search(content or "")
+    if match is None:
+        return None
+    try:
+        payload = json.loads(base64.urlsafe_b64decode(match.group(1)).decode("utf-8"))
+    except Exception:
+        return None
+    if not isinstance(payload, dict) or payload.get("kind") not in {"triage", "triage-select"}:
+        return None
+    if payload["kind"] == "triage" and not payload.get("issue_id"):
+        return None
+    if payload["kind"] == "triage-select" and not payload.get("issue_ids"):
+        return None
+    return payload
+
+
+def get_active_triage(session_id: str, user_id: str | None = None, db=None) -> dict | None:
+    """从会话最新一批 assistant 消息派生活动诊断标记（规则同 _load_pending_from_history：
+    并列最新批次全部携带同一有效标记才算活动；过期/缺标记/读库失败一律 None）。"""
+    own_db = db is None
+    if own_db:
+        db = SessionLocal()
+    try:
+        rows = (
+            db.query(RobotChatMessage.content, RobotChatMessage.created_at)
+            .filter(
+                RobotChatMessage.session_id == session_id,
+                RobotChatMessage.role == "assistant",
+            )
+            .order_by(RobotChatMessage.created_at.desc())
+            .limit(_PENDING_LOOKUP_LIMIT)
+            .all()
+        )
+    except Exception:
+        logger.warning("[Triage] 读取会话诊断标记失败 session_id=%s", session_id, exc_info=True)
+        return None
+    finally:
+        if own_db:
+            db.close()
+    if not rows:
+        return None
+    latest_ts = rows[0].created_at
+    payload = None
+    for content, ts in rows:
+        if ts != latest_ts:
+            break
+        payload = _decode_triage_marker(content)
+        if payload is None:
+            return None
+    if payload is None:
+        return None
+    if user_id is not None and payload.get("user_id") not in (None, str(user_id)):
+        return None
+    try:
+        ts = float(payload.get("ts") or 0)
+    except (TypeError, ValueError):
+        return None
+    if time.time() - ts > _TRIAGE_TTL_SEC:
+        return None
+    return payload
+
+
+def has_active_triage(session_id: str, user_id: str | None = None) -> bool:
+    payload = get_active_triage(session_id, user_id)
+    return payload is not None and payload.get("kind") == "triage"
+
+
+def has_pending_triage_selection(session_id: str, user_id: str | None = None) -> bool:
+    payload = get_active_triage(session_id, user_id)
+    return payload is not None and payload.get("kind") == "triage-select"
+
+
+# ---------------------------------------------------------------------------
 # 小工具
 # ---------------------------------------------------------------------------
 
