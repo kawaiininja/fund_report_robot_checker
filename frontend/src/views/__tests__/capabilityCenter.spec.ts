@@ -1,39 +1,11 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { mount, VueWrapper } from '@vue/test-utils'
-import AdminView from '../AdminView.vue'
+import CapabilityCenterView from '../CapabilityCenterView.vue'
 import { getSystemConfig, updateSystemConfig } from '@/api/admin'
 
-// Mock dependencies（与 AdminView.spec.ts 约定一致）
 vi.mock('@/api/admin', () => ({
-  listUsers: vi.fn().mockResolvedValue({ items: [], total: 0 }),
-  updateUser: vi.fn().mockResolvedValue({}),
-  listAuditLogs: vi.fn().mockResolvedValue({ items: [], total: 0 }),
   getSystemConfig: vi.fn().mockResolvedValue({ items: [] }),
   updateSystemConfig: vi.fn().mockResolvedValue({})
-}))
-
-vi.mock('@/api/dictionary', () => ({
-  listDictionary: vi.fn().mockResolvedValue({ items: [], total: 0 }),
-  createDictionary: vi.fn(),
-  updateDictionary: vi.fn(),
-  deleteDictionary: vi.fn()
-}))
-
-vi.mock('@/api/scanner', () => ({
-  getScannerStatus: vi.fn().mockResolvedValue({ running: false, watchDir: null, processedCount: 0 }),
-  configureScanner: vi.fn(),
-  startScanner: vi.fn(),
-  stopScanner: vi.fn(),
-  scanNow: vi.fn(),
-  resetScanner: vi.fn()
-}))
-
-vi.mock('@/api/pageConfig', () => ({
-  listModules: vi.fn(),
-  createModule: vi.fn(),
-  updateModule: vi.fn(),
-  deleteModule: vi.fn(),
-  reorderModules: vi.fn()
 }))
 
 vi.mock('@/api/channelL', () => ({
@@ -48,7 +20,7 @@ const mountChannelsTab = async (
   configItems: { key: string; value: string }[]
 ): Promise<VueWrapper> => {
   ;(getSystemConfig as ReturnType<typeof vi.fn>).mockResolvedValue({ items: configItems })
-  const wrapper = mount(AdminView, {
+  const wrapper = mount(CapabilityCenterView, {
     global: {
       provide: { toast: { success: vi.fn(), error: vi.fn() } }
     }
@@ -67,7 +39,21 @@ const isChannelChecked = (wrapper: VueWrapper, labelText: string): boolean => {
   return (label!.find('input[type="checkbox"]').element as HTMLInputElement).checked
 }
 
-describe('AdminView 审核通道：L fail-closed / U·B·C fail-open', () => {
+describe('能力中心：tab 结构', () => {
+  it('包含「审核通道」与「审文技能」两个 tab', async () => {
+    const wrapper = mount(CapabilityCenterView, {
+      global: {
+        provide: { toast: { success: vi.fn(), error: vi.fn() } }
+      }
+    })
+    const tabTexts = wrapper.findAll('.tab-item').map((t) => t.text())
+    expect(tabTexts.some((t) => t.includes('审核通道'))).toBe(true)
+    expect(tabTexts.some((t) => t.includes('审文技能'))).toBe(true)
+    expect(tabTexts).toHaveLength(2)
+  })
+})
+
+describe('能力中心 审核通道：L fail-closed / U·B·C fail-open', () => {
   beforeEach(() => {
     vi.clearAllMocks()
   })
@@ -126,7 +112,7 @@ describe('AdminView 审核通道：L fail-closed / U·B·C fail-open', () => {
   })
 })
 
-describe('AdminView 审核通道：L 按需触发子开关（audit_channel_l_ondemand_enabled）', () => {
+describe('能力中心 审核通道：L 按需触发子开关（audit_channel_l_ondemand_enabled）', () => {
   beforeEach(() => {
     vi.clearAllMocks()
   })
