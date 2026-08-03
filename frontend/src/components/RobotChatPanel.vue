@@ -386,6 +386,10 @@ onUnmounted(() => {
         <div class="h-btn h-close" title="关闭" @click="appStore.toggleRobotChat">✕</div>
       </div>
     </div>
+    <div v-if="auditStore.robotPanelIssueId" class="triage-context">
+      <span class="triage-label">正在排查：{{ auditStore.robotPanelIssueTitle || '未命名问题' }}</span>
+      <span class="triage-clear" title="清除排查绑定" @click="auditStore.setRobotPanelIssueId(null)">✕</span>
+    </div>
     <div class="robot-chat-body" ref="chatBody">
       <template v-for="(msg, idx) in auditStore.robotMessages" :key="idx">
         <div v-if="msg.role === 'system'" class="robot-sysnote">{{ msg.content }}</div>
@@ -1188,5 +1192,30 @@ onUnmounted(() => {
 
 .robot-chat-input .stop-btn:hover {
   background: #DC2626;
+}
+
+.triage-context {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 12px;
+  font-size: 12px;
+  color: var(--primary, #2563eb);
+  background: rgba(37, 99, 235, 0.08);
+  border-bottom: 1px solid var(--border, #e5e7eb);
+}
+.triage-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.triage-clear {
+  cursor: pointer;
+  flex-shrink: 0;
+  opacity: 0.6;
+}
+.triage-clear:hover {
+  opacity: 1;
 }
 </style>

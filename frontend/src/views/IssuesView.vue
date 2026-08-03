@@ -9,10 +9,15 @@ import { useRoute, useRouter } from 'vue-router'
 import { listIssues, updateIssueStatus } from '@/api/issue'
 import { useQuickPagination } from '@/composables/useQuickPagination'
 import { inject } from 'vue'
+import { useAppStore } from '@/stores/app'
+import { useAuditStore } from '@/stores/audit'
+import { buildTriageMessage, isTriageSupported } from '@/views/issuesViewTriage'
 
 const route = useRoute()
 const router = useRouter()
 const toast: any = inject('toast')
+const appStore = useAppStore()
+const auditStore = useAuditStore()
 const currentPage = ref(1)
 const pageSize = ref(10)
 const showExportModal = ref(false)
@@ -164,6 +169,13 @@ function handleReview(issue: any) {
   })
 }
 
+// 问机器人：打开机器人面板并发送排查话术
+function handleAskRobot(issue: any) {
+  auditStore.setRobotPanelIssueId(issue.id, issue.title)
+  if (!appStore.robotChatOpen) appStore.toggleRobotChat()
+  auditStore.sendRobotChat(buildTriageMessage(issue.title))
+}
+
 // 导出选项（完整版，匹配原型）
 const exportOptions = ref({
   range: 'current',
@@ -313,6 +325,12 @@ async function handleExport() {
               <td>
                 <div class="action-btns">
                   <button class="btn btn-sm" @click="handleReview(issue)">复核</button>
+                  <button
+                    class="btn btn-sm"
+                    :disabled="!isTriageSupported(issue.issueSource)"
+                    :title="isTriageSupported(issue.issueSource) ? '调用通道L大模型排查此问题' : '暂不支持排查该类问题'"
+                    @click="handleAskRobot(issue)"
+                  >🤖 问机器人</button>
                   <template v-if="issue.status === '待处理'">
                     <button class="btn btn-sm" @click="handleStatusUpdate(issue.id, '已确认')">确认</button>
                     <button class="btn btn-sm" @click="handleStatusUpdate(issue.id, '已忽略')">忽略</button>
