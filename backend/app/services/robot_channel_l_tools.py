@@ -42,6 +42,7 @@ from ..models.models import (
 )
 from . import channel_l_runtime as rt
 from . import channel_l_skills as skills_svc
+from . import issue_triage_service
 from . import robot_service
 
 logger = logging.getLogger(__name__)
@@ -973,6 +974,147 @@ async def handle_channel_l_chat(
             proposal = _PENDING.get(session_id)
             if proposal is not None:
                 content += _encode_proposal_marker(proposal)
+            _save_message(msg_db, session_id, "assistant", content, user_id)
+    finally:
+        msg_db.close()
+    yield _sse("done", {"session_id": session_id})
+
+
+# ---------------------------------------------------------------------------
+# 问题排查诊断编排（spec §3）：issue_id 直进 / 活动标记追问 / 点名解析
+# ---------------------------------------------------------------------------
+
+
+def _parse_selection_index(message: str) -> int | None:
+    text = _normalize(message)
+    return int(text) - 1 if text.isdigit() else None
+
+
+def _load_issue_for_triage(db, issue_id, user) -> tuple[AuditIssue | None, str | None]:
+    try:
+        issue = db.query(AuditIssue).filter(AuditIssue.id == issue_id).first()
+    except Exception:
+        issue = None
+    if issue is None:
+        return None, "问题不存在或已被删除，无法排查。请刷新问题中心后重试。"
+    try:
+        require_report_access(db, user, issue.report_id)
+    except HTTPException:
+        return None, "问题不存在或无权查看。"
+    return issue, None
+
+
+def _load_triage_history(db, session_id: str, user_id, limit: int = 10) -> list[dict]:
+    q = db.query(RobotChatMessage).filter(RobotChatMessage.session_id == session_id)
+    if user_id is not None:
+        q = q.filter(RobotChatMessage.user_id == user_id)
+    rows = q.order_by(RobotChatMessage.created_at.desc()).limit(limit).all()
+    return [
+        {"role": r.role, "content": strip_internal_markers(r.content)}
+        for r in reversed(rows)
+    ][:-1]  # 排除刚落库的本轮 user 消息
+
+
+async def handle_issue_triage_chat(
+    *,
+    session_id: str,
+    message: str,
+    issue_id: str | None,
+    report_id: str | None,
+    user,
+) -> AsyncIterator[str]:
+    """问题排查对话编排：产出完整 SSE 行序列（含结尾 done 事件）。"""
+    user_id = getattr(user, "id", None)
+    reply_parts: list[str] = []
+    marker: str | None = None
+    msg_db = SessionLocal()
+    try:
+        _save_message(msg_db, session_id, "user", message, user_id)
+        yield _sse("thinking", {"step": 1, "label": "识别为问题排查请求", "content": "正在定位目标问题并装配证据包..."})
+
+        issue = None
+        followup = False
+        done_early = False
+        active = get_active_triage(session_id, str(user_id) if user_id is not None else None, db=msg_db)
+
+        # 0. 待选择候选的数字回复
+        if issue_id is None and active and active.get("kind") == "triage-select":
+            idx = _parse_selection_index(message)
+            ids = active.get("issue_ids") or []
+            if idx is not None and 0 <= idx < len(ids):
+                issue_id = ids[idx]
+            else:
+                reply = "请回复候选编号选择要排查的问题（换个话题则选择自动作废）。"
+                reply_parts.append(reply)
+                yield _sse("chunk", {"content": reply})
+                marker = encode_triage_selection_marker(ids, active.get("report_id"), user_id)
+                done_early = True
+
+        # 1. 解析目标问题
+        if not done_early:
+            if issue_id:
+                issue, error = _load_issue_for_triage(msg_db, issue_id, user)
+            elif active and active.get("kind") == "triage":
+                followup = True
+                issue, error = _load_issue_for_triage(msg_db, active["issue_id"], user)
+            else:
+                if not report_id:
+                    issue, error = None, "请先在问题中心点击「问机器人」，或绑定报告后告诉我要排查的问题。"
+                else:
+                    issue, candidates = issue_triage_service.resolve_issue_by_title(
+                        msg_db, report_id, message
+                    )
+                    if issue is None and candidates:
+                        lines = ["命中多个候选问题，请回复编号选择："]
+                        for i, c in enumerate(candidates, 1):
+                            lines.append(f"{i}. {c.title}")
+                        reply = "\n".join(lines)
+                        reply_parts.append(reply)
+                        yield _sse("chunk", {"content": reply})
+                        marker = encode_triage_selection_marker(
+                            [str(c.id) for c in candidates], report_id, user_id
+                        )
+                        done_early = True
+                        error = None
+                    elif issue is None:
+                        error = "没有命中要排查的问题。请前往问题中心点击「问机器人」，或换个说法。"
+                    else:
+                        error = None
+            if not done_early and error:
+                reply_parts.append(error)
+                yield _sse("chunk", {"content": error})
+                done_early = True  # 无标记：诊断上下文不建立
+
+        # 2. 类型校验
+        if not done_early and issue is not None and not issue_triage_service.is_triage_supported(issue):
+            reply = "首期仅支持数值勾稽类问题（规则/数据校验来源）的排查，该问题暂不支持。"
+            reply_parts.append(reply)
+            yield _sse("chunk", {"content": reply})
+            done_early = True
+
+        # 3. 装配证据包 + LLM 诊断
+        if not done_early and issue is not None:
+            pack = issue_triage_service.assemble_evidence_pack(msg_db, issue)
+            history = _load_triage_history(msg_db, session_id, user_id) if followup else []
+            messages = issue_triage_service.render_diagnosis_messages(
+                pack, history=history, followup_message=message if followup else None
+            )
+            yield _sse("thinking", {"step": 2, "label": "调用大模型排查", "content": "证据包已装配，正在分析根因（公式错误/提取异常/真实差异）..."})
+            full = ""
+            async for chunk_text in issue_triage_service.stream_issue_triage(messages):
+                full += chunk_text
+                reply_parts.append(chunk_text)
+                yield _sse("chunk", {"content": chunk_text})
+            # 首轮且 LLM 未失败 → 原子回写（spec §3.4）
+            if not followup and not full.startswith("（LLM"):
+                classification = issue_triage_service.parse_root_cause(full)
+                issue_triage_service.append_triage_conclusion(msg_db, issue.id, classification, full)
+            marker = encode_triage_context_marker(str(issue.id), str(issue.report_id), user_id)
+
+        if reply_parts:
+            content = "".join(reply_parts)
+            if marker is not None:
+                content += marker
             _save_message(msg_db, session_id, "assistant", content, user_id)
     finally:
         msg_db.close()

@@ -115,6 +115,8 @@ class ChatRequest(BaseModel):
     message: str
     # 与审核工作台面板四维统计对齐（前端传入，优先使用）
     issue_stats: IssueStatsIn | None = None
+    # 问题排查：问题中心「问机器人」注入（直进诊断，跳过意图分类）
+    issue_id: str | None = None
 
 
 def _report_label(db: Session, report_id: str) -> str:
@@ -170,14 +172,42 @@ async def robot_chat(
         # session event
         yield f"event: session\ndata: {json.dumps({'session_id': session_id})}\n\n"
 
-        # 通道 L 工具编排（锁定 heuristic FIRST；含待确认提案的肯定/否定回复）。
-        # 命中后由工具层全权产出事件序列（含结尾 done），本路由不再追加事件。
+        # 问题排查：显式 issue_id 直进诊断（spec §3.1-1，跳过意图分类）
+        if body.issue_id:
+            async for line in robot_channel_l_tools.handle_issue_triage_chat(
+                session_id=session_id,
+                message=body.message,
+                issue_id=body.issue_id,
+                report_id=body.report_id,
+                user=current_user,
+            ):
+                yield line
+            return
+
+        # 通道 L 工具编排（spec §3.1-3：明确意图优先于诊断追问/点名）。
         if robot_channel_l_tools.looks_like_channel_l_intent(
             body.message
         ) or robot_channel_l_tools.is_confirmation_reply(session_id, body.message, user_id):
             async for line in robot_channel_l_tools.handle_channel_l_chat(
                 session_id=session_id,
                 message=body.message,
+                report_id=body.report_id,
+                user=current_user,
+            ):
+                yield line
+            return
+
+        # 问题排查：候选选择回复 / 活动标记追问 / diagnose 意图点名（spec §3.1-2/4）。
+        # 报告统计查询豁免：落入既有确定性统计流程，不进诊断。
+        if not is_report_issue_question(body.message) and (
+            robot_channel_l_tools.has_pending_triage_selection(session_id, user_id)
+            or robot_channel_l_tools.has_active_triage(session_id, user_id)
+            or robot_channel_l_tools.looks_like_triage_intent(body.message)
+        ):
+            async for line in robot_channel_l_tools.handle_issue_triage_chat(
+                session_id=session_id,
+                message=body.message,
+                issue_id=None,
                 report_id=body.report_id,
                 user=current_user,
             ):
