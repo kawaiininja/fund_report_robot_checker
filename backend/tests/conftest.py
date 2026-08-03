@@ -310,6 +310,11 @@ def seed_issue(
     issue_source: str | None = None,
     element_type: str | None = None,
     rule_id=None,
+    description: str = "测试描述",
+    diff_value: str | None = None,
+    ai_suggestion: str | None = None,
+    unified_rule_id=None,
+    rule_version_id=None,
 ) -> AuditIssue:
     issue = AuditIssue(
         id=uuid.uuid4(),
@@ -318,11 +323,15 @@ def seed_issue(
         section="§1",
         section_title="测试章节",
         title=title,
-        description="测试描述",
+        description=description,
+        diff_value=diff_value,
+        ai_suggestion=ai_suggestion,
         status=status,
         issue_source=issue_source,
         element_type=element_type,
         rule_id=rule_id,
+        unified_rule_id=unified_rule_id,
+        rule_version_id=rule_version_id,
     )
     db.add(issue)
     db.commit()
