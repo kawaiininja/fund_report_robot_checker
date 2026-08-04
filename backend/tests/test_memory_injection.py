@@ -56,3 +56,40 @@ class TestTextAuditInjection:
             )
         messages = client.chat_json.call_args[0][0]
         assert len(messages) == 1 and messages[0]["role"] == "user"
+
+
+class TestChannelLInjection:
+    def test_append_memory_block_order(self):
+        from app.services import channel_l_runtime
+        with patch("app.services.channel_l_runtime.load_memory_block", return_value="<MEMORY_BEGIN>m<MEMORY_END>"):
+            content = channel_l_runtime._append_memory_block(
+                channel_l_runtime._DISCOVER_GUARD_DIRECTIVE + "\n\n" + "技能prompt"
+            )
+        assert content.index("安全约束") < content.index("技能prompt") < content.index("<MEMORY_BEGIN>")
+
+    def test_append_memory_block_empty(self):
+        from app.services import channel_l_runtime
+        with patch("app.services.channel_l_runtime.load_memory_block", return_value=""):
+            assert channel_l_runtime._append_memory_block("原始") == "原始"
+
+    async def test_review_item_system_includes_memory(self):
+        from types import SimpleNamespace
+        from app.services import channel_l_runtime
+        version = SimpleNamespace(
+            user_prompt_template="问题：{issue_title}",
+            system_prompt="技能系统提示",
+        )
+        client = AsyncMock()
+        client.chat_json = AsyncMock(return_value={"data": {"confirmed": True, "reasoning": "r", "confidence": 0.9}, "usage": {}})
+        with patch("app.services.channel_l_runtime.get_audit_client", return_value=client), \
+             patch("app.services.channel_l_runtime.load_memory_block", return_value="<MEMORY_BEGIN>m<MEMORY_END>"):
+            await channel_l_runtime._llm_review_item(
+                version=version,
+                llm_cfg={"temperature": 0.1, "max_tokens": 100, "per_item_timeout_sec": 10},
+                issue_title="t", issue_description="d", section_text="s", rule_description="r",
+                review_fn=AsyncMock(),
+            )
+        messages = client.chat_json.call_args[0][0]
+        assert messages[0]["role"] == "system"
+        assert "技能系统提示" in messages[0]["content"]
+        assert messages[0]["content"].endswith("<MEMORY_END>")
