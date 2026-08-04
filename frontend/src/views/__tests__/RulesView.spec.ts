@@ -24,8 +24,13 @@ vi.mock('@/api/fundInfo', () => ({
 }))
 
 vi.mock('@/api/extractionRules', () => ({
-  listExtractionRuleSheets: vi.fn().mockResolvedValue([]),
-  listExtractionRules: vi.fn().mockResolvedValue({ data: [], total: 0 }),
+  listExtractionRuleSheets: vi.fn().mockResolvedValue({ sheets: [], filename: '' }),
+  listExtractionRules: vi.fn().mockResolvedValue({ sheet: '', headers: [], items: [], total: 0 }),
+  addExtractionRuleRow: vi.fn(),
+  updateExtractionRuleRow: vi.fn(),
+  deleteExtractionRuleRow: vi.fn(),
+  exportExtractionRuleSheet: vi.fn(),
+  importExtractionRuleRows: vi.fn(),
 }))
 
 vi.mock('@/api/reconRules', () => ({
@@ -34,8 +39,13 @@ vi.mock('@/api/reconRules', () => ({
 }))
 
 vi.mock('@/api/accountExtractionRules', () => ({
-  listAccountRuleSheets: vi.fn().mockResolvedValue([]),
-  listAccountRules: vi.fn().mockResolvedValue({ data: [], total: 0 }),
+  listAccountRuleSheets: vi.fn().mockResolvedValue({ sheets: [], filename: '' }),
+  listAccountRules: vi.fn().mockResolvedValue({ sheet: '', headers: [], items: [], total: 0 }),
+  addAccountRuleRow: vi.fn(),
+  updateAccountRuleRow: vi.fn(),
+  deleteAccountRuleRow: vi.fn(),
+  exportAccountRuleSheet: vi.fn(),
+  importAccountRuleRows: vi.fn(),
 }))
 
 describe('RulesView.vue', () => {
@@ -125,7 +135,7 @@ describe('RulesView.vue', () => {
 
     // Fallback tabs should be present
     const tabItems = wrapper.findAll('.tab-item')
-    expect(tabItems.length).toBe(6) // classification, fundInfo, extraction, reconciliation, formulaEditor, accountExtraction（文字审核已迁至能力中心）
+    expect(tabItems.length).toBe(5) // classification, fundInfo, extraction, reconciliation, formulaEditor（textAudit 迁至能力中心，accountExtraction 并入数据提取）
     expect(tabItems[0].text()).toContain('报告分类')
     // 公式编辑器应紧邻钩稽公式右侧
     const labels = tabItems.map(t => t.text())
@@ -212,4 +222,35 @@ describe('RulesView.vue', () => {
     expect(activeTabItem.text()).toContain('Mock 数据提取')
   })
 
+  it('renders account-extraction chip inside extraction tab after 3.1 sheets', async () => {
+    const { listExtractionRuleSheets } = await import('@/api/extractionRules')
+    ;(listExtractionRuleSheets as any).mockResolvedValue({
+      sheets: [
+        { name: '表格要素提取规则', rows: 10 },
+        { name: '表格命名规则（关键词）', rows: 8 },
+        { name: '3.1 主要会计数据和财务指标提取规则', rows: 6 },
+      ],
+      filename: '表格提取规则表.xlsx'
+    })
+    const { listAccountRuleSheets } = await import('@/api/accountExtractionRules')
+    ;(listAccountRuleSheets as any).mockResolvedValue({
+      sheets: [{ name: '账务数据提取规则', rows: 12 }],
+      filename: '账务数据提取规则表.xlsx'
+    })
+    ;(listStates as any).mockResolvedValue({
+      states: [{ moduleKey: '_global', version: 1, stateData: { activeTab: 'extraction' } }],
+    })
+
+    const wrapper = mount(RulesView, {
+      global: { provide: { toast: { success: vi.fn(), error: vi.fn(), warning: vi.fn() } } }
+    })
+    await new Promise(resolve => setTimeout(resolve, 150))
+
+    const chips = wrapper.findAll('.sub-cat-chip').map(c => c.text())
+    expect(chips.some(t => t.includes('3.1 主要会计数据和财务指标提取规则'))).toBe(true)
+    const acctIdx = chips.findIndex(t => t.includes('账务数据提取规则'))
+    expect(acctIdx).toBeGreaterThan(-1)
+    // 账务 chip 位于 3.1 之后（追加在 chip 行末尾）
+    expect(acctIdx).toBe(chips.length - 1)
+  })
 })

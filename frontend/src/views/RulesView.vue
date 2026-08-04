@@ -50,7 +50,6 @@ const FALLBACK_TAB_META: Record<string, { label: string; icon: string; ruleKind?
   extraction: { label: '数据提取', icon: '📝' },
   reconciliation: { label: '钩稽公式', icon: '🔗', ruleKind: 'reconciliation' },
   formulaEditor: { label: '公式编辑器', icon: '🧮' },
-  accountExtraction: { label: '账务提取', icon: '💰', ruleKind: 'accountExtraction' },
 }
 const FORMULA_EDITOR_TAB_META = { label: '公式编辑器', icon: '🧮' }
 const activeTab = ref<string>('classification')
@@ -1813,121 +1812,221 @@ async function handleImportFile(e: Event) {
     <!-- ============ 数据提取模块（读取 docs/rule_engine/表格提取规则表.xlsx） ============ -->
     <div v-if="activeTab === 'extraction'" class="card">
       <div class="card-header rules-header">
-        <span class="card-title">表格提取规则表 ({{ extTotal }} 条)</span>
+        <span class="card-title">{{ isAcctSheetActive ? `账务数据提取规则表 (${acctExtTotal} 条)` : `表格提取规则表 (${extTotal} 条)` }}</span>
         <div class="rules-toolbar">
           <div class="rules-toolbar-left">
             <span
               v-for="s in extSheets"
               :key="s.name"
               class="sub-cat-chip"
-              :class="{ active: extActiveSheet === s.name }"
-              @click="handleExtSheetChip(s.name)"
+              :class="{ active: !isAcctSheetActive && extActiveSheet === s.name }"
+              @click="handleSheetChip(s.name)"
+            >{{ s.name }} ({{ s.rows }})</span>
+            <span
+              v-for="s in acctExtSheets"
+              :key="s.name"
+              class="sub-cat-chip"
+              :class="{ active: isAcctSheetActive && acctExtActiveSheet === s.name }"
+              @click="handleSheetChip(s.name)"
             >{{ s.name }} ({{ s.rows }})</span>
           </div>
           <div class="rules-toolbar-right">
-            <button class="btn btn-sm" :disabled="extImporting" @click="handleExtImportClick">{{ extImporting ? '导入中...' : '📥 导入' }}</button>
-            <input ref="extFileInput" type="file" accept=".xlsx,.xls" style="display: none;" @change="handleExtImport" />
-            <button class="btn btn-sm" :disabled="extLoading" @click="handleExtExport">📤 导出</button>
-            <button class="btn btn-sm btn-primary" @click="openExtAddModal">＋ 新增</button>
+            <template v-if="!isAcctSheetActive">
+              <button class="btn btn-sm" :disabled="extImporting" @click="handleExtImportClick">{{ extImporting ? '导入中...' : '📥 导入' }}</button>
+              <input ref="extFileInput" type="file" accept=".xlsx,.xls" style="display: none;" @change="handleExtImport" />
+              <button class="btn btn-sm" :disabled="extLoading" @click="handleExtExport">📤 导出</button>
+              <button class="btn btn-sm btn-primary" @click="openExtAddModal">＋ 新增</button>
+            </template>
+            <template v-else>
+              <button class="btn btn-sm" :disabled="acctExtImporting" @click="handleAcctExtImportClick">{{ acctExtImporting ? '导入中...' : '📥 导入' }}</button>
+              <input ref="acctExtFileInput" type="file" accept=".xlsx,.xls" style="display: none;" @change="handleAcctExtImport" />
+              <button class="btn btn-sm" :disabled="acctExtLoading" @click="handleAcctExtExport">📤 导出</button>
+              <button class="btn btn-sm btn-primary" @click="openAcctExtAddModal">＋ 新增</button>
+            </template>
           </div>
         </div>
       </div>
 
       <!-- 搜索筛选栏 -->
       <div class="filter-bar">
-        <select
-          v-if="extActiveSheet === '表格命名规则（关键词）' || extActiveSheet === '表格要素提取规则'"
-          v-model="extReportType"
-          class="form-select"
-          style="width: auto; min-width: 120px;"
-          @change="handleExtReportTypeChange"
-        >
-          <option value="">全部报告类型</option>
-          <option value="年报">年报</option>
-          <option value="中报">中报</option>
-          <option value="季报">季报</option>
-          <option value="审计报告">审计报告</option>
-        </select>
-        <input v-model="extSearch" type="text" placeholder="搜索表格名称或关键词..." @keydown.enter="handleExtSearch" />
-        <button class="btn btn-sm" @click="handleExtSearch">🔍 搜索</button>
+        <template v-if="!isAcctSheetActive">
+          <select
+            v-if="extActiveSheet === '表格命名规则（关键词）' || extActiveSheet === '表格要素提取规则'"
+            v-model="extReportType"
+            class="form-select"
+            style="width: auto; min-width: 120px;"
+            @change="handleExtReportTypeChange"
+          >
+            <option value="">全部报告类型</option>
+            <option value="年报">年报</option>
+            <option value="中报">中报</option>
+            <option value="季报">季报</option>
+            <option value="审计报告">审计报告</option>
+          </select>
+          <input v-model="extSearch" type="text" placeholder="搜索表格名称或关键词..." @keydown.enter="handleExtSearch" />
+          <button class="btn btn-sm" @click="handleExtSearch">🔍 搜索</button>
+        </template>
+        <template v-else>
+          <input v-model="acctExtSearch" type="text" placeholder="搜索字段或科目..." @keydown.enter="handleAcctExtSearch" />
+          <button class="btn btn-sm" @click="handleAcctExtSearch">🔍 搜索</button>
+        </template>
       </div>
 
-      <!-- 加载态 -->
-      <div v-if="extLoading" style="text-align: center; padding: 40px; color: var(--text-sub);">
-        <div class="rules-spinner"></div>
-        <div style="margin-top: 12px;">加载中...</div>
-      </div>
-
-      <!-- 错误态 -->
-      <div v-else-if="extError" style="text-align: center; padding: 40px; color: var(--text-sub);">
-        <div style="font-size: 32px; margin-bottom: 8px;">⚠️</div>
-        <div style="margin-bottom: 12px;">{{ extError }}</div>
-        <button class="btn btn-sm btn-primary" @click="loadExtractionRules">重新加载</button>
-      </div>
-
-      <!-- 空数据态 -->
-      <div v-else-if="extRows.length === 0" style="text-align: center; padding: 40px; color: var(--text-sub);">
-        <div style="font-size: 32px; margin-bottom: 8px;">📭</div>
-        <div>{{ extSearch ? '未找到匹配的记录' : '该 sheet 暂无数据，点击「新增」添加' }}</div>
-      </div>
-
-      <!-- 数据表格 -->
-      <div v-else class="table-container ext-table-container">
-        <table class="ext-table">
-          <thead>
-            <tr>
-              <th style="width: 50px;">序号</th>
-              <th v-for="h in extHeaders" :key="h" :class="{ 'ext-col-name': h === '表格名称' }">{{ h }}</th>
-              <th style="width: 120px;">操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="(row, idx) in extRows" :key="idx">
-              <td><span class="mono">{{ (extPage - 1) * extPageSize + idx + 1 }}</span></td>
-              <td v-for="h in extHeaders" :key="h" :class="{ 'ext-cell-name': h === '表格名称' }">
-                <span v-if="h.startsWith('表格名称')" class="ext-name-cell" :title="row[h]">{{ row[h] || '—' }}</span>
-                <span v-else-if="h.includes('关键词')" class="ext-keyword-cell" :title="row[h]">{{ row[h] || '—' }}</span>
-                <span v-else-if="row[h]" class="mono">{{ row[h] }}</span>
-                <span v-else style="color: var(--text-sub);">—</span>
-              </td>
-              <td>
-                <div class="action-btns">
-                  <button class="btn btn-sm" @click="openExtEditModal(row, row.id)">编辑</button>
-                  <button class="btn btn-sm btn-danger-text" @click="openExtDeleteModal(row, row.id)">删除</button>
-                </div>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-
-      <!-- 分页 -->
-      <div v-if="!extLoading && !extError && extTotalPages > 1" class="pagination fund-info-pagination">
-        <div class="pagination-info">共 {{ extTotal }} 条 / {{ extTotalPages }} 页，每页 {{ extPageSize }} 条</div>
-        <div class="pagination-controls">
-          <button class="btn btn-sm" :disabled="extPage <= 1 || extLoading" @click="goToExtPage(extPage - 1)">上一页</button>
-          <template v-for="(p, idx) in extPageNumbers" :key="idx">
-            <span
-              v-if="p === 'prev-gap' || p === 'next-gap'"
-              class="pagination-ellipsis pagination-ellipsis-clickable"
-              :title="p === 'prev-gap' ? '向前跳转' : '向后跳转'"
-              tabindex="0"
-              role="button"
-              :aria-label="p === 'prev-gap' ? '向前跳转' : '向后跳转'"
-              @click="handleExtPageGap(p as 'prev-gap' | 'next-gap')"
-              @keydown.enter="handleExtPageGap(p as 'prev-gap' | 'next-gap')"
-            >…</span>
-            <button
-              v-else
-              class="btn btn-sm pagination-page-btn"
-              :class="{ 'pagination-page-active': p === extPage }"
-              :disabled="extLoading"
-              @click="goToExtPage(p as number)"
-            >{{ p }}</button>
-          </template>
-          <button class="btn btn-sm" :disabled="extPage >= extTotalPages || extLoading" @click="goToExtPage(extPage + 1)">下一页</button>
+      <template v-if="!isAcctSheetActive">
+        <!-- 加载态 -->
+        <div v-if="extLoading" style="text-align: center; padding: 40px; color: var(--text-sub);">
+          <div class="rules-spinner"></div>
+          <div style="margin-top: 12px;">加载中...</div>
         </div>
-      </div>
+
+        <!-- 错误态 -->
+        <div v-else-if="extError" style="text-align: center; padding: 40px; color: var(--text-sub);">
+          <div style="font-size: 32px; margin-bottom: 8px;">⚠️</div>
+          <div style="margin-bottom: 12px;">{{ extError }}</div>
+          <button class="btn btn-sm btn-primary" @click="loadExtractionRules">重新加载</button>
+        </div>
+
+        <!-- 空数据态 -->
+        <div v-else-if="extRows.length === 0" style="text-align: center; padding: 40px; color: var(--text-sub);">
+          <div style="font-size: 32px; margin-bottom: 8px;">📭</div>
+          <div>{{ extSearch ? '未找到匹配的记录' : '该 sheet 暂无数据，点击「新增」添加' }}</div>
+        </div>
+
+        <!-- 数据表格 -->
+        <div v-else class="table-container ext-table-container">
+          <table class="ext-table">
+            <thead>
+              <tr>
+                <th style="width: 50px;">序号</th>
+                <th v-for="h in extHeaders" :key="h" :class="{ 'ext-col-name': h === '表格名称' }">{{ h }}</th>
+                <th style="width: 120px;">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="(row, idx) in extRows" :key="idx">
+                <td><span class="mono">{{ (extPage - 1) * extPageSize + idx + 1 }}</span></td>
+                <td v-for="h in extHeaders" :key="h" :class="{ 'ext-cell-name': h === '表格名称' }">
+                  <span v-if="h.startsWith('表格名称')" class="ext-name-cell" :title="row[h]">{{ row[h] || '—' }}</span>
+                  <span v-else-if="h.includes('关键词')" class="ext-keyword-cell" :title="row[h]">{{ row[h] || '—' }}</span>
+                  <span v-else-if="row[h]" class="mono">{{ row[h] }}</span>
+                  <span v-else style="color: var(--text-sub);">—</span>
+                </td>
+                <td>
+                  <div class="action-btns">
+                    <button class="btn btn-sm" @click="openExtEditModal(row, row.id)">编辑</button>
+                    <button class="btn btn-sm btn-danger-text" @click="openExtDeleteModal(row, row.id)">删除</button>
+                  </div>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <!-- 分页 -->
+        <div v-if="!extLoading && !extError && extTotalPages > 1" class="pagination fund-info-pagination">
+          <div class="pagination-info">共 {{ extTotal }} 条 / {{ extTotalPages }} 页，每页 {{ extPageSize }} 条</div>
+          <div class="pagination-controls">
+            <button class="btn btn-sm" :disabled="extPage <= 1 || extLoading" @click="goToExtPage(extPage - 1)">上一页</button>
+            <template v-for="(p, idx) in extPageNumbers" :key="idx">
+              <span
+                v-if="p === 'prev-gap' || p === 'next-gap'"
+                class="pagination-ellipsis pagination-ellipsis-clickable"
+                :title="p === 'prev-gap' ? '向前跳转' : '向后跳转'"
+                tabindex="0"
+                role="button"
+                :aria-label="p === 'prev-gap' ? '向前跳转' : '向后跳转'"
+                @click="handleExtPageGap(p as 'prev-gap' | 'next-gap')"
+                @keydown.enter="handleExtPageGap(p as 'prev-gap' | 'next-gap')"
+              >…</span>
+              <button
+                v-else
+                class="btn btn-sm pagination-page-btn"
+                :class="{ 'pagination-page-active': p === extPage }"
+                :disabled="extLoading"
+                @click="goToExtPage(p as number)"
+              >{{ p }}</button>
+            </template>
+            <button class="btn btn-sm" :disabled="extPage >= extTotalPages || extLoading" @click="goToExtPage(extPage + 1)">下一页</button>
+          </div>
+        </div>
+      </template>
+
+      <template v-else>
+        <!-- 加载态 -->
+        <div v-if="acctExtLoading" style="text-align: center; padding: 40px; color: var(--text-sub);">
+          <div class="rules-spinner"></div>
+          <div style="margin-top: 12px;">加载中...</div>
+        </div>
+
+        <!-- 错误态 -->
+        <div v-else-if="acctExtError" style="text-align: center; padding: 40px; color: var(--text-sub);">
+          <div style="font-size: 32px; margin-bottom: 8px;">⚠️</div>
+          <div style="margin-bottom: 12px;">{{ acctExtError }}</div>
+          <button class="btn btn-sm btn-primary" @click="loadAcctExtRules">重新加载</button>
+        </div>
+
+        <!-- 空数据态 -->
+        <div v-else-if="acctExtRows.length === 0" style="text-align: center; padding: 40px; color: var(--text-sub);">
+          <div style="font-size: 32px; margin-bottom: 8px;">📭</div>
+          <div>{{ acctExtSearch ? '未找到匹配的记录' : '该 sheet 暂无数据，点击「新增」添加' }}</div>
+        </div>
+
+        <!-- 数据表格 -->
+        <div v-else class="table-container ext-table-container">
+          <table class="ext-table">
+            <thead>
+              <tr>
+                <th style="width: 50px;">序号</th>
+                <th v-for="h in acctExtHeaders" :key="h">{{ h }}</th>
+                <th style="width: 120px;">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="(row, idx) in acctExtRows" :key="idx">
+                <td><span class="mono">{{ (acctExtPage - 1) * acctExtPageSize + idx + 1 }}</span></td>
+                <td v-for="h in acctExtHeaders" :key="h">
+                  <span v-if="row[h]" class="mono">{{ row[h] }}</span>
+                  <span v-else style="color: var(--text-sub);">—</span>
+                </td>
+                <td>
+                  <div class="action-btns">
+                    <button class="btn btn-sm" @click="openAcctExtEditModal(row, row.id)">编辑</button>
+                    <button class="btn btn-sm btn-danger-text" @click="openAcctExtDeleteModal(row, row.id)">删除</button>
+                  </div>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <!-- 分页 -->
+        <div v-if="!acctExtLoading && !acctExtError && acctExtTotalPages > 1" class="pagination fund-info-pagination">
+          <div class="pagination-info">共 {{ acctExtTotal }} 条 / {{ acctExtTotalPages }} 页，每页 {{ acctExtPageSize }} 条</div>
+          <div class="pagination-controls">
+            <button class="btn btn-sm" :disabled="acctExtPage <= 1 || acctExtLoading" @click="goToAcctExtPage(acctExtPage - 1)">上一页</button>
+            <template v-for="(p, idx) in acctExtPageNumbers" :key="idx">
+              <span
+                v-if="p === 'prev-gap' || p === 'next-gap'"
+                class="pagination-ellipsis pagination-ellipsis-clickable"
+                :title="p === 'prev-gap' ? '向前跳转' : '向后跳转'"
+                tabindex="0"
+                role="button"
+                :aria-label="p === 'prev-gap' ? '向前跳转' : '向后跳转'"
+                @click="handleAcctExtPageGap(p as 'prev-gap' | 'next-gap')"
+                @keydown.enter="handleAcctExtPageGap(p as 'prev-gap' | 'next-gap')"
+              >…</span>
+              <button
+                v-else
+                class="btn btn-sm pagination-page-btn"
+                :class="{ 'pagination-page-active': p === acctExtPage }"
+                :disabled="acctExtLoading"
+                @click="goToAcctExtPage(p as number)"
+              >{{ p }}</button>
+            </template>
+            <button class="btn btn-sm" :disabled="acctExtPage >= acctExtTotalPages || acctExtLoading" @click="goToAcctExtPage(acctExtPage + 1)">下一页</button>
+          </div>
+        </div>
+      </template>
     </div>
 
     <!-- 数据提取 编辑/新增弹窗 -->
@@ -2129,110 +2228,6 @@ async function handleImportFile(e: Event) {
       <FormulaEditorView />
     </div>
 
-    <!-- ============ 账务数据提取模块（读取 docs/rule_engine/账务数据提取规则表.xlsx） ============ -->
-    <div v-if="activeTab === 'accountExtraction'" class="card">
-      <div class="card-header rules-header">
-        <span class="card-title">账务数据提取规则表 ({{ acctExtTotal }} 条)</span>
-        <div class="rules-toolbar">
-          <div class="rules-toolbar-left">
-            <span
-              v-for="s in acctExtSheets"
-              :key="s.name"
-              class="sub-cat-chip"
-              :class="{ active: acctExtActiveSheet === s.name }"
-              @click="handleAcctExtSheetChip(s.name)"
-            >{{ s.name }} ({{ s.rows }})</span>
-          </div>
-          <div class="rules-toolbar-right">
-            <button class="btn btn-sm" :disabled="acctExtImporting" @click="handleAcctExtImportClick">{{ acctExtImporting ? '导入中...' : '📥 导入' }}</button>
-            <input ref="acctExtFileInput" type="file" accept=".xlsx,.xls" style="display: none;" @change="handleAcctExtImport" />
-            <button class="btn btn-sm" :disabled="acctExtLoading" @click="handleAcctExtExport">📤 导出</button>
-            <button class="btn btn-sm btn-primary" @click="openAcctExtAddModal">＋ 新增</button>
-          </div>
-        </div>
-      </div>
-
-      <!-- 搜索筛选栏 -->
-      <div class="filter-bar">
-        <input v-model="acctExtSearch" type="text" placeholder="搜索字段或科目..." @keydown.enter="handleAcctExtSearch" />
-        <button class="btn btn-sm" @click="handleAcctExtSearch">🔍 搜索</button>
-      </div>
-
-      <!-- 加载态 -->
-      <div v-if="acctExtLoading" style="text-align: center; padding: 40px; color: var(--text-sub);">
-        <div class="rules-spinner"></div>
-        <div style="margin-top: 12px;">加载中...</div>
-      </div>
-
-      <!-- 错误态 -->
-      <div v-else-if="acctExtError" style="text-align: center; padding: 40px; color: var(--text-sub);">
-        <div style="font-size: 32px; margin-bottom: 8px;">⚠️</div>
-        <div style="margin-bottom: 12px;">{{ acctExtError }}</div>
-        <button class="btn btn-sm btn-primary" @click="loadAcctExtRules">重新加载</button>
-      </div>
-
-      <!-- 空数据态 -->
-      <div v-else-if="acctExtRows.length === 0" style="text-align: center; padding: 40px; color: var(--text-sub);">
-        <div style="font-size: 32px; margin-bottom: 8px;">📭</div>
-        <div>{{ acctExtSearch ? '未找到匹配的记录' : '该 sheet 暂无数据，点击「新增」添加' }}</div>
-      </div>
-
-      <!-- 数据表格 -->
-      <div v-else class="table-container ext-table-container">
-        <table class="ext-table">
-          <thead>
-            <tr>
-              <th style="width: 50px;">序号</th>
-              <th v-for="h in acctExtHeaders" :key="h">{{ h }}</th>
-              <th style="width: 120px;">操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="(row, idx) in acctExtRows" :key="idx">
-              <td><span class="mono">{{ (acctExtPage - 1) * acctExtPageSize + idx + 1 }}</span></td>
-              <td v-for="h in acctExtHeaders" :key="h">
-                <span v-if="row[h]" class="mono">{{ row[h] }}</span>
-                <span v-else style="color: var(--text-sub);">—</span>
-              </td>
-              <td>
-                <div class="action-btns">
-                  <button class="btn btn-sm" @click="openAcctExtEditModal(row, row.id)">编辑</button>
-                  <button class="btn btn-sm btn-danger-text" @click="openAcctExtDeleteModal(row, row.id)">删除</button>
-                </div>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-
-      <!-- 分页 -->
-      <div v-if="!acctExtLoading && !acctExtError && acctExtTotalPages > 1" class="pagination fund-info-pagination">
-        <div class="pagination-info">共 {{ acctExtTotal }} 条 / {{ acctExtTotalPages }} 页，每页 {{ acctExtPageSize }} 条</div>
-        <div class="pagination-controls">
-          <button class="btn btn-sm" :disabled="acctExtPage <= 1 || acctExtLoading" @click="goToAcctExtPage(acctExtPage - 1)">上一页</button>
-          <template v-for="(p, idx) in acctExtPageNumbers" :key="idx">
-            <span
-              v-if="p === 'prev-gap' || p === 'next-gap'"
-              class="pagination-ellipsis pagination-ellipsis-clickable"
-              :title="p === 'prev-gap' ? '向前跳转' : '向后跳转'"
-              tabindex="0"
-              role="button"
-              :aria-label="p === 'prev-gap' ? '向前跳转' : '向后跳转'"
-              @click="handleAcctExtPageGap(p as 'prev-gap' | 'next-gap')"
-              @keydown.enter="handleAcctExtPageGap(p as 'prev-gap' | 'next-gap')"
-            >…</span>
-            <button
-              v-else
-              class="btn btn-sm pagination-page-btn"
-              :class="{ 'pagination-page-active': p === acctExtPage }"
-              :disabled="acctExtLoading"
-              @click="goToAcctExtPage(p as number)"
-            >{{ p }}</button>
-          </template>
-          <button class="btn btn-sm" :disabled="acctExtPage >= acctExtTotalPages || acctExtLoading" @click="goToAcctExtPage(acctExtPage + 1)">下一页</button>
-        </div>
-      </div>
-    </div>
 
     <!-- 账务数据提取 编辑/新增弹窗 -->
     <div v-if="showAcctExtEditModal" class="modal-overlay active" @click.self="showAcctExtEditModal = false">
