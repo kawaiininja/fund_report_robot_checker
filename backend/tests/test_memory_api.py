@@ -99,3 +99,49 @@ class TestMemoryRbac:
                 json={"title": "越权记忆", "tags": [], "scopes": ["chat"], "content": "正文"},
             )
             assert resp.status_code == 403
+
+
+class TestIssueHook:
+    def _make_issue(self, db):
+        import uuid as _u
+        from datetime import date
+        from app.models.models import Fund, Report, AuditIssue
+        fund = Fund(code="F001", name="测试基金")
+        db.add(fund)
+        db.flush()
+        report = Report(fund_id=fund.id, report_type="quarterly", period_end=date(2026, 6, 30))
+        db.add(report)
+        db.flush()
+        issue = AuditIssue(report_id=report.id, severity="warning", title="口径不一致",
+                           description="d", status="待处理")
+        db.add(issue)
+        db.commit()
+        return issue
+
+    def test_revised_status_triggers_propose(self, client: TestClient, db, mem_root, monkeypatch):
+        calls = []
+        def fake_propose(issue_id):
+            calls.append(issue_id)
+            import asyncio
+            return asyncio.sleep(0)
+        monkeypatch.setattr(memory_service, "propose_from_issue", fake_propose)
+        issue = self._make_issue(db)
+        # 待处理 → 已确认 → 已修订
+        assert client.patch(f"/api/issues/{issue.id}/status", json={"status": "已确认"}).status_code == 200
+        assert calls == []  # 已确认不触发
+        assert client.patch(f"/api/issues/{issue.id}/status", json={"status": "已修订"}).status_code == 200
+        assert calls == [str(issue.id)]
+
+    def test_closed_status_triggers_propose(self, client: TestClient, db, mem_root, monkeypatch):
+        calls = []
+        def fake_propose(issue_id):
+            calls.append(issue_id)
+            import asyncio
+            return asyncio.sleep(0)
+        monkeypatch.setattr(memory_service, "propose_from_issue", fake_propose)
+        issue = self._make_issue(db)
+        # 待处理 → 已确认 → 已关闭
+        assert client.patch(f"/api/issues/{issue.id}/status", json={"status": "已确认"}).status_code == 200
+        assert calls == []  # 已确认不触发
+        assert client.patch(f"/api/issues/{issue.id}/status", json={"status": "已关闭"}).status_code == 200
+        assert calls == [str(issue.id)]

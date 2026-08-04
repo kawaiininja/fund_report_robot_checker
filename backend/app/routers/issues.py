@@ -1,7 +1,9 @@
 """问题路由"""
 
+import asyncio
 import csv
 import io
+import logging
 from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
@@ -13,7 +15,10 @@ from ..core.data_access import filter_issues_query, require_report_access
 from ..core.security import get_current_user, require_role
 from ..models.models import AuditIssue, Report, Fund, User
 from ..schemas.issue import IssueOut, IssueListOut, IssueStatusUpdate, IssueStatusResult
+from ..services import memory_service
 from ..services.audit_logger import log_action
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
@@ -262,4 +267,12 @@ async def update_issue_status(
 
     db.commit()
     db.refresh(item)
+
+    # 记忆提炼钩子：已修订/已关闭代表处理动作完成，异步提炼（失败不影响响应）
+    if body.status in ("已修订", "已关闭"):
+        try:
+            asyncio.create_task(memory_service.propose_from_issue(str(item.id)))
+        except Exception as e:
+            logger.warning("触发记忆提炼失败 issue=%s: %s", item.id, e)
+
     return IssueStatusResult(success=True, id=str(item.id), status=item.status)
