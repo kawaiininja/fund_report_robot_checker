@@ -5,6 +5,7 @@
 """
 import logging
 import re
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
@@ -14,6 +15,8 @@ import yaml
 from fastapi import HTTPException
 
 from ..core.config import settings
+from ..core.database import SessionLocal
+from ..core.llm_client import get_chat_client
 
 logger = logging.getLogger(__name__)
 
@@ -260,3 +263,110 @@ def load_memory_block(scope: str) -> str:
         logger.warning("加载记忆失败 scope=%s: %s", scope, e)
         return ""  # 异常结果不缓存，下次调用立即重试
     return block
+
+
+# ---------- 提炼流水线 ----------
+
+class ProposeInFlight(Exception):
+    """同一会话提炼进行中"""
+
+
+_PROPOSE_IN_FLIGHT: set[str] = set()
+_PROPOSE_LOCK = threading.Lock()
+
+_DISTILL_SYSTEM = (
+    "你是经验提炼助手。从输入材料中判断是否包含值得长期记住的工作经验"
+    "（审核口径、用户偏好、问题解决方案）。仅输出 JSON："
+    '{"memorable": bool, "title": str, "tags": [str], "scopes": [str], "content": str}\n'
+    "- 无沉淀价值（常规问答、一次性操作）或与已有记忆重复时：{\"memorable\": false}\n"
+    "- scopes 可选值：chat（机器人对话）、text_audit（文字审核）、channel_l（技能审核），可多选\n"
+    "- content 为经验正文（Markdown，不超过 2000 字），只陈述经验本身"
+)
+
+
+def _sanitize_content(text: str, max_len: int = 4000) -> str:
+    text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", text or "")
+    return text[:max_len]
+
+
+def _existing_titles() -> str:
+    titles: list[str] = []
+    for state in ("confirmed", "pending"):
+        try:
+            titles += [i["title"] for i in list_memories(state)]
+        except Exception:
+            pass
+    return "\n".join(f"- {t}" for t in titles) or "（暂无）"
+
+
+async def _distill(material_label: str, material: str, source: dict) -> str | None:
+    """调 LLM 提炼，命中写 pending 返回文件名；否则 None。LLM 失败向上抛。"""
+    messages = [
+        {"role": "system", "content": _DISTILL_SYSTEM},
+        {"role": "user", "content": f"已有记忆标题：\n{_existing_titles()}\n\n{material_label}：\n{material}"},
+    ]
+    resp = await get_chat_client().chat_json(messages, temperature=0.1, max_tokens=1500, timeout=60.0)
+    data = resp.get("data") or {}
+    if not data.get("memorable"):
+        return None
+    title = str(data.get("title") or "").strip()
+    content = _sanitize_content(str(data.get("content") or "").strip())
+    if not title or not content:
+        return None
+    scopes = [s for s in (data.get("scopes") or []) if s in MEMORY_SCOPES] or list(MEMORY_SCOPES)
+    tags = [str(t) for t in (data.get("tags") or [])][:6]
+    return write_memory("pending", title=title, tags=tags, scopes=scopes, content=content, source=source)
+
+
+async def propose_from_chat(session_id: str) -> str | None:
+    """同步提炼对话会话（propose/chat 端点）。命中返回 pending 文件名。
+    LLMClientError 向上抛（端点转 502）；同会话 in-flight 抛 ProposeInFlight。"""
+    from ..models.models import RobotChatMessage
+    with _PROPOSE_LOCK:
+        if session_id in _PROPOSE_IN_FLIGHT:
+            raise ProposeInFlight(session_id)
+        _PROPOSE_IN_FLIGHT.add(session_id)
+    try:
+        db = SessionLocal()
+        try:
+            rows = (
+                db.query(RobotChatMessage)
+                .filter(RobotChatMessage.session_id == session_id)
+                .order_by(RobotChatMessage.created_at)
+                .all()
+            )
+        finally:
+            db.close()
+        if not rows:
+            return None
+        material = "\n".join(
+            f"{'用户' if r.role == 'user' else '助手'}: {r.content}" for r in rows
+        )[-12000:]
+        return await _distill("对话记录", material, {"type": "chat_feedback", "ref": session_id})
+    finally:
+        with _PROPOSE_LOCK:
+            _PROPOSE_IN_FLIGHT.discard(session_id)
+
+
+async def propose_from_issue(issue_id: str) -> None:
+    """异步提炼已处理的问题（issue 状态钩子，fire-and-forget）。吞掉所有异常。"""
+    try:
+        from ..models.models import AuditIssue
+        db = SessionLocal()
+        try:
+            issue = db.query(AuditIssue).filter(AuditIssue.id == issue_id).first()
+            if not issue:
+                return
+            material = (
+                f"问题标题: {issue.title}\n"
+                f"章节: {issue.section_title or issue.section or ''}\n"
+                f"问题描述: {issue.description or ''}\n"
+                f"AI 修复建议: {issue.ai_suggestion or ''}\n"
+                f"处理状态: {issue.status}"
+            )
+            ref = f"{issue.report_id}/{issue.id}"
+        finally:
+            db.close()
+        await _distill("已处理的问题", material, {"type": "issue_resolution", "ref": ref})
+    except Exception as e:
+        logger.warning("问题记忆提炼失败 issue=%s: %s", issue_id, e)

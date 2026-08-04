@@ -150,3 +150,65 @@ class TestLoadMemoryBlock:
     def test_unknown_scope_returns_empty(self, mem_root):
         self._confirm("任意", ["chat"], "内容")
         assert memory_service.load_memory_block("not_a_scope") == ""
+
+
+from unittest.mock import AsyncMock, patch
+
+
+@pytest.fixture(autouse=True)
+def _patch_memory_session():
+    from app.services import memory_service as ms
+    from tests.conftest import _TestingSessionLocal
+    original = ms.SessionLocal
+    ms.SessionLocal = _TestingSessionLocal
+    yield
+    ms.SessionLocal = original
+
+
+class TestPropose:
+    def _chat_client_mock(self, data):
+        client = AsyncMock()
+        client.chat_json = AsyncMock(return_value={"data": data, "usage": {}, "model": "m"})
+        return patch("app.services.memory_service.get_chat_client", return_value=client)
+
+    async def test_chat_propose_writes_pending(self, mem_root, db):
+        from app.models.models import RobotChatMessage
+        import uuid as _u
+        sid = _u.uuid4()
+        db.add(RobotChatMessage(session_id=sid, role="user", content="以后口径以管理人报告为准"))
+        db.add(RobotChatMessage(session_id=sid, role="assistant", content="好的，已记录"))
+        db.commit()
+        with self._chat_client_mock({
+            "memorable": True, "title": "口径以管理人报告为准",
+            "tags": ["口径"], "scopes": ["chat"], "content": "用户确认：口径以管理人报告章节为准。",
+        }):
+            name = await memory_service.propose_from_chat(str(sid))
+        assert name and name.endswith(".md")
+        item = memory_service.read_memory(name)
+        assert item["state"] == "pending"
+        assert item["source"]["type"] == "chat_feedback"
+
+    async def test_not_memorable_writes_nothing(self, mem_root, db):
+        from app.models.models import RobotChatMessage
+        import uuid as _u
+        sid = _u.uuid4()
+        db.add(RobotChatMessage(session_id=sid, role="user", content="你好"))
+        db.commit()
+        with self._chat_client_mock({"memorable": False}):
+            assert await memory_service.propose_from_chat(str(sid)) is None
+        assert memory_service.list_memories("pending") == []
+
+    async def test_in_flight_guard(self, mem_root, db):
+        import uuid as _u
+        sid = str(_u.uuid4())
+        memory_service._PROPOSE_IN_FLIGHT.add(sid)
+        try:
+            with pytest.raises(memory_service.ProposeInFlight):
+                await memory_service.propose_from_chat(sid)
+        finally:
+            memory_service._PROPOSE_IN_FLIGHT.discard(sid)
+
+    async def test_issue_propose_swallows_errors(self, mem_root):
+        with self._chat_client_mock({"memorable": True, "title": "t", "tags": [], "scopes": [], "content": "c"}):
+            # 不存在的 issue：内部异常被吞掉，不抛出
+            await memory_service.propose_from_issue("00000000-0000-0000-0000-000000000000")
