@@ -9,6 +9,7 @@ import re
 from ..core.config import settings
 from ..core.llm_client import get_chat_client, get_audit_client, LLMClientError
 from . import kg_service
+from .memory_service import load_memory_block
 
 logger = logging.getLogger(__name__)
 
@@ -103,6 +104,11 @@ def build_chat_context(
             "role": "system",
             "content": f"相关审核规则：\n{rules_text}",
         })
+
+    # 工作记忆（LLM 生成物，已 XML 隔离；空串时跳过）
+    memory_block = load_memory_block("chat")
+    if memory_block:
+        messages.append({"role": "system", "content": memory_block})
 
     # 对话历史
     if history:
