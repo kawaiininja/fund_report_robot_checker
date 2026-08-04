@@ -268,6 +268,9 @@ describe('RulesView.vue', () => {
       filename: '账务数据提取规则表.xlsx'
     })
     ;(listAccountRules as any).mockResolvedValue({ sheet: '账务数据提取规则', headers: [], items: [], total: 0 })
+    // 覆盖 beforeEach 默认的 _global activeTab，让 activeTab 保持初始默认值 classification
+    // 只有深链映射分支真正执行时，断言才能通过
+    ;(listStates as any).mockResolvedValue({ states: [] })
     mockRoute.query = { tab: 'accountExtraction' }
 
     const wrapper = mount(RulesView, {
@@ -277,7 +280,8 @@ describe('RulesView.vue', () => {
 
     expect(wrapper.find('.tab-item.active').text()).toContain('Mock 数据提取')
     const acctChip = wrapper.findAll('.sub-cat-chip').find(c => c.text().includes('账务数据提取规则'))
-    expect(acctChip?.classes()).toContain('active')
+    expect(acctChip).toBeDefined()
+    expect(acctChip!.classes()).toContain('active')
   })
 
   it('calls account-extraction export API when acct chip is active', async () => {
@@ -300,6 +304,7 @@ describe('RulesView.vue', () => {
     await new Promise(resolve => setTimeout(resolve, 150))
 
     const exportBtn = wrapper.findAll('.btn').find(b => b.text().includes('导出'))
+    expect(exportBtn).toBeDefined()
     await exportBtn!.trigger('click')
     expect(acctApi.exportAccountRuleSheet).toHaveBeenCalledWith('账务数据提取规则')
   })

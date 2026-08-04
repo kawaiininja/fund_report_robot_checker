@@ -94,7 +94,7 @@ cd backend
 python3 -m py_compile scripts/seed_page_modules.py && python3 scripts/seed_page_modules.py 2>&1 | tail -1
 ```
 
-Expected: `Seed complete: Inserted 0 modules, updated existing, deactivated 1 deprecated.`（deactivated 可能为 0——若运行中的 dev 后端已先行执行，则以下一步查库结果为准）
+Expected: `Seed complete: ... deactivated N deprecated.`（N 取决于目标环境中 textAudit 与 accountExtraction 两项此前是否已停用，以 Step 4 查库结果为准）
 
 - [ ] **Step 4: 查库验证**
 
