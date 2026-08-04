@@ -78,7 +78,7 @@ def create_memory(
     memory_service.rebuild_index()
     memory_service.invalidate_memory_cache()
     log_action(db, user_id=current_user.id, action="create_memory", target_type="memory",
-               target_id=name, new_value={"title": body.title, "scopes": body.scopes})
+               target_id=name, new_value={"title": body.title, "tags": body.tags, "scopes": body.scopes})
     db.commit()
     return {"name": name}
 

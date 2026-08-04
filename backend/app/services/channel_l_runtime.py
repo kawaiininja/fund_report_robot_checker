@@ -116,7 +116,11 @@ _DISCOVER_GUARD_DIRECTIVE = (
 
 
 def _append_memory_block(system_content: str) -> str:
-    """工作记忆注入（锁定顺序：护栏 → 技能 system prompt → 记忆块）。空块原样返回。"""
+    """工作记忆注入：在传入的 system_content 末尾追加隔离的记忆块，空块原样返回。
+
+    本 helper 只负责追加记忆块，不保证「护栏 → 技能 system prompt → 记忆块」的
+    锁定顺序；调用方需要在适用该顺序的路径（如 discover）自行将护栏指令前置。
+    """
     block = load_memory_block("channel_l")
     return f"{system_content}\n\n{block}" if block else system_content
 
