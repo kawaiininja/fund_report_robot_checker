@@ -28,6 +28,7 @@ from dataclasses import replace
 
 from ..core.config import settings
 from ..core.llm_client import get_llm_client, LLMClient, LLMClientError
+from .memory_service import load_memory_block
 from .prompt_assembler import (
     TextAuditSnapshot,
     build_cross_check_prompt,
@@ -223,8 +224,12 @@ async def _audit_single_section(
         input_tokens = LLMClient.estimate_tokens(prompt)
         max_tokens = min(2048, max(512, input_tokens // 3))
 
+        memory_block = load_memory_block("text_audit")
+        messages = ([{"role": "system", "content": memory_block}] if memory_block else []) + [
+            {"role": "user", "content": prompt}
+        ]
         response = await client.chat_json(
-            [{"role": "user", "content": prompt}],
+            messages,
             temperature=0.1,
             max_tokens=max_tokens,
             timeout=llm_timeout_sec,
@@ -321,8 +326,12 @@ async def _audit_cross_section_consistency(
         input_tokens = LLMClient.estimate_tokens(prompt)
         max_tokens = min(1024, max(256, input_tokens // 4))
 
+        memory_block = load_memory_block("text_audit")
+        messages = ([{"role": "system", "content": memory_block}] if memory_block else []) + [
+            {"role": "user", "content": prompt}
+        ]
         response = await client.chat_json(
-            [{"role": "user", "content": prompt}],
+            messages,
             temperature=0.1,
             max_tokens=max_tokens,
             timeout=llm_timeout_sec,
