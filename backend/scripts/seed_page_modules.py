@@ -81,7 +81,11 @@ MODULES_DATA = [
                 "pageSize": {"type": "integer", "default": 20},
                 "search": {"type": "string", "default": ""},
                 "reportType": {"type": "string", "default": ""},
-                "columnVisibility": {"type": "object", "default": {}}
+                "columnVisibility": {"type": "object", "default": {}},
+                "acctActiveSheet": {"type": "string", "default": ""},
+                "acctPage": {"type": "integer", "default": 1},
+                "acctSearch": {"type": "string", "default": ""},
+                "acctColumnVisibility": {"type": "object", "default": {}}
             }
         }
     },
@@ -103,13 +107,16 @@ MODULES_DATA = [
             }
         }
     },
+    # ---- 能力中心页 (page_key=capability_center) ----
+    # 文字审核模块自 rules_engine 迁入；注册表条目是视图状态持久化的前提
+    # （后端 upsert/patch_state 会校验模块存在且 is_active=true）。
     {
-        "page_key": "rules_engine",
+        "page_key": "capability_center",
         "module_key": "textAudit",
         "display_name": "文字审核",
         "icon": "✍️",
         "rule_kind": None,
-        "sort_order": 50,
+        "sort_order": 20,
         "config_schema": {
             "type": "object",
             "properties": {
@@ -232,12 +239,21 @@ MODULES_DATA = [
     },
 ]
 
+# 已迁移出原页面的历史模块（不在 MODULES_DATA 中）：seed 时将其置为停用，
+# 防止注册表残留模块在前端 tab 栏形成无内容的幽灵入口。
+# - rules_engine/textAudit：文字审核模块已迁入能力中心页（/capabilities）
+# - rules_engine/accountExtraction：账务提取已并入数据提取 tab（前端合并，2026-08-04）
+DEPRECATED_MODULES = [
+    ("rules_engine", "textAudit"),
+    ("rules_engine", "accountExtraction"),
+]
+
 def seed_modules(db: Session = None):
     should_close = False
     if db is None:
         db = SessionLocal()
         should_close = True
-        
+
     try:
         inserted = 0
         for data in MODULES_DATA:
@@ -253,8 +269,18 @@ def seed_modules(db: Session = None):
                 # Update existing
                 for k, v in data.items():
                     setattr(existing, k, v)
+        deactivated = 0
+        for page_key, module_key in DEPRECATED_MODULES:
+            stale = db.query(PageModuleRegistry).filter(
+                PageModuleRegistry.page_key == page_key,
+                PageModuleRegistry.module_key == module_key,
+                PageModuleRegistry.is_active == True,
+            ).first()
+            if stale:
+                stale.is_active = False
+                deactivated += 1
         db.commit()
-        print(f"Seed complete: Inserted {inserted} modules, updated existing.")
+        print(f"Seed complete: Inserted {inserted} modules, updated existing, deactivated {deactivated} deprecated.")
     except Exception as e:
         db.rollback()
         print(f"Error seeding modules: {e}")
