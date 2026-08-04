@@ -4,6 +4,7 @@ import { marked } from 'marked'
 import DOMPurify from 'dompurify'
 import { useAppStore } from '@/stores/app'
 import { useAuditStore } from '@/stores/audit'
+import { proposeFromChat } from '@/api/memory'
 import { DAILY_BRIEF_PROMPT } from '@/views/analytics/formatDailyBrief'
 
 const appStore = useAppStore()
@@ -16,6 +17,27 @@ const deletingSessionId = ref<string | null>(null)
 const historyError = ref('')
 const sessionsLoading = ref(false)
 const collapsedDates = ref<Set<string>>(new Set())
+
+const memoryProposing = ref(false)
+const memoryHint = ref('')
+
+async function proposeMemory() {
+  const sid = auditStore.robotSessionId
+  if (!sid || memoryProposing.value) return
+  memoryProposing.value = true
+  try {
+    const res = await proposeFromChat(sid)
+    memoryHint.value = res.proposed
+      ? '已提炼为待确认记忆，请到能力中心「我的记忆」确认'
+      : '本次对话没有可沉淀的经验'
+  } catch (e: any) {
+    memoryHint.value = e?.response?.status === 409
+      ? '正在提炼中，请稍候'
+      : (e?.response?.data?.detail || '提炼失败，请重试')
+  } finally {
+    memoryProposing.value = false
+  }
+}
 
 // ---- 日期分组 ----
 
@@ -382,6 +404,7 @@ onUnmounted(() => {
       </div>
       <div class="h-actions">
         <div class="h-btn" title="历史会话" @click="toggleHistory">🕐</div>
+        <div class="h-btn mem-propose-btn" title="提炼为记忆" @click="proposeMemory">🧠</div>
         <div class="h-btn" title="新对话" @click="auditStore.newRobotChat">✚</div>
         <div class="h-btn h-close" title="关闭" @click="appStore.toggleRobotChat">✕</div>
       </div>
@@ -390,6 +413,7 @@ onUnmounted(() => {
       <span class="triage-label">正在排查：{{ auditStore.robotPanelIssueTitle || '未命名问题' }}</span>
       <span class="triage-clear" title="清除排查绑定" @click="auditStore.setRobotPanelIssueId(null)">✕</span>
     </div>
+    <div v-if="memoryHint" class="memory-hint" @click="memoryHint = ''">{{ memoryHint }} ✕</div>
     <div class="robot-chat-body" ref="chatBody">
       <template v-for="(msg, idx) in auditStore.robotMessages" :key="idx">
         <div v-if="msg.role === 'system'" class="robot-sysnote">{{ msg.content }}</div>
@@ -1217,5 +1241,15 @@ onUnmounted(() => {
 }
 .triage-clear:hover {
   opacity: 1;
+}
+
+.memory-hint {
+  font-size: 12px;
+  color: #409eff;
+  padding: 4px 12px;
+  cursor: pointer;
+  background: #ecf5ff;
+  border-radius: 6px;
+  margin: 4px 8px;
 }
 </style>

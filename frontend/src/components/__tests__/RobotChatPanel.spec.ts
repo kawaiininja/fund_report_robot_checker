@@ -22,9 +22,13 @@ vi.mock('@/api/issue', () => ({
 vi.mock('@/api/analytics', () => ({
   getSummary: vi.fn(),
 }))
+vi.mock('@/api/memory', () => ({
+  proposeFromChat: vi.fn().mockResolvedValue({ proposed: true, name: 'x.md' }),
+}))
 
 import RobotChatPanel from '@/components/RobotChatPanel.vue'
 import { useAuditStore } from '@/stores/audit'
+import { proposeFromChat } from '@/api/memory'
 
 describe('RobotChatPanel – 排查上下文胶囊', () => {
   beforeEach(() => {
@@ -49,5 +53,33 @@ describe('RobotChatPanel – 排查上下文胶囊', () => {
     await wrapper.find('.triage-clear').trigger('click')
     expect(store.robotPanelIssueId).toBeNull()
     expect(wrapper.find('.triage-context').exists()).toBe(false)
+  })
+})
+
+describe('RobotChatPanel – 提炼为记忆', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    localStorage.clear()
+    vi.clearAllMocks()
+  })
+
+  it('点击 🧠 调用 proposeFromChat 并提示成功', async () => {
+    const store = useAuditStore()
+    store.robotSessionId = 'sid-1'
+    const wrapper = mount(RobotChatPanel)
+    await wrapper.find('.mem-propose-btn').trigger('click')
+    await new Promise((r) => setTimeout(r, 10))
+    expect(proposeFromChat).toHaveBeenCalledWith('sid-1')
+    expect(wrapper.find('.memory-hint').text()).toContain('我的记忆')
+  })
+
+  it('409 时提示正在提炼中', async () => {
+    ;(proposeFromChat as ReturnType<typeof vi.fn>).mockRejectedValueOnce({ response: { status: 409 } })
+    const store = useAuditStore()
+    store.robotSessionId = 'sid-1'
+    const wrapper = mount(RobotChatPanel)
+    await wrapper.find('.mem-propose-btn').trigger('click')
+    await new Promise((r) => setTimeout(r, 10))
+    expect(wrapper.find('.memory-hint').text()).toContain('正在提炼中')
   })
 })
