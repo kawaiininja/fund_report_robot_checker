@@ -85,4 +85,23 @@ describe('MemoryPanel', () => {
     expect(getMemory).toHaveBeenCalledWith(ITEM.name)
     expect(wrapper.text()).toContain('正文内容')
   })
+
+  it('归档按钮文字按状态区分：待确认显示「废弃」，已生效显示「归档」', async () => {
+    ;(getMemory as ReturnType<typeof vi.fn>).mockResolvedValue({ ...ITEM, content: '正文内容', state: 'pending' })
+    const wrapper = mountPanel()
+    await new Promise((r) => setTimeout(r, 10))
+    await wrapper.find('.mem-item').trigger('click')
+    await new Promise((r) => setTimeout(r, 10))
+    expect(wrapper.find('.mem-archive').text()).toContain('废弃')
+    expect(wrapper.find('.mem-archive').text()).not.toContain('归档')
+
+    const confirmedChip = wrapper.findAll('.mem-chip').find((c) => c.text().includes('已生效'))
+    ;(getMemory as ReturnType<typeof vi.fn>).mockResolvedValue({ ...ITEM, content: '正文内容', state: 'confirmed' })
+    await confirmedChip!.trigger('click')
+    await new Promise((r) => setTimeout(r, 10))
+    await wrapper.find('.mem-item').trigger('click')
+    await new Promise((r) => setTimeout(r, 10))
+    expect(wrapper.find('.mem-archive').text()).toContain('归档')
+    expect(wrapper.find('.mem-archive').text()).not.toContain('废弃')
+  })
 })

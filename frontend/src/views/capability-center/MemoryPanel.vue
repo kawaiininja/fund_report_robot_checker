@@ -74,12 +74,12 @@ async function handleConfirm(item: MemoryItem) {
 async function handleArchive(item: MemoryItem) {
   try {
     await archiveMemory(item.name)
-    toast?.success?.('记忆已废弃')
+    toast?.success?.(state.value === 'confirmed' ? '记忆已归档' : '记忆已废弃')
     detail.value = null
     emit('mutated')
     load()
   } catch (e) {
-    toast?.error?.('废弃失败，请刷新后重试')
+    toast?.error?.(state.value === 'confirmed' ? '归档失败，请刷新后重试' : '废弃失败，请刷新后重试')
   }
 }
 
@@ -164,7 +164,7 @@ onMounted(load)
         <div class="mem-actions" v-if="props.canEdit">
           <button v-if="state === 'pending'" class="mem-btn mem-confirm" @click="handleConfirm(item)">✓ 确认生效</button>
           <button class="mem-btn" @click="openEdit">编辑</button>
-          <button v-if="state !== 'archived'" class="mem-btn mem-archive" @click="handleArchive(item)">✗ 废弃</button>
+          <button v-if="state !== 'archived'" class="mem-btn mem-archive" @click="handleArchive(item)">{{ state === 'confirmed' ? '归档' : '✗ 废弃' }}</button>
         </div>
       </div>
     </div>
