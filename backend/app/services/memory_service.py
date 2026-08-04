@@ -190,11 +190,73 @@ def rebuild_index() -> None:
     _write_atomic(_state_dir("confirmed") / INDEX_FILENAME, "\n".join(lines) + "\n")
 
 
-# ---------- 注入块（Task 2 完整实现，此处先占位） ----------
+# ---------- 注入块 ----------
+
+_cache: dict[str, tuple[float, str]] = {}
+_CACHE_TTL_SEC = 60
+
 
 def invalidate_memory_cache() -> None:
-    pass
+    _cache.clear()
+
+
+def _budget_for(scope: str) -> int:
+    """SystemConfig 键 memory_inject_max_chars_<scope> 可覆盖默认预算；任何异常回退默认。"""
+    default = _DEFAULT_BUDGETS.get(scope, 4000)
+    try:
+        from ..core.database import SessionLocal
+        from ..models.models import SystemConfig
+        db = SessionLocal()
+        try:
+            row = db.query(SystemConfig).filter(
+                SystemConfig.key == f"memory_inject_max_chars_{scope}"
+            ).first()
+            if row and str(row.value).isdigit():
+                return max(500, int(row.value))
+        finally:
+            db.close()
+    except Exception:
+        pass
+    return default
 
 
 def load_memory_block(scope: str) -> str:
-    return ""
+    """读取 confirmed/ 中 scopes 含该场景的记忆全文，拼成 XML 隔离的 prompt 片段。
+    无记忆/目录异常返回 ""（调用方跳过注入，不改变现有行为）。"""
+    if scope not in MEMORY_SCOPES:
+        return ""
+    hit = _cache.get(scope)
+    if hit and time.monotonic() - hit[0] < _CACHE_TTL_SEC:
+        return hit[1]
+    block = ""
+    try:
+        budget = _budget_for(scope)
+        parts: list[str] = []
+        used = 0
+        skipped = 0
+        d = _state_dir("confirmed")
+        files = sorted(
+            [f for f in d.iterdir() if f.suffix == ".md" and f.name != INDEX_FILENAME],
+            key=lambda f: f.stat().st_mtime,
+            reverse=True,  # 新记忆优先
+        )
+        for f in files:
+            item = _parse(f)
+            if scope not in item["scopes"]:
+                continue
+            chunk = f"### {item['title']}\n{item['content']}"
+            if used + len(chunk) > budget:
+                skipped += 1
+                continue
+            parts.append(chunk)
+            used += len(chunk)
+        if parts:
+            body = "\n\n".join(parts)
+            if skipped:
+                body += f"\n\n（另有 {skipped} 条记忆因长度限制未加载）"
+            block = f"{_MEMORY_GUIDE}\n<MEMORY_BEGIN>\n{body}\n<MEMORY_END>"
+        _cache[scope] = (time.monotonic(), block)  # 仅成功路径写缓存
+    except Exception as e:
+        logger.warning("加载记忆失败 scope=%s: %s", scope, e)
+        return ""  # 异常结果不缓存，下次调用立即重试
+    return block

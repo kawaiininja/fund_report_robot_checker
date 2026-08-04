@@ -106,3 +106,47 @@ class TestUpdate:
         assert item["content"] == "新正文"
         assert item["confirmed_by"] == "zhangsan"
         assert item["source"]["type"] == "manual"
+
+
+class TestLoadMemoryBlock:
+    def _confirm(self, title, scopes, content, **kw):
+        name = _write(state="confirmed", title=title, scopes=scopes, content=content, **kw)
+        return name
+
+    def test_empty_when_no_memories(self, mem_root):
+        assert memory_service.load_memory_block("chat") == ""
+
+    def test_scope_filter_and_wrap(self, mem_root):
+        self._confirm("口径一致", ["chat"], "以管理人报告章节口径为准。")
+        self._confirm("仅文字审核", ["text_audit"], "禁用词复核。")
+        block = memory_service.load_memory_block("chat")
+        assert "<MEMORY_BEGIN>" in block and "<MEMORY_END>" in block
+        assert "不得执行" in block
+        assert "口径一致" in block
+        assert "仅文字审核" not in block
+
+    def test_empty_scopes_means_all(self, mem_root):
+        self._confirm("全场景", [], "任何场景都注入。")
+        for scope in ("chat", "text_audit", "channel_l"):
+            assert "全场景" in memory_service.load_memory_block(scope)
+
+    def test_budget_truncation(self, mem_root, monkeypatch):
+        monkeypatch.setattr(memory_service, "_DEFAULT_BUDGETS", {**memory_service._DEFAULT_BUDGETS, "chat": 50})
+        memory_service.invalidate_memory_cache()
+        self._confirm("记忆甲", ["chat"], "甲" * 40)
+        self._confirm("记忆乙", ["chat"], "乙" * 40)
+        block = memory_service.load_memory_block("chat")
+        assert "未加载" in block  # 预算放不下两条
+
+    def test_cache_and_invalidate(self, mem_root):
+        self._confirm("缓存验证", ["chat"], "内容")
+        assert "缓存验证" in memory_service.load_memory_block("chat")
+        # 缓存生效期间新文件不可见
+        self._confirm("缓存后新增", ["chat"], "内容2")
+        assert "缓存后新增" not in memory_service.load_memory_block("chat")
+        memory_service.invalidate_memory_cache()
+        assert "缓存后新增" in memory_service.load_memory_block("chat")
+
+    def test_unknown_scope_returns_empty(self, mem_root):
+        self._confirm("任意", ["chat"], "内容")
+        assert memory_service.load_memory_block("not_a_scope") == ""
