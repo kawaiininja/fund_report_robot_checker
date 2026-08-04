@@ -2,6 +2,8 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { mount, VueWrapper } from '@vue/test-utils'
 import CapabilityCenterView from '../CapabilityCenterView.vue'
 import { getSystemConfig, updateSystemConfig } from '@/api/admin'
+import { listTextAuditRules, previewTextAuditPrompt } from '@/api/textAuditConfig'
+import { listMemories } from '@/api/memory'
 
 vi.mock('@/api/admin', () => ({
   getSystemConfig: vi.fn().mockResolvedValue({ items: [] }),
@@ -16,6 +18,44 @@ vi.mock('@/api/channelL', () => ({
   listRuns: vi.fn().mockResolvedValue([])
 }))
 
+vi.mock('@/api/textAuditConfig', () => ({
+  listTextAuditRules: vi.fn().mockResolvedValue({ items: [] }),
+  createTextAuditRule: vi.fn().mockResolvedValue({}),
+  updateTextAuditRule: vi.fn().mockResolvedValue({}),
+  deleteTextAuditRule: vi.fn().mockResolvedValue({}),
+  batchImportBannedWords: vi.fn().mockResolvedValue({ created: [], skipped: [] }),
+  listTextAuditPromptSegments: vi.fn().mockResolvedValue({ items: [] }),
+  createTextAuditPromptSegment: vi.fn().mockResolvedValue({}),
+  updateTextAuditPromptSegment: vi.fn().mockResolvedValue({}),
+  deleteTextAuditPromptSegment: vi.fn().mockResolvedValue({}),
+  listTextAuditExecParams: vi.fn().mockResolvedValue({ items: [] }),
+  updateTextAuditExecParams: vi.fn().mockResolvedValue({}),
+  deleteTextAuditExecParam: vi.fn().mockResolvedValue({}),
+  previewTextAuditPrompt: vi.fn().mockResolvedValue({ revision: 'test-rev', prompt: 'prompt-body' })
+}))
+
+vi.mock('@/api/pageConfig', () => ({
+  listModules: vi.fn().mockResolvedValue({ pageKey: 'capability_center', modules: [] }),
+  listStates: vi.fn().mockResolvedValue({ states: [] }),
+  patchState: vi.fn().mockResolvedValue({ version: 1 }),
+  getState: vi.fn().mockResolvedValue(null),
+  getDraft: vi.fn().mockResolvedValue(null),
+  upsertDraft: vi.fn().mockResolvedValue({ version: 1 }),
+  deleteDraft: vi.fn().mockResolvedValue({}),
+  extractConflictError: vi.fn().mockReturnValue(null)
+}))
+
+vi.mock('@/api/memory', () => ({
+  listMemories: vi.fn().mockResolvedValue({ items: [], total: 0 }),
+  getMemory: vi.fn(),
+  createMemory: vi.fn(),
+  updateMemory: vi.fn(),
+  confirmMemory: vi.fn(),
+  archiveMemory: vi.fn(),
+  deleteMemory: vi.fn(),
+  proposeFromChat: vi.fn(),
+}))
+
 const mountChannelsTab = async (
   configItems: { key: string; value: string }[]
 ): Promise<VueWrapper> => {
@@ -26,7 +66,7 @@ const mountChannelsTab = async (
     }
   })
 
-  const channelsTab = wrapper.findAll('.tab-item').find((t) => t.text().includes('审核通道'))
+  const channelsTab = wrapper.findAll('.tab-item').find((t) => t.text().includes('我的能力圈'))
   expect(channelsTab).toBeDefined()
   await channelsTab!.trigger('click')
   await new Promise((resolve) => setTimeout(resolve, 10))
@@ -40,20 +80,44 @@ const isChannelChecked = (wrapper: VueWrapper, labelText: string): boolean => {
 }
 
 describe('能力中心：tab 结构', () => {
-  it('包含「审核通道」与「审文技能」两个 tab', async () => {
+  it('包含「我的能力圈」「文字审核」「审文SKILLS」「我的记忆」四个 tab', async () => {
     const wrapper = mount(CapabilityCenterView, {
       global: {
         provide: { toast: { success: vi.fn(), error: vi.fn() } }
       }
     })
     const tabTexts = wrapper.findAll('.tab-item').map((t) => t.text())
-    expect(tabTexts.some((t) => t.includes('审核通道'))).toBe(true)
-    expect(tabTexts.some((t) => t.includes('审文技能'))).toBe(true)
-    expect(tabTexts).toHaveLength(2)
+    expect(tabTexts.some((t) => t.includes('我的能力圈'))).toBe(true)
+    expect(tabTexts.some((t) => t.includes('文字审核'))).toBe(true)
+    expect(tabTexts.some((t) => t.includes('审文SKILLS'))).toBe(true)
+    expect(tabTexts.some((t) => t.includes('我的记忆'))).toBe(true)
+    expect(tabTexts).toHaveLength(4)
+    // 文字审核位于我的能力圈与审文SKILLS之间；我的记忆在最后
+    const idxChannels = tabTexts.findIndex((t) => t.includes('我的能力圈'))
+    const idxTextAudit = tabTexts.findIndex((t) => t.includes('文字审核'))
+    const idxSkills = tabTexts.findIndex((t) => t.includes('审文SKILLS'))
+    const idxMemory = tabTexts.findIndex((t) => t.includes('我的记忆'))
+    expect(idxChannels).toBeLessThan(idxTextAudit)
+    expect(idxTextAudit).toBeLessThan(idxSkills)
+    expect(idxSkills).toBeLessThan(idxMemory)
+  })
+
+  it('「我的记忆」tab 渲染 MemoryPanel 并显示待确认角标', async () => {
+    ;(listMemories as ReturnType<typeof vi.fn>).mockResolvedValue({ items: [], total: 3 })
+    const wrapper = mount(CapabilityCenterView, {
+      global: { provide: { toast: { success: vi.fn(), error: vi.fn() } } },
+    })
+    await new Promise((r) => setTimeout(r, 10))
+    const tab = wrapper.findAll('.tab-item').find((t) => t.text().includes('我的记忆'))
+    expect(tab).toBeDefined()
+    expect(tab!.text()).toContain('(3)')
+    await tab!.trigger('click')
+    await new Promise((r) => setTimeout(r, 10))
+    expect(wrapper.find('.memory-panel').exists()).toBe(true)
   })
 })
 
-describe('能力中心 审核通道：L fail-closed / U·B·C fail-open', () => {
+describe('能力中心 我的能力圈：L fail-closed / U·B·C fail-open', () => {
   beforeEach(() => {
     vi.clearAllMocks()
   })
@@ -112,7 +176,7 @@ describe('能力中心 审核通道：L fail-closed / U·B·C fail-open', () => 
   })
 })
 
-describe('能力中心 审核通道：L 按需触发子开关（audit_channel_l_ondemand_enabled）', () => {
+describe('能力中心 我的能力圈：L 按需触发子开关（audit_channel_l_ondemand_enabled）', () => {
   beforeEach(() => {
     vi.clearAllMocks()
   })
@@ -202,5 +266,45 @@ describe('能力中心：导航与路由接入', () => {
     expect(record!.path).toBe('/capabilities')
     expect(record!.meta.requiredRole).toBe('admin')
     expect(record!.meta.title).toBe('能力中心')
+  })
+})
+
+describe('能力中心 文字审核：配置加载与预览', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+  })
+
+  const mountTextAuditTab = async (): Promise<VueWrapper> => {
+    const wrapper = mount(CapabilityCenterView, {
+      global: {
+        provide: { toast: { success: vi.fn(), error: vi.fn() } }
+      }
+    })
+    // 等待 onMounted 完成且视图状态 hydration 关闭（100ms 定时器）
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    const textAuditTab = wrapper.findAll('.tab-item').find((t) => t.text().includes('文字审核'))
+    expect(textAuditTab).toBeDefined()
+    await textAuditTab!.trigger('click')
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    return wrapper
+  }
+
+  it('切到文字审核 tab：加载配置（测试环境无 pinia 时为只读模式）', async () => {
+    const wrapper = await mountTextAuditTab()
+    expect(listTextAuditRules).toHaveBeenCalledWith('')
+    expect(wrapper.text()).toContain('文字审核配置（通道 C）')
+    expect(wrapper.text()).toContain('只读模式')
+  })
+
+  it('切到提示词子面板时加载 prompt 预览', async () => {
+    const wrapper = await mountTextAuditTab()
+    const promptsChip = wrapper.findAll('.sub-cat-chip').find((c) => c.text().includes('提示词与参数'))
+    expect(promptsChip).toBeDefined()
+    await promptsChip!.trigger('click')
+    // 预览加载有 500ms 防抖
+    await new Promise((resolve) => setTimeout(resolve, 700))
+    expect(previewTextAuditPrompt).toHaveBeenCalledWith('', 'sec1')
+    expect(wrapper.find('.text-audit-preview-text').exists()).toBe(true)
+    expect(wrapper.find('.text-audit-preview-text').text()).toBe('prompt-body')
   })
 })
