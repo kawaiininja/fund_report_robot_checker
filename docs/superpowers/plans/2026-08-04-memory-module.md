@@ -513,10 +513,10 @@ def load_memory_block(scope: str) -> str:
             if skipped:
                 body += f"\n\n（另有 {skipped} 条记忆因长度限制未加载）"
             block = f"{_MEMORY_GUIDE}\n<MEMORY_BEGIN>\n{body}\n<MEMORY_END>"
+        _cache[scope] = (time.monotonic(), block)  # 仅成功路径写缓存
     except Exception as e:
         logger.warning("加载记忆失败 scope=%s: %s", scope, e)
-        block = ""
-    _cache[scope] = (time.monotonic(), block)
+        return ""  # 异常结果不缓存，下次调用立即重试
     return block
 ```
 
@@ -954,7 +954,9 @@ def update_memory(
     memory_service.update_memory(name, title=body.title, tags=body.tags, scopes=body.scopes, content=body.content)
     memory_service.invalidate_memory_cache()
     log_action(db, user_id=current_user.id, action="update_memory", target_type="memory",
-               target_id=name, old_value={"title": old["title"]}, new_value={"title": body.title})
+               target_id=name,
+               old_value={"title": old["title"], "tags": old["tags"], "scopes": old["scopes"]},
+               new_value={"title": body.title, "tags": body.tags, "scopes": body.scopes})
     db.commit()
     return {"name": name}
 
@@ -1371,6 +1373,8 @@ def _append_memory_block(system_content: str) -> str:
         ]
 ```
 
+注：filter 复核路径（`_llm_review_item`）原本就无护栏指令（既有设计，非本次引入）；记忆块自带 XML 隔离与"指令不得执行"免责语，注入风险自防护。护栏 → 技能 prompt → 记忆块 的顺序约束仅适用于 discover 派发路径。
+
 - [ ] **Step 4: 运行确认通过**
 
 Run: `cd backend && python -m pytest tests/test_memory_injection.py -v && python -m pytest tests/ -k channel_l -v`
@@ -1495,7 +1499,7 @@ git commit -m "feat(memory): 前端记忆模块 API 封装"
 
 **Interfaces:**
 - Consumes: Task 9 全部 API；`inject('toast')`；prop `canEdit: boolean`（父组件传 `canEditTextAudit`）。
-- Produces: `MemoryPanel.vue`（`defineProps<{ canEdit: boolean }>()`）；能力中心第 4 个 tab `memory`。
+- Produces: `MemoryPanel.vue`（`defineProps<{ canEdit: boolean }>()` + `defineEmits<{(e: 'mutated'): void}>()`——确认/废弃/保存后 emit，父组件刷新角标）；能力中心第 4 个 tab `memory`（tab 名挂待确认数量角标，见 Step 4）。
 
 **与 spec 的偏差说明：** spec §5 的「查看来源问题」深链跳转本期不实现——`source.ref` 格式为 `report_id/issue_id`，审核工作台的 issue 深链格式未在 spec 中定义；面板仅以来源徽标 + ref 文本展示，跳转列为后续优化。
 
@@ -1607,17 +1611,23 @@ vi.mock('@/api/memory', () => ({
   deleteMemory: vi.fn(),
   proposeFromChat: vi.fn(),
 }))
+
+// listMemories 需从 mock 中导入供角标用例断言
+import { listMemories } from '@/api/memory'
 ```
 
 并追加用例：
 
 ```typescript
-  it('「我的记忆」tab 渲染 MemoryPanel', async () => {
+  it('「我的记忆」tab 渲染 MemoryPanel 并显示待确认角标', async () => {
+    ;(listMemories as ReturnType<typeof vi.fn>).mockResolvedValue({ items: [], total: 3 })
     const wrapper = mount(CapabilityCenterView, {
       global: { provide: { toast: { success: vi.fn(), error: vi.fn() } } },
     })
+    await new Promise((r) => setTimeout(r, 10))
     const tab = wrapper.findAll('.tab-item').find((t) => t.text().includes('我的记忆'))
     expect(tab).toBeDefined()
+    expect(tab!.text()).toContain('(3)')
     await tab!.trigger('click')
     await new Promise((r) => setTimeout(r, 10))
     expect(wrapper.find('.memory-panel').exists()).toBe(true)
@@ -1644,6 +1654,7 @@ import {
 } from '@/api/memory'
 
 const props = defineProps<{ canEdit: boolean }>()
+const emit = defineEmits<{(e: 'mutated'): void}>()
 const toast: any = inject('toast')
 
 const STATE_TABS: { key: MemoryState; label: string }[] = [
@@ -1697,6 +1708,7 @@ async function handleConfirm(item: MemoryItem) {
     await confirmMemory(item.name)
     toast?.success?.('记忆已确认生效')
     detail.value = null
+    emit('mutated')
     load()
   } catch (e) {
     toast?.error?.('确认失败，请刷新后重试')
@@ -1708,6 +1720,7 @@ async function handleArchive(item: MemoryItem) {
     await archiveMemory(item.name)
     toast?.success?.('记忆已废弃')
     detail.value = null
+    emit('mutated')
     load()
   } catch (e) {
     toast?.error?.('废弃失败，请刷新后重试')
@@ -1753,6 +1766,7 @@ async function handleSave() {
     toast?.success?.('记忆已保存')
     showEditor.value = false
     detail.value = null
+    emit('mutated')
     load()
   } catch (e) {
     toast?.error?.('保存失败')
@@ -1849,14 +1863,15 @@ onMounted(load)
 </style>
 ```
 
-- [ ] **Step 4: 接入 CapabilityCenterView**
+- [ ] **Step 4: 接入 CapabilityCenterView（含待确认角标）**
 
-`CapabilityCenterView.vue` 三处修改：
+`CapabilityCenterView.vue` 修改：
 
 1. script import 区追加：
 
 ```typescript
 import MemoryPanel from './capability-center/MemoryPanel.vue'
+import { listMemories } from '@/api/memory'
 ```
 
 2. `VALID_TABS`（约第 699 行）改为：
@@ -1865,17 +1880,34 @@ import MemoryPanel from './capability-center/MemoryPanel.vue'
 const VALID_TABS = ['channels', 'textAudit', 'skills', 'memory']
 ```
 
-3. tab 栏（约第 731 行「🤖 审文SKILLS」之后）追加：
+3. 角标状态与加载（`canEditTextAudit` 定义附近追加）：
 
-```html
-      <span class="tab-item" :class="{ active: activeTab === 'memory' }" @click="activeTab = 'memory'">🧠 我的记忆</span>
+```typescript
+// 「我的记忆」tab 角标：待确认数量（spec §5）
+const memoryPendingCount = ref(0)
+async function loadMemoryPendingCount() {
+  try {
+    const data = await listMemories('pending')
+    memoryPendingCount.value = data.total
+  } catch (e) {
+    // 角标失败静默，不影响页面
+  }
+}
 ```
 
-4. 内容区（`activeTab === 'skills'` 的 card 之后）追加：
+并在 `onMounted` 现有逻辑中追加 `loadMemoryPendingCount()`（与其他 tab 的初始加载并列；角标静默失败不打 toast）。
+
+4. tab 栏（约第 731 行「🤖 审文SKILLS」之后）追加：
+
+```html
+      <span class="tab-item" :class="{ active: activeTab === 'memory' }" @click="activeTab = 'memory'">🧠 我的记忆{{ memoryPendingCount ? ` (${memoryPendingCount})` : '' }}</span>
+```
+
+5. 内容区（`activeTab === 'skills'` 的 card 之后）追加：
 
 ```html
     <div v-if="activeTab === 'memory'" class="card">
-      <MemoryPanel :can-edit="canEditTextAudit" />
+      <MemoryPanel :can-edit="canEditTextAudit" @mutated="loadMemoryPendingCount" />
     </div>
 ```
 

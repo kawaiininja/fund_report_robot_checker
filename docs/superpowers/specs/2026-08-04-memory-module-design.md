@@ -122,7 +122,7 @@ propose_from_issue(issue, db) / propose_from_chat(session_id, db)
 - 列表项显示 title、tags、scopes（图标化：💬对话/✍️文字审核/🤖技能）、source.type 徽标、时间。
 - 详情正文一期用纯文本 pre 渲染，不引入新 markdown 依赖。
 - 编辑/新建弹窗：title、tags（逗号分隔）、scopes（多选 checkbox）、正文 textarea；frontmatter 由后端组装，前端不直接编辑 YAML。
-- 来源跳转：source 为 issue_resolution 时显示「查看来源问题」链接（跳审核工作台对应 issue）；chat_feedback 仅展示 session 标识。
+- 来源展示：source 为 issue_resolution 时显示「问题处理」徽标与 ref 文本（`report_id/issue_id`）；chat_feedback 仅展示 session 标识。深链跳转（跳审核工作台对应 issue）本期不实现，列为后续优化——工作台 issue 深链格式未定义。
 - 权限按 `canEditTextAudit` 同款计算属性（rule_admin+）控制按钮显隐；待确认数量在 tab 名挂角标。
 - 新增 `frontend/src/api/memory.ts` 封装接口；toast 复用现有 inject。
 - **机器人对话页/会话列表新增「提炼为记忆」按钮**（对话侧唯一提炼入口）：点击调用 `POST /api/memory/propose/chat`，toast 提示"已提交提炼，请到能力中心我的记忆确认"；提炼失败 toast 报错可重试。
@@ -153,7 +153,7 @@ def load_memory_block(scope: str) -> str:
 - **三个注入点（精确到函数）**：
   1. **机器人对话**：仅注入 `robot_service.build_chat_context`（通用对话路径，system prompt 末尾追加隔离记忆块）。`understand_query`（查询分类）、`build_kg_messages` / `build_data_messages`（KG/数据对话）、`call_llm_for_review`（问题复核）**不注入**。
   2. **通道 C 文字审核**：不动 `prompt_assembler`（其快照纯粹性：所有内容来自快照），也不改 prompt 文本。在 `text_auditor._audit_single_section` 与 `_audit_cross_section_consistency` 调用 `client.chat` 时，把隔离记忆块作为**独立 system 消息**放在 user prompt 之前（`[{"role":"system","content":memory_block},{"role":"user","content":prompt}]`）——三个通道的记忆统一以 system 角色注入，位置语义一致。
-  3. **通道 L 技能审核**（`channel_l_runtime`）：注入顺序锁定为 **不可信材料护栏指令 → 技能 system prompt → 隔离记忆块**（护栏无条件最前，与现有锁定规则一致；记忆块最后，作为参考层）。
+  3. **通道 L 技能审核**（`channel_l_runtime`）：discover 派发路径注入顺序锁定为 **不可信材料护栏指令 → 技能 system prompt → 隔离记忆块**（护栏无条件最前，与现有锁定规则一致；记忆块最后，作为参考层）。filter 复核路径（`_llm_review_item`）原本就无护栏指令（既有设计），记忆块直接附加在技能 system prompt 之后——记忆块自带 XML 隔离与免责语，注入风险自防护。
 - **降级**：目录不存在/读取失败 → 返回空串并记日志，审核/对话不因记忆模块出错而失败。
 - **缓存**：confirmed 内容按 scope 做进程内 60s TTL 缓存；确认/编辑/归档主动失效缓存。
 - **暂不做**：相关性检索、向量匹配（tags/scopes 已预留，可平滑升级）。
