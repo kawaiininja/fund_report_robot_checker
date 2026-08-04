@@ -2,7 +2,6 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { mount } from '@vue/test-utils'
 import RulesView from '../RulesView.vue'
 import { listModules, listStates, getDraft } from '@/api/pageConfig'
-import { previewTextAuditPrompt } from '@/api/textAuditConfig'
 
 // Mock dependencies
 vi.mock('@/api/pageConfig', () => ({
@@ -34,22 +33,9 @@ vi.mock('@/api/reconRules', () => ({
   listReconRules: vi.fn().mockResolvedValue({ data: [], total: 0 }),
 }))
 
-vi.mock('@/api/textAuditConfig', () => ({
-  listTextAuditRules: vi.fn().mockResolvedValue({ reportType: '', items: [] }),
-  createTextAuditRule: vi.fn(),
-  updateTextAuditRule: vi.fn(),
-  deleteTextAuditRule: vi.fn(),
-  batchImportBannedWords: vi.fn(),
-  listTextAuditPromptSegments: vi.fn().mockResolvedValue({ reportType: '', items: [] }),
-  createTextAuditPromptSegment: vi.fn(),
-  updateTextAuditPromptSegment: vi.fn(),
-  deleteTextAuditPromptSegment: vi.fn(),
-  listTextAuditExecParams: vi.fn().mockResolvedValue({ reportType: '', items: [] }),
-  updateTextAuditExecParams: vi.fn(),
-  deleteTextAuditExecParam: vi.fn(),
-  previewTextAuditPrompt: vi.fn().mockResolvedValue({
-    prompt: 'p', reportType: '', sectionId: 'sec1', revision: 1,
-  }),
+vi.mock('@/api/accountExtractionRules', () => ({
+  listAccountRuleSheets: vi.fn().mockResolvedValue([]),
+  listAccountRules: vi.fn().mockResolvedValue({ data: [], total: 0 }),
 }))
 
 describe('RulesView.vue', () => {
@@ -139,7 +125,7 @@ describe('RulesView.vue', () => {
 
     // Fallback tabs should be present
     const tabItems = wrapper.findAll('.tab-item')
-    expect(tabItems.length).toBe(7) // classification, fundInfo, extraction, reconciliation, formulaEditor, accountExtraction, textAudit
+    expect(tabItems.length).toBe(6) // classification, fundInfo, extraction, reconciliation, formulaEditor, accountExtraction（文字审核已迁至能力中心）
     expect(tabItems[0].text()).toContain('报告分类')
     // 公式编辑器应紧邻钩稽公式右侧
     const labels = tabItems.map(t => t.text())
@@ -210,27 +196,20 @@ describe('RulesView.vue', () => {
     expect((nameInput.element as HTMLInputElement).value).toBe('Draft Rule')
   })
 
-  it('loads prompt preview on direct textAudit entry with prompts sub-panel restored', async () => {
-    // 视图状态恢复：activeTab=textAudit 且 activeSubPanel=prompts
+  it('normalizes legacy _global.activeTab accountExtraction to extraction', async () => {
     ;(listStates as any).mockResolvedValue({
       states: [
-        { moduleKey: '_global', version: 1, stateData: { activeTab: 'textAudit' } },
-        { moduleKey: 'textAudit', version: 1, stateData: { reportType: '', activeSubPanel: 'prompts' } },
+        { moduleKey: '_global', version: 1, stateData: { activeTab: 'accountExtraction' } },
       ],
     })
 
     const wrapper = mount(RulesView, {
-      global: {
-        provide: {
-          toast: { success: vi.fn(), error: vi.fn() }
-        }
-      }
+      global: { provide: { toast: { success: vi.fn(), error: vi.fn(), warning: vi.fn() } } }
     })
-    expect(wrapper.exists()).toBe(true)
+    await new Promise(resolve => setTimeout(resolve, 150))
 
-    // 预览请求带 500ms debounce
-    await new Promise(resolve => setTimeout(resolve, 700))
-
-    expect(previewTextAuditPrompt).toHaveBeenCalled()
+    const activeTabItem = wrapper.find('.tab-item.active')
+    expect(activeTabItem.text()).toContain('Mock 数据提取')
   })
+
 })
