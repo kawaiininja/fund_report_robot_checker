@@ -3,7 +3,13 @@ import { mount } from '@vue/test-utils'
 import RulesView from '../RulesView.vue'
 import { listModules, listStates, getDraft } from '@/api/pageConfig'
 
+const mockRoute = vi.hoisted(() => ({ query: {} as Record<string, any> }))
+
 // Mock dependencies
+vi.mock('vue-router', () => ({
+  useRoute: () => mockRoute,
+}))
+
 vi.mock('@/api/pageConfig', () => ({
   listModules: vi.fn(),
   listStates: vi.fn(),
@@ -51,7 +57,8 @@ vi.mock('@/api/accountExtractionRules', () => ({
 describe('RulesView.vue', () => {
   beforeEach(() => {
     vi.clearAllMocks()
-    
+    mockRoute.query = {}
+
     // Provide a default mock implementation for listModules
     ;(listModules as any).mockResolvedValue({
       pageKey: 'rules_engine',
@@ -252,5 +259,70 @@ describe('RulesView.vue', () => {
     expect(acctIdx).toBeGreaterThan(-1)
     // 账务 chip 位于 3.1 之后（追加在 chip 行末尾）
     expect(acctIdx).toBe(chips.length - 1)
+  })
+
+  it('maps legacy ?tab=accountExtraction deep link to extraction tab with acct chip selected', async () => {
+    const { listAccountRuleSheets, listAccountRules } = await import('@/api/accountExtractionRules')
+    ;(listAccountRuleSheets as any).mockResolvedValue({
+      sheets: [{ name: '账务数据提取规则', rows: 12 }],
+      filename: '账务数据提取规则表.xlsx'
+    })
+    ;(listAccountRules as any).mockResolvedValue({ sheet: '账务数据提取规则', headers: [], items: [], total: 0 })
+    mockRoute.query = { tab: 'accountExtraction' }
+
+    const wrapper = mount(RulesView, {
+      global: { provide: { toast: { success: vi.fn(), error: vi.fn(), warning: vi.fn() } } }
+    })
+    await new Promise(resolve => setTimeout(resolve, 150))
+
+    expect(wrapper.find('.tab-item.active').text()).toContain('Mock 数据提取')
+    const acctChip = wrapper.findAll('.sub-cat-chip').find(c => c.text().includes('账务数据提取规则'))
+    expect(acctChip?.classes()).toContain('active')
+  })
+
+  it('calls account-extraction export API when acct chip is active', async () => {
+    const acctApi = await import('@/api/accountExtractionRules')
+    ;(acctApi.listAccountRuleSheets as any).mockResolvedValue({
+      sheets: [{ name: '账务数据提取规则', rows: 12 }],
+      filename: '账务数据提取规则表.xlsx'
+    })
+    ;(acctApi.listAccountRules as any).mockResolvedValue({ sheet: '账务数据提取规则', headers: [], items: [], total: 0 })
+    ;(listStates as any).mockResolvedValue({
+      states: [
+        { moduleKey: '_global', version: 1, stateData: { activeTab: 'extraction' } },
+        { moduleKey: 'extraction', version: 1, stateData: { acctActiveSheet: '账务数据提取规则' } },
+      ],
+    })
+
+    const wrapper = mount(RulesView, {
+      global: { provide: { toast: { success: vi.fn(), error: vi.fn(), warning: vi.fn() } } }
+    })
+    await new Promise(resolve => setTimeout(resolve, 150))
+
+    const exportBtn = wrapper.findAll('.btn').find(b => b.text().includes('导出'))
+    await exportBtn!.trigger('click')
+    expect(acctApi.exportAccountRuleSheet).toHaveBeenCalledWith('账务数据提取规则')
+  })
+
+  it('keeps ext chips usable and warns non-blockingly when acct sheets fail to load', async () => {
+    const { listExtractionRuleSheets } = await import('@/api/extractionRules')
+    ;(listExtractionRuleSheets as any).mockResolvedValue({
+      sheets: [{ name: '表格要素提取规则', rows: 10 }],
+      filename: '表格提取规则表.xlsx'
+    })
+    const { listAccountRuleSheets } = await import('@/api/accountExtractionRules')
+    ;(listAccountRuleSheets as any).mockRejectedValue(new Error('xlsx missing'))
+    const toast = { success: vi.fn(), error: vi.fn(), warning: vi.fn() }
+    ;(listStates as any).mockResolvedValue({
+      states: [{ moduleKey: '_global', version: 1, stateData: { activeTab: 'extraction' } }],
+    })
+
+    const wrapper = mount(RulesView, { global: { provide: { toast } } })
+    await new Promise(resolve => setTimeout(resolve, 150))
+
+    const chips = wrapper.findAll('.sub-cat-chip').map(c => c.text())
+    expect(chips.some(t => t.includes('表格要素提取规则'))).toBe(true)
+    expect(chips.some(t => t.includes('账务数据提取规则'))).toBe(false)
+    expect(toast.warning).toHaveBeenCalled()
   })
 })
