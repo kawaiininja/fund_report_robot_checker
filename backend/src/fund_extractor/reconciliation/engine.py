@@ -12,6 +12,7 @@ import re
 from ..config.fund_registry import FundRegistry
 from ..config.reconciliation_rules import ReconciliationRules
 from ..observability.errors import ErrorCode, ReconStatus
+from ..output.sqlite_sink import SQLiteSink
 from ..ufa.address import ExtractedField
 from ..ufa.store import UFAStore
 from .data_loader import ExtractionRunMeta, SQLiteReconciliationDataLoader
@@ -91,6 +92,8 @@ class ReconciliationEngine:
     ):
         if data_loader is None and db_path is not None:
             data_loader = SQLiteReconciliationDataLoader(db_path)
+        if sink is None and db_path is not None:
+            sink = SQLiteSink(db_path)
         if data_loader is None or sink is None:
             raise ValueError(
                 "Either db_path or both data_loader and sink must be provided"
