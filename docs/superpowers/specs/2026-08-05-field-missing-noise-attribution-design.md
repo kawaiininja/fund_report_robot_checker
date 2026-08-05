@@ -7,13 +7,13 @@
 
 问题中心（`audit_issue`）51 条问题中 48 条（94%）为 `[提取缺失]`，全部来自通道 U 勾稽结果的 `field_missing` 状态（59 条勾稽行：跨期 53 + 当期 6），淹没了 3 条真正的 `failed` 勾稽不平衡。
 
-`field_missing` 不在 `_RECON_SKIP_STATUSES`（`pass/skipped/formula_parse_failed`，见 `channel_u_service.py:433`）中，因此全部经 `_reconciliation_results_to_issues()` 进入问题中心（severity=info）。
+`field_missing` 不在 `_RECON_SKIP_STATUSES`（`pass/skipped/formula_parse_failed`，定义于 `channel_u_service`）中，因此全部经 `_reconciliation_results_to_issues()` 进入问题中心（severity=info）。
 
 ### 根因（已对本地数据库逐条核实）
 
 系统把两种本质不同的情况混为一个 `field_missing` 状态：
 
-1. **规则对该基金不适用（约 47/59）**：历史报告 run 存在，引擎"历史缺失跳过"守卫（`engine.py:598`）不触发，但字段在该基金报告中从来不存在：
+1. **规则对该基金不适用（约 47/59）**：历史报告 run 存在，引擎"历史缺失跳过"守卫（`_filter_rules_for_context` 中 `needed_history.issubset(available_prefixes)` 分支）不触发，但字段在该基金报告中从来不存在：
    - 债券基金 007213、FOF 012896 的所有季报/年报提取 run 中 `5.2.1 股票投资组合` 字段数为 0（源报告无此表）；
    - 012896 三期年报 run 各 1800+ 字段，`账户维护费`/`基金转换费收入` 字段数为 0（该基金无此费用行）；
    - 代码字段跨期缺失（007213，10 条）：历史 run 无对应代码字段。
@@ -56,7 +56,7 @@ backend/app/services/channel_u_service.py  (改)
 
 1. **归因算法为纯函数**，DB 访问经 `raw_text_resolver` 注入。`reconcile_run_from_rules_dir`、sqlite DataLoader、脚本与现有测试不传 resolver 时行为完全不变（向后兼容）。
 2. **改写只发生 `field_missing → skipped` 一个方向**；其余状态及所有稽核判定路径不变。
-3. 改写后的 `skipped` 复用现有管道：`_RECON_SKIP_STATUSES` 已含 `skipped`，问题生成层、导出器、`_summarize` 统计天然兼容，零改动。
+3. **汇总指标逐字节零变化**（GPT 审核 3.1 已核实）：`_summarize` 原本就把 `field_missing` 计入 `rules_skipped` 桶，改写后 `rules_passed`/`rules_failed`/`rules_skipped`/`final_status` 全部不变。这是"不影响现有稽核逻辑"的结构性保证。改写后的 `skipped` 复用现有管道：`_RECON_SKIP_STATUSES` 已含 `skipped`，问题生成层、导出器天然兼容，零改动。
 
 ## 4. 归因算法
 
@@ -72,14 +72,24 @@ backend/app/services/channel_u_service.py  (改)
 
 - 去前导章节号（`^\d+(\.\d+)*\s*`）→ `其他费用_账户维护费_本年度`；
 - 按 `_` 切分：首段为**表级词**（`其他费用` / `报告期末按行业分类的境内股票投资组合`），其余为**条目词**；
-- 条目词剔除通用段（最小停用表）：`本年度/上年度/前年度/本期/上期/合计/小计/其中/（份额X）/（元）` 等。
+- 条目词剔除通用段，**停用表固化如下**（GPT 审核 5.2）：`本年度/上年度/前年度/本期/上期/本年/上年/合计/小计/其中/（份额一/二/…）/（元）/公允价值（元）/公允价值/金额/数量`。
 
-**Step 3 — 两级原文检索**：字段判定"源报告有披露" ⟺ 表级词 ∈ raw_text **且**（无条目词 或 任一条目词 ∈ raw_text）。
+**Step 3 — 检索语料与匹配规则**（GPT 审核 2.1/2.2 实证修订）：
 
-**Step 4 — 行级归因**：
+- **检索语料 = 归一化后的 raw_text ∪ section_titles**。raw_text 与搜索词统一归一化：去除全部空白字符、换行、markdown 表格竖线 `|`（实证：raw_text 中表格为 markdown 渲染，如 `| 账户维护费 | 36,000.00 |`）。section_titles 取自 `report.parsed_structure.sections[].title`，作为兜底语料（`audit_pipeline` 存在从 sections.full_text 重建 raw_text 的路径，该路径不含标题）。
+- **表级词生成候选变体**，任一变体命中即视为表级词命中（实证：同一表格在不同报告类型中措辞不同——001071 中报标题为"7.2 报告期末按行业分类的股票投资组合"，无"境内"二字，与年报口径 token 全词不匹配）：
+  1. 全词；
+  2. 去前导通用前缀（`报告期末/期末/报告期内/本期`）后的核心词；
+  3. 核心词去除 `境内/境外`。
+- **条目词匹配**：归一化后精确子串。
 
+**Step 4 — 字段级与行级归因**：
+
+- 字段判定"源报告有披露" ⟺ 表级词命中 **且**（无条目词 或 任一条目词命中）；
 - 所有缺失字段均"无披露" → 整行改写 `skipped`，message 注明依据，如 `源报告未披露「账户维护费」，规则不适用，跳过`；
 - 任一字段"有披露" → 保持 `field_missing`。
+
+**代码字段样本**（GPT 审核 2.1，已实证）：`中报_2.1 基金基本情况_下属分级基金的交易代码_（份额一）` → 表级词"基金基本情况"命中、条目词"下属分级基金的交易代码"在单份额基金原文中不存在 → skip，正确。
 
 **算法对现网 59 条样本的覆盖**（设计阶段已逐条验证）：
 
@@ -90,8 +100,10 @@ backend/app/services/channel_u_service.py  (改)
 | 单份额基金 `下属分级基金的交易代码`（代码字段缺失） | 条目词不在 | skip |
 | 份额后缀 `报告期期初基金份额总额_（份额一）`（6 条当期） | 表+条目词都在 | 保留（真缺口） |
 | 007213 `去年报_账户维护费_本年度`（2023 run 确有该字段） | 条目词在原文 | 保留（真缺口） |
+| 001071 中报 `报告期末按行业分类的股票投资组合`（措辞变体，无"境内"） | 表级词变体 3 命中 | 保留（措辞变体不误 skip） |
+| 单份额基金 `下属分级基金的交易代码`（代码字段缺失） | 条目词不在原文 | skip |
 
-**误判方向安全性**：检索词偏宽 → 误命中 → 仅噪音漏消（保留问题）；绝不把"原文确有披露但没提取到"的真缺口误 skip（字段不在原文则本无可提取之物）。
+**误判方向安全性**（GPT 审核 2.2 修订后的不变量）：检索词偏宽 → 误命中 → 仅噪音漏消（保留问题）；归一化 + 变体 + section_titles union 三重手段把"措辞/排版差异导致真缺口误 skip"压到最低。剩余固有限制：若 raw_text 本身缺失该内容（解析层失败），归因与提取同样不可见——属解析层问题，另案处理。
 
 ## 5. 数据流与接线
 
@@ -105,12 +117,13 @@ backend/app/services/channel_u_service.py  (改)
       current_run_id=extract_run_id,
       raw_text_resolver=self._raw_text_resolver)   # None → 原样返回，零行为变化
   → sink.write_reconciliation_results(...)      # 落库即终态
-  → _summarize(results)                          # skipped 计数自然包含被改写行
+  → _summarize(results)                          # 汇总计数逐字节不变（field_missing 本就在 skipped 桶）
 ```
 
-- **raw_text 解析**：`run_id → ufa_extraction_run.report_id → report.raw_text`；归因器内部按 run_id 做 dict 缓存（同一历史报告被多条规则复用）。
+- **检索语料解析**：`run_id → ufa_extraction_run.report_id → report.raw_text` + 同一 report 的 `parsed_structure.sections[].title`（union 兜底）；归因器内部按 run_id 做 dict 缓存（同一历史报告被多条规则复用）。
 - **raw_text 为空/None 的 run 不参与归因**：其来源字段一律保守保留（防止解析失败把真缺口误消）。
-- **当期 scope 同样生效**：本期前缀/无前缀 → 本期 raw_text，同一算法覆盖 6 条 current 样本。
+- **可观测性**（GPT 审核 1.3）：每次 reconcile_run 结束记一条 log：`scope、field_missing 总数、改写 skipped 数、保留数`，噪音消除效果直接可测。
+- **当期 scope 同样生效**：本期前缀/无前缀 → 本期语料，同一算法覆盖 6 条 current 样本。
 - **代码字段缺失**（`_try_code_string_equality` 产出）走同一路径，`missing_fields` 同为字段 token，无需特判。
 
 ## 6. 边界与错误处理
@@ -124,18 +137,26 @@ backend/app/services/channel_u_service.py  (改)
 | 一行缺失多字段、分属不同报告 | 逐字段各自归因，全部无披露才 skip |
 | resolver 抛异常 | catch + log warning，该行保持 `field_missing`，不阻断 reconcile run |
 | `is_new_fund` 规则 | 评估前已被 `_filter_rules_for_context` skip，不进入归因 |
+| 账务勾稽 / 审计报告勾稽（`run_accounting_reconciliation` 等） | **显式 out-of-scope**（GPT 审核 6.2）：该路径不产生 `field_missing` 行（已核实，库中 recon 结果仅 cross/current 两个 scope），归因器只挂在 engine 评估路径上 |
 | 存量 48 条噪音问题 | 不清理，随报告重审自然更替（用户已确认） |
+
+**附带小加固（可选，GPT 审核 1.2）**：`_reconciliation_results_to_issues` 中 table lookup 兜底目前解析 `row.message` 文本（`"缺失" in message` → split），而 `pg_sink` 已把 `missing_fields` 结构化持久化到 extra。可在实施时顺手改为优先读结构化字段（几行改动）；不改也不影响本设计正确性（被改写的 skipped 行在早退分支前已返回，不触发该解析）。
 
 ## 7. 测试与验证
 
 **单测（纯函数，不碰 DB）**，表驱动：
 
 - 前缀剥离：历史前缀/本期前缀/无前缀；
-- 搜索词提取：章节号剥离、通用段停用、份额后缀、单位；
+- 搜索词提取：章节号剥离、**停用表逐条固化断言**（GPT 审核 5.2）、份额后缀、单位；
+- 语料归一化：markdown 竖线、换行、空白；
+- 表级词变体：全词/去前缀核心词/去"境内"（001071 中报措辞变体用例，GPT 审核 2.2）；
 - 两级检索：表在+条目在→保留；表在+条目不在→skip；表不在→skip；raw_text 空→保留；
+- 代码字段用例：`下属分级基金的交易代码`（GPT 审核 2.1）；
 - 行级归因：多字段混合（一真一假→保留；全假→skip）。
 
-**引擎层测试**：fake resolver 注入，`field_missing` 行被改写为 `skipped` 且 message 含依据；resolver=None 时结果与现状逐字节一致（回归保护）。
+**引擎层测试**：fake resolver 注入，`field_missing` 行被改写为 `skipped` 且 message 含依据；**回归不变量固化为专门断言**（GPT 审核 5.1）：resolver=None 时，同一输入的结果与现状逐字节一致。
+
+**属性测试（nice-to-have，GPT 审核 5.3）**：任意 field_missing 行，若其缺失字段在对应 run 的 store 中本就不存在且语料检索不命中，则必被改写——不阻塞实施。
 
 **回归验证**：`test_ufa_reconciliation_engine.py`、`test_channel_u_service.py`、`test_recon_pass_rate_improvement.py` 等现有套件全部通过且不修改断言——证明 pass/failed 判定零影响。
 
