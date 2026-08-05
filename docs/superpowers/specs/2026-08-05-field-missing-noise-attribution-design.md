@@ -72,7 +72,7 @@ backend/app/services/channel_u_service.py  (改)
 
 - 去前导章节号（`^\d+(\.\d+)*\s*`）→ `其他费用_账户维护费_本年度`；
 - 按 `_` 切分：首段为**表级词**（`其他费用` / `报告期末按行业分类的境内股票投资组合`），其余为**条目词**；
-- 条目词剔除通用段，**停用表固化如下**（GPT 审核 5.2）：`本年度/上年度/前年度/本期/上期/本年/上年/合计/小计/其中/（份额一/二/…）/（元）/公允价值（元）/公允价值/金额/数量`。
+- 条目词剔除通用段，**停用表固化如下**（GPT 审核 5.2）：`本年度/上年度/前年度/本期/上期/本年/上年/合计/小计/其中/（份额一/二/…）/（元）/公允价值（元）/公允价值/金额/数量`。停用表与 Step 3 的"去前导通用前缀"表**统一为模块级常量并交叉引用注释**（GPT 审核 二.4），单测共同覆盖，防止两份词表漂移。
 
 **Step 3 — 检索语料与匹配规则**（GPT 审核 2.1/2.2 实证修订）：
 
@@ -89,6 +89,8 @@ backend/app/services/channel_u_service.py  (改)
 - 所有缺失字段均"无披露" → 整行改写 `skipped`，message 注明依据，如 `源报告未披露「账户维护费」，规则不适用，跳过`；
 - 任一字段"有披露" → 保持 `field_missing`。
 
+**归因依据写侧结构化**（GPT 审核 二.1）：改写时在 `ReconciliationResult` 增加 `attribution_reason` 枚举字段（`source_not_disclosed` / `prefix_unmapped` / `raw_text_empty`），与 message 文本并行；`pg_sink` 随 `missing_fields` 一同持久化到 extra。读侧（前端筛选、`_reconciliation_results_to_issues` 兜底）由此有结构化数据可读，1.2 闭环。
+
 **代码字段样本**（GPT 审核 2.1，已实证）：`中报_2.1 基金基本情况_下属分级基金的交易代码_（份额一）` → 表级词"基金基本情况"命中、条目词"下属分级基金的交易代码"在单份额基金原文中不存在 → skip，正确。
 
 **算法对现网 59 条样本的覆盖**（设计阶段已逐条验证）：
@@ -101,7 +103,6 @@ backend/app/services/channel_u_service.py  (改)
 | 份额后缀 `报告期期初基金份额总额_（份额一）`（6 条当期） | 表+条目词都在 | 保留（真缺口） |
 | 007213 `去年报_账户维护费_本年度`（2023 run 确有该字段） | 条目词在原文 | 保留（真缺口） |
 | 001071 中报 `报告期末按行业分类的股票投资组合`（措辞变体，无"境内"） | 表级词变体 3 命中 | 保留（措辞变体不误 skip） |
-| 单份额基金 `下属分级基金的交易代码`（代码字段缺失） | 条目词不在原文 | skip |
 
 **误判方向安全性**（GPT 审核 2.2 修订后的不变量）：检索词偏宽 → 误命中 → 仅噪音漏消（保留问题）；归一化 + 变体 + section_titles union 三重手段把"措辞/排版差异导致真缺口误 skip"压到最低。剩余固有限制：若 raw_text 本身缺失该内容（解析层失败），归因与提取同样不可见——属解析层问题，另案处理。
 
@@ -122,7 +123,7 @@ backend/app/services/channel_u_service.py  (改)
 
 - **检索语料解析**：`run_id → ufa_extraction_run.report_id → report.raw_text` + 同一 report 的 `parsed_structure.sections[].title`（union 兜底）；归因器内部按 run_id 做 dict 缓存（同一历史报告被多条规则复用）。
 - **raw_text 为空/None 的 run 不参与归因**：其来源字段一律保守保留（防止解析失败把真缺口误消）。
-- **可观测性**（GPT 审核 1.3）：每次 reconcile_run 结束记一条 log：`scope、field_missing 总数、改写 skipped 数、保留数`，噪音消除效果直接可测。
+- **可观测性**（GPT 审核 1.3、二.2）：每次 reconcile_run 结束记一条 log（`scope、field_missing 总数、改写 skipped 数、保留数`），同时把这三个计数写入 `ufa_extraction_run.summary`（现成 JSONB 字段，`channel_u_service` 已有写入先例；`ufa_reconciliation_run` 无 JSON 列，不为其加迁移）。不新增 API（YAGNI）。
 - **当期 scope 同样生效**：本期前缀/无前缀 → 本期语料，同一算法覆盖 6 条 current 样本。
 - **代码字段缺失**（`_try_code_string_equality` 产出）走同一路径，`missing_fields` 同为字段 token，无需特判。
 
