@@ -49,6 +49,17 @@ class TestBatchValidate:
         resp = client.post("/api/formula-editor/batch-validate", json={"items": []})
         assert resp.status_code == 200 and resp.json()["total"] == 0
 
+    def test_batch_validate_bracketed_field_refs(self, client):
+        resp = client.post("/api/formula-editor/batch-validate", json={
+            "items": [
+                {"rule_no": "G-1", "sheet": "当期勾稽", "formula": "[资产总计_本期] = [负债合计_本期] + [所有者权益_本期]"},
+            ]
+        })
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["invalid_count"] == 0
+        assert body["results"][0]["valid"] is True
+
 
 class TestDryRun:
     def test_dry_run_match(self, client, db):
@@ -99,3 +110,25 @@ class TestDryRun:
         })
         assert resp.status_code == 200
         assert resp.json()["status"] == "formula_parse_failed"
+
+    def test_dry_run_bracketed_field_refs(self, client, db):
+        """公式编辑器插入的 [字段] 引用应等价于裸字段名试算。"""
+        report = _seed_report_with_fields(db)
+        resp = client.post("/api/formula-editor/dry-run", json={
+            "report_id": str(report.id),
+            "formula": "[资产总计_本期] = [负债合计_本期] + [所有者权益_本期]",
+        })
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["status"] == "pass"
+        assert float(body["left_value"]) == 100.0
+        assert float(body["right_value"]) == 100.0
+
+
+class TestReconRulesValidateBracketed:
+    def test_validate_bracketed_field_refs(self, client):
+        resp = client.post("/api/recon-rules/validate", json={
+            "formula": "[资产总计_本期] = [负债合计_本期] + [所有者权益_本期]",
+        })
+        assert resp.status_code == 200
+        assert resp.json()["valid"] is True
