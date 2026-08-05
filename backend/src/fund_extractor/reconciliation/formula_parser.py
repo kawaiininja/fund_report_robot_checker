@@ -34,6 +34,8 @@ class Token:
 
 
 class FormulaParser:
+    _BRACKET_REF_RE = re.compile(r"\[([^\[\]]+)\]")
+
     def parse(self, formula: str) -> Equation:
         source = self._normalize(formula)
         left_text, right_text = self._split_equation(source)
@@ -43,6 +45,9 @@ class FormulaParser:
 
     def _normalize(self, formula: str) -> str:
         source = " ".join((formula or "").replace("\n", " ").split())
+        # 公式编辑器以 [字段] 包裹字段引用：剥离方括号归一为裸字段名。
+        # 与前端提取正则语义一致；未闭合/空方括号保持字面量。
+        source = self._BRACKET_REF_RE.sub(r"\1", source)
         for i in ("一", "二", "三", "四", "五"):
             source = source.replace(f"(份额{i})", f"（份额{i}）")
         return self._normalize_fullwidth_functions(source)
