@@ -13,7 +13,7 @@ from decimal import Decimal, InvalidOperation
 
 from sqlalchemy.orm import Session
 
-from app.models.models import UFAExtractionRun, UFAFieldValue
+from app.models.models import Report, UFAExtractionRun, UFAFieldValue
 from app.services.ufa.address import ExtractedField
 from app.services.ufa.store import UFAStore
 
@@ -91,6 +91,24 @@ class PostgresDataLoader:
             for field in prefixed_store.fields:
                 store.add(field)
         return store
+
+    def load_search_corpus(self, run_id: str) -> str:
+        """field_missing 归因检索语料：raw_text ∪ 章节标题（未归一化）。
+
+        run/报告缺失或语料为空时返回 ""——归因器对空语料保守保留，不 skip。
+        """
+        run = self.db.query(UFAExtractionRun).filter(UFAExtractionRun.id == run_id).first()
+        if run is None:
+            return ""
+        report = self.db.query(Report).filter(Report.id == run.report_id).first()
+        if report is None:
+            return ""
+        parts = [report.raw_text or ""]
+        sections = (report.parsed_structure or {}).get("sections") or []
+        for section in sections:
+            if isinstance(section, dict) and section.get("title"):
+                parts.append(str(section["title"]))
+        return "\n".join(part for part in parts if part)
 
     def resolve_cross_period_runs(
         self,

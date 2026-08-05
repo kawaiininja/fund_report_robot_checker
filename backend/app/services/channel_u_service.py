@@ -100,7 +100,12 @@ def run_channel_u(
         except InvalidOperation:
             logging.warning(f"Invalid tolerance value {tolerance_config.value}, fallback to 0.01")
 
-    engine = ReconciliationEngine(data_loader=data_loader, sink=sink, tolerance=tolerance_val)
+    engine = ReconciliationEngine(
+        data_loader=data_loader,
+        sink=sink,
+        tolerance=tolerance_val,
+        raw_text_resolver=data_loader.load_search_corpus,
+    )
     summary = engine.reconcile_run(
         extract_run_id=str(extract_run.id),
         rules=rules,
@@ -111,8 +116,9 @@ def run_channel_u(
         fund_registry=rules_manager.get_fund_registry(),
         ast_cache=rules_manager.get_ast_cache(),
     )
+    cross_summary = None
     if cross_rules:
-        engine.reconcile_run(
+        cross_summary = engine.reconcile_run(
             extract_run_id=str(extract_run.id),
             rules=cross_rules,
             scope="cross",
@@ -166,12 +172,17 @@ def run_channel_u(
         )
     )
 
+    attribution = _merge_attribution_stats([
+        summary.attribution,
+        cross_summary.attribution if cross_summary else None,
+    ])
     extract_run.summary = {
         **(extract_run.summary or {}),
         "fields_persisted": field_count,
         "issues": len(issues),
         "reconciliation_engine": "ast",
         "extraction_engine": pipeline_summary.get("engine", "extract_pipeline"),
+        **({"field_missing_attribution": attribution} if attribution else {}),
     }
     db.flush()
 
@@ -639,3 +650,19 @@ def _to_ufa_report_type(report_type: str) -> str:
     if raw in {"季报", "一季报", "二季报", "三季报", "四季报"} or "季报" in raw:
         return "季报"
     return raw
+
+
+def _merge_attribution_stats(stats_list) -> dict | None:
+    """合并 current/cross 两个 scope 的 field_missing 归因计数。
+
+    两次调用均未启用归因（全 None）时返回 None，extract_run.summary 不写该键。
+    """
+    merged = {"field_missing_total": 0, "attributed_skipped": 0, "retained": 0}
+    seen = False
+    for stats in stats_list:
+        if not stats:
+            continue
+        seen = True
+        for key in merged:
+            merged[key] += int(stats.get(key, 0))
+    return merged if seen else None

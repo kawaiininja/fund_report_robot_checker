@@ -86,6 +86,7 @@ class PostgresReconciliationSink:
                 ),
                 extra=extra_data or None,
             ))
+        self.db.flush()
 
     def finish_reconciliation_run(
         self,
