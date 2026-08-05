@@ -1322,3 +1322,428 @@ git commit -m "test(formula): field_missing 归因干跑验证脚本（本地库
 ## 明确不纳入本计划（GPT 审核 P9）
 
 - spec §6 的"附带小加固（可选）"——`_reconciliation_results_to_issues` 读侧由解析 `row.message` 改为优先读结构化 `extra["missing_fields"]`——**未纳入本计划**，与本特性正确性无关，后续可单独做。
+
+---
+
+# 修订任务（方案三：结构化章节语料 + 空披露识别，2026-08-06）
+
+> 背景：Task 5 干跑在真实数据上发现"raw_text ∪ section_titles"语料会把债券基金/FOF 季报中**明确声明"未持有"的空章节**（`parsed_structure.sections[].full_text="本基金本报告期末未持有股票。"`）误判为"有披露"，20 条 5.2.1 噪音行被保留。用户已拍板走方案三（见 spec §4 Step 3 修订版）。R1-R3 修订已完成的 Task 1/2/4 实现并续跑 Task 5。规约以 spec 修订版为准；原 Task 1-5 正文中与本节冲突处，以本节为准。
+
+### Task R1: 归因模块结构化语料与三级判定
+
+**Files:**
+- Modify: `backend/src/fund_extractor/reconciliation/missing_field_attribution.py`
+- Test: `backend/tests/test_missing_field_attribution.py`（改造既有 resolver 用法 + 新增用例）
+
+**Interfaces:**
+- Consumes: 既有 `split_field_token/extract_search_terms/normalize_search_text/table_term_variants/field_is_disclosed`（全部保留，raw_text 兜底路径继续用）。
+- Produces:
+  - `SectionText(title: str, full_text: str)`（frozen dataclass）
+  - `SearchCorpus(sections: tuple[SectionText, ...] = (), raw_text: str = "")`（frozen dataclass；`SearchCorpus.from_text(text: str)` 便捷构造；`is_empty() -> bool` = 无 sections 且 raw_text 归一化后为空）
+  - `REASON_DISCLOSED_EMPTY = "disclosed_empty"`
+  - `attribute_field_missing_results` 签名不变，但 `corpus_resolver: Callable[[str], SearchCorpus]`（原 str 契约废止）
+
+- [ ] **Step 1: 改造既有测试的 resolver 并新增失败测试**
+
+`backend/tests/test_missing_field_attribution.py` 中 `TestAttributeFieldMissingResults` 的全部 `corpus_resolver=corpora.get` 改为 `corpus_resolver=lambda rid: SearchCorpus.from_text(corpora.get(rid, ""))`；`corpus_resolver=lambda rid: ""` 改为 `corpus_resolver=lambda rid: SearchCorpus()`。文件头部 import 增加 `SearchCorpus, SectionText, REASON_DISCLOSED_EMPTY`。
+
+新增测试类：
+
+```python
+class TestSectionLocationAndClassification:
+    def test_locate_by_section_number(self):
+        sections = (SectionText("5.2.1 报告期末按行业分类的境内股票投资组合", "x"),)
+        assert locate_section(sections, "5.2.1", "任意表级词").title.startswith("5.2.1")
+
+    def test_locate_falls_back_to_title_variant_when_number_drifts(self):
+        # 012896 实证：地址章节号 7.4.7.18 vs 报告章节号 7.4.7.20
+        sections = (SectionText("7.4.7.20 其他费用", "x"),)
+        found = locate_section(sections, "7.4.7.18", "其他费用")
+        assert found is not None and "其他费用" in found.title
+
+    def test_locate_returns_none_when_no_match(self):
+        assert locate_section((SectionText("1.1 基本情况", "x"),), "5.2.1", "不存在表") is None
+
+    def test_classify_empty_full_text(self):
+        assert classify_section(SectionText("5.2 报告期末按行业分类的股票投资组合", ""), ()) == SECTION_EMPTY
+
+    def test_classify_negative_declaration(self):
+        sec = SectionText("5.2.1 报告期末按行业分类的境内股票投资组合", "本基金本报告期末未持有股票。")
+        assert classify_section(sec, ()) == SECTION_EMPTY
+
+    def test_classify_long_text_with_negative_word_not_empty(self):
+        sec = SectionText("7.1 资产负债表", "股票投资 100 " * 10 + "其中未持有至到期投资 0")
+        assert classify_section(sec, ("股票投资",)) != SECTION_EMPTY
+
+    def test_classify_item_present_disclosed(self):
+        sec = SectionText("7.4.7.18 其他费用", "| 账户维护费 | 36,000.00 |")
+        assert classify_section(sec, ("账户维护费",)) == SECTION_DISCLOSED
+
+    def test_classify_item_missing(self):
+        sec = SectionText("7.4.7.20 其他费用", "| 审计费用 | 80,000.00 |")
+        assert classify_section(sec, ("账户维护费",)) == SECTION_ITEM_MISSING
+
+    def test_classify_no_item_terms_conservative_disclosed(self):
+        # 无条目词可判 + 非空非负面 → 保守视为有披露（证据不足不 skip）
+        sec = SectionText("5.2.1 报告期末按行业分类的境内股票投资组合", "| 制造业 | 100 |\n| 合计 | 100 |")
+        assert classify_section(sec, ()) == SECTION_DISCLOSED
+
+
+class TestAttributionWithStructuredCorpus:
+    def test_negative_declaration_section_flips_with_disclosed_empty(self):
+        result = _missing_result(
+            "7.4.7.2 交易性金融资产_股票_公允价值本年度 = 四季报_5.2.1 报告期末按行业分类的境内股票投资组合_合计_公允价值（元）",
+            ["四季报_5.2.1 报告期末按行业分类的境内股票投资组合_合计_公允价值（元）"],
+        )
+        corpus = SearchCorpus(
+            sections=(SectionText("5.2.1 报告期末按行业分类的境内股票投资组合", "本基金本报告期末未持有股票。"),),
+            raw_text="",
+        )
+        stats = attribute_field_missing_results(
+            [result],
+            self_prefix_tokens=set(),
+            history_run_ids={"4季度报": "run-q4"},
+            current_run_id="run-cur",
+            corpus_resolver=lambda rid: corpus,
+        )
+        assert result.status == "skipped"
+        assert result.attribution_reason == REASON_DISCLOSED_EMPTY
+        assert "未持有" in result.message or "空披露" in result.message
+        assert stats == {"field_missing_total": 1, "attributed_skipped": 1, "retained": 0}
+
+    def test_item_missing_in_matched_section_flips_source_not_disclosed(self):
+        result = _missing_result(
+            "A = 去年报_7.4.7.18 其他费用_账户维护费_本年度",
+            ["去年报_7.4.7.18 其他费用_账户维护费_本年度"],
+        )
+        corpus = SearchCorpus(
+            sections=(SectionText("7.4.7.20 其他费用", "| 审计费用 | 80,000.00 |"),),
+            raw_text="",
+        )
+        stats = attribute_field_missing_results(
+            [result],
+            self_prefix_tokens=set(),
+            history_run_ids={"去年年报": "run-hist"},
+            current_run_id="run-cur",
+            corpus_resolver=lambda rid: corpus,
+        )
+        assert result.status == "skipped"
+        assert result.attribution_reason == REASON_SOURCE_NOT_DISCLOSED
+        assert stats["attributed_skipped"] == 1
+
+    def test_sections_missing_falls_back_to_raw_text(self):
+        result = _missing_result(
+            "A = 7.4.7.18 其他费用_账户维护费_本年度",
+            ["7.4.7.18 其他费用_账户维护费_本年度"],
+        )
+        # sections 为空（实证存在：2025 年报 sections 缺失），raw_text 有该条目 → 真缺口保留
+        corpus = SearchCorpus(sections=(), raw_text="| 账户维护费 | 36,000.00 |")
+        stats = attribute_field_missing_results(
+            [result],
+            self_prefix_tokens=set(),
+            history_run_ids={},
+            current_run_id="run-cur",
+            corpus_resolver=lambda rid: corpus,
+        )
+        assert result.status == "field_missing"
+        assert stats["retained"] == 1
+
+    def test_corpus_fully_empty_conservative_keep(self):
+        result = _missing_result("A = B 表_字段", ["B 表_字段"])
+        stats = attribute_field_missing_results(
+            [result],
+            self_prefix_tokens=set(),
+            history_run_ids={},
+            current_run_id="run-cur",
+            corpus_resolver=lambda rid: SearchCorpus(),
+        )
+        assert result.status == "field_missing"
+        assert result.attribution_reason == REASON_RAW_TEXT_EMPTY
+```
+
+- [ ] **Step 2: 跑测试确认新增用例失败、既有用例因签名变化失败**
+
+Run: `cd backend && JWT_SECRET=test-secret-for-pytest python -m pytest tests/test_missing_field_attribution.py -v`
+Expected: 新增用例 FAIL（`ImportError: cannot import name 'SearchCorpus'` 等）；既有 attributor 用例 FAIL（resolver 契约变化）
+
+- [ ] **Step 3: 实现结构化语料与三级判定**
+
+`backend/src/fund_extractor/reconciliation/missing_field_attribution.py` 追加/修改：
+
+```python
+# ---- 结构化语料与三级判定（方案三） ----
+
+_SECTION_NO_EXTRACT_RE = re.compile(r"^(\d+(?:\.\d+)*)")
+# 空披露（负面声明）：短文本 + 负面词。长度阈值防止长正文偶然出现"未持有"误判。
+_NEGATIVE_DECLARATION_RE = re.compile(r"未持有|不适用|未发生|不存在|^无[。;；]?$")
+_NEGATIVE_MAX_LEN = 30
+
+SECTION_EMPTY = "section_empty"
+SECTION_DISCLOSED = "section_disclosed"
+SECTION_ITEM_MISSING = "section_item_missing"
+
+REASON_DISCLOSED_EMPTY = "disclosed_empty"
+
+
+@dataclass(frozen=True)
+class SectionText:
+    title: str
+    full_text: str
+
+
+@dataclass(frozen=True)
+class SearchCorpus:
+    sections: tuple[SectionText, ...] = ()
+    raw_text: str = ""
+
+    @classmethod
+    def from_text(cls, text: str) -> "SearchCorpus":
+        return cls((), text or "")
+
+    def is_empty(self) -> bool:
+        return not self.sections and not normalize_search_text(self.raw_text)
+
+
+def locate_section(
+    sections: tuple[SectionText, ...],
+    section_no: str | None,
+    table_term: str,
+) -> SectionText | None:
+    """章节定位：章节号精确锚定优先，表级词变体匹配兜底（章节号跨基金漂移）。"""
+    if section_no:
+        for section in sections:
+            if normalize_search_text(section.title).startswith(section_no):
+                return section
+    variants = [normalize_search_text(v) for v in table_term_variants(table_term)]
+    for section in sections:
+        title_norm = normalize_search_text(section.title)
+        if any(v and v in title_norm for v in variants):
+            return section
+    return None
+
+
+def classify_section(section: SectionText, item_terms: tuple[str, ...]) -> str:
+    """命中章节的 full_text 三级判定。"""
+    body = normalize_search_text(section.full_text)
+    if not body:
+        return SECTION_EMPTY
+    if len(body) <= _NEGATIVE_MAX_LEN and _NEGATIVE_DECLARATION_RE.search(body):
+        return SECTION_EMPTY
+    if not item_terms:
+        return SECTION_DISCLOSED  # 无条目词可判 + 非空非负面 → 保守视为有披露
+    if any(normalize_search_text(term) in body for term in item_terms):
+        return SECTION_DISCLOSED
+    return SECTION_ITEM_MISSING
+
+
+def extract_section_no(bare_address: str) -> str | None:
+    match = _SECTION_NO_EXTRACT_RE.match(bare_address or "")
+    return match.group(1) if match else None
+```
+
+`attribute_field_missing_results` 中字段判定段（原 `terms = extract_search_terms(bare)` 之后的 `field_is_disclosed` 调用处）改造为：
+
+```python
+            terms = extract_search_terms(bare)
+            if not terms.table_term:
+                keep_reason = keep_reason or REASON_TOKEN_EMPTY
+                break
+            verdict = None
+            empty_section_title = None
+            if corpus.sections:
+                section = locate_section(corpus.sections, extract_section_no(bare), terms.table_term)
+                if section is not None:
+                    sec_verdict = classify_section(section, terms.item_terms)
+                    if sec_verdict == SECTION_DISCLOSED:
+                        verdict = "disclosed"
+                    elif sec_verdict == SECTION_EMPTY:
+                        verdict = "empty"
+                        empty_section_title = section.title
+                    else:
+                        verdict = "undisclosed"
+            if verdict is None:
+                # 无章节命中或 sections 缺失 → raw_text 兜底（原两级检索）
+                verdict = (
+                    "disclosed"
+                    if field_is_disclosed(terms, normalize_search_text(corpus.raw_text))
+                    else "undisclosed"
+                )
+            if verdict == "disclosed":
+                keep_reason = None
+                undisclosed_labels = []
+                empty_labels = []
+                break  # 有披露 → 真缺口，整行保留
+            label = terms.item_terms[0] if terms.item_terms else terms.table_term
+            if verdict == "empty":
+                if empty_section_title and empty_section_title not in empty_labels:
+                    empty_labels.append(empty_section_title)
+            elif label not in undisclosed_labels:
+                undisclosed_labels.append(label)
+```
+
+函数顶部初始化 `empty_labels: list[str] = []`（与 `undisclosed_labels` 并列，每个 result 循环内重置）；`_corpus_for` 缓存的直接是 `SearchCorpus`（不再归一化整个语料——归一化下沉到 locate/classify/field_is_disclosed 各自按需做）；`is_empty` 判断替代原 `if not corpus`；for-else 改写块改为：
+
+```python
+        else:
+            # 循环未被 break：全部缺失字段均为 skip 方向 → 改写 skipped
+            if empty_labels:
+                titles = "、".join(empty_labels[:3])
+                result.attribution_reason = REASON_DISCLOSED_EMPTY
+                result.message = f"源报告章节「{titles}」声明未持有/为空披露，勾稽不适用，跳过"
+            else:
+                labels = "、".join(undisclosed_labels[:3])
+                result.attribution_reason = REASON_SOURCE_NOT_DISCLOSED
+                result.message = f"源报告未披露「{labels}」，规则不适用，跳过"
+            result.status = ReconStatus.SKIPPED.value
+            stats["attributed_skipped"] += 1
+            continue
+```
+
+注意 `corpus_cache` 的类型注解同步改为 `dict[str, SearchCorpus]`；`_corpus_for` 内不再调 `normalize_search_text(corpus_resolver(...))`，直接 `corpus_resolver(run_id)`。
+
+- [ ] **Step 4: 跑测试确认全部通过**
+
+Run: `cd backend && JWT_SECRET=test-secret-for-pytest python -m pytest tests/test_missing_field_attribution.py -v`
+Expected: 全部 PASS（既有用例经 resolver 改造后语义不变 + 新增 11 条）
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add backend/src/fund_extractor/reconciliation/missing_field_attribution.py backend/tests/test_missing_field_attribution.py
+git commit -m "feat(formula): 归因三级判定（结构化章节语料 + 空披露识别 disclosed_empty）"
+```
+
+---
+
+### Task R2: 应用层语料结构化（loader/engine 类型/测试适配）
+
+**Files:**
+- Modify: `backend/app/services/ufa/pg_data_loader.py`（`load_search_corpus` 返回 `SearchCorpus`）
+- Modify: `backend/src/fund_extractor/reconciliation/engine.py`（resolver 类型注解）
+- Modify: `backend/tests/test_field_missing_attribution_app.py`、`backend/tests/test_field_missing_attribution_engine.py`（resolver 适配）
+- Modify: `backend/scripts/field_missing_attribution_dry_run.py`（FLIP 行输出归因原因）
+
+**Interfaces:**
+- Consumes: R1 的 `SearchCorpus/SectionText`。
+- Produces: `PostgresDataLoader.load_search_corpus(run_id) -> SearchCorpus`（sections 缺失时返回 `SearchCorpus(sections=(), raw_text=...)`；run/report 缺失返回 `SearchCorpus()`）。
+
+- [ ] **Step 1: 先改测试确认失败**
+
+`test_field_missing_attribution_app.py::test_load_search_corpus_unions_raw_text_and_section_titles` 重写为：
+
+```python
+def test_load_search_corpus_returns_structured_sections_and_raw_text(db):
+    fund = seed_fund(db, code="001071")
+    report = seed_report(db, fund=fund, report_type="年报")
+    report.raw_text = "正文包含账户维护费"
+    report.parsed_structure = {"sections": [
+        {"title": "7.2 报告期末按行业分类的股票投资组合", "full_text": "本基金本报告期末未持有股票。"},
+    ]}
+    db.commit()
+
+    extract_run = UFAExtractionRun(
+        report_id=report.id, fund_code="001071", report_type="年报",
+        period="2025", source_file="x.docx", status="success",
+    )
+    db.add(extract_run)
+    db.flush()
+
+    corpus = PostgresDataLoader(db).load_search_corpus(str(extract_run.id))
+    assert "账户维护费" in corpus.raw_text
+    assert len(corpus.sections) == 1
+    assert "按行业分类" in corpus.sections[0].title
+    assert "未持有股票" in corpus.sections[0].full_text
+```
+
+`test_load_search_corpus_missing_run_returns_empty` 断言改为 `PostgresDataLoader(db).load_search_corpus(str(uuid.uuid4())).is_empty()`（`uuid` 移到文件顶部 import）。
+
+`test_field_missing_attribution_engine.py` 的 `_run_engine(..., resolver=lambda run_id: report.raw_text)` 改为 `resolver=lambda run_id: SearchCorpus.from_text(report.raw_text)`，import 增加 `from fund_extractor.reconciliation.missing_field_attribution import SearchCorpus`。
+
+干跑脚本 `[FLIP]` 行输出补归因原因：`print(f"[FLIP] {tag} {row.rule_code} -> {sim.attribution_reason} ({sim.message})")`。
+
+- [ ] **Step 2: 跑测试确认失败**
+
+Run: `cd backend && JWT_SECRET=test-secret-for-pytest python -m pytest tests/test_field_missing_attribution_app.py tests/test_field_missing_attribution_engine.py -v`
+Expected: FAIL（`SearchCorpus` 无 `raw_text` 字符串行为 / loader 返回类型不符）
+
+- [ ] **Step 3: 实现**
+
+（a）`backend/app/services/ufa/pg_data_loader.py`：`load_search_corpus` 改为返回 `SearchCorpus`（import 自 `fund_extractor.reconciliation.missing_field_attribution`）：
+
+```python
+    def load_search_corpus(self, run_id: str) -> SearchCorpus:
+        """field_missing 归因检索语料（方案三：结构化章节 + raw_text）。
+
+        sections 取自 report.parsed_structure.sections[] 的 (title, full_text)；
+        run/报告缺失返回空 SearchCorpus——归因器对空语料保守保留，不 skip。
+        """
+        run = self.db.query(UFAExtractionRun).filter(UFAExtractionRun.id == run_id).first()
+        if run is None:
+            return SearchCorpus()
+        report = self.db.query(Report).filter(Report.id == run.report_id).first()
+        if report is None:
+            return SearchCorpus()
+        sections = tuple(
+            SectionText(
+                title=str(section.get("title") or ""),
+                full_text=str(section.get("full_text") or ""),
+            )
+            for section in (report.parsed_structure or {}).get("sections") or []
+            if isinstance(section, dict)
+        )
+        return SearchCorpus(sections=sections, raw_text=report.raw_text or "")
+```
+
+（b）`backend/src/fund_extractor/reconciliation/engine.py`：文件顶部 `"""Phase 6D orchestration for reconciliation runs."""` 之后加 `from __future__ import annotations`，`__init__` 的 resolver 注解改为 `raw_text_resolver: Callable[[str], SearchCorpus] | None = None` 并在文件底部或类型注释处 `from .missing_field_attribution import SearchCorpus  # noqa: F401`（置于 `if TYPE_CHECKING:` 块；若无该块则新建 `from typing import TYPE_CHECKING` + 块）。运行时归因调用点不变（已是函数内 import）。
+
+- [ ] **Step 4: 跑测试确认通过 + 回归**
+
+Run: `cd backend && JWT_SECRET=test-secret-for-pytest python -m pytest tests/test_field_missing_attribution_app.py tests/test_field_missing_attribution_engine.py tests/test_missing_field_attribution.py tests/test_ufa_reconciliation_engine.py tests/test_channel_u_service.py -q`
+Expected: 全部 PASS（`test_recon_pass_rate_improvement.py` 的 8 skipped 为基线）
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add backend/app/services/ufa/pg_data_loader.py backend/src/fund_extractor/reconciliation/engine.py backend/tests/test_field_missing_attribution_app.py backend/tests/test_field_missing_attribution_engine.py backend/scripts/field_missing_attribution_dry_run.py
+git commit -m "feat(formula): 应用层语料结构化（load_search_corpus 返回 SearchCorpus）"
+```
+
+---
+
+### Task R3: 干跑复核（方案三新基线）+ 全量回归
+
+**Files:**
+- 无新文件（复用 R2 适配后的 `backend/scripts/field_missing_attribution_dry_run.py`）
+
+**Interfaces:**
+- Consumes: R1/R2 全部产物。
+
+- [ ] **Step 1: 重跑干跑脚本**
+
+Run: `cd backend && python scripts/field_missing_attribution_dry_run.py`
+Expected（当前库 116 条 field_missing 的方案三验收基线，取代原 Task 5 Step 2 基线）：
+
+- 含 `5.2.1 报告期末按行业分类的境内股票投资组合` 的 20 条 → 全部 `[FLIP]` 且归因为 `disclosed_empty`；
+- 012896 `账户维护费`/`基金转换费收入` 行、007213 代码字段行 → `[FLIP]`（`source_not_disclosed`）；
+- 含 `（份额一）` 的行 → `[KEEP]`（`disclosed`，真缺口方向）；
+- 汇总：`flip ≥ 90，keep ≤ 26`（原干跑 74/42 中 20 条 5.2.1 应全部转为 flip）；
+- 每条 `[FLIP]` 的 message 含具体依据（章节标题或缺失词）。
+
+偏差处理同原约束：回算法查原因，不得放宽保守保留分支凑数；基线与数据再次不符则 BLOCKED 附证据。
+
+- [ ] **Step 2: SQL 复核（不变量）**
+
+Run:
+```bash
+docker exec audit-postgres psql -U audit -d auditdb -c \
+  "SELECT status, count(*) FROM ufa_reconciliation_result GROUP BY 1 ORDER BY 2 DESC;" -c \
+  "SELECT run.scope, r.status, count(*) FROM ufa_reconciliation_result r JOIN ufa_reconciliation_run run ON run.id=r.run_id GROUP BY 1,2 ORDER BY 1,2;"
+```
+Expected: 干跑只读，计数与运行前一致；`failed` 3 条不变；`field_missing` 仅 current/cross。
+
+- [ ] **Step 3: 全量回归**
+
+Run: `cd backend && JWT_SECRET=test-secret-for-pytest python -m pytest tests/ -x -q`
+Expected: 全部 PASS。**已知无关失败**（不算本计划回归）：`test_h1_h2_fix.py::test_reports_router_line_count_reduced`（reports.py 823 行 > 800 阈值，main 上即失败，本计划未触碰 reports.py）——若只有它失败，记录后继续。
+
+- [ ] **Step 4: 无需 commit（无代码变更）；把干跑输出全文追加到 `.superpowers/sdd/2026-08-05-field-missing-noise-attribution/task-5-report.md`**

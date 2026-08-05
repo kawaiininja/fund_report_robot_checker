@@ -37,19 +37,20 @@ backend/src/fund_extractor/reconciliation/missing_field_attribution.py  (新增�
     ├─ split_field_token(token) → (prefix | None, bare_address)
     ├─ extract_search_terms(bare_address) → SearchTerms(table_term, item_terms)
     ├─ normalize_search_text / table_term_variants / field_is_disclosed
+    ├─ SearchCorpus / SectionText / 章节定位与空披露判定（locate_section / classify_section）
     └─ attribute_field_missing_results(results, *, self_prefix_tokens,
          history_run_ids, current_run_id, corpus_resolver) → dict 计数（就地改写 results）
-         corpus_resolver: Callable[[run_id], str]，由引擎注入，内部按 run_id 缓存
+         corpus_resolver: Callable[[run_id], SearchCorpus]，由引擎注入，内部按 run_id 缓存
 
 backend/src/fund_extractor/reconciliation/engine.py  (改)
     ├─ ReconciliationEngine.__init__ 新增可选参数
-    │     raw_text_resolver: Callable[[str], str] | None = None   # run_id → 检索语料
+    │     raw_text_resolver: Callable[[str], SearchCorpus] | None = None   # run_id → 检索语料
     └─ reconcile_run：评估循环后、write_reconciliation_results 前做归因改写
 
 backend/app/services/ufa/pg_data_loader.py  (改)
-    └─ PostgresDataLoader 新增 load_search_corpus(run_id) -> str
-         (ufa_extraction_run.report_id → report.raw_text ∪ parsed_structure 章节标题；
-          返回未归一化原文，归一化在归因模块内做)
+    └─ PostgresDataLoader 新增 load_search_corpus(run_id) -> SearchCorpus
+         (ufa_extraction_run.report_id → report.parsed_structure.sections[] 的
+          (title, full_text) 配对 + report.raw_text；未归一化，归一化在归因模块内做)
 
 backend/app/services/channel_u_service.py  (改)
     ├─ 构造 ReconciliationEngine 时传入 raw_text_resolver=data_loader.load_search_corpus
@@ -78,43 +79,57 @@ backend/app/services/channel_u_service.py  (改)
 - 按 `_` 切分：首段为**表级词**（`其他费用` / `报告期末按行业分类的境内股票投资组合`），其余为**条目词**；
 - 条目词剔除通用段，**停用表固化如下**（GPT 审核 5.2）：`本年度/上年度/前年度/本期/上期/本年/上年/合计/小计/其中/（份额一/二/…）/（元）/公允价值（元）/公允价值/金额/数量`。停用表与 Step 3 的"去前导通用前缀"表**统一为模块级常量并交叉引用注释**（GPT 审核 二.4），单测共同覆盖，防止两份词表漂移。
 
-**Step 3 — 检索语料与匹配规则**（GPT 审核 2.1/2.2 实证修订）：
+**Step 3 — 检索语料与三级判定**（方案三：结构化章节语料 + 空披露识别，取代原"raw_text ∪ 标题"——实证发现标题 union 会把债券基金/FOF 季报中"明确声明未持有"的空章节误判为有披露）：
 
-- **检索语料 = 归一化后的 raw_text ∪ section_titles**。raw_text 与搜索词统一归一化：去除全部空白字符、换行、markdown 表格竖线 `|`（实证：raw_text 中表格为 markdown 渲染，如 `| 账户维护费 | 36,000.00 |`）。section_titles 取自 `report.parsed_structure.sections[].title`，作为兜底语料（`audit_pipeline` 存在从 sections.full_text 重建 raw_text 的路径，该路径不含标题）。
-- **表级词生成候选变体**，任一变体命中即视为表级词命中（实证：同一表格在不同报告类型中措辞不同——001071 中报标题为"7.2 报告期末按行业分类的股票投资组合"，无"境内"二字，与年报口径 token 全词不匹配）：
-  1. 全词；
-  2. 去前导通用前缀（`报告期末/期末/报告期内/本期`）后的核心词；
-  3. 核心词去除 `境内/境外`。
-- **条目词匹配**：归一化后精确子串。
+**语料结构**：`SearchCorpus = (sections, raw_text)`。`sections` 取自 `report.parsed_structure.sections[]` 的 `(title, full_text)` 配对；`raw_text` 为报告全文。语料与搜索词统一归一化：去除全部空白字符、换行、markdown 表格竖线 `|`（实证：raw_text 中表格为 markdown 渲染，如 `| 账户维护费 | 36,000.00 |`）。
+
+**表级词候选变体**（沿用，实证：同一表格在不同报告类型中措辞不同——001071 中报标题为"7.2 报告期末按行业分类的股票投资组合"，无"境内"二字）：
+
+1. 全词；
+2. 去前导通用前缀（`报告期末/期末/报告期内/本期`）后的核心词；
+3. 核心词去除 `境内/境外`。
+
+**判定顺序（字段级）**：
+
+1. **章节定位**：先用裸地址前导章节号精确匹配 section 标题（如 `5.2.1`）；未命中再用表级词变体匹配 section 标题（注意：章节号跨基金会漂移——012896 的"其他费用"章节号为 7.4.7.20 而字段地址写 7.4.7.18，故章节号只做优先锚点，不做唯一依据）。
+2. **命中章节 → 看 full_text 三级判定**：
+   - full_text 为空，或整体为短负面声明（归一化后长度 ≤ 30 且含 `未持有/无/不适用/未发生/不存在`；长度阈值防止长正文中偶然出现"未持有"误判）→ **空披露**：字段语义为零/不适用，勾稽无意义 → skip 方向；
+   - full_text 非空非负面声明：
+     - 有条目词且任一条目词命中 → **有披露** → 保留（真缺口）；
+     - 有条目词但均未命中 → **条目未披露** → skip 方向；
+     - 无条目词可判（停用表滤空）→ **保守视为有披露** → 保留（证据不足不 skip，仅负面声明才构成 skip 证据）；
+3. **未命中章节或 sections 整体缺失**（实证存在：1 份 2025 年报 sections 为空但 raw_text 完整）→ **退回 raw_text 两级检索**（原算法）：表级词变体命中 **且**（无条目词 或 任一条目词命中）→ 有披露；否则无披露 → skip 方向。
 
 **Step 4 — 字段级与行级归因**：
 
-- 字段判定"源报告有披露" ⟺ 表级词命中 **且**（无条目词 或 任一条目词命中）；
-- 所有缺失字段均"无披露" → 整行改写 `skipped`，message 注明依据，如 `源报告未披露「账户维护费」，规则不适用，跳过`；
+- 字段判定为"有披露"（三级判定第 2 条或 raw_text 兜底命中）→ 该字段为真缺口；
+- 整行所有缺失字段均为 skip 方向（无披露 或 空披露）→ 改写 `skipped`：
+  - 任一字段为空披露 → `attribution_reason=disclosed_empty`，message 如 `源报告章节「5.2.1 报告期末按行业分类的境内股票投资组合」声明未持有/为空披露，勾稽不适用，跳过`；
+  - 否则 → `attribution_reason=source_not_disclosed`，message 如 `源报告未披露「账户维护费」，规则不适用，跳过`；
 - 任一字段"有披露" → 保持 `field_missing`。
 
 **归因依据写侧结构化**（GPT 审核 二.1、三.2）：**每条经过归因处理的 `field_missing` 行**都在 `ReconciliationResult` 写 `attribution_reason` 枚举字段，与 message 文本并行；`pg_sink` 随 `missing_fields` 一同持久化到 extra。取值语义：
 
-- `source_not_disclosed` — 判定无披露，**改写为 skipped**；
+- `source_not_disclosed` / `disclosed_empty` — skip 方向，**改写为 skipped**；
 - `prefix_unmapped` / `raw_text_empty` / `token_empty` / `resolver_error` — **保守保留**（与 §6 边界表一一对应），标记"这条为什么保留"，便于排查；
 - 正常保留（字段确有披露的真缺口）行 `attribution_reason=None`。
 
 读侧（前端筛选、`_reconciliation_results_to_issues` 兜底）由此有结构化数据可读，1.2 闭环。
 
-**代码字段样本**（GPT 审核 2.1，已实证）：`中报_2.1 基金基本情况_下属分级基金的交易代码_（份额一）` → 表级词"基金基本情况"命中、条目词"下属分级基金的交易代码"在单份额基金原文中不存在 → skip，正确。
+**代码字段样本**（GPT 审核 2.1，已实证）：`中报_2.1 基金基本情况_下属分级基金的交易代码_（份额一）` → 章节"2.1 基金基本情况"定位命中、full_text 有实质内容但条目词"下属分级基金的交易代码"不存在 → skip，正确。
 
-**算法对现网 59 条样本的覆盖**（设计阶段已逐条验证）：
+**算法对现网样本的覆盖**（59 条设计基线 + 116 条新数据均已逐类验证）：
 
-| 案例 | 检索结果 | 归因 |
+| 案例 | 判定路径 | 归因 |
 |---|---|---|
-| 债券基金 `5.2.1 股票投资组合`（16 条） | 表级词不在原文 | skip |
-| FOF `账户维护费`/`基金转换费收入`（10+ 条） | 表级词在、条目词不在 | skip |
-| 单份额基金 `下属分级基金的交易代码`（代码字段缺失） | 条目词不在 | skip |
-| 份额后缀 `报告期期初基金份额总额_（份额一）`（6 条当期） | 表+条目词都在 | 保留（真缺口） |
-| 007213 `去年报_账户维护费_本年度`（2023 run 确有该字段） | 条目词在原文 | 保留（真缺口） |
-| 001071 中报 `报告期末按行业分类的股票投资组合`（措辞变体，无"境内"） | 表级词变体 3 命中 | 保留（措辞变体不误 skip） |
+| 债券基金/FOF `5.2.1 股票投资组合`（20 条） | 章节命中，full_text="本基金本报告期末未持有股票。" → 空披露 | skip（`disclosed_empty`） |
+| FOF `账户维护费`/`基金转换费收入`（10+ 条） | 章节"其他费用"命中，full_text 有审计费用、无该条目词 → 条目未披露 | skip |
+| 单份额基金 `下属分级基金的交易代码`（代码字段缺失） | 章节命中，full_text 无该条目词 | skip |
+| 份额后缀 `报告期期初基金份额总额_（份额一）` | 章节 full_text 含条目词 → 有披露 | 保留（真缺口） |
+| 007213 `去年报_账户维护费_本年度`（2023 run 确有该字段） | 章节 full_text 含条目词 | 保留（真缺口） |
+| 001071 中报 `报告期末按行业分类的股票投资组合`（措辞变体，无"境内"） | 表级词变体 3 命中（章节或 raw_text 兜底均可达） | 保留（措辞变体不误 skip） |
 
-**误判方向安全性**（GPT 审核 2.2 修订后的不变量）：检索词偏宽 → 误命中 → 仅噪音漏消（保留问题）；归一化 + 变体 + section_titles union 三重手段把"措辞/排版差异导致真缺口误 skip"压到最低。剩余固有限制：若 raw_text 本身缺失该内容（解析层失败），归因与提取同样不可见——属解析层问题，另案处理。
+**误判方向安全性**：保守保留分支（前缀无法映射/语料空/词空/resolver 异常）不变；空披露判定要求"短文本 + 负面模式"双条件，误命中方向仅噪音漏消。剩余固有限制：sections 缺失且 raw_text 缺失该内容（解析层失败）时，归因与提取同样不可见——属解析层问题，另案处理。
 
 ## 5. 数据流与接线
 
@@ -134,8 +149,8 @@ backend/app/services/channel_u_service.py  (改)
 
 **current/cross 计数合并**（GPT 审核 P5）：`run_channel_u` 对 current 与 cross 各调一次 `reconcile_run`，两个 `summary.attribution` 由 `_merge_attribution_stats` 逐项相加合并（全 None 时返回 None），写入 `extract_run.summary["field_missing_attribution"]`。现状跨期 `reconcile_run` 返回值被丢弃，实施时需接住。
 
-- **检索语料解析**：`run_id → ufa_extraction_run.report_id → report.raw_text` + 同一 report 的 `parsed_structure.sections[].title`（union 兜底）；归因器内部按 run_id 做 dict 缓存（同一历史报告被多条规则复用）。
-- **raw_text 为空/None 的 run 不参与归因**：其来源字段一律保守保留（防止解析失败把真缺口误消）。
+- **检索语料解析**：`run_id → ufa_extraction_run.report_id → SearchCorpus(sections=parsed_structure.sections[] 的 (title, full_text), raw_text=report.raw_text)`；归因器内部按 run_id 做 dict 缓存（同一历史报告被多条规则复用）。
+- **语料为空的 run 不参与归因**：sections 缺失 **且** raw_text 为空/None 时，其来源字段一律保守保留（防止解析失败把真缺口误消）；仅缺 sections 或仅缺 raw_text 时按 §4 Step 3 的判定顺序正常归因（各自有兜底路径）。
 - **可观测性**（GPT 审核 1.3、二.2、三.1）：每次 reconcile_run 结束记一条 log（`scope、field_missing 总数、改写 skipped 数、保留数`），同时把这三个计数写入 `ufa_extraction_run.summary`（现成 JSONB 字段，`channel_u_service` 已有写入先例；`ufa_reconciliation_run` 无 JSON 列，不为其加迁移）。**回传路径**：`ReconciliationSummary` 扩展 `attribution: dict` 字段（含 `field_missing_total/attributed_skipped/retained`，默认 None），由 engine 填充、`channel_u_service` 取出写入 `extract_run.summary`——dataclass 加默认字段，现有消费者零影响。不新增 API（YAGNI）。
 - **当期 scope 同样生效**：本期前缀/无前缀 → 本期语料，同一算法覆盖 6 条 current 样本。
 - **代码字段缺失**（`_try_code_string_equality` 产出）走同一路径，`missing_fields` 同为字段 token，无需特判。
@@ -145,11 +160,13 @@ backend/app/services/channel_u_service.py  (改)
 | 边界 | 行为 |
 |---|---|
 | `raw_text_resolver` 为 None（脚本/sqlite/旧测试） | 不归因，行为与现状完全一致 |
-| 某 run 的 raw_text 为空 | 该 run 来源字段保守保留（不 skip） |
-| 前缀无法映射到任何 run | 保守保留 |
-| token 剥离后无有效条目词 | 退化为仅表级词检索；表级词也为空则保守保留 |
-| 一行缺失多字段、分属不同报告 | 逐字段各自归因，全部无披露才 skip |
-| resolver 抛异常 | catch + log warning，该行保持 `field_missing`，不阻断 reconcile run |
+| 某 run 语料为空（sections 缺失且 raw_text 空） | 该 run 来源字段保守保留（不 skip，`raw_text_empty`） |
+| 某 run 仅缺 sections 或仅缺 raw_text | 按 §4 Step 3 判定顺序走可用语料 + 兜底路径，正常归因 |
+| 章节命中且 full_text 为短负面声明（≤30 字符 + 负面模式） | 空披露 → skip 方向（`disclosed_empty`） |
+| 前缀无法映射到任何 run | 保守保留（`prefix_unmapped`） |
+| token 剥离后无有效条目词 | 章节路径：以章节 full_text 三级判定为准；raw_text 兜底：退化为仅表级词检索；表级词也为空则保守保留（`token_empty`） |
+| 一行缺失多字段、分属不同报告 | 逐字段各自归因，全部为 skip 方向（无披露/空披露）才改写 |
+| resolver 抛异常 | catch + log warning，该行保持 `field_missing`，不阻断 reconcile run（`resolver_error`） |
 | `is_new_fund` 规则 | 评估前已被 `_filter_rules_for_context` skip，不进入归因 |
 | 账务勾稽 / 审计报告勾稽（`run_accounting_reconciliation` 等） | **显式 out-of-scope**（GPT 审核 6.2）：该路径不产生 `field_missing` 行（已核实，库中 recon 结果仅 cross/current 两个 scope），归因器只挂在 engine 评估路径上 |
 | 存量 48 条噪音问题 | 不清理，随报告重审自然更替（用户已确认） |
@@ -164,9 +181,11 @@ backend/app/services/channel_u_service.py  (改)
 - 搜索词提取：章节号剥离、**停用表逐条固化断言**（GPT 审核 5.2）、份额后缀、单位；
 - 语料归一化：markdown 竖线、换行、空白；
 - 表级词变体：全词/去前缀核心词/去"境内"（001071 中报措辞变体用例，GPT 审核 2.2）；
-- 两级检索：表在+条目在→保留；表在+条目不在→skip；表不在→skip；raw_text 空→保留；
+- **章节定位**：章节号精确锚定；章节号漂移（地址 7.4.7.18 vs 章节 7.4.7.20）回退表级词变体匹配；
+- **空披露判定**：full_text 空 → 空披露；"本基金本报告期末未持有股票。" → 空披露；长正文含"未持有" → 不判空披露（长度阈值）；full_text 有内容无条目词 → 条目未披露；含条目词 → 有披露；
+- **raw_text 兜底**：sections 缺失时表在+条目在→保留；表在+条目不在→skip；表不在→skip；语料全空→保留；
 - 代码字段用例：`下属分级基金的交易代码`（GPT 审核 2.1）；
-- 行级归因：多字段混合（一真一假→保留；全假→skip）。
+- 行级归因：多字段混合（一真一假→保留；全为 skip 方向→改写；空披露行 reason=disclosed_empty）。
 
 **引擎层测试**：fake resolver 注入，`field_missing` 行被改写为 `skipped` 且 message 含依据；**回归不变量固化为专门断言**（GPT 审核 5.1）：resolver=None 时，同一输入的结果与现状逐字节一致。
 
@@ -176,8 +195,9 @@ backend/app/services/channel_u_service.py  (改)
 
 **重跑验证（实证闭环）**：实现对 007213、012896 相关报告重跑通道 U，核验：
 
-- `field_missing` 从 59 条降到个位数（只剩真缺口：份额后缀 6 条 + 007213 账户维护费个案）；
+- `field_missing` 大幅下降（设计基线 59 条 → 个位数；新数据 116 条 → 预期保留约 20 条真缺口，以干跑脚本实测为准）；
 - 3 条真 `failed` 结果不变；
+- 5.2.1 类行的改写依据为 `disclosed_empty`（章节声明未持有），而非字符串碰巧缺席；
 - 问题中心 `[提取缺失]` 不再出现"债券基金缺股票投资组合"类噪音。
 
 ## 8. 不做的事（YAGNI）
