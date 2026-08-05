@@ -44,7 +44,7 @@
 ## 已知边界（backlog）
 
 - `ufa_address` 含 `[`/`]` 时前端正则会截断（需先确认实际数据是否存在）；
-- ~~前端 `[字段]` 引用格式与后端 parser/evaluator 的解析规则不一致~~（2026-08-05 已修复：`FormulaParser._normalize` 剥离方括号）
+- ~~前端 `[字段]` 引用格式与后端解析不一致~~（2026-08-05 已修复：`FormulaParser._normalize` 剥离方括号）
 - 重复 `ufa_address` 时 `find` 静默取首条。
 
 ## 测试（vitest，`formulaEditor.spec.ts`）
