@@ -66,6 +66,8 @@ class PostgresReconciliationSink:
                 extra_data["missing_fields"] = result.missing_fields
             if result.placeholder_fields:
                 extra_data["placeholder_fields"] = result.placeholder_fields
+            if getattr(result, "attribution_reason", None):
+                extra_data["attribution_reason"] = result.attribution_reason
             self.db.add(UFAReconciliationResult(
                 run_id=uuid.UUID(str(recon_run_id)),
                 rule_code=rule_code,

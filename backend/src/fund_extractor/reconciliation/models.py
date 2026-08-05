@@ -97,4 +97,7 @@ class ReconciliationSummary:
     rules_failed: int
     rules_skipped: int
     status: str
+    # field_missing 归因计数（resolver 未启用时为 None）：
+    # {"field_missing_total", "attributed_skipped", "retained"}
+    attribution: dict | None = None
 

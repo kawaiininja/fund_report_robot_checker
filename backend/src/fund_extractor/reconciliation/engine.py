@@ -5,14 +5,13 @@ from dataclasses import replace
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import Protocol, runtime_checkable
 import re
 
 from ..config.fund_registry import FundRegistry
 from ..config.reconciliation_rules import ReconciliationRules
 from ..observability.errors import ErrorCode, ReconStatus
-from ..output.sqlite_sink import SQLiteSink
 from ..ufa.address import ExtractedField
 from ..ufa.store import UFAStore
 from .data_loader import ExtractionRunMeta, SQLiteReconciliationDataLoader
@@ -88,11 +87,10 @@ class ReconciliationEngine:
         data_loader: DataLoader | None = None,
         sink: ReconciliationSink | None = None,
         evaluator: FormulaEvaluator | None = None,
+        raw_text_resolver: Callable[[str], str] | None = None,
     ):
         if data_loader is None and db_path is not None:
             data_loader = SQLiteReconciliationDataLoader(db_path)
-        if sink is None and db_path is not None:
-            sink = SQLiteSink(db_path)
         if data_loader is None or sink is None:
             raise ValueError(
                 "Either db_path or both data_loader and sink must be provided"
@@ -103,6 +101,9 @@ class ReconciliationEngine:
         self.evaluator = evaluator or FormulaEvaluator(tolerance=tolerance)
         self.parser = self.evaluator.parser if isinstance(self.evaluator, FormulaEvaluator) else FormulaParser()
         self._ast_cache: FormulaAstCache | None = None
+        # field_missing 归因语料解析器（run_id → 检索语料）。None = 归因关闭，
+        # 行为与引入本特性前完全一致（回归不变量）。
+        self._raw_text_resolver = raw_text_resolver
 
     # Closed-end / non-share-class products: do not infer phantom 份额二…六
     # from duplicated note tables (e.g. REIT 7.4.7.8 template expansion).
@@ -255,6 +256,36 @@ class ReconciliationEngine:
                 "rule_no": rule.rule_no,
             })
 
+        attribution_stats = None
+        if self._raw_text_resolver is not None:
+            from .missing_field_attribution import attribute_field_missing_results
+
+            try:
+                attribution_stats = attribute_field_missing_results(
+                    results,
+                    self_prefix_tokens=self._self_period_prefix_tokens(meta),
+                    history_run_ids={
+                        prefix: history.run_id
+                        for prefix, history in history_runs.items()
+                    },
+                    current_run_id=extract_run_id,
+                    corpus_resolver=self._raw_text_resolver,
+                )
+            except Exception:
+                logger.warning(
+                    "[Reconcile] scope=%s field_missing 归因异常，保持原状",
+                    scope, exc_info=True,
+                )
+                attribution_stats = None
+            if attribution_stats and attribution_stats["field_missing_total"]:
+                logger.info(
+                    "[Reconcile] scope=%s field_missing 归因: 总 %d, 改写 skipped %d, 保留 %d",
+                    scope,
+                    attribution_stats["field_missing_total"],
+                    attribution_stats["attributed_skipped"],
+                    attribution_stats["retained"],
+                )
+
         if results:
             self.sink.write_reconciliation_results(recon_run_id, results, rule_meta=rule_meta)
 
@@ -270,6 +301,7 @@ class ReconciliationEngine:
             rules_failed=summary_counts["rules_failed"],
             rules_skipped=summary_counts["rules_skipped"],
             status=final_status,
+            attribution=attribution_stats,
         )
 
     def reconcile_run_from_rules_dir(
