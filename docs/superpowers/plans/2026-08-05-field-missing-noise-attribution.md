@@ -476,6 +476,45 @@ class TestAttributeFieldMissingResults:
         assert result.attribution_reason is None
         assert stats == {"field_missing_total": 1, "attributed_skipped": 0, "retained": 1}
 
+    def test_multi_report_fields_all_undisclosed_flips(self):
+        # 多字段分属不同历史报告、各自语料均无披露 → 整行 skip（GPT 审核 P8）
+        result = _missing_result(
+            "A = B",
+            [
+                "去年报_7.4.7.18 其他费用_账户维护费_本年度",
+                "前年报_7.4.7.16 其他收入_基金转换费收入_本年度",
+            ],
+        )
+        corpora = {
+            "run-hist1": "7.4.7.18 其他费用 | 审计费用 |",   # 无账户维护费
+            "run-hist2": "7.4.7.16 其他收入 | 利息收入 |",   # 无基金转换费收入
+        }
+        stats = attribute_field_missing_results(
+            [result],
+            self_prefix_tokens=set(),
+            history_run_ids={"去年年报": "run-hist1", "前年年报": "run-hist2"},
+            current_run_id="run-cur",
+            corpus_resolver=corpora.get,
+        )
+        assert result.status == "skipped"
+        assert result.attribution_reason == REASON_SOURCE_NOT_DISCLOSED
+        assert "账户维护费" in result.message and "基金转换费收入" in result.message
+        assert stats == {"field_missing_total": 1, "attributed_skipped": 1, "retained": 0}
+
+    def test_empty_table_term_conservative_keep_token_empty(self):
+        # token 剥离章节号后无任何有效词 → token_empty 保守保留（GPT 审核 P6）
+        result = _missing_result("A = 去年报_7.4.7", ["去年报_7.4.7"])
+        stats = attribute_field_missing_results(
+            [result],
+            self_prefix_tokens=set(),
+            history_run_ids={"去年年报": "run-hist"},
+            current_run_id="run-cur",
+            corpus_resolver=lambda rid: "非空语料，避免误入 raw_text_empty 分支",
+        )
+        assert result.status == "field_missing"
+        assert result.attribution_reason == "token_empty"
+        assert stats["retained"] == 1
+
     def test_non_field_missing_rows_untouched(self):
         failed = ReconciliationResult(formula="A = B", status="failed")
         stats = attribute_field_missing_results(
@@ -748,6 +787,44 @@ def test_no_resolver_regression_invariant(db):
     assert row.status == "field_missing"
     assert (row.extra or {}).get("attribution_reason") is None
     assert summary.attribution is None
+
+
+def test_rules_filtered_pre_evaluation_never_enter_attribution(db):
+    """评估前被过滤的规则（新基金豁免/历史缺失）不产生 field_missing，归因计数为 0
+    （GPT 审核 P10：is_new_fund 路径回归）。"""
+    from datetime import date
+
+    fund = seed_fund(db, code="012896")
+    fund.established_date = date(2025, 6, 1)  # 距 period_end(2026-03-31) < 365 天 → 新基金
+    db.commit()
+    report = seed_report(db, fund=fund, report_type="年报")
+    report.raw_text = "任何语料"
+    db.commit()
+
+    extract_run = UFAExtractionRun(
+        report_id=report.id, fund_code="012896", report_type="年报",
+        period="2026", source_file="x.docx", status="success",
+    )
+    db.add(extract_run)
+    db.flush()
+
+    engine = ReconciliationEngine(
+        data_loader=PostgresDataLoader(db),
+        sink=PostgresReconciliationSink(db, report.id),
+        raw_text_resolver=lambda run_id: report.raw_text,
+    )
+    summary = engine.reconcile_run(
+        extract_run_id=str(extract_run.id),
+        rules=[ReconciliationRule(formula="A = 去年年报_A", rule_no="NF-01", rule_sheet="跨期勾稽")],
+        scope="cross",
+        is_new_fund=True,
+    )
+    engine.close()
+    assert summary.attribution == {
+        "field_missing_total": 0,
+        "attributed_skipped": 0,
+        "retained": 0,
+    }
 ```
 
 - [ ] **Step 2: 跑测试确认失败**
@@ -851,7 +928,7 @@ from collections.abc import Callable, Iterable
 - [ ] **Step 4: 跑测试确认通过**
 
 Run: `cd backend && python -m pytest tests/test_field_missing_attribution_engine.py -v`
-Expected: 3 条全部 PASS
+Expected: 4 条全部 PASS
 
 - [ ] **Step 5: 跑现有引擎回归套件**
 
@@ -1213,14 +1290,15 @@ Expected（对照设计阶段实证基线）：
 
 如有偏差，回到 Task 1/2 修正算法（多半是停用表或前缀映射），**不得**通过放宽"保守保留"分支来凑数。
 
-- [ ] **Step 3: 用 SQL 复核真 failed 不受影响**
+- [ ] **Step 3: 用 SQL 复核真 failed 不受影响、out-of-scope 无 field_missing**
 
 Run:
 ```bash
 docker exec audit-postgres psql -U audit -d auditdb -c \
-  "SELECT status, count(*) FROM ufa_reconciliation_result GROUP BY 1 ORDER BY 2 DESC;"
+  "SELECT status, count(*) FROM ufa_reconciliation_result GROUP BY 1 ORDER BY 2 DESC;" -c \
+  "SELECT run.scope, r.status, count(*) FROM ufa_reconciliation_result r JOIN ufa_reconciliation_run run ON run.id=r.run_id GROUP BY 1,2 ORDER BY 1,2;"
 ```
-Expected: `failed` 仍为 3 条；干跑脚本只读，各行计数与脚本运行前完全一致。
+Expected: `failed` 仍为 3 条；干跑脚本只读，各行计数与脚本运行前完全一致；`field_missing` 只出现在 `current`/`cross` 两个 scope（GPT 审核 P11——账务/审计报告勾稽 out-of-scope 的实证确认）。
 
 - [ ] **Step 4: 全量后端回归**
 
@@ -1240,3 +1318,7 @@ git commit -m "test(formula): field_missing 归因干跑验证脚本（本地库
 
 - 下次报告重审（通道 U 自然重跑）后，核对问题中心不再出现"债券基金缺股票投资组合"类 `[提取缺失]`；存量 48 条按既定决策自然更替，不清理。
 - `ufa_extraction_run.summary.field_missing_attribution` 计数可在重跑后直接查询验证。
+
+## 明确不纳入本计划（GPT 审核 P9）
+
+- spec §6 的"附带小加固（可选）"——`_reconciliation_results_to_issues` 读侧由解析 `row.message` 改为优先读结构化 `extra["missing_fields"]`——**未纳入本计划**，与本特性正确性无关，后续可单独做。

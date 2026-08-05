@@ -34,22 +34,26 @@
 
 ```
 backend/src/fund_extractor/reconciliation/missing_field_attribution.py  (新增，纯函数，无 DB)
-    ├─ strip_field_prefix(token, known_prefixes) → (prefix | None, bare_address)
+    ├─ split_field_token(token) → (prefix | None, bare_address)
     ├─ extract_search_terms(bare_address) → SearchTerms(table_term, item_terms)
-    └─ attribute_missing_fields(missing_fields, raw_text_of) → Attribution
-         raw_text_of: Callable[[field_token], str | None] 由调用方按前缀映射提供
+    ├─ normalize_search_text / table_term_variants / field_is_disclosed
+    └─ attribute_field_missing_results(results, *, self_prefix_tokens,
+         history_run_ids, current_run_id, corpus_resolver) → dict 计数（就地改写 results）
+         corpus_resolver: Callable[[run_id], str]，由引擎注入，内部按 run_id 缓存
 
 backend/src/fund_extractor/reconciliation/engine.py  (改)
     ├─ ReconciliationEngine.__init__ 新增可选参数
-    │     raw_text_resolver: Callable[[str], str] | None = None   # run_id → raw_text
+    │     raw_text_resolver: Callable[[str], str] | None = None   # run_id → 检索语料
     └─ reconcile_run：评估循环后、write_reconciliation_results 前做归因改写
 
 backend/app/services/ufa/pg_data_loader.py  (改)
-    └─ PostgresDataLoader 新增 load_raw_text(run_id) -> str
-         (ufa_extraction_run.report_id → report.raw_text or "")
+    └─ PostgresDataLoader 新增 load_search_corpus(run_id) -> str
+         (ufa_extraction_run.report_id → report.raw_text ∪ parsed_structure 章节标题；
+          返回未归一化原文，归一化在归因模块内做)
 
 backend/app/services/channel_u_service.py  (改)
-    └─ 构造 ReconciliationEngine 时传入 raw_text_resolver=data_loader.load_raw_text
+    ├─ 构造 ReconciliationEngine 时传入 raw_text_resolver=data_loader.load_search_corpus
+    └─ _merge_attribution_stats 合并 current/cross 归因计数 → extract_run.summary
 ```
 
 设计决策：
@@ -64,7 +68,7 @@ backend/app/services/channel_u_service.py  (改)
 
 **Step 1 — 确定来源报告**（剥离前缀 → 映射 raw_text）：
 
-- 前缀 ∈ 本期自身前缀（`_self_period_canonical_prefixes(meta)`）或无前缀 → 本期 run；
+- 前缀 ∈ 本期自身前缀（`_self_period_prefix_tokens(meta)`，**含季报别名**，如本期为 Q4 时 `{"4季度报", "四季报"}`；GPT 审核 P1——仅用 canonical 会让 `四季报_` 别名落入 prefix_unmapped 保守保留，丧失本期语料归因）或无前缀 → 本期 run；
 - 前缀 ∈ 已解析历史前缀（`history_runs` 的 key）→ 对应历史 run；
 - 前缀无法映射（防御性分支）→ 保守保留问题，不归因。
 
@@ -119,13 +123,16 @@ backend/app/services/channel_u_service.py  (改)
 ```
 评估循环结束
   → attribute_field_missing_results(results,
-      self_canonical=self._self_period_canonical_prefixes(meta),
-      history_runs=history_runs,               # prefix → ExtractionRunMeta（含 run_id）
+      self_prefix_tokens=self._self_period_prefix_tokens(meta),   # 含别名
+      history_run_ids={prefix: meta.run_id for prefix, meta in history_runs.items()},
       current_run_id=extract_run_id,
-      raw_text_resolver=self._raw_text_resolver)   # None → 原样返回，零行为变化
+      corpus_resolver=self._raw_text_resolver)   # None → 跳过归因，零行为变化
   → sink.write_reconciliation_results(...)      # 落库即终态
   → _summarize(results)                          # 汇总计数逐字节不变（field_missing 本就在 skipped 桶）
+  → ReconciliationSummary(..., attribution=归因计数 dict)
 ```
+
+**current/cross 计数合并**（GPT 审核 P5）：`run_channel_u` 对 current 与 cross 各调一次 `reconcile_run`，两个 `summary.attribution` 由 `_merge_attribution_stats` 逐项相加合并（全 None 时返回 None），写入 `extract_run.summary["field_missing_attribution"]`。现状跨期 `reconcile_run` 返回值被丢弃，实施时需接住。
 
 - **检索语料解析**：`run_id → ufa_extraction_run.report_id → report.raw_text` + 同一 report 的 `parsed_structure.sections[].title`（union 兜底）；归因器内部按 run_id 做 dict 缓存（同一历史报告被多条规则复用）。
 - **raw_text 为空/None 的 run 不参与归因**：其来源字段一律保守保留（防止解析失败把真缺口误消）。
