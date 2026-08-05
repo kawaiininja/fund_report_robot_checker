@@ -126,3 +126,197 @@ class TestFieldIsDisclosed:
 
     def test_empty_corpus(self):
         assert field_is_disclosed(SearchTerms("其他费用", ("账户维护费",)), "") is False
+
+
+from decimal import Decimal
+
+from fund_extractor.reconciliation.missing_field_attribution import (
+    REASON_RAW_TEXT_EMPTY,
+    REASON_SOURCE_NOT_DISCLOSED,
+    attribute_field_missing_results,
+)
+from fund_extractor.reconciliation.models import ReconciliationResult
+
+
+def _missing_result(formula: str, missing: list[str]) -> ReconciliationResult:
+    return ReconciliationResult(
+        formula=formula,
+        status="field_missing",
+        left_value=Decimal("0"),
+        right_value=Decimal("0"),
+        missing_fields=missing,
+    )
+
+
+class TestAttributeFieldMissingResults:
+    def test_all_fields_undisclosed_flips_to_skipped(self):
+        result = _missing_result(
+            "7.4.7.2 交易性金融资产_股票_公允价值本年度 = 去年报_7.4.7.18 其他费用_账户维护费_本年度",
+            ["去年报_7.4.7.18 其他费用_账户维护费_本年度"],
+        )
+        corpora = {"run-hist": "7.4.7.18 其他费用 | 审计费用 | 100 |"}
+        stats = attribute_field_missing_results(
+            [result],
+            self_prefix_tokens=set(),
+            history_run_ids={"去年年报": "run-hist"},
+            current_run_id="run-cur",
+            corpus_resolver=corpora.get,
+        )
+        assert result.status == "skipped"
+        assert result.attribution_reason == REASON_SOURCE_NOT_DISCLOSED
+        assert "账户维护费" in result.message
+        assert result.missing_fields  # 保留原缺失字段，便于追溯
+        assert stats == {"field_missing_total": 1, "attributed_skipped": 1, "retained": 0}
+
+    def test_disclosed_field_is_kept(self):
+        result = _missing_result(
+            "A = 7.4.7.18 其他费用_账户维护费_本年度",
+            ["7.4.7.18 其他费用_账户维护费_本年度"],
+        )
+        corpora = {"run-cur": "7.4.7.18 其他费用 | 账户维护费 | 36,000.00 |"}
+        stats = attribute_field_missing_results(
+            [result],
+            self_prefix_tokens=set(),
+            history_run_ids={},
+            current_run_id="run-cur",
+            corpus_resolver=corpora.get,
+        )
+        assert result.status == "field_missing"
+        assert result.attribution_reason is None
+        assert stats == {"field_missing_total": 1, "attributed_skipped": 0, "retained": 1}
+
+    def test_unmapped_prefix_conservative_keep(self):
+        # 去年报_ 前缀无对应历史 run（防御分支）→ 保留并标记原因
+        result = _missing_result("A = 去年报_X 表_字段", ["去年报_X 表_字段"])
+        stats = attribute_field_missing_results(
+            [result],
+            self_prefix_tokens=set(),
+            history_run_ids={},
+            current_run_id="run-cur",
+            corpus_resolver=lambda rid: "",
+        )
+        assert result.status == "field_missing"
+        assert result.attribution_reason == "prefix_unmapped"
+        assert stats["retained"] == 1
+
+    def test_empty_corpus_conservative_keep(self):
+        result = _missing_result("A = 去年报_X 表_字段", ["去年报_X 表_字段"])
+        stats = attribute_field_missing_results(
+            [result],
+            self_prefix_tokens=set(),
+            history_run_ids={"去年年报": "run-hist"},
+            current_run_id="run-cur",
+            corpus_resolver=lambda rid: "",
+        )
+        assert result.status == "field_missing"
+        assert result.attribution_reason == REASON_RAW_TEXT_EMPTY
+
+    def test_resolver_error_conservative_keep(self):
+        def boom(run_id):
+            raise RuntimeError("db down")
+
+        result = _missing_result("A = 去年报_X 表_字段", ["去年报_X 表_字段"])
+        stats = attribute_field_missing_results(
+            [result],
+            self_prefix_tokens=set(),
+            history_run_ids={"去年年报": "run-hist"},
+            current_run_id="run-cur",
+            corpus_resolver=boom,
+        )
+        assert result.status == "field_missing"
+        assert result.attribution_reason == "resolver_error"
+        assert stats["retained"] == 1
+
+    def test_self_prefix_uses_current_run_corpus(self):
+        result = _missing_result(
+            "中报_2.1 基金基本情况_基金主代码_（份额一） = 中报_2.1 基金基本情况_下属分级基金的交易代码_（份额一）",
+            ["中报_2.1 基金基本情况_下属分级基金的交易代码_（份额一）"],
+        )
+        # 本期报告有"基金基本情况"表但无"下属分级基金的交易代码"行 → skip
+        corpora = {"run-cur": "2.1 基金基本情况 基金主代码 040008"}
+        stats = attribute_field_missing_results(
+            [result],
+            self_prefix_tokens={"中报"},
+            history_run_ids={},
+            current_run_id="run-cur",
+            corpus_resolver=corpora.get,
+        )
+        assert result.status == "skipped"
+        assert result.attribution_reason == REASON_SOURCE_NOT_DISCLOSED
+        assert stats["attributed_skipped"] == 1
+
+    def test_mixed_fields_all_must_be_undisclosed(self):
+        # 一个字段无披露、一个字段有披露 → 整行保留
+        result = _missing_result(
+            "A = B",
+            [
+                "去年报_7.4.7.18 其他费用_账户维护费_本年度",
+                "7.4.7.18 其他费用_审计费用_本年度",
+            ],
+        )
+        corpora = {
+            "run-hist": "7.4.7.18 其他费用 | 审计费用 |",  # 历史报告无账户维护费
+            "run-cur": "7.4.7.18 其他费用 | 审计费用 |",  # 本期有审计费用（有披露）
+        }
+        stats = attribute_field_missing_results(
+            [result],
+            self_prefix_tokens=set(),
+            history_run_ids={"去年年报": "run-hist"},
+            current_run_id="run-cur",
+            corpus_resolver=corpora.get,
+        )
+        assert result.status == "field_missing"
+        assert result.attribution_reason is None
+        assert stats == {"field_missing_total": 1, "attributed_skipped": 0, "retained": 1}
+
+    def test_multi_report_fields_all_undisclosed_flips(self):
+        # 多字段分属不同历史报告、各自语料均无披露 → 整行 skip（GPT 审核 P8）
+        result = _missing_result(
+            "A = B",
+            [
+                "去年报_7.4.7.18 其他费用_账户维护费_本年度",
+                "前年报_7.4.7.16 其他收入_基金转换费收入_本年度",
+            ],
+        )
+        corpora = {
+            "run-hist1": "7.4.7.18 其他费用 | 审计费用 |",   # 无账户维护费
+            "run-hist2": "7.4.7.16 其他收入 | 利息收入 |",   # 无基金转换费收入
+        }
+        stats = attribute_field_missing_results(
+            [result],
+            self_prefix_tokens=set(),
+            history_run_ids={"去年年报": "run-hist1", "前年年报": "run-hist2"},
+            current_run_id="run-cur",
+            corpus_resolver=corpora.get,
+        )
+        assert result.status == "skipped"
+        assert result.attribution_reason == REASON_SOURCE_NOT_DISCLOSED
+        assert "账户维护费" in result.message and "基金转换费收入" in result.message
+        assert stats == {"field_missing_total": 1, "attributed_skipped": 1, "retained": 0}
+
+    def test_empty_table_term_conservative_keep_token_empty(self):
+        # token 剥离章节号后无任何有效词 → token_empty 保守保留（GPT 审核 P6）
+        result = _missing_result("A = 去年报_7.4.7", ["去年报_7.4.7"])
+        stats = attribute_field_missing_results(
+            [result],
+            self_prefix_tokens=set(),
+            history_run_ids={"去年年报": "run-hist"},
+            current_run_id="run-cur",
+            corpus_resolver=lambda rid: "非空语料，避免误入 raw_text_empty 分支",
+        )
+        assert result.status == "field_missing"
+        assert result.attribution_reason == "token_empty"
+        assert stats["retained"] == 1
+
+    def test_non_field_missing_rows_untouched(self):
+        failed = ReconciliationResult(formula="A = B", status="failed")
+        stats = attribute_field_missing_results(
+            [failed],
+            self_prefix_tokens=set(),
+            history_run_ids={},
+            current_run_id="run-cur",
+            corpus_resolver=lambda rid: "",
+        )
+        assert failed.status == "failed"
+        assert failed.attribution_reason is None
+        assert stats == {"field_missing_total": 0, "attributed_skipped": 0, "retained": 0}

@@ -117,3 +117,92 @@ def field_is_disclosed(terms: SearchTerms, corpus_norm: str) -> bool:
 
 def _is_generic_segment(segment: str) -> bool:
     return segment in GENERIC_SEGMENTS or bool(_SHARE_SUFFIX_RE.fullmatch(segment))
+
+
+# ---- 行级归因（Task 2） ----
+
+from collections.abc import Callable  # noqa: E402
+
+from ..observability.errors import ReconStatus  # noqa: E402
+from .models import ReconciliationResult  # noqa: E402
+
+REASON_SOURCE_NOT_DISCLOSED = "source_not_disclosed"
+REASON_PREFIX_UNMAPPED = "prefix_unmapped"
+REASON_RAW_TEXT_EMPTY = "raw_text_empty"
+REASON_TOKEN_EMPTY = "token_empty"
+REASON_RESOLVER_ERROR = "resolver_error"
+
+
+def attribute_field_missing_results(
+    results: list[ReconciliationResult],
+    *,
+    self_prefix_tokens: set[str],
+    history_run_ids: dict[str, str],
+    current_run_id: str,
+    corpus_resolver: Callable[[str], str],
+) -> dict:
+    """对 field_missing 行做原文证据归因（就地改写）。
+
+    整行所有缺失字段在各自来源报告语料中均无披露 → 改写 skipped；
+    任一字段有披露 → 保持 field_missing（真缺口，attribution_reason=None）；
+    不确定分支（前缀无法映射/语料为空/词为空/resolver 异常）→ 保守保留并标记原因。
+    返回计数 {"field_missing_total", "attributed_skipped", "retained"}。
+    """
+    stats = {"field_missing_total": 0, "attributed_skipped": 0, "retained": 0}
+    corpus_cache: dict[str, str] = {}
+
+    def _corpus_for(run_id: str) -> str:
+        if run_id not in corpus_cache:
+            corpus_cache[run_id] = normalize_search_text(corpus_resolver(run_id))
+        return corpus_cache[run_id]
+
+    for result in results:
+        if result.status != "field_missing" or not result.missing_fields:
+            continue
+        stats["field_missing_total"] += 1
+
+        keep_reason: str | None = None
+        undisclosed_labels: list[str] = []
+        for token in result.missing_fields:
+            prefix, bare = split_field_token(token)
+            if prefix is None or prefix in self_prefix_tokens:
+                run_id = current_run_id
+            else:
+                canonical = PREFIX_ALIAS_TO_CANONICAL.get(prefix, prefix)
+                run_id = history_run_ids.get(canonical)
+                if run_id is None:
+                    keep_reason = keep_reason or REASON_PREFIX_UNMAPPED
+                    break
+            try:
+                corpus = _corpus_for(run_id)
+            except Exception:
+                keep_reason = keep_reason or REASON_RESOLVER_ERROR
+                break
+            if not corpus:
+                keep_reason = keep_reason or REASON_RAW_TEXT_EMPTY
+                break
+            terms = extract_search_terms(bare)
+            if not terms.table_term:
+                keep_reason = keep_reason or REASON_TOKEN_EMPTY
+                break
+            if field_is_disclosed(terms, corpus):
+                keep_reason = None
+                undisclosed_labels = []
+                break  # 有披露 → 真缺口，整行保留
+            label = terms.item_terms[0] if terms.item_terms else terms.table_term
+            if label not in undisclosed_labels:
+                undisclosed_labels.append(label)
+        else:
+            # 循环未被 break：全部缺失字段均无披露 → 改写 skipped
+            labels = "、".join(undisclosed_labels[:3])
+            result.status = ReconStatus.SKIPPED.value
+            result.attribution_reason = REASON_SOURCE_NOT_DISCLOSED
+            result.message = f"源报告未披露「{labels}」，规则不适用，跳过"
+            stats["attributed_skipped"] += 1
+            continue
+
+        if keep_reason is not None:
+            result.attribution_reason = keep_reason
+        stats["retained"] += 1
+
+    return stats
