@@ -89,7 +89,13 @@ backend/app/services/channel_u_service.py  (改)
 - 所有缺失字段均"无披露" → 整行改写 `skipped`，message 注明依据，如 `源报告未披露「账户维护费」，规则不适用，跳过`；
 - 任一字段"有披露" → 保持 `field_missing`。
 
-**归因依据写侧结构化**（GPT 审核 二.1）：改写时在 `ReconciliationResult` 增加 `attribution_reason` 枚举字段（`source_not_disclosed` / `prefix_unmapped` / `raw_text_empty`），与 message 文本并行；`pg_sink` 随 `missing_fields` 一同持久化到 extra。读侧（前端筛选、`_reconciliation_results_to_issues` 兜底）由此有结构化数据可读，1.2 闭环。
+**归因依据写侧结构化**（GPT 审核 二.1、三.2）：**每条经过归因处理的 `field_missing` 行**都在 `ReconciliationResult` 写 `attribution_reason` 枚举字段，与 message 文本并行；`pg_sink` 随 `missing_fields` 一同持久化到 extra。取值语义：
+
+- `source_not_disclosed` — 判定无披露，**改写为 skipped**；
+- `prefix_unmapped` / `raw_text_empty` / `token_empty` / `resolver_error` — **保守保留**（与 §6 边界表一一对应），标记"这条为什么保留"，便于排查；
+- 正常保留（字段确有披露的真缺口）行 `attribution_reason=None`。
+
+读侧（前端筛选、`_reconciliation_results_to_issues` 兜底）由此有结构化数据可读，1.2 闭环。
 
 **代码字段样本**（GPT 审核 2.1，已实证）：`中报_2.1 基金基本情况_下属分级基金的交易代码_（份额一）` → 表级词"基金基本情况"命中、条目词"下属分级基金的交易代码"在单份额基金原文中不存在 → skip，正确。
 
@@ -123,7 +129,7 @@ backend/app/services/channel_u_service.py  (改)
 
 - **检索语料解析**：`run_id → ufa_extraction_run.report_id → report.raw_text` + 同一 report 的 `parsed_structure.sections[].title`（union 兜底）；归因器内部按 run_id 做 dict 缓存（同一历史报告被多条规则复用）。
 - **raw_text 为空/None 的 run 不参与归因**：其来源字段一律保守保留（防止解析失败把真缺口误消）。
-- **可观测性**（GPT 审核 1.3、二.2）：每次 reconcile_run 结束记一条 log（`scope、field_missing 总数、改写 skipped 数、保留数`），同时把这三个计数写入 `ufa_extraction_run.summary`（现成 JSONB 字段，`channel_u_service` 已有写入先例；`ufa_reconciliation_run` 无 JSON 列，不为其加迁移）。不新增 API（YAGNI）。
+- **可观测性**（GPT 审核 1.3、二.2、三.1）：每次 reconcile_run 结束记一条 log（`scope、field_missing 总数、改写 skipped 数、保留数`），同时把这三个计数写入 `ufa_extraction_run.summary`（现成 JSONB 字段，`channel_u_service` 已有写入先例；`ufa_reconciliation_run` 无 JSON 列，不为其加迁移）。**回传路径**：`ReconciliationSummary` 扩展 `attribution: dict` 字段（含 `field_missing_total/attributed_skipped/retained`，默认 None），由 engine 填充、`channel_u_service` 取出写入 `extract_run.summary`——dataclass 加默认字段，现有消费者零影响。不新增 API（YAGNI）。
 - **当期 scope 同样生效**：本期前缀/无前缀 → 本期语料，同一算法覆盖 6 条 current 样本。
 - **代码字段缺失**（`_try_code_string_equality` 产出）走同一路径，`missing_fields` 同为字段 token，无需特判。
 
