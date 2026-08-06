@@ -1968,7 +1968,7 @@ Expected（当前库 116 条 field_missing 的方案三验收基线，取代原 
 - 含 `5.2.1 报告期末按行业分类的境内股票投资组合` 的 20 条 → 全部 `[FLIP]` 且归因为 `disclosed_empty`（**硬指标**）；
 - 012896 `账户维护费`/`基金转换费收入` 行、007213 代码字段行 → `[FLIP]`（`source_not_disclosed`）；
 - 含 `（份额一）` 的行 → `[KEEP]`（`disclosed`，真缺口方向）；
-- 汇总：**期望 flip = 94 / keep = 22**（旧基线 74 flip / 42 keep 中 20 条 5.2.1 由 KEEP→FLIP）；容差 `flip ≥ 85，keep ≤ 31`（对抗审查 B5：偏离 94/22 的差异必须全部来自"原 FLIP 行在新判定路径下翻案为 KEEP"，无其他来源）；
+- 汇总：**实测 flip = 100 / keep = 16（采纳为最终基线）**。原期望 94/22 之外多出的 6 条 KEEP→FLIP（007213 年报 UFA-240/243/253 × 2024/2025）已逐条实证：四季报 `5.10.3 其他资产构成` full_text 为"无。"（2024Q1–2025Q4 共 8 份季报逐份 SQL 核实），属"标题 union 误判有披露"的同类噪音，FLIP 为正确判定；0 条 FLIP→KEEP 翻案；16 条 KEEP 全部 `disclosed`（真缺口方向）；
 - 每条 `[FLIP]` 的 message 含具体依据（章节标题或缺失词）；
 - **翻案行核对**（自查 P-D + 对抗审查 B5）：用旧干跑输出（`.superpowers/sdd/2026-08-05-field-missing-noise-attribution/task-5-report.md` §2 的 116 行明细）与新输出逐行 diff，凡从 FLIP 翻案为 KEEP 的行（若有），必须逐条核对命中章节的 full_text 确为"有实质内容"（保守保留方向正确），全部合理才算通过——不得只看总数。
 
