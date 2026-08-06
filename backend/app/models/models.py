@@ -1303,6 +1303,7 @@ class ReconAuditDetail(Base):
     __tablename__ = "recon_audit_detail"
     __table_args__ = (
         Index("ix_recon_audit_sheet", "rule_sheet"),
+        UniqueConstraint("rule_sheet", "rule_no", name="uq_recon_audit_detail_sheet_no"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -1327,6 +1328,9 @@ class ReconAuditDetail(Base):
 class ReconCurrentRule(Base):
     """当期勾稽规则 — 来源 Excel sheet '当期勾稽'（原始规则 + 元数据）。"""
     __tablename__ = "recon_current_rule"
+    __table_args__ = (
+        UniqueConstraint("rule_no", name="uq_recon_current_rule_no"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
@@ -1351,6 +1355,9 @@ class ReconCurrentRule(Base):
 class ReconCrossRule(Base):
     """跨期勾稽规则 — 来源 Excel sheet '跨期勾稽'。"""
     __tablename__ = "recon_cross_rule"
+    __table_args__ = (
+        UniqueConstraint("rule_no", name="uq_recon_cross_rule_no"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4

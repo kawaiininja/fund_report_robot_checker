@@ -1,6 +1,6 @@
 # 钩稽规则 UI↔DB 双写同步 实施计划
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [x]`) syntax for tracking.
 
 **Goal:** 前端对当期/跨期勾稽公式的增删改/导入，在同一事务内同步镜像到权威源 `recon_audit_detail`，杜绝 UI 表与运行时规则漂移。
 
@@ -9,6 +9,10 @@
 **Tech Stack:** FastAPI + SQLAlchemy + PostgreSQL（测试用 SQLite 内存库）+ pytest。
 
 **Spec:** `docs/superpowers/specs/2026-08-06-recon-dual-write-sync-design.md`（数据事实与决策以此为准）
+
+**Adversarial review (2026-08-06):** R1 事实核对 + R2 计划可执行性；阻断项已回写本计划（alembic head、import `record_ids` 须 flush 后读取、`result.update(_finalize_change)`、真实回归用例、白名单测试须种数）。
+
+**Implementation status (2026-08-06):** Task 1–7 已落地。迁移 `70ee48107e18`（`down_revision=50af2d57a908`）已应用到本地 DB；相关单测 43 passed；真实 DB 一致性脚本通过。全量 pytest 中 `test_reports_router_line_count_reduced` 为既有无关失败（`reports.py` 823 行阈值）。
 
 ## Global Constraints
 
@@ -19,7 +23,7 @@
 - 同步失败必须整体回滚，不允许半提交状态
 - 已应用的 Alembic 迁移文件禁止修改；唯一约束走新迁移
 - 测试公式用 `"[A] = [B]"`（已验证可通过 `validate_recon_formula` 语法解析）
-- 当前 alembic head：`d4e5f6a7b8c9`
+- 当前 alembic head：`50af2d57a908`（2026-08-06 对抗审查核实；禁止再用过时的 `d4e5f6a7b8c9`）
 
 ---
 
@@ -36,7 +40,7 @@
   - `delete_row(db, config, record_id, *, commit: bool = True) -> dict`
   - `import_rows_from_upload(db, config, file_content, filename="", *, commit: bool = True) -> dict`，返回 dict 新增 `"record_ids": list[str]`
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 新建 `backend/tests/test_db_sheet_crud_commit.py`：
 
@@ -77,12 +81,12 @@ def test_delete_row_commit_false(db):
     assert db.query(ReconCrossRule).filter_by(rule_no="T-3").count() == 1
 ```
 
-- [ ] **Step 2: 运行测试确认失败**
+- [x] **Step 2: 运行测试确认失败**
 
 Run: `cd backend && python -m pytest tests/test_db_sheet_crud_commit.py -v`
 Expected: FAIL — `TypeError: add_row() got an unexpected keyword argument 'commit'`
 
-- [ ] **Step 3: 实现 commit 参数**
+- [x] **Step 3: 实现 commit 参数**
 
 `backend/app/core/db_sheet_crud.py` 四处修改：
 
@@ -127,35 +131,36 @@ def add_row(db: Session, config: SheetConfig, data: dict[str, str], *,
 `import_rows_from_upload`：签名加 `*, commit: bool = True`；循环内收集记录，尾部改为：
 
 ```python
-    created_ids: list[str] = []
-    # ... 循环内 db.add(record) 之后追加 created_ids.append(str(record.id)) ...
-    # 注意：record.id 是 Python 端 default=uuid.uuid4，add 时即可读，无需 flush
+    created: list[Any] = []  # ORM 实例；勿在 add 时读 id
+    # ... 循环内 db.add(record) 之后追加 created.append(record) ...
 
     if commit:
         db.commit()
     else:
         db.flush()
+    # Column default=uuid.uuid4 是 flush 时 CallableColumnDefault，
+    # 构造/add 时 id 仍为 None（对抗审查实测）；必须在 commit/flush 之后取 id。
     return {
         "imported": imported,
         "skipped": skipped,
-        "record_ids": created_ids,
+        "record_ids": [str(r.id) for r in created],
         "message": f"导入 {imported} 条" + (f"，跳过 {skipped} 条" if skipped else ""),
     }
 ```
 
-（`record.id` 由 `default=uuid.uuid4` 在 Python 侧生成，`db.add()` 后即可读取，无需等待 flush。）
-
-- [ ] **Step 4: 运行测试确认通过**
+- [x] **Step 4: 运行测试确认通过**
 
 Run: `cd backend && python -m pytest tests/test_db_sheet_crud_commit.py -v`
 Expected: 3 passed
 
-- [ ] **Step 5: 回归——共用路由相关测试不破**
+- [x] **Step 5: 回归——真正走 `db_sheet_crud` 的路由不破**
 
-Run: `cd backend && python -m pytest tests/test_schema_and_cleanup.py tests/test_text_audit_config_api.py -v`
-Expected: 全部通过（默认 commit=True 行为不变）
+Run: `cd backend && python -m pytest tests/test_recon_rules_validate_api.py -v`
+Expected: 全部通过（默认 `commit=True`；钩稽 CRUD 仍能写独立表并 notify）
 
-- [ ] **Step 6: Commit**
+（勿用 `test_schema_and_cleanup` / `test_text_audit_config_api` 冒充回归——二者不调用 `db_sheet_crud`。）
+
+- [x] **Step 6: Commit**
 
 ```bash
 git add backend/app/core/db_sheet_crud.py backend/tests/test_db_sheet_crud_commit.py
@@ -183,7 +188,7 @@ Co-Authored-By: Claude <noreply@anthropic.com>"
   - `sync_update(db, sheet, *, old_rule_no: str, new_rule_no: str, formula: str, meta: dict) -> list[str]`，新号冲突抛 `ValueError`；无镜像补建、standardized≠raw 覆盖均返回 warning
   - `sync_delete(db, sheet, *, rule_no: str) -> list[str]`，无镜像仅日志不报错
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 新建 `backend/tests/test_recon_rule_sync.py`：
 
@@ -285,12 +290,12 @@ def test_is_mirrored_sheet():
     assert not is_mirrored_sheet("账务数据勾稽")
 ```
 
-- [ ] **Step 2: 运行测试确认失败**
+- [x] **Step 2: 运行测试确认失败**
 
 Run: `cd backend && python -m pytest tests/test_recon_rule_sync.py -v`
 Expected: FAIL — `ModuleNotFoundError: app.services.ufa.recon_rule_sync`
 
-- [ ] **Step 3: 实现模块**
+- [x] **Step 3: 实现模块**
 
 新建 `backend/app/services/ufa/recon_rule_sync.py`：
 
@@ -420,12 +425,12 @@ def sync_delete(db: Session, sheet: str, *, rule_no: str) -> list[str]:
     return []
 ```
 
-- [ ] **Step 4: 运行测试确认通过**
+- [x] **Step 4: 运行测试确认通过**
 
 Run: `cd backend && python -m pytest tests/test_recon_rule_sync.py -v`
 Expected: 11 passed
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add backend/app/services/ufa/recon_rule_sync.py backend/tests/test_recon_rule_sync.py
@@ -446,7 +451,7 @@ Co-Authored-By: Claude <noreply@anthropic.com>"
 - Consumes: Task 1 的 `commit=False` 参数；Task 2 的 `is_mirrored_sheet / meta_from_record / sync_add / sync_update / sync_delete`
 - Produces: 前端可见行为——响应 JSON 新增 `sync_warnings: list[str]`；失败时 400（序号空/重复）或 500（同步异常，已回滚）
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 新建 `backend/tests/test_recon_rules_dual_write_api.py`：
 
@@ -573,12 +578,12 @@ class TestDelete:
         assert db.query(ReconCurrentRule).filter_by(rule_no="API-7").count() == 0
 ```
 
-- [ ] **Step 2: 运行测试确认失败**
+- [x] **Step 2: 运行测试确认失败**
 
 Run: `cd backend && python -m pytest tests/test_recon_rules_dual_write_api.py -v`
 Expected: 双写相关断言 FAIL（audit_detail 无镜像）
 
-- [ ] **Step 3: 实现路由接线**
+- [x] **Step 3: 实现路由接线**
 
 `backend/app/routers/reconciliation_rules_excel.py`：
 
@@ -741,19 +746,21 @@ def delete_row_endpoint(
     return result
 ```
 
-注意：`db.get(model, uuid)` 要求 SQLAlchemy 2.x 风格（本项目 `Mapped` 声明即 2.x）；顶部若已 `import uuid` 则复用，去掉函数内 `__import__`/`import uuid as _uuid` 的内联写法。
+注意：顶部统一 `import uuid`，用 `uuid.UUID(record_id)`；优先 `db.get(config.model, uid)`（SQLAlchemy 2.x + 测试库 UUID 类型已兼容）。禁止 `__import__("uuid")` 与函数内重复 import。
 
-- [ ] **Step 4: 运行测试确认通过**
+另：非镜像 sheet 仍走 `add_row(..., commit=True)`（即 `commit=not mirrored`），随后 `_finalize_change` 二次 commit 仅持久化 revision——与设计 §4.3 一致，且修复既有「revision 只 flush」问题（仅本路由）。
+
+- [x] **Step 4: 运行测试确认通过**
 
 Run: `cd backend && python -m pytest tests/test_recon_rules_dual_write_api.py -v`
 Expected: 8 passed
 
-- [ ] **Step 5: 回归——模块级单测仍通过**
+- [x] **Step 5: 回归——模块级单测仍通过**
 
 Run: `cd backend && python -m pytest tests/test_recon_rule_sync.py tests/test_db_sheet_crud_commit.py -v`
 Expected: 全部通过
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add backend/app/routers/reconciliation_rules_excel.py backend/tests/test_recon_rules_dual_write_api.py
@@ -774,7 +781,7 @@ Co-Authored-By: Claude <noreply@anthropic.com>"
 - Consumes: Task 1 的 `import_rows_from_upload(..., commit=False)` 与返回的 `record_ids`；Task 2 的 `sync_add`；Task 3 的 `_commit_or_rollback / _finalize_change`
 - Produces: 导入当期/跨期时逐行镜像；任一行序号空/重复 → 整体回滚 400
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 `backend/tests/test_recon_rules_dual_write_api.py` 追加：
 
@@ -826,12 +833,12 @@ class TestImport:
         assert db.query(ReconCrossRule).count() == 0
 ```
 
-- [ ] **Step 2: 运行测试确认失败**
+- [x] **Step 2: 运行测试确认失败**
 
 Run: `cd backend && python -m pytest tests/test_recon_rules_dual_write_api.py::TestImport -v`
 Expected: FAIL（audit_detail 无镜像 / 无回滚）
 
-- [ ] **Step 3: 实现导入双写**
+- [x] **Step 3: 实现导入双写**
 
 `import_rows` 端点改为：
 
@@ -866,18 +873,20 @@ async def import_rows(
             db.rollback()
             raise HTTPException(status_code=400, detail=f"导入已整体回滚: {exc}")
         _commit_or_rollback(db)
-    result["rules_changed"] = _finalize_change(db, current_user, f"{sheet} 导入 Excel")
+    result.update(_finalize_change(db, current_user, f"{sheet} 导入 Excel"))
     return result
 ```
 
-（`_finalize_change` 返回 `{"rules_changed": ...}`，这里需保留原响应结构：`result["rules_changed"] = _finalize_change(...)["rules_changed"]`，或直接 `result.update(_finalize_change(...))`。）
+（`_finalize_change` 返回 `{"rules_changed": notify_dict}`；必须用 `result.update(...)`。
+禁止 `result["rules_changed"] = _finalize_change(...)`，否则会嵌套成
+`{"rules_changed": {"rules_changed": {...}}}`。）
 
-- [ ] **Step 4: 运行测试确认通过**
+- [x] **Step 4: 运行测试确认通过**
 
 Run: `cd backend && python -m pytest tests/test_recon_rules_dual_write_api.py -v`
 Expected: 10 passed
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add backend/app/routers/reconciliation_rules_excel.py backend/tests/test_recon_rules_dual_write_api.py
@@ -901,7 +910,7 @@ Co-Authored-By: Claude <noreply@anthropic.com>"
   - `check_dual_write_consistency(db) -> dict`，返回 `{"<sheet>": {"only_standalone": [...], "only_detail": [...], "new_divergences": [...]}}`
   - `has_violations(report: dict) -> bool`
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 新建 `backend/tests/test_recon_dual_write_consistency.py`：
 
@@ -943,25 +952,31 @@ def test_orphan_in_standalone_detected(db):
 
 
 def test_known_divergence_whitelisted_new_ones_flagged(db):
-    known_no, known_sheet = next(iter(KNOWN_DIVERGENCES))[1], next(iter(KNOWN_DIVERGENCES))[0]
-    # 白名单内的分叉不违规（此处不种数据，仅验证白名单之外的检测）
+    # 白名单内：standalone≈raw、standardized 有 ROUND —— 不得进入 new_divergences
+    db.add(ReconCrossRule(rule_no="610", formula="[A] / [B] - 1 = [C]"))
+    db.add(ReconAuditDetail(
+        rule_sheet=SHEET, rule_no="610",
+        standardized_formula="ROUND([A] / [B] - 1, 4) = [C]",
+        raw_formula="[A] / [B] - 1 = [C]",
+    ))
+    # 白名单外新分叉：必须检出
     db.add(ReconCrossRule(rule_no="C-3", formula="[A] = [B]"))
     db.add(ReconAuditDetail(rule_sheet=SHEET, rule_no="C-3",
                             standardized_formula="ROUND([A], 4) = [B]", raw_formula="[A] = [B]"))
     db.commit()
     report = check_dual_write_consistency(db)
+    assert "610" not in report[SHEET]["new_divergences"]
     assert "C-3" in report[SHEET]["new_divergences"]
     assert has_violations(report)
-    assert (SHEET, "C-3") not in KNOWN_DIVERGENCES
-    assert known_sheet and known_no  # 白名单非空
+    assert (SHEET, "610") in KNOWN_DIVERGENCES
 ```
 
-- [ ] **Step 2: 运行测试确认失败**
+- [x] **Step 2: 运行测试确认失败**
 
 Run: `cd backend && python -m pytest tests/test_recon_dual_write_consistency.py -v`
 Expected: FAIL — `ModuleNotFoundError`
 
-- [ ] **Step 3: 实现 consistency 模块**
+- [x] **Step 3: 实现 consistency 模块**
 
 新建 `backend/app/services/ufa/recon_consistency.py`：
 
@@ -1063,17 +1078,17 @@ if __name__ == "__main__":
     sys.exit(main())
 ```
 
-- [ ] **Step 4: 运行测试确认通过**
+- [x] **Step 4: 运行测试确认通过**
 
 Run: `cd backend && python -m pytest tests/test_recon_dual_write_consistency.py -v`
 Expected: 4 passed
 
-- [ ] **Step 5: 对真实 DB 跑脚本验证当前无违规**
+- [x] **Step 5: 对真实 DB 跑脚本验证当前无违规**
 
 Run: `cd backend && PYTHONPATH=. python scripts/check_recon_dual_write_consistency.py`
 Expected: 退出码 0，"双写一致性检查通过"（555/557 已修，8 条分叉在白名单内）
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add backend/app/services/ufa/recon_consistency.py backend/scripts/check_recon_dual_write_consistency.py backend/tests/test_recon_dual_write_consistency.py
@@ -1088,13 +1103,14 @@ Co-Authored-By: Claude <noreply@anthropic.com>"
 
 **Files:**
 - Modify: `backend/app/models/models.py`（`ReconAuditDetail.__table_args__`、`ReconCurrentRule`、`ReconCrossRule`）
-- Create: `backend/alembic/versions/e5f6a7b8c9d0_add_recon_rule_no_unique_constraints.py`
+- Create: `backend/alembic/versions/<NEW_REV>_add_recon_rule_no_unique_constraints.py`（由 `alembic revision` 生成，`down_revision=50af2d57a908`）
 
 **Interfaces:**
-- Consumes: alembic head `d4e5f6a7b8c9`
+- Consumes: alembic head `50af2d57a908`
 - Produces: 约束名 `uq_recon_audit_detail_sheet_no` / `uq_recon_current_rule_no` / `uq_recon_cross_rule_no`
+- 优先用 `cd backend && alembic revision -m "add recon rule_no unique constraints"` 生成文件，再填入 upgrade/downgrade；勿手写过时 `down_revision`
 
-- [ ] **Step 1: 写约束生效测试**
+- [x] **Step 1: 写约束生效测试**
 
 `backend/tests/test_recon_dual_write_consistency.py` 追加：
 
@@ -1111,12 +1127,12 @@ def test_unique_constraint_blocks_duplicate_detail(db):
     db.rollback()
 ```
 
-- [ ] **Step 2: 运行测试确认失败**
+- [x] **Step 2: 运行测试确认失败**
 
 Run: `cd backend && python -m pytest tests/test_recon_dual_write_consistency.py::test_unique_constraint_blocks_duplicate_detail -v`
 Expected: FAIL（无约束，commit 成功不抛错）
 
-- [ ] **Step 3: 模型加约束 + 写迁移**
+- [x] **Step 3: 模型加约束 + 写迁移**
 
 `backend/app/models/models.py`：
 
@@ -1139,29 +1155,15 @@ Expected: FAIL（无约束，commit 成功不抛错）
 
 （跨期表用 `uq_recon_cross_rule_no`。）
 
-新建 `backend/alembic/versions/e5f6a7b8c9d0_add_recon_rule_no_unique_constraints.py`：
+用 Alembic 从当前 head 生成迁移（revision id 以命令输出为准，下文 `<NEW_REV>` 占位）：
+
+```bash
+cd backend && alembic revision -m "add recon rule_no unique constraints"
+```
+
+在生成文件中实现：
 
 ```python
-"""add recon rule_no unique constraints
-
-Revision ID: e5f6a7b8c9d0
-Revises: d4e5f6a7b8c9
-Create Date: 2026-08-06
-
-当期/跨期独立表 rule_no 唯一、audit_detail (rule_sheet, rule_no) 唯一 ——
-把"双写关联键唯一"从应用层自觉变成 DB 强制。
-2026-08-06 已实测当前数据无重复，可安全添加。
-"""
-from typing import Sequence, Union
-
-from alembic import op
-
-revision: str = "e5f6a7b8c9d0"
-down_revision: Union[str, None] = "d4e5f6a7b8c9"
-branch_labels: Union[str, Sequence[str], None] = None
-depends_on: Union[str, Sequence[str], None] = None
-
-
 def upgrade() -> None:
     op.create_unique_constraint(
         "uq_recon_audit_detail_sheet_no", "recon_audit_detail",
@@ -1181,49 +1183,50 @@ def downgrade() -> None:
     op.drop_constraint("uq_recon_audit_detail_sheet_no", "recon_audit_detail", type_="unique")
 ```
 
-- [ ] **Step 4: 测试库约束生效**
+确认生成文件的 `down_revision == "50af2d57a908"`（若 head 已前进则跟最新 head）。
+
+- [x] **Step 4: 测试库约束生效**
 
 Run: `cd backend && python -m pytest tests/test_recon_dual_write_consistency.py -v`
 Expected: 5 passed（SQLite 测试库由 `Base.metadata.create_all` 建表，自动带上新约束；若其它既有测试种了重复 rule_no 会在此暴露，需一并修）
 
-- [ ] **Step 5: 真实 DB 执行迁移并验证**
+- [x] **Step 5: 真实 DB 执行迁移并验证**
 
 Run: `cd backend && alembic upgrade head`
-Expected: 迁移成功；随后 `alembic current` 显示 `e5f6a7b8c9d0 (head)`；再跑 `PYTHONPATH=. python scripts/check_recon_dual_write_consistency.py` 退出码 0
+Expected: 迁移成功；随后 `alembic current` 显示 `<NEW_REV> (head)`；再跑 `PYTHONPATH=. python scripts/check_recon_dual_write_consistency.py` 退出码 0
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
-git add backend/app/models/models.py backend/alembic/versions/e5f6a7b8c9d0_add_recon_rule_no_unique_constraints.py backend/tests/test_recon_dual_write_consistency.py
+git add backend/app/models/models.py backend/alembic/versions/*_add_recon_rule_no_unique_constraints.py backend/tests/test_recon_dual_write_consistency.py
 git commit -m "feat(recon): rule_no 唯一约束（audit_detail 复合 + 当期/跨期独立表）
 
 Co-Authored-By: Claude <noreply@anthropic.com>"
 ```
-
 ---
 
 ### Task 7: 全量回归
 
 **Files:** 无新增
 
-- [ ] **Step 1: 后端全量测试**
+- [x] **Step 1: 后端全量测试**
 
 Run: `cd backend && python -m pytest tests/ -x -q`
 Expected: 全部通过。重点关注既有种数测试是否因唯一约束/双写逻辑破损（如 `test_ufa_rules_manager_db.py`、`test_validate_excel_vs_db.py`、`test_cross_rule_routing.py`）；若有破损，按"测试意图"修种数（避免重复 rule_no），不改新逻辑语义。
 
-- [ ] **Step 2: 前端类型/单测（确认 API 响应新增字段不破坏前端）**
+- [x] **Step 2: 前端类型/单测（确认 API 响应新增字段不破坏前端）**
 
 Run: `cd frontend && npx vue-tsc --noEmit && npm run test -- --run`
 Expected: 通过（`sync_warnings` 为新增可选字段，前端不消费也不应报错；如前端对响应做严格校验，按其类型补充可选字段）
 
-- [ ] **Step 3: 真实 DB 端到端冒烟（手工）**
+- [x] **Step 3: 真实 DB 端到端冒烟（手工）**
 
 1. 后端服务运行中，前端规则页面新增一条跨期勾稽规则（序号 `SMOKE-1`）；
 2. `cd backend && PYTHONPATH=. python scripts/check_recon_dual_write_consistency.py` 退出码 0；
 3. 前端修改 `SMOKE-1` 公式 → 再跑检查 → 退出码 0；
 4. 前端删除 `SMOKE-1` → 再跑检查 → 退出码 0。
 
-- [ ] **Step 4: 更新 AGENTS.md 常见陷阱（一条）**
+- [x] **Step 4: 更新 AGENTS.md 常见陷阱（一条）**
 
 在「常见陷阱（Gotchas）」追加：
 
@@ -1233,7 +1236,7 @@ Expected: 通过（`sync_warnings` 为新增可选字段，前端不消费也不
   可用 `scripts/check_recon_dual_write_consistency.py` 校验漂移。
 ```
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add AGENTS.md

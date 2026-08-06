@@ -1,11 +1,13 @@
 """
 勾稽规则表管理路由
 - 数据源：DB（recon_current_rule / recon_cross_rule / recon_audit_report_rule / recon_accounting_data_rule 表）
+- 当期/跨期另双写 recon_audit_detail（运行时权威源），同事务原子提交
 - 支持 sheet 切换、分页、搜索、行级 CRUD、导入导出
-- 对应设计文档：docs/superpowers/specs/2026-07-16-excel-to-db-migration-design.md §3
+- 对应设计文档：docs/superpowers/specs/2026-08-06-recon-dual-write-sync-design.md
 """
 
 import logging
+import uuid
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File
@@ -30,6 +32,13 @@ from ..models.models import (
     ReconAuditReportRule,
     ReconAccountingDataRule,
     User,
+)
+from ..services.ufa.recon_rule_sync import (
+    is_mirrored_sheet,
+    meta_from_record,
+    sync_add,
+    sync_delete,
+    sync_update,
 )
 from ..services.ufa.rule_change import notify_rules_changed, validate_recon_formula
 
@@ -171,19 +180,34 @@ def add_row_endpoint(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_role("admin", "rule_admin")),
 ):
-    """新增一行数据"""
+    """新增一行数据（当期/跨期同步镜像权威源，同事务）"""
     config = SHEET_CONFIGS.get(sheet)
     if config is None:
         raise HTTPException(status_code=400, detail=f"Sheet 不存在: {sheet}")
     data = payload.get("data", payload)
     check = _validate_formula_in_payload(data, sheet)
-    result = add_row(db, config, data)
+    mirrored = is_mirrored_sheet(sheet)
+    result = add_row(db, config, data, commit=not mirrored)
     if not result.get("success"):
         raise HTTPException(status_code=400, detail=result.get("error", "新增失败"))
+    sync_warnings: list[str] = []
+    if mirrored:
+        record = db.get(config.model, uuid.UUID(result["id"]))
+        try:
+            sync_warnings = sync_add(
+                db,
+                sheet,
+                rule_no=record.rule_no,
+                formula=record.formula or "",
+                meta=meta_from_record(record),
+            )
+        except ValueError as exc:
+            db.rollback()
+            raise HTTPException(status_code=400, detail=str(exc))
+        _commit_or_rollback(db)
     result["warnings"] = check["warnings"]
-    result["rules_changed"] = notify_rules_changed(
-        db, current_user.id, f"{sheet} 新增规则"
-    )
+    result["sync_warnings"] = sync_warnings
+    result.update(_finalize_change(db, current_user, f"{sheet} 新增规则"))
     return result
 
 
@@ -195,19 +219,41 @@ def update_row_endpoint(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_role("admin", "rule_admin")),
 ):
-    """更新指定行数据"""
+    """更新指定行数据（当期/跨期按旧序号定位镜像，同事务）"""
     config = SHEET_CONFIGS.get(sheet)
     if config is None:
         raise HTTPException(status_code=400, detail=f"Sheet 不存在: {sheet}")
     data = payload.get("data", payload)
     check = _validate_formula_in_payload(data, sheet)
-    result = update_row(db, config, record_id, data)
+    mirrored = is_mirrored_sheet(sheet)
+    old_rule_no = ""
+    if mirrored:
+        existing = db.get(config.model, uuid.UUID(record_id))
+        if existing is None:
+            raise HTTPException(status_code=404, detail=f"记录不存在: {record_id}")
+        old_rule_no = existing.rule_no or ""
+    result = update_row(db, config, record_id, data, commit=not mirrored)
     if not result.get("success"):
         raise HTTPException(status_code=404, detail=result.get("error", "记录不存在"))
+    sync_warnings: list[str] = []
+    if mirrored:
+        record = db.get(config.model, uuid.UUID(record_id))
+        try:
+            sync_warnings = sync_update(
+                db,
+                sheet,
+                old_rule_no=old_rule_no,
+                new_rule_no=record.rule_no or "",
+                formula=record.formula or "",
+                meta=meta_from_record(record),
+            )
+        except ValueError as exc:
+            db.rollback()
+            raise HTTPException(status_code=400, detail=str(exc))
+        _commit_or_rollback(db)
     result["warnings"] = check["warnings"]
-    result["rules_changed"] = notify_rules_changed(
-        db, current_user.id, f"{sheet} 更新规则 {record_id}"
-    )
+    result["sync_warnings"] = sync_warnings
+    result.update(_finalize_change(db, current_user, f"{sheet} 更新规则 {record_id}"))
     return result
 
 
@@ -218,16 +264,25 @@ def delete_row_endpoint(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_role("admin", "rule_admin")),
 ):
-    """删除指定行数据"""
+    """删除指定行数据（当期/跨期同步删镜像，同事务）"""
     config = SHEET_CONFIGS.get(sheet)
     if config is None:
         raise HTTPException(status_code=400, detail=f"Sheet 不存在: {sheet}")
-    result = delete_row(db, config, record_id)
+    mirrored = is_mirrored_sheet(sheet)
+    rule_no = ""
+    if mirrored:
+        existing = db.get(config.model, uuid.UUID(record_id))
+        if existing is None:
+            raise HTTPException(status_code=404, detail=f"记录不存在: {record_id}")
+        rule_no = existing.rule_no or ""
+    result = delete_row(db, config, record_id, commit=not mirrored)
     if not result.get("success"):
         raise HTTPException(status_code=404, detail=result.get("error", "记录不存在"))
-    result["rules_changed"] = notify_rules_changed(
-        db, current_user.id, f"{sheet} 删除规则 {record_id}"
-    )
+    if mirrored:
+        sync_delete(db, sheet, rule_no=rule_no)
+        _commit_or_rollback(db)
+    result["sync_warnings"] = []
+    result.update(_finalize_change(db, current_user, f"{sheet} 删除规则 {record_id}"))
     return result
 
 
@@ -246,6 +301,28 @@ def _validate_formula_in_payload(data: dict, sheet: str) -> dict:
             detail=f"勾稽公式语法错误: {check['error']}",
         )
     return check
+
+
+def _commit_or_rollback(db: Session) -> None:
+    """统一提交双写事务；失败回滚并抛 500。"""
+    try:
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        logger.error("[recon-rules] 双写提交失败，已回滚: %s", exc)
+        raise HTTPException(status_code=500, detail="同步权威源失败，操作已回滚")
+
+
+def _finalize_change(db: Session, current_user: User, reason: str) -> dict:
+    """提交后热重载；revision 递增（notify 内部只 flush）再二次提交。"""
+    result = notify_rules_changed(db, current_user.id, reason)
+    try:
+        db.commit()
+    except Exception:
+        # revision 属记账性质，失败不影响规则一致性
+        logger.warning("[recon-rules] revision 持久化失败", exc_info=True)
+        db.rollback()
+    return {"rules_changed": result}
 
 
 @router.get("/export")
@@ -274,11 +351,29 @@ async def import_rows(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_role("admin", "rule_admin")),
 ):
-    """从上传的 Excel 文件导入数据到指定 sheet（追加模式）"""
+    """从上传的 Excel 文件导入数据到指定 sheet（追加模式；当期/跨期同步镜像）"""
     config = SHEET_CONFIGS.get(sheet)
     if config is None:
         raise HTTPException(status_code=400, detail=f"Sheet 不存在: {sheet}")
     file_content = await file.read()
-    result = import_rows_from_upload(db, config, file_content, file.filename or "")
-    result["rules_changed"] = notify_rules_changed(db, current_user.id, f"{sheet} 导入 Excel")
+    mirrored = is_mirrored_sheet(sheet)
+    result = import_rows_from_upload(
+        db, config, file_content, file.filename or "", commit=not mirrored,
+    )
+    if mirrored:
+        try:
+            for rid in result.get("record_ids", []):
+                record = db.get(config.model, uuid.UUID(rid))
+                sync_add(
+                    db,
+                    sheet,
+                    rule_no=record.rule_no or "",
+                    formula=record.formula or "",
+                    meta=meta_from_record(record),
+                )
+        except ValueError as exc:
+            db.rollback()
+            raise HTTPException(status_code=400, detail=f"导入已整体回滚: {exc}")
+        _commit_or_rollback(db)
+    result.update(_finalize_change(db, current_user, f"{sheet} 导入 Excel"))
     return result

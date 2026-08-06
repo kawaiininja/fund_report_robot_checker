@@ -212,12 +212,21 @@ def list_sheet_data(
     }
 
 
-def add_row(db: Session, config: SheetConfig, data: dict[str, str]) -> dict[str, Any]:
-    """Insert a new row into the DB table."""
+def add_row(
+    db: Session,
+    config: SheetConfig,
+    data: dict[str, str],
+    *,
+    commit: bool = True,
+) -> dict[str, Any]:
+    """Insert a new row into the DB table. commit=False 时只 flush，事务由调用方控制。"""
     model_data = _dict_to_model_data(data, config)
     record = config.model(**model_data)
     db.add(record)
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
     db.refresh(record)
     return {"success": True, "id": str(record.id)}
 
@@ -227,8 +236,10 @@ def update_row(
     config: SheetConfig,
     record_id: str,
     data: dict[str, str],
+    *,
+    commit: bool = True,
 ) -> dict[str, Any]:
-    """Update a row in the DB table by UUID."""
+    """Update a row in the DB table by UUID. commit=False 时只 flush，事务由调用方控制。"""
     import uuid
 
     try:
@@ -244,12 +255,21 @@ def update_row(
     for key, val in model_data.items():
         setattr(record, key, val)
 
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
     return {"success": True, "id": str(record.id)}
 
 
-def delete_row(db: Session, config: SheetConfig, record_id: str) -> dict[str, Any]:
-    """Delete a row from the DB table by UUID."""
+def delete_row(
+    db: Session,
+    config: SheetConfig,
+    record_id: str,
+    *,
+    commit: bool = True,
+) -> dict[str, Any]:
+    """Delete a row from the DB table by UUID. commit=False 时只 flush，事务由调用方控制。"""
     import uuid
 
     try:
@@ -262,7 +282,10 @@ def delete_row(db: Session, config: SheetConfig, record_id: str) -> dict[str, An
         return {"success": False, "error": f"Record not found: {record_id}"}
 
     db.delete(record)
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
     return {"success": True, "id": str(record.id)}
 
 
@@ -296,8 +319,13 @@ def import_rows_from_upload(
     config: SheetConfig,
     file_content: bytes,
     filename: str = "",
+    *,
+    commit: bool = True,
 ) -> dict[str, Any]:
-    """Parse uploaded Excel file and insert rows into DB table (append mode)."""
+    """Parse uploaded Excel file and insert rows into DB table (append mode).
+
+    commit=False 时只 flush，事务由调用方控制。返回 record_ids 供双写镜像使用。
+    """
     wb = openpyxl.load_workbook(io.BytesIO(file_content), data_only=True)
     ws = wb.active
     wb.close()
@@ -314,6 +342,7 @@ def import_rows_from_upload(
 
     imported = 0
     skipped = 0
+    created: list[Any] = []
 
     for row in ws.iter_rows(min_row=2, values_only=True):
         row_data = {}
@@ -337,12 +366,18 @@ def import_rows_from_upload(
 
         record = config.model(**model_data)
         db.add(record)
+        created.append(record)
         imported += 1
 
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
+    # Column default=uuid.uuid4 是 flush 时 CallableColumnDefault；须在 commit/flush 后取 id
     return {
         "imported": imported,
         "skipped": skipped,
+        "record_ids": [str(r.id) for r in created],
         "message": f"导入 {imported} 条" + (f"，跳过 {skipped} 条" if skipped else ""),
     }
 

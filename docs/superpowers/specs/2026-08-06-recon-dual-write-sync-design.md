@@ -1,8 +1,9 @@
 # 钩稽规则 UI ↔ DB 双写同步设计
 
 - 日期：2026-08-06
-- 状态：已确认（含对抗性审查修订）
+- 状态：已实施（R1+R2 对抗审查修订后落地，迁移 `70ee48107e18`）
 - 关联文档：`docs/superpowers/specs/2026-07-16-excel-to-db-migration-design.md`（§3 提出了 "UI ↔ DB 双向强一致性"，但 CRUD 路径实现遗漏了权威源镜像）
+- 实施计划：`docs/superpowers/plans/2026-08-06-recon-dual-write-sync.md`
 
 ## 1. 背景与问题
 
@@ -98,10 +99,12 @@ import 端点：逐行收集新增 `(rule_no, formula, meta)`，导入完成后�
 
 ### 4.4 一致性护栏 `backend/tests/test_recon_dual_write_consistency.py`
 
-直连 DB 的校验测试（可挂 CI）：
+直连 DB 的校验测试（可挂 CI）+ `scripts/check_recon_dual_write_consistency.py`：
 
 - **强断言**：当期/跨期两表 `rule_no` 集合相等（双向无孤儿）——这是 555/557 事故的漂移形态；
-- **弱告警**：`standardized != raw != 独立表.formula` 的三分叉规则列表，断言不超出已知白名单（当前 8 条：跨期 610-613、当期 G-一/二/三/四季报-7），防止分叉无声扩大。
+- **弱告警（实现口径）**：比较 `独立表.formula` vs `audit_detail.standardized_formula`；分叉不在白名单则违规。
+  已知 8 条（跨期 610-613、当期 G-一/二/三/四季报-7）均为 standalone≈raw、standardized 经变换，该口径可覆盖。
+  不单独检测「standalone==standardized 但 raw 漂移」——属脚本直写边角，YAGNI；若日后需要再扩三路比对。
 
 ### 4.5（推荐加固）DB 唯一约束
 
@@ -154,5 +157,8 @@ import 端点：逐行收集新增 `(rule_no, formula, meta)`，导入完成后�
 
 ## 9. 风险与后续
 
-- 标准化变换规则被 UI 覆盖后，若业务上仍需 ROUND 包装，需重跑对应 `round_wrap_*` 脚本或手工修库——warnings 已让用户知情；
-- 脚本直写 DB 绕过同步器的路径长期存在，依赖护栏测试在 CI 拦截漂移。
+- 标准化变换规则被 UI 覆盖后，若业务上仍需 ROUND 包装，需重跑对应 `round_wrap_*` 脚本或手工修库——API 响应 `sync_warnings` 已带提示；
+- **本期前端可不消费 `sync_warnings`**（RulesView 仅 toast 成功/失败）。覆盖警告对用户不可见，属已知接受风险；若产品要求知情，另开前端 toast 小改；
+- 仅改备注等非公式字段也会走 `sync_update` 并用当前 UI 公式覆盖 standardized（「UI 即真相」语义）。编辑 610-613 任一元数据前应知会会抹掉 ROUND；
+- 脚本直写 DB 绕过同步器的路径长期存在，依赖护栏测试/脚本在 CI 拦截漂移；
+- 生产 `get_db` 不自动 commit：本设计在 recon 路由二次 `commit` 持久化 revision，顺带修复跨 worker 热重载感知问题（仅对本路由路径生效）。

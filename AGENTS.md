@@ -182,6 +182,7 @@ python scripts/run_channel_u_diagnostic.py  # 通道 U 诊断
 - `.env` 中 `SCAN_WATCH_DIR` / `SCAN_TARGET_DIR` 为本机绝对路径，换环境或新实例须确认这些路径存在或置空，否则文件扫描器会异常。（`UFA_RULES_DIR` 已从应用配置移除，仅 `scripts/recon_diagnostic.py` 等诊断脚本通过 `os.environ.get()` 读取，不影响应用主路径。）
 - `fund_extractor` 包位于 `backend/src/`（非 `backend/app/`），直接 `import` 会报 `ModuleNotFoundError`；运行时由 `fund_extractor_bridge.py` 的 `ensure_fund_extractor_path()` 注入 `PYTHONPATH`。CLI 调用须确保 `backend/src` 在 `PYTHONPATH` 中。
 - **关键执行时序**：`main.py` 第 3-4 行在模块加载最顶部（早于所有其他 import）执行 `ensure_fund_extractor_path()`，这是 app 内任何位置 `import fund_extractor.*` 不报错的根本前提。直接单独 import 某个 service 文件（绕过 main.py）时需自行先调用此函数。
+- 钩稽规则当期/跨期为双表存储：独立表（UI）+ `recon_audit_detail`（运行时权威源）。任何绕过 `/api/recon-rules` 端点的直写脚本必须自行双写两表，否则运行时读不到变更；可用 `scripts/check_recon_dual_write_consistency.py` 校验漂移。
 
 ### 禁止修改/删除/覆盖的文件
 
