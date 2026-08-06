@@ -119,6 +119,145 @@ def _is_generic_segment(segment: str) -> bool:
     return segment in GENERIC_SEGMENTS or bool(_SHARE_SUFFIX_RE.fullmatch(segment))
 
 
+# ---- 结构化语料与三级判定（方案三） ----
+
+_SECTION_NO_EXTRACT_RE = re.compile(r"^§?(\d+(?:\.\d+)*)")  # 兼容 PDF 解析的 § 前导编号
+# 空披露（负面声明）：短文本 + 负面词。长度阈值防止长正文偶然出现"未持有"误判。
+# "无" 仅独立成句时命中（对抗审查 B7：裸"无"会误命中"无形资产/无法"）。
+_NEGATIVE_DECLARATION_RE = re.compile(r"未持有|不适用|未发生|不存在|^无[。;；]?$")
+_NEGATIVE_MAX_LEN = 30
+# 表格脚注（对抗审查 A5）："注：—表示不适用"等注释不构成空披露，判定前剥离。
+_FOOTNOTE_RE = re.compile(r"注[：:][^。]*")
+
+_REGION_WORDS = ("境内", "境外")
+
+SECTION_EMPTY = "section_empty"
+SECTION_DISCLOSED = "section_disclosed"
+SECTION_ITEM_MISSING = "section_item_missing"
+
+REASON_DISCLOSED_EMPTY = "disclosed_empty"
+REASON_SECTION_NOT_LOCATED = "section_not_located"
+
+
+@dataclass(frozen=True)
+class SectionText:
+    title: str
+    full_text: str
+
+
+@dataclass(frozen=True)
+class SearchCorpus:
+    sections: tuple[SectionText, ...] = ()
+    raw_text: str = ""
+
+    @classmethod
+    def from_text(cls, text: str) -> "SearchCorpus":
+        return cls((), text or "")
+
+    def is_empty(self) -> bool:
+        return not self.sections and not normalize_search_text(self.raw_text)
+
+
+def locate_section(
+    sections: tuple[SectionText, ...],
+    section_no: str | None,
+    table_term: str,
+) -> SectionText | None:
+    """章节定位：章节号带边界锚定优先，表级词变体分层匹配兜底（章节号跨基金漂移）。
+
+    边界规则（自查 P-A）：编号后下一字符不能是数字或 "."，
+    否则 "5.2" 会误锚 "5.2.1"、"6" 会误锚 "6.4.7.8"。兼容 § 前导编号。
+    分层兜底（对抗审查 A2）：标题文本（剥编号后）精确等于变体 > 前缀命中 > 子串命中，
+    同层按文档序——防止 "其他费用说明" 抢在 "其他费用" 前命中。
+    地域词护栏（对抗审查 A3）：表级词含 境内/境外 时拒绝含对立地域词的候选，
+    防止境内字段锚到境外空章节；无地域词的标题不受影响。
+    """
+    def _title_norm(title: str) -> str:
+        return normalize_search_text(title).lstrip("§")
+
+    def _region_ok(title_norm: str) -> bool:
+        for i, word in enumerate(_REGION_WORDS):
+            if word in table_term and _REGION_WORDS[1 - i] in title_norm:
+                return False
+        return True
+
+    if section_no:
+        for section in sections:
+            title_norm = _title_norm(section.title)
+            if title_norm.startswith(section_no):
+                rest = title_norm[len(section_no):]
+                if (not rest or rest[0] not in "0123456789.") and _region_ok(title_norm):
+                    return section
+    variants = [normalize_search_text(v) for v in table_term_variants(table_term)]
+    for rank in (0, 1, 2):  # 0=精确, 1=前缀, 2=子串；分层择优，同层文档序
+        for section in sections:
+            title_norm = _title_norm(section.title)
+            if not _region_ok(title_norm):
+                continue
+            text = title_norm
+            no = extract_section_no(title_norm)
+            if no:
+                text = title_norm[len(no):]
+            hit = (
+                any(v and text == v for v in variants) if rank == 0
+                else any(v and text.startswith(v) for v in variants) if rank == 1
+                else any(v and v in title_norm for v in variants)
+            )
+            if hit:
+                return section
+    return None
+
+
+def classify_section(
+    sections: tuple[SectionText, ...],
+    section: SectionText,
+    item_terms: tuple[str, ...],
+) -> str:
+    """命中章节的三级判定（判定范围 = 该章节及其子孙章节）。
+
+    子树扩展（自查 P-B）：父章节（如 5.2）full_text 常为空、内容在子章节
+    （5.2.1/5.2.2），不扩展会把股票基金真缺口误判为空披露；无编号标题不扩展。
+    空披露逐章节判定（对抗审查 A1）：子树各章节剥离脚注后均为空或短负面声明
+    才判空——禁止合并后判定（实质内容会被另一子章节的负面声明稀释误杀）。
+    条目词检索用子树合并语料（条目出现在任一子孙章节即算命中）。
+    """
+    title_norm = normalize_search_text(section.title).lstrip("§")
+    section_no = extract_section_no(title_norm)
+    members = [section]
+    if section_no:
+        prefix = section_no + "."
+        members += [
+            other
+            for other in sections
+            if other is not section
+            and normalize_search_text(other.title).lstrip("§").startswith(prefix)
+        ]
+    norms = [normalize_search_text(m.full_text) for m in members]
+    if not any(norms):
+        return SECTION_EMPTY
+
+    def _is_empty_or_short_negative(text: str) -> bool:
+        stripped = _FOOTNOTE_RE.sub("", text)
+        return not stripped or (
+            len(stripped) <= _NEGATIVE_MAX_LEN
+            and bool(_NEGATIVE_DECLARATION_RE.search(stripped))
+        )
+
+    if all(_is_empty_or_short_negative(n) for n in norms):
+        return SECTION_EMPTY
+    body = "".join(norms)
+    if not item_terms:
+        return SECTION_DISCLOSED  # 无条目词可判 + 非空非全负面 → 保守视为有披露
+    if any(normalize_search_text(term) in body for term in item_terms):
+        return SECTION_DISCLOSED
+    return SECTION_ITEM_MISSING
+
+
+def extract_section_no(text: str) -> str | None:
+    match = _SECTION_NO_EXTRACT_RE.match(text or "")
+    return match.group(1) if match else None
+
+
 # ---- 行级归因（Task 2） ----
 
 from collections.abc import Callable  # noqa: E402
@@ -139,7 +278,7 @@ def attribute_field_missing_results(
     self_prefix_tokens: set[str],
     history_run_ids: dict[str, str],
     current_run_id: str,
-    corpus_resolver: Callable[[str], str],
+    corpus_resolver: Callable[[str], SearchCorpus],
 ) -> dict:
     """对 field_missing 行做原文证据归因（就地改写）。
 
@@ -149,11 +288,11 @@ def attribute_field_missing_results(
     返回计数 {"field_missing_total", "attributed_skipped", "retained"}。
     """
     stats = {"field_missing_total": 0, "attributed_skipped": 0, "retained": 0}
-    corpus_cache: dict[str, str] = {}
+    corpus_cache: dict[str, SearchCorpus] = {}
 
-    def _corpus_for(run_id: str) -> str:
+    def _corpus_for(run_id: str) -> SearchCorpus:
         if run_id not in corpus_cache:
-            corpus_cache[run_id] = normalize_search_text(corpus_resolver(run_id))
+            corpus_cache[run_id] = corpus_resolver(run_id)
         return corpus_cache[run_id]
 
     for result in results:
@@ -163,6 +302,7 @@ def attribute_field_missing_results(
 
         keep_reason: str | None = None
         undisclosed_labels: list[str] = []
+        empty_labels: list[str] = []
         for token in result.missing_fields:
             prefix, bare = split_field_token(token)
             if prefix is None or prefix in self_prefix_tokens:
@@ -178,26 +318,63 @@ def attribute_field_missing_results(
             except Exception:
                 keep_reason = keep_reason or REASON_RESOLVER_ERROR
                 break
-            if not corpus:
+            if corpus.is_empty():
                 keep_reason = keep_reason or REASON_RAW_TEXT_EMPTY
                 break
             terms = extract_search_terms(bare)
             if not terms.table_term:
                 keep_reason = keep_reason or REASON_TOKEN_EMPTY
                 break
-            if field_is_disclosed(terms, corpus):
+            verdict = None
+            empty_section_title = None
+            if corpus.sections:
+                section = locate_section(corpus.sections, extract_section_no(bare), terms.table_term)
+                if section is not None:
+                    sec_verdict = classify_section(corpus.sections, section, terms.item_terms)
+                    if sec_verdict == SECTION_DISCLOSED:
+                        verdict = "disclosed"
+                    elif sec_verdict == SECTION_EMPTY:
+                        verdict = "empty"
+                        empty_section_title = section.title
+                    else:
+                        verdict = "undisclosed"
+            if verdict is None:
+                # 无章节命中或 sections 缺失 → raw_text 兜底（原两级检索，仅当其非空）
+                raw_norm = normalize_search_text(corpus.raw_text)
+                if raw_norm:
+                    verdict = (
+                        "disclosed"
+                        if field_is_disclosed(terms, raw_norm)
+                        else "undisclosed"
+                    )
+                else:
+                    # sections 非空但定位失败且 raw_text 为空 → 证据不足，保守保留
+                    # （对抗审查 A4：否则 raw_text 兜底必判无披露，会误 skip）
+                    keep_reason = keep_reason or REASON_SECTION_NOT_LOCATED
+                    break
+            if verdict == "disclosed":
                 keep_reason = None
-                undisclosed_labels = []
                 break  # 有披露 → 真缺口，整行保留
             label = terms.item_terms[0] if terms.item_terms else terms.table_term
-            if label not in undisclosed_labels:
+            if verdict == "empty":
+                if empty_section_title and empty_section_title not in empty_labels:
+                    empty_labels.append(empty_section_title)
+            elif label not in undisclosed_labels:
                 undisclosed_labels.append(label)
         else:
-            # 循环未被 break：全部缺失字段均无披露 → 改写 skipped
-            labels = "、".join(undisclosed_labels[:3])
+            # 循环未被 break：全部缺失字段均为 skip 方向 → 改写 skipped
+            parts = []
+            if empty_labels:
+                titles = "、".join(empty_labels[:3])
+                parts.append(f"章节「{titles}」声明未持有/为空披露")
+            if undisclosed_labels:
+                labels = "、".join(undisclosed_labels[:3])
+                parts.append(f"未披露「{labels}」")
+            result.attribution_reason = (
+                REASON_DISCLOSED_EMPTY if empty_labels else REASON_SOURCE_NOT_DISCLOSED
+            )
+            result.message = f"源报告{'；'.join(parts)}，勾稽不适用，跳过"
             result.status = ReconStatus.SKIPPED.value
-            result.attribution_reason = REASON_SOURCE_NOT_DISCLOSED
-            result.message = f"源报告未披露「{labels}」，规则不适用，跳过"
             stats["attributed_skipped"] += 1
             continue
 

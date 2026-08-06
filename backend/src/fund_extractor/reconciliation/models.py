@@ -27,8 +27,9 @@ class ReconciliationResult:
     # Distinguishes real business zeros from extraction-gap zeros.
     placeholder_fields: list[str] = field(default_factory=list)
     # field_missing 归因结果（None=未经归因或正常保留的真缺口）：
-    # source_not_disclosed（已改写 skipped）/ prefix_unmapped / raw_text_empty /
-    # token_empty / resolver_error（保守保留原因）。
+    # disclosed_empty / source_not_disclosed（已改写 skipped）/
+    # prefix_unmapped / raw_text_empty / token_empty / resolver_error /
+    # section_not_located（保守保留原因）。
     attribution_reason: str | None = None
 
 
