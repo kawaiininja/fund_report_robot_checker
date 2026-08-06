@@ -1340,6 +1340,9 @@ git commit -m "test(formula): field_missing 归因干跑验证脚本（本地库
 - Produces:
   - `SectionText(title: str, full_text: str)`（frozen dataclass）
   - `SearchCorpus(sections: tuple[SectionText, ...] = (), raw_text: str = "")`（frozen dataclass；`SearchCorpus.from_text(text: str)` 便捷构造；`is_empty() -> bool` = 无 sections 且 raw_text 归一化后为空）
+  - `locate_section(sections, section_no, table_term) -> SectionText | None`（章节号**带边界**锚定：编号后下一字符不能是数字或 `.`，否则 `5.2` 会误锚 `5.2.1`、`6` 会误锚 `6.4.7.8`）
+  - `classify_section(sections, section, item_terms) -> str`（判定语料 = 命中章节**及其子孙章节** full_text 合并——实证：父章节 `5.2` full_text 为空、内容在子章节，不合并会把股票基金真缺口误判为空披露）
+  - `SECTION_EMPTY / SECTION_DISCLOSED / SECTION_ITEM_MISSING: str`
   - `REASON_DISCLOSED_EMPTY = "disclosed_empty"`
   - `attribute_field_missing_results` 签名不变，但 `corpus_resolver: Callable[[str], SearchCorpus]`（原 str 契约废止）
 
@@ -1355,6 +1358,16 @@ class TestSectionLocationAndClassification:
         sections = (SectionText("5.2.1 报告期末按行业分类的境内股票投资组合", "x"),)
         assert locate_section(sections, "5.2.1", "任意表级词").title.startswith("5.2.1")
 
+    def test_locate_section_number_boundary_no_child_anchor(self):
+        # 自查 P-A：5.2 不得锚到 5.2.1；6 不得锚到 6.4.7.8
+        sections = (
+            SectionText("5.2 报告期末按行业分类的股票投资组合", ""),
+            SectionText("5.2.1 报告期末按行业分类的境内股票投资组合", "x"),
+        )
+        assert locate_section(sections, "5.2", "不存在表词").title.startswith("5.2 ")
+        sections2 = (SectionText("6.4.7.8 未分配利润", "x"),)
+        assert locate_section(sections2, "6", "开放式基金份额变动") is None
+
     def test_locate_falls_back_to_title_variant_when_number_drifts(self):
         # 012896 实证：地址章节号 7.4.7.18 vs 报告章节号 7.4.7.20
         sections = (SectionText("7.4.7.20 其他费用", "x"),)
@@ -1365,28 +1378,37 @@ class TestSectionLocationAndClassification:
         assert locate_section((SectionText("1.1 基本情况", "x"),), "5.2.1", "不存在表") is None
 
     def test_classify_empty_full_text(self):
-        assert classify_section(SectionText("5.2 报告期末按行业分类的股票投资组合", ""), ()) == SECTION_EMPTY
+        sections = (SectionText("5.2 报告期末按行业分类的股票投资组合", ""),)
+        assert classify_section(sections, sections[0], ()) == SECTION_EMPTY
 
     def test_classify_negative_declaration(self):
-        sec = SectionText("5.2.1 报告期末按行业分类的境内股票投资组合", "本基金本报告期末未持有股票。")
-        assert classify_section(sec, ()) == SECTION_EMPTY
+        sections = (SectionText("5.2.1 报告期末按行业分类的境内股票投资组合", "本基金本报告期末未持有股票。"),)
+        assert classify_section(sections, sections[0], ()) == SECTION_EMPTY
+
+    def test_classify_parent_section_merges_descendants(self):
+        # 自查 P-B：父章节空 full_text，子章节有实质内容 → 不得判空
+        sections = (
+            SectionText("5.2 报告期末按行业分类的股票投资组合", ""),
+            SectionText("5.2.1 报告期末按行业分类的境内股票投资组合", "| 制造业 | 100 |\n| 合计 | 100 |"),
+        )
+        assert classify_section(sections, sections[0], ()) == SECTION_DISCLOSED
 
     def test_classify_long_text_with_negative_word_not_empty(self):
-        sec = SectionText("7.1 资产负债表", "股票投资 100 " * 10 + "其中未持有至到期投资 0")
-        assert classify_section(sec, ("股票投资",)) != SECTION_EMPTY
+        sections = (SectionText("7.1 资产负债表", "股票投资 100 " * 10 + "其中未持有至到期投资 0"),)
+        assert classify_section(sections, sections[0], ("股票投资",)) != SECTION_EMPTY
 
     def test_classify_item_present_disclosed(self):
-        sec = SectionText("7.4.7.18 其他费用", "| 账户维护费 | 36,000.00 |")
-        assert classify_section(sec, ("账户维护费",)) == SECTION_DISCLOSED
+        sections = (SectionText("7.4.7.18 其他费用", "| 账户维护费 | 36,000.00 |"),)
+        assert classify_section(sections, sections[0], ("账户维护费",)) == SECTION_DISCLOSED
 
     def test_classify_item_missing(self):
-        sec = SectionText("7.4.7.20 其他费用", "| 审计费用 | 80,000.00 |")
-        assert classify_section(sec, ("账户维护费",)) == SECTION_ITEM_MISSING
+        sections = (SectionText("7.4.7.20 其他费用", "| 审计费用 | 80,000.00 |"),)
+        assert classify_section(sections, sections[0], ("账户维护费",)) == SECTION_ITEM_MISSING
 
     def test_classify_no_item_terms_conservative_disclosed(self):
         # 无条目词可判 + 非空非负面 → 保守视为有披露（证据不足不 skip）
-        sec = SectionText("5.2.1 报告期末按行业分类的境内股票投资组合", "| 制造业 | 100 |\n| 合计 | 100 |")
-        assert classify_section(sec, ()) == SECTION_DISCLOSED
+        sections = (SectionText("5.2.1 报告期末按行业分类的境内股票投资组合", "| 制造业 | 100 |\n| 合计 | 100 |"),)
+        assert classify_section(sections, sections[0], ()) == SECTION_DISCLOSED
 
 
 class TestAttributionWithStructuredCorpus:
@@ -1509,11 +1531,18 @@ def locate_section(
     section_no: str | None,
     table_term: str,
 ) -> SectionText | None:
-    """章节定位：章节号精确锚定优先，表级词变体匹配兜底（章节号跨基金漂移）。"""
+    """章节定位：章节号带边界锚定优先，表级词变体匹配兜底（章节号跨基金漂移）。
+
+    边界规则（自查 P-A）：编号后下一字符不能是数字或 "."，
+    否则 "5.2" 会误锚 "5.2.1"、"6" 会误锚 "6.4.7.8"。
+    """
     if section_no:
         for section in sections:
-            if normalize_search_text(section.title).startswith(section_no):
-                return section
+            title_norm = normalize_search_text(section.title)
+            if title_norm.startswith(section_no):
+                rest = title_norm[len(section_no):]
+                if not rest or rest[0] not in "0123456789.":
+                    return section
     variants = [normalize_search_text(v) for v in table_term_variants(table_term)]
     for section in sections:
         title_norm = normalize_search_text(section.title)
@@ -1522,9 +1551,28 @@ def locate_section(
     return None
 
 
-def classify_section(section: SectionText, item_terms: tuple[str, ...]) -> str:
-    """命中章节的 full_text 三级判定。"""
-    body = normalize_search_text(section.full_text)
+def classify_section(
+    sections: tuple[SectionText, ...],
+    section: SectionText,
+    item_terms: tuple[str, ...],
+) -> str:
+    """命中章节的三级判定（判定语料 = 该章节及其子孙章节 full_text 合并）。
+
+    子树合并（自查 P-B）：父章节（如 5.2）full_text 常为空、内容在子章节
+    （5.2.1/5.2.2），不合并会把股票基金真缺口误判为空披露。
+    """
+    section_no = extract_section_no(section.title)
+    if section_no:
+        prefix = section_no + "."
+        body_parts = [section.full_text] + [
+            other.full_text
+            for other in sections
+            if other is not section
+            and normalize_search_text(other.title).startswith(prefix)
+        ]
+    else:
+        body_parts = [section.full_text]
+    body = normalize_search_text("".join(body_parts))
     if not body:
         return SECTION_EMPTY
     if len(body) <= _NEGATIVE_MAX_LEN and _NEGATIVE_DECLARATION_RE.search(body):
@@ -1536,8 +1584,8 @@ def classify_section(section: SectionText, item_terms: tuple[str, ...]) -> str:
     return SECTION_ITEM_MISSING
 
 
-def extract_section_no(bare_address: str) -> str | None:
-    match = _SECTION_NO_EXTRACT_RE.match(bare_address or "")
+def extract_section_no(text: str) -> str | None:
+    match = _SECTION_NO_EXTRACT_RE.match(text or "")
     return match.group(1) if match else None
 ```
 
@@ -1553,7 +1601,7 @@ def extract_section_no(bare_address: str) -> str | None:
             if corpus.sections:
                 section = locate_section(corpus.sections, extract_section_no(bare), terms.table_term)
                 if section is not None:
-                    sec_verdict = classify_section(section, terms.item_terms)
+                    sec_verdict = classify_section(corpus.sections, section, terms.item_terms)
                     if sec_verdict == SECTION_DISCLOSED:
                         verdict = "disclosed"
                     elif sec_verdict == SECTION_EMPTY:
@@ -1570,8 +1618,6 @@ def extract_section_no(bare_address: str) -> str | None:
                 )
             if verdict == "disclosed":
                 keep_reason = None
-                undisclosed_labels = []
-                empty_labels = []
                 break  # 有披露 → 真缺口，整行保留
             label = terms.item_terms[0] if terms.item_terms else terms.table_term
             if verdict == "empty":
@@ -1581,7 +1627,7 @@ def extract_section_no(bare_address: str) -> str | None:
                 undisclosed_labels.append(label)
 ```
 
-函数顶部初始化 `empty_labels: list[str] = []`（与 `undisclosed_labels` 并列，每个 result 循环内重置）；`_corpus_for` 缓存的直接是 `SearchCorpus`（不再归一化整个语料——归一化下沉到 locate/classify/field_is_disclosed 各自按需做）；`is_empty` 判断替代原 `if not corpus`；for-else 改写块改为：
+`empty_labels` 与 `undisclosed_labels` 都在**每个 result 的 for 循环内**初始化（与现有 `undisclosed_labels` 位置一致）；`_corpus_for` 缓存的直接是 `SearchCorpus`（不再归一化整个语料——归一化下沉到 locate/classify/field_is_disclosed 各自按需做）；`is_empty` 判断替代原 `if not corpus`；for-else 改写块改为：
 
 ```python
         else:
@@ -1604,7 +1650,7 @@ def extract_section_no(bare_address: str) -> str | None:
 - [ ] **Step 4: 跑测试确认全部通过**
 
 Run: `cd backend && JWT_SECRET=test-secret-for-pytest python -m pytest tests/test_missing_field_attribution.py -v`
-Expected: 全部 PASS（既有用例经 resolver 改造后语义不变 + 新增 11 条）
+Expected: 全部 PASS（既有用例经 resolver 改造后语义不变 + 新增 14 条）
 
 - [ ] **Step 5: Commit**
 
@@ -1723,11 +1769,12 @@ git commit -m "feat(formula): 应用层语料结构化（load_search_corpus 返�
 Run: `cd backend && python scripts/field_missing_attribution_dry_run.py`
 Expected（当前库 116 条 field_missing 的方案三验收基线，取代原 Task 5 Step 2 基线）：
 
-- 含 `5.2.1 报告期末按行业分类的境内股票投资组合` 的 20 条 → 全部 `[FLIP]` 且归因为 `disclosed_empty`；
+- 含 `5.2.1 报告期末按行业分类的境内股票投资组合` 的 20 条 → 全部 `[FLIP]` 且归因为 `disclosed_empty`（**硬指标**）；
 - 012896 `账户维护费`/`基金转换费收入` 行、007213 代码字段行 → `[FLIP]`（`source_not_disclosed`）；
 - 含 `（份额一）` 的行 → `[KEEP]`（`disclosed`，真缺口方向）；
-- 汇总：`flip ≥ 90，keep ≤ 26`（原干跑 74/42 中 20 条 5.2.1 应全部转为 flip）；
-- 每条 `[FLIP]` 的 message 含具体依据（章节标题或缺失词）。
+- 汇总：`flip ≥ 85，keep ≤ 31`；
+- 每条 `[FLIP]` 的 message 含具体依据（章节标题或缺失词）；
+- **翻案行核对**（自查 P-D）：方案三改变所有行的判定路径，原干跑（74 flip / 42 keep）中凡从 FLIP 翻案为 KEEP 的行（若有），必须逐条核对命中章节的 full_text 确为"有实质内容"（保守保留方向正确），全部合理才算通过——不得只看总数。
 
 偏差处理同原约束：回算法查原因，不得放宽保守保留分支凑数；基线与数据再次不符则 BLOCKED 附证据。
 
