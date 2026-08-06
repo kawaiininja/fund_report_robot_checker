@@ -74,7 +74,7 @@ def main() -> None:
             tag = f"{extract_run.fund_code}/{extract_run.period}"
             if sim.status == "skipped":
                 stats["flip"] += 1
-                print(f"[FLIP] {tag} {row.rule_code} -> skipped ({sim.message})")
+                print(f"[FLIP] {tag} {row.rule_code} -> {sim.attribution_reason} ({sim.message})")
             else:
                 stats["keep"] += 1
                 reason = sim.attribution_reason or "disclosed"

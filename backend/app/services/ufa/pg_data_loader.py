@@ -16,6 +16,10 @@ from sqlalchemy.orm import Session
 from app.models.models import Report, UFAExtractionRun, UFAFieldValue
 from app.services.ufa.address import ExtractedField
 from app.services.ufa.store import UFAStore
+from fund_extractor.reconciliation.missing_field_attribution import (
+    SearchCorpus,
+    SectionText,
+)
 
 # Re-export ExtractionRunMeta from fund_extractor for consumers that import from here
 from fund_extractor.reconciliation.data_loader import ExtractionRunMeta  # noqa: F401
@@ -92,23 +96,27 @@ class PostgresDataLoader:
                 store.add(field)
         return store
 
-    def load_search_corpus(self, run_id: str) -> str:
-        """field_missing 归因检索语料：raw_text ∪ 章节标题（未归一化）。
+    def load_search_corpus(self, run_id: str) -> SearchCorpus:
+        """field_missing 归因检索语料（方案三：结构化章节 + raw_text）。
 
-        run/报告缺失或语料为空时返回 ""——归因器对空语料保守保留，不 skip。
+        sections 取自 report.parsed_structure.sections[] 的 (title, full_text)；
+        run/报告缺失返回空 SearchCorpus——归因器对空语料保守保留，不 skip。
         """
         run = self.db.query(UFAExtractionRun).filter(UFAExtractionRun.id == run_id).first()
         if run is None:
-            return ""
+            return SearchCorpus()
         report = self.db.query(Report).filter(Report.id == run.report_id).first()
         if report is None:
-            return ""
-        parts = [report.raw_text or ""]
-        sections = (report.parsed_structure or {}).get("sections") or []
-        for section in sections:
-            if isinstance(section, dict) and section.get("title"):
-                parts.append(str(section["title"]))
-        return "\n".join(part for part in parts if part)
+            return SearchCorpus()
+        sections = tuple(
+            SectionText(
+                title=str(section.get("title") or ""),
+                full_text=str(section.get("full_text") or ""),
+            )
+            for section in (report.parsed_structure or {}).get("sections") or []
+            if isinstance(section, dict)
+        )
+        return SearchCorpus(sections=sections, raw_text=report.raw_text or "")
 
     def resolve_cross_period_runs(
         self,

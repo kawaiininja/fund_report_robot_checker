@@ -1,12 +1,14 @@
 """Phase 6D orchestration for reconciliation runs."""
 
+from __future__ import annotations
+
 import logging
 from dataclasses import replace
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
 from collections.abc import Callable, Iterable
-from typing import Protocol, runtime_checkable
+from typing import Protocol, TYPE_CHECKING, runtime_checkable
 import re
 
 from ..config.fund_registry import FundRegistry
@@ -88,7 +90,7 @@ class ReconciliationEngine:
         data_loader: DataLoader | None = None,
         sink: ReconciliationSink | None = None,
         evaluator: FormulaEvaluator | None = None,
-        raw_text_resolver: Callable[[str], str] | None = None,
+        raw_text_resolver: Callable[[str], SearchCorpus] | None = None,
     ):
         if data_loader is None and db_path is not None:
             data_loader = SQLiteReconciliationDataLoader(db_path)
@@ -1084,4 +1086,8 @@ class ReconciliationEngine:
             return None
         table = working.split("_", 1)[0]
         return table if re.match(r"^\d", table) or "表" in table else None
+
+
+if TYPE_CHECKING:
+    from .missing_field_attribution import SearchCorpus  # noqa: F401
 

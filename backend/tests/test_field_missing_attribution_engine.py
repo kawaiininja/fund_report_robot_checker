@@ -10,6 +10,7 @@ from app.models.models import (
 from app.services.ufa.pg_data_loader import PostgresDataLoader
 from app.services.ufa.pg_sink import PostgresReconciliationSink
 from fund_extractor.reconciliation.engine import ReconciliationEngine
+from fund_extractor.reconciliation.missing_field_attribution import SearchCorpus
 from fund_extractor.reconciliation.models import ReconciliationRule
 
 from tests.conftest import seed_fund, seed_report
@@ -90,7 +91,7 @@ def test_undisclosed_missing_field_flips_to_skipped(db):
     report, extract_run = _seed_report_with_gap(db, "7.4.7.18 其他费用 只有审计费用，没有目标行")
     summary, row = _run_engine(
         db, report, extract_run,
-        resolver=lambda run_id: report.raw_text,
+        resolver=lambda run_id: SearchCorpus.from_text(report.raw_text),
     )
     assert row.status == "skipped"
     assert row.extra["attribution_reason"] == "source_not_disclosed"
@@ -112,7 +113,7 @@ def test_disclosed_missing_field_is_kept(db):
     )
     summary, row = _run_engine(
         db, report, extract_run,
-        resolver=lambda run_id: report.raw_text,
+        resolver=lambda run_id: SearchCorpus.from_text(report.raw_text),
     )
     assert row.status == "field_missing"
     assert (row.extra or {}).get("attribution_reason") is None
@@ -154,7 +155,7 @@ def test_rules_filtered_pre_evaluation_never_enter_attribution(db):
     engine = ReconciliationEngine(
         data_loader=PostgresDataLoader(db),
         sink=PostgresReconciliationSink(db, report.id),
-        raw_text_resolver=lambda run_id: report.raw_text,
+        raw_text_resolver=lambda run_id: SearchCorpus.from_text(report.raw_text),
     )
     summary = engine.reconcile_run(
         extract_run_id=str(extract_run.id),

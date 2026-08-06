@@ -1,5 +1,7 @@
 """应用层接线测试：语料加载 / sink 持久化 / 归因计数合并。"""
 
+import uuid
+
 from app.models.models import UFAExtractionRun, UFAReconciliationResult
 from app.services.channel_u_service import _merge_attribution_stats
 from app.services.ufa.pg_data_loader import PostgresDataLoader
@@ -9,11 +11,13 @@ from fund_extractor.reconciliation.models import ReconciliationResult
 from tests.conftest import seed_fund, seed_report
 
 
-def test_load_search_corpus_unions_raw_text_and_section_titles(db):
+def test_load_search_corpus_returns_structured_sections_and_raw_text(db):
     fund = seed_fund(db, code="001071")
     report = seed_report(db, fund=fund, report_type="年报")
     report.raw_text = "正文包含账户维护费"
-    report.parsed_structure = {"sections": [{"title": "7.2 报告期末按行业分类的股票投资组合"}]}
+    report.parsed_structure = {"sections": [
+        {"title": "7.2 报告期末按行业分类的股票投资组合", "full_text": "本基金本报告期末未持有股票。"},
+    ]}
     db.commit()
 
     extract_run = UFAExtractionRun(
@@ -24,13 +28,14 @@ def test_load_search_corpus_unions_raw_text_and_section_titles(db):
     db.flush()
 
     corpus = PostgresDataLoader(db).load_search_corpus(str(extract_run.id))
-    assert "账户维护费" in corpus
-    assert "按行业分类的股票投资组合" in corpus  # 章节标题兜底
+    assert "账户维护费" in corpus.raw_text
+    assert len(corpus.sections) == 1
+    assert "按行业分类" in corpus.sections[0].title
+    assert "未持有股票" in corpus.sections[0].full_text
 
 
 def test_load_search_corpus_missing_run_returns_empty(db):
-    import uuid
-    assert PostgresDataLoader(db).load_search_corpus(str(uuid.uuid4())) == ""
+    assert PostgresDataLoader(db).load_search_corpus(str(uuid.uuid4())).is_empty()
 
 
 def test_sink_persists_attribution_reason(db):
