@@ -592,6 +592,16 @@ class ReconciliationEngine:
                     report_type=report_type,
                 ):
                     continue
+                # 首期报告无上年度可比列：基金成立日晚于所引上年度末时，
+                # …_上年度/_前年度 字段物理不存在，规则判 N/A 而非 field_missing。
+                if (
+                    meta is not None
+                    and establish_date is not None
+                    and self._rule_references_unavailable_prior_year(
+                        rule, establish_date, meta
+                    )
+                ):
+                    continue
             elif scope in {"cross", "all"}:
                 # 分流：仅引用单一历史前缀、无本期字段的公式（如 中报_A=中报_B）
                 # 属于该历史报告的内部勾稽，不应出现在本期跨期结果里。
@@ -654,18 +664,29 @@ class ReconciliationEngine:
                     report_type=report_type,
                 ):
                     continue
-                if (
-                    meta is not None
-                    and establish_date is not None
-                    and self._rule_references_before_establish(rule, establish_date, meta)
-                ):
-                    if is_new_fund:
-                        skipped_for_new_fund.append(rule)
-                    else:
-                        skipped_missing_history.append(
-                            (rule, "引用期间早于基金成立日期，跳过跨期勾稽")
+                if meta is not None and establish_date is not None:
+                    before_establish = self._rule_references_before_establish(
+                        rule, establish_date, meta
+                    )
+                    # 首期报告无上年度可比列：引用的历史报告本身存在，
+                    # 但其中 …_上年度/_前年度 列在基金成立前，物理不存在。
+                    prior_unavailable = (
+                        before_establish
+                        or self._rule_references_unavailable_prior_year(
+                            rule, establish_date, meta
                         )
-                    continue
+                    )
+                    if prior_unavailable:
+                        reason = (
+                            "引用期间早于基金成立日期，跳过跨期勾稽"
+                            if before_establish
+                            else "首期报告无上年度可比数据（基金成立日晚于所引上年度末），跳过跨期勾稽"
+                        )
+                        if is_new_fund:
+                            skipped_for_new_fund.append(rule)
+                        else:
+                            skipped_missing_history.append((rule, reason))
+                        continue
             result.append(rule)
         if routed_foreign_internal:
             logger.info(
@@ -926,6 +947,53 @@ class ReconciliationEngine:
         for prefix in prefixes:
             period_end = self._reference_period_end(prefix, year)
             if period_end is not None and establish_date > period_end:
+                return True
+        return False
+
+    # 上年度/前年度期间标签（分离式 _上年度 与粘合式 实收基金上年度 均覆盖）。
+    # 长词在前，保证「上年度末」不被「上年度」截断。
+    _PRIOR_YEAR_SUFFIX_RE = re.compile(
+        r"(上年度末|上年度|上年末|前年度末|前年度)(?:（份额[一二三四五六]）)?$"
+    )
+
+    def _rule_references_unavailable_prior_year(
+        self,
+        rule: ReconciliationRule,
+        establish_date: date,
+        meta: ExtractionRunMeta,
+    ) -> bool:
+        """规则引用了基金成立前年度的期间列（…_上年度/_前年度）→ 判 N/A。
+
+        与 _rule_references_before_establish 互补：后者按报告级 period_end
+        判定（报告本身不存在），本方法按字段级期间列判定——首期报告（如
+        成立当年的中报/年报）本身存在，但其「上年度」列指向基金成立前的
+        年度，物理上无数据；不拦截会全部落成 field_missing 误报。
+
+        基年解析：无前缀/本期前缀 → 本期报告年度；历史前缀（中报_/去年报_…）
+        → 该前缀所指报告的年度，其上年度列再往前推一年。
+        """
+        year = self.data_loader._extract_year(meta.period)
+        if year is None:
+            return False
+
+        refs = self._formula_field_refs(rule.formula)
+        if not refs:
+            return False
+
+        self_canonical = self._self_period_canonical_prefixes(meta)
+        for ref in refs:
+            match = self._PRIOR_YEAR_SUFFIX_RE.search(ref)
+            if not match:
+                continue
+            head = ref.split("_", 1)[0] if "_" in ref else ""
+            canonical = self._canonical_cross_prefix(head)
+            if canonical and canonical not in self_canonical:
+                period_end = self._reference_period_end(canonical, year)
+                base_year = period_end.year if period_end is not None else year
+            else:
+                base_year = year
+            offset = 2 if match.group(1).startswith("前") else 1
+            if establish_date > date(base_year - offset, 12, 31):
                 return True
         return False
 

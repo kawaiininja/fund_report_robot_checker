@@ -73,7 +73,7 @@ class DbConfigLoader:
     # ---- 基金信息 ----
 
     def _load_fund_registry(self):
-        from app.models.models import FundCategoryInfo, FundTableInfo
+        from app.models.models import Fund, FundCategoryInfo, FundTableInfo
         from fund_extractor.config.fund_registry import FundRegistry
         from fund_extractor.config.models import FundInfo, ReportType
         from fund_extractor.utils.chapter_mapping import normalize_collected_table
@@ -84,14 +84,25 @@ class DbConfigLoader:
         registry.fund_tables = defaultdict(dict)
         registry._normalized_tables = defaultdict(dict)
 
+        # fund 表持有权威成立日期；fund_category_info 无此列。
+        # 勾稽引擎的首期/成立前期间豁免依赖该字段（缺失时恒 None，豁免失效）。
+        established_by_code = {
+            row.code.strip(): row.established_date
+            for row in self._db.query(Fund).all()
+            if row.code and row.established_date
+        }
+
         for row in self._db.query(FundCategoryInfo).all():
             code = row.fund_code.strip()
             if code:
+                established = established_by_code.get(code)
                 registry.funds[code] = FundInfo(
                     fund_code=code,
                     fund_name=row.fund_name.strip(),
                     fund_type=row.fund_type,
-                    establish_date=None,
+                    establish_date=(
+                        established.isoformat() if established is not None else None
+                    ),
                 )
 
         report_type_map = {
