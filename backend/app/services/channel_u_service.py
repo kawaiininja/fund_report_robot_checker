@@ -10,6 +10,7 @@ from app.services.ufa.fund_extractor_bridge import ensure_fund_extractor_path
 ensure_fund_extractor_path()
 
 import logging
+import re
 import uuid
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
@@ -169,6 +170,7 @@ def run_channel_u(
             matched_table_names=matched_table_names,
             raw_text=raw_text,
             section_titles=section_titles,
+            docx_blocks=_read_docx_blocks(path),
         )
     )
 
@@ -493,6 +495,75 @@ def _reconciliation_results_to_issues(
     return issues
 
 
+# 空披露（负面声明）判定：与 fund_extractor.reconciliation.missing_field_attribution
+# 的口径一致——短文本 + 负面词；「无」仅独立成句时命中，避免误伤「无形资产/无法」。
+_NEGATIVE_DECLARATION_RE = re.compile(r"未持有|不适用|未发生|不存在|^无[。;；]?$|^无余额[。;；]?$")
+_NEGATIVE_DECLARATION_MAX_LEN = 30
+
+
+def _read_docx_blocks(path) -> list[str]:
+    """按文档顺序提取 DOCX 正文块：段落文本 + 每张表的拼接文本。
+
+    raw_text（markdown 化）会丢失表标题，sections 也可能为空；采集清单
+    「无」披露兜底需要保序的「标题块 + 内容块」结构。失败时返回空列表，
+    调用方按无证据保守处理（维持报缺失）。
+    """
+    try:
+        import docx
+        from docx.table import Table
+        from docx.text.paragraph import Paragraph
+
+        doc = docx.Document(str(path))
+        blocks: list[str] = []
+        for child in doc.element.body.iterchildren():
+            tag = child.tag.rsplit("}", 1)[-1]
+            if tag == "p":
+                blocks.append(Paragraph(child, doc).text)
+            elif tag == "tbl":
+                table = Table(child, doc)
+                cells = [
+                    cell.text.strip()
+                    for row in table.rows
+                    for cell in row.cells
+                    if cell.text.strip()
+                ]
+                blocks.append(" ".join(cells)[:500])
+        return blocks
+    except Exception:
+        logger.warning("[Channel U] DOCX 正文块提取失败: %s", path, exc_info=True)
+        return []
+
+
+def _docx_declares_table_empty(blocks: list[str], bare_name: str) -> bool:
+    """DOCX 正文块证据：表名块紧随短负面声明 → 空披露（基金无此业务）。
+
+    两种形态：标题与「无。」同块（「…项目构成 无。」）；或标题独立成块、
+    随后第一个非空块为负面声明。第一个非空块不是负面声明即停止——防止
+    把后面无关章节的「无。」错配给本表。
+    """
+    if not bare_name:
+        return False
+    for i, text in enumerate(blocks):
+        if bare_name not in text:
+            continue
+        tail = text.split(bare_name, 1)[1].strip()
+        if (
+            tail
+            and len(tail) <= _NEGATIVE_DECLARATION_MAX_LEN
+            and _NEGATIVE_DECLARATION_RE.search(tail)
+        ):
+            return True
+        for nxt_raw in blocks[i + 1 : i + 4]:
+            nxt = nxt_raw.strip()
+            if not nxt:
+                continue
+            return (
+                len(nxt) <= _NEGATIVE_DECLARATION_MAX_LEN
+                and bool(_NEGATIVE_DECLARATION_RE.search(nxt))
+            )
+    return False
+
+
 def _missing_collection_table_issues(
     fund_code: str,
     report_type: str,
@@ -501,6 +572,7 @@ def _missing_collection_table_issues(
     matched_table_names: list[str] | None = None,
     raw_text: str = "",
     section_titles: list[str] | None = None,
+    docx_blocks: list[str] | None = None,
 ) -> list[IssueCandidate]:
     """Compare fund registry collection list vs extracted standard table names.
 
@@ -559,6 +631,11 @@ def _missing_collection_table_issues(
             if section_titles and bare_name:
                 if any(bare_name in (t or "") for t in section_titles):
                     continue
+            # Fallback 3: DOCX 正文块证据——表名块紧随短负面声明（无。/未持有…）
+            # 视为空披露。raw_text 会丢失表标题（markdown 化只留单元格），
+            # sections 也可能为空，唯有原文段落/表格块保留「标题 + 无。」结构。
+            if docx_blocks and _docx_declares_table_empty(docx_blocks, bare_name):
+                continue
             issues.append(IssueCandidate(
                 rule_code="UFA-SCOPE-MISSING",
                 severity="warning",
