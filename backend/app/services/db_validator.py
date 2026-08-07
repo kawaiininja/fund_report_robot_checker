@@ -282,7 +282,16 @@ class DBValidator:
         previous: dict,
         result: DBValidationResult,
     ):
-        """CY-002: 本期期初净值与上期期末净值（从财务指标推断）"""
+        """CY-002: 期末净值跨期守卫（防提取列错位）。
+
+        财务指标只有期末净值（nav_end），期初不可得；「本期期初 = 上期期末」
+        的衔接断言由 UFA 跨期勾稽承接（6.3 本期期初 vs 6.1 上年度末），
+        此处不重复。期末 vs 期末逐期必然变动（盈亏、申赎），旧实现按 0.01%
+        阈值比对等同于「但凡有盈亏即误报」，已移除。
+
+        仅保留一个精确守卫：两期期末净值分毫不差在实务中几乎不可能，
+        出现即高度疑似本期列错抄上期列的提取错误。
+        """
         curr_fi = current.get("financial_indicators", {})
         prev_fi = previous.get("financial_indicators", {})
         for ck in ["class_a", "class_c", "total"]:
@@ -292,15 +301,16 @@ class DBValidator:
             prev_nav = _parse_float(prev.get("nav_end"))
             if curr_nav is not None and prev_nav is not None:
                 result.checked_fields += 1
-                if abs(curr_nav - prev_nav) > max(abs(prev_nav) * 0.0001, 1.0):
+                if curr_nav == prev_nav and curr_nav != 0:
                     result.add_issue(IssueCandidate(
                         rule_code="CY-002",
                         severity="warning",
                         section_id="sec3",
-                        title=f"资产净值跨期衔接异常（{ck}）",
+                        title=f"期末净值与上期完全相同（{ck}），疑似提取列错位",
                         description=(
-                            f"本期披露净值 {curr_nav:,.2f} 与上期 {prev_nav:,.2f} 存在差异，"
-                            "请核对报告期衔接列"
+                            f"本期期末净值 {curr_nav:,.2f} 与上期期末净值分毫不差，"
+                            "两期期末值在实务中几乎不可能相同，"
+                            "疑似本期列错抄上期列，请核对财务指标提取"
                         ),
                     ))
 
