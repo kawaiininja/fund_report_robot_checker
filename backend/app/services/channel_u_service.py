@@ -20,6 +20,7 @@ from typing import Any, Iterable
 from sqlalchemy.orm import Session
 
 from ..models.models import (
+    AuditIssue,
     Report,
     UFAExtractionRun,
     UFAFieldValue,
@@ -194,6 +195,10 @@ def run_channel_u(
         field_count,
         len(issues),
     )
+    # 重跑（含部分重跑脚本）后清理本次未再检出的通道 U 旧问题单；
+    # 全量管道的 persist_pipeline_issues 另有全源 diff，两者语义兼容。
+    eliminate_stale_channel_u_issues(db, report.id, issues)
+    db.flush()
     return ChannelUResult(
         extract_run_id=extract_run.id,
         recon_run_id=recon_run.id,
@@ -206,6 +211,62 @@ def run_channel_u(
             "status": recon_run.status,
         },
     )
+
+
+# 通道 U 自产问题单标题标识（format_ufa_issue_title 全形态 + 采集清单缺失）。
+# 用于重跑后的作用域消除：仅这些标题的「待处理 + data_validator」行允许置
+# 已消除；DBValidator 行（净值/份额跨期等）与其他来源（channel_l/manual）
+# 及任何已人工处理的行永不触碰。
+_CHANNEL_U_TITLE_MARKERS = (
+    "数据稽核：",
+    "[提取缺失] 应采集表未找到：",
+)
+
+
+def eliminate_stale_channel_u_issues(db: Session, report_id, new_issues: list) -> int:
+    """重跑后消除通道 U 不再检出的旧问题单（作用域 diff，置「已消除」）。
+
+    merge key 与 result_aggregator.persist_pipeline_issues 一致：
+    (section, title, severity, description)。仅 flush，由调用方 commit。
+    """
+    new_keys = {
+        (
+            getattr(c, "section_id", None) or "数据稽核",
+            getattr(c, "title", "") or "",
+            getattr(c, "severity", None) or "warning",
+            getattr(c, "description", None) or "",
+        )
+        for c in new_issues
+    }
+    candidates = (
+        db.query(AuditIssue)
+        .filter(
+            AuditIssue.report_id == report_id,
+            AuditIssue.issue_source == "data_validator",
+            AuditIssue.status == "待处理",
+        )
+        .all()
+    )
+    eliminated = 0
+    for row in candidates:
+        title = row.title or ""
+        if not any(marker in title for marker in _CHANNEL_U_TITLE_MARKERS):
+            continue
+        key = (
+            row.section or "数据稽核",
+            title,
+            row.severity or "warning",
+            row.description or "",
+        )
+        if key not in new_keys:
+            row.status = "已消除"
+            eliminated += 1
+    if eliminated:
+        logger.info(
+            "[Channel U] 消除过期问题单 report_id=%s: %d 条置已消除",
+            report_id, eliminated,
+        )
+    return eliminated
 
 
 def _extract_ufa_fields(
