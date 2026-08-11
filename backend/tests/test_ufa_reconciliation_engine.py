@@ -854,3 +854,331 @@ def test_engine_cross_scope_evaluates_semi_self_prefixed_rule(db):
     )
     assert row.status == "pass"
     assert "缺失前缀" not in (row.message or "")
+
+
+# ---- 全/半角标点兜底匹配（issue c96025c4 回归） ----
+
+def test_punct_fallback_matches_fullwidth_colon_in_stored_key():
+    """stored key 用全角冒号「：」、公式 token 用半角「:」时应能命中。
+
+    复现 issue c96025c4：6 开放式基金份额变动_减：报告期期间基金总赎回份额
+    抽取地址用全角冒号，公式 UFA-478 用半角冒号，导致字段被误判缺失。
+    """
+    store = UFAStore()
+    # 抽取侧（全角冒号、全角括号）
+    store.add(ExtractedField(
+        table_name="6 开放式基金份额变动",
+        item="减：报告期期间基金总赎回份额",
+        share="（份额一）",
+        raw_value="-",
+        numeric_value=None,
+        ufa="6 开放式基金份额变动_减：报告期期间基金总赎回份额_（份额一）",
+    ))
+    # 公式侧（半角冒号、全角括号）—— 去报告类型前缀后的地址
+    token = "6 开放式基金份额变动_减:报告期期间基金总赎回份额_（份额一）"
+    assert store.has_field(token), "半角冒号 token 应通过兜底命中全角冒号字段"
+    # raw 应取到「-」而非 None
+    assert store.get_raw_by_formula_token(token) == "-"
+    # 无数值字段 get_by_formula_token 返回 None（正确，因 numeric_value=None）
+    assert store.get_by_formula_token(token) is None
+
+
+def test_punct_fallback_matches_halfwidth_parens_in_stored_key():
+    """stored key 用全角括号「（元）」、公式 token 用半角「(元)」时应能命中。
+
+    复现账务数据勾稽规则 197 等：公允价值(元) vs 抽取公允价值（元）。
+    """
+    store = UFAStore()
+    store.add(ExtractedField(
+        table_name="5.2.1 报告期末按行业分类的境内股票投资组合",
+        item="金融业",
+        raw_value="1,234.56",
+        numeric_value=Decimal("1234.56"),
+        ufa="5.2.1 报告期末按行业分类的境内股票投资组合_金融业_公允价值（元）",
+    ))
+    token = "5.2.1 报告期末按行业分类的境内股票投资组合_金融业_公允价值(元)"
+    assert store.has_field(token)
+    assert store.get_by_formula_token(token) == Decimal("1234.56")
+    assert store.get_raw_by_formula_token(token) == "1,234.56"
+
+
+def test_punct_fallback_does_not_break_exact_match():
+    """半角-半角精确匹配路径不受兜底逻辑影响（回归保护）。"""
+    store = UFAStore()
+    store.add(ExtractedField(
+        table_name="T", item="A", raw_value="100",
+        numeric_value=Decimal("100"),
+        ufa="6 开放式基金份额变动_减:报告期期间基金总赎回份额_（份额一）",
+    ))
+    token = "6 开放式基金份额变动_减:报告期期间基金总赎回份额_（份额一）"
+    assert store.has_field(token)
+    assert store.get_by_formula_token(token) == Decimal("100")
+    assert store.get_raw_by_formula_token(token) == "100"
+
+
+# ---- NZ() 缺失按 0 函数（UFA-271 港股通口径，issue 14e3addc） ----
+
+_HK_STOCK_TABLE = "7.2.3报告期末按行业分类的投资组合（港股通积极投资）"
+_NZ_FORMULA = (
+    "中报_7.1 期末基金资产组合情况_其中：股票_金额"
+    " = 中报_7.2.1 报告期末按行业分类的境内股票投资组合_合计_公允价值（元）"
+    f" + NZ(中报_{_HK_STOCK_TABLE}_合计_公允价值（元）)"
+)
+
+
+def _add_field(store: UFAStore, ufa: str, raw: str) -> None:
+    store.add(ExtractedField(
+        table_name=ufa, item=ufa, period="",
+        raw_value=raw, numeric_value=Decimal(raw.replace(",", "")), ufa=ufa,
+    ))
+
+
+def test_nz_returns_field_value_when_present():
+    """NZ(字段)：字段存在时取其实际值，走正常比对。"""
+    store = UFAStore()
+    _add_field(store, "A", "5")
+    result = FormulaEvaluator().evaluate_formula("NZ(A) = 5", store)
+    assert result.status == "pass"
+
+
+def test_nz_missing_field_yields_zero_not_field_missing():
+    """NZ(字段)：表与字段都不存在时按 0 计，不报 field_missing（无港股通基金场景）。"""
+    store = UFAStore()
+    result = FormulaEvaluator().evaluate_formula("NZ(MISSING) = 0", store)
+    assert result.status == "pass"
+    assert not result.missing_fields
+
+
+def test_nz_formula_passes_for_fund_without_hk_stock():
+    """无港股通基金：港股通表不存在 → NZ 计 0，7.1股票 = 境内合计 勾稽通过。"""
+    store = UFAStore()
+    _add_field(store, "中报_7.1 期末基金资产组合情况_其中：股票_金额", "8,947,174.00")
+    _add_field(store, "中报_7.2.1 报告期末按行业分类的境内股票投资组合_合计_公允价值（元）", "8,947,174.00")
+    result = FormulaEvaluator().evaluate_formula(_NZ_FORMULA, store)
+    assert result.status == "pass"
+    assert not result.missing_fields
+
+
+def test_nz_formula_passes_for_fund_with_hk_stock():
+    """港股通基金：港股通合计真实存在 → 境内+港股通=7.1股票 勾稽通过（issue 14e3addc）。"""
+    store = UFAStore()
+    _add_field(store, "中报_7.1 期末基金资产组合情况_其中：股票_金额", "9,953,419.63")
+    _add_field(store, "中报_7.2.1 报告期末按行业分类的境内股票投资组合_合计_公允价值（元）", "8,947,174.00")
+    _add_field(store, f"中报_{_HK_STOCK_TABLE}_合计_公允价值（元）", "1,006,245.63")
+    result = FormulaEvaluator().evaluate_formula(_NZ_FORMULA, store)
+    assert result.status == "pass"
+
+
+def test_nz_formula_still_fails_on_real_gap():
+    """存在真实差额时仍 failed：NZ 不掩盖数值差异。"""
+    store = UFAStore()
+    _add_field(store, "中报_7.1 期末基金资产组合情况_其中：股票_金额", "9,953,419.63")
+    _add_field(store, "中报_7.2.1 报告期末按行业分类的境内股票投资组合_合计_公允价值（元）", "8,947,174.00")
+    # 港股通合计与 7.1-境内 对不上（差 100）
+    _add_field(store, f"中报_{_HK_STOCK_TABLE}_合计_公允价值（元）", "1,006,145.63")
+    result = FormulaEvaluator().evaluate_formula(_NZ_FORMULA, store)
+    assert result.status == "failed"
+
+
+def test_nz_does_not_swallow_sibling_missing():
+    """NZ 只吞掉自身参数的缺失：公式其他位置的缺失仍报 field_missing。"""
+    store = UFAStore()
+    _add_field(store, "中报_7.1 期末基金资产组合情况_其中：股票_金额", "8,947,174.00")
+    # 境内合计缺失（表不存在），港股通也不存在
+    result = FormulaEvaluator().evaluate_formula(_NZ_FORMULA, store)
+    assert result.status == "field_missing"
+    assert any("境内股票投资组合" in f for f in result.missing_fields)
+    assert not any("港股通" in f for f in result.missing_fields)
+
+
+def test_nz_wrong_arity_rejected():
+    """NZ 参数个数必须为 1，否则公式解析失败。"""
+    store = UFAStore()
+    result = FormulaEvaluator().evaluate_formula("NZ(A, B) = 0", store)
+    assert result.status == "formula_parse_failed"
+
+
+# ---- rule_code 按 sheet 前缀（跨期撞名修复，issue 14e3addc 排查发现） ----
+
+def test_build_rule_code_prefixes_cross_sheet():
+    """跨期勾稽规则代码带 K 前缀，当期勾稽保持 UFA-{no}，空编号兜底 UNKNOWN。"""
+    from fund_extractor.reconciliation.rule_code import build_rule_code
+
+    assert build_rule_code("当期勾稽", "271") == "UFA-271"
+    assert build_rule_code("跨期勾稽", "271") == "UFA-K271"
+    assert build_rule_code("跨期勾稽", "G-中报二季报-099") == "UFA-KG-中报二季报-099"
+    assert build_rule_code("", "271") == "UFA-271"
+    assert build_rule_code("当期勾稽", "") == "UFA-UNKNOWN"
+    # 两种代码都以 UFA- 开头，既有 startswith("UFA-") 通道判定不受影响
+    assert build_rule_code("跨期勾稽", "271").startswith("UFA-")
+
+
+def test_engine_persists_cross_rule_with_k_prefixed_code(db):
+    """同号的当期/跨期规则在同一运行中落库为不同 rule_code（UFA-271 vs UFA-K271）。"""
+    fund = seed_fund(db, code="040003", name="撞名基金")
+    report = seed_report(db, fund=fund, report_type="中报")
+
+    from app.models.models import UFAExtractionRun, UFAFieldValue
+
+    extract_run = UFAExtractionRun(
+        report_id=report.id,
+        fund_code="040003",
+        report_type="中报",
+        period="2025H1",
+        source_file="dup_code.docx",
+        status="success",
+    )
+    db.add(extract_run)
+    db.flush()
+    db.add(UFAFieldValue(
+        run_id=extract_run.id,
+        report_id=report.id,
+        category="T",
+        ufa_address="A",
+        label="item A",
+        raw_value="100",
+        numeric_value=Decimal("100"),
+        extra={"table_name": "T", "project": "A", "period_label": "本年度", "ufa": "A"},
+    ))
+    db.flush()
+
+    engine = ReconciliationEngine(
+        data_loader=PostgresDataLoader(db),
+        sink=PostgresReconciliationSink(db, report.id),
+    )
+    rules = [
+        ReconciliationRule(formula="A = 100", rule_no="271", rule_sheet="当期勾稽"),
+        ReconciliationRule(formula="A = 100", rule_no="271", rule_sheet="跨期勾稽"),
+    ]
+    summary = engine.reconcile_run(
+        extract_run_id=str(extract_run.id),
+        rules=rules,
+        scope="current",
+    )
+    engine.close()
+
+    from app.models.models import UFAReconciliationResult
+    rows = db.query(UFAReconciliationResult).filter_by(run_id=summary.recon_run_id).all()
+    codes = sorted(r.rule_code for r in rows)
+    assert codes == ["UFA-271", "UFA-K271"]
+
+
+# ---- 跨期规则 NZ(港股通合计)（跨期 212/215/218/221，与 UFA-271 同盲区） ----
+
+_Q4_HK_TABLE = "5.2.3 报告期末按行业分类的投资组合（港股通积极投资）"
+_CROSS_NZ_FORMULA = (
+    "8.1 期末基金资产组合情况_其中：股票_金额"
+    " = 四季报_5.2.1 报告期末按行业分类的境内股票投资组合_合计_公允价值（元）"
+    f" + NZ(四季报_{_Q4_HK_TABLE}_合计_公允价值（元）)"
+)
+
+
+def test_cross_nz_formula_passes_with_hk_stock_in_q4():
+    """Q4 持有港股通：年报 8.1 股票 = 四季报境内合计 + 港股通合计 → pass。"""
+    store = UFAStore()
+    _add_field(store, "8.1 期末基金资产组合情况_其中：股票_金额", "9,953,419.63")
+    _add_field(store, "四季报_5.2.1 报告期末按行业分类的境内股票投资组合_合计_公允价值（元）", "8,947,174.00")
+    _add_field(store, f"四季报_{_Q4_HK_TABLE}_合计_公允价值（元）", "1,006,245.63")
+    result = FormulaEvaluator().evaluate_formula(_CROSS_NZ_FORMULA, store)
+    assert result.status == "pass"
+
+
+def test_cross_nz_formula_passes_without_hk_stock_in_q4():
+    """Q4 无港股通：港股通表不存在 → NZ 计 0；跨期前缀的缺失也被 NZ 吞掉（不误报提取缺失）。"""
+    store = UFAStore()
+    _add_field(store, "8.1 期末基金资产组合情况_其中：股票_金额", "8,947,174.00")
+    _add_field(store, "四季报_5.2.1 报告期末按行业分类的境内股票投资组合_合计_公允价值（元）", "8,947,174.00")
+    result = FormulaEvaluator().evaluate_formula(_CROSS_NZ_FORMULA, store)
+    assert result.status == "pass"
+    assert not result.missing_fields
+
+
+def test_cross_nz_formula_fails_when_q4_hk_is_phantom_clone_of_domestic():
+    """回归：境内行业表被双命名为 5.2.3 时，NZ(港股通) 把右值翻倍，必须判 failed。
+
+    问题中心 f9081f83 / 43496f84（001071 2025 年报 UFA-K215/K218）根因即此。
+    使用权益投资口径（非「其中：股票」），避免子集软通过掩盖翻倍误报。
+    """
+    domestic = "4,638,056,616.91"
+    equity_formula = (
+        "8.1 期末基金资产组合情况_权益投资_金额"
+        " = 四季报_5.2.1 报告期末按行业分类的境内股票投资组合_合计_公允价值（元）"
+        f" + NZ(四季报_{_Q4_HK_TABLE}_合计_公允价值（元）)"
+    )
+    store = UFAStore()
+    _add_field(store, "8.1 期末基金资产组合情况_权益投资_金额", domestic)
+    _add_field(store, "四季报_5.2.1 报告期末按行业分类的境内股票投资组合_合计_公允价值（元）", domestic)
+    _add_field(store, f"四季报_{_Q4_HK_TABLE}_合计_公允价值（元）", domestic)
+    result = FormulaEvaluator().evaluate_formula(equity_formula, store)
+    assert result.status == "failed"
+    assert result.left_value * 2 == result.right_value
+
+
+def test_cross_nz_formula_still_fails_on_real_gap():
+    """跨期场景同样不掩盖真实差额。"""
+    store = UFAStore()
+    _add_field(store, "8.1 期末基金资产组合情况_其中：股票_金额", "9,953,419.63")
+    _add_field(store, "四季报_5.2.1 报告期末按行业分类的境内股票投资组合_合计_公允价值（元）", "8,947,174.00")
+    _add_field(store, f"四季报_{_Q4_HK_TABLE}_合计_公允价值（元）", "1,006,145.63")
+    result = FormulaEvaluator().evaluate_formula(_CROSS_NZ_FORMULA, store)
+    assert result.status == "failed"
+
+
+# Regression for issue 198f3059：4 季报新增 I 类（份额三）下属分级基金份额，
+# 单参数 SUM 通过 _share_sibling_values 动态聚合全部兄弟份额，自动兼容份额增减。
+_TOTAL = "6,355,702,514.45"
+_SHARE_1 = "6,000,000,000.00"
+_SHARE_2 = "355,404,653.71"
+_SHARE_3 = "297,860.74"  # I 类份额
+_PREFIX = "四季报_2 基金产品概况_报告期末下属分级基金的份额总额"
+_TOTAL_TOKEN = "四季报_2 基金产品概况_报告期末基金份额总额_（份额一）"
+
+
+def _seed_three_share_classes(store: UFAStore) -> None:
+    _add_field(store, _TOTAL_TOKEN, _TOTAL)
+    _add_field(store, f"{_PREFIX}_（份额一）", _SHARE_1)
+    _add_field(store, f"{_PREFIX}_（份额二）", _SHARE_2)
+    _add_field(store, f"{_PREFIX}_（份额三）", _SHARE_3)
+
+
+def test_single_arg_sum_aggregates_all_share_siblings():
+    """单参数 SUM(…（份额一）) 须聚合当期实际存在的全部兄弟份额（含新增 I 类）。"""
+    store = UFAStore()
+    _seed_three_share_classes(store)
+    formula = f"{_TOTAL_TOKEN} = SUM({_PREFIX}_（份额一）)"
+    result = FormulaEvaluator().evaluate_formula(formula, store)
+    assert result.status == "pass"
+    assert result.left_value == Decimal(_TOTAL.replace(",", ""))
+    assert result.right_value == Decimal(_TOTAL.replace(",", ""))
+
+
+def test_single_arg_sum_no_double_count_with_period_aliases():
+    """季报 current-scope：_with_self_period_aliases 同时挂 四季报_ 与 4季度报_ 两份前缀别名，
+    单参数 SUM 须按逻辑份额字段去重，不得把两份别名各计一次（issue 198f3059 双计回归）。"""
+    store = UFAStore()
+    _seed_three_share_classes(store)  # 四季报_ 前缀
+    # 再补 4季度报_ canonical 别名 + 无前缀原字段（模拟引擎 current-scope store）
+    for marker, val in (("（份额一）", _SHARE_1), ("（份额二）", _SHARE_2), ("（份额三）", _SHARE_3)):
+        _add_field(store, f"4季度报_{_PREFIX}_{marker}", val)
+        _add_field(store, f"{_PREFIX}_{marker}", val)
+    _add_field(store, "2 基金产品概况_报告期末基金份额总额_（份额一）", _TOTAL)
+    formula = f"{_TOTAL_TOKEN} = SUM({_PREFIX}_（份额一）)"
+    result = FormulaEvaluator().evaluate_formula(formula, store)
+    assert result.status == "pass"
+    assert result.right_value == Decimal(_TOTAL.replace(",", ""))
+
+
+def test_enumerated_two_arg_sum_misses_share_three():
+    """两参数枚举 SUM(份额一, 份额二) 不走兄弟聚合，份额三被漏掉 → failed。
+
+    固化「显式枚举即精确求值」语义，说明枚举式写法无法兼容份额增减。"""
+    store = UFAStore()
+    _seed_three_share_classes(store)
+    formula = (
+        f"{_TOTAL_TOKEN} = SUM("
+        f"{_PREFIX}_（份额一）,{_PREFIX}_（份额二）)"
+    )
+    result = FormulaEvaluator().evaluate_formula(formula, store)
+    assert result.status == "failed"
+    assert result.diff_value == Decimal(_SHARE_3.replace(",", ""))
+

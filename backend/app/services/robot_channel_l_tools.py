@@ -26,6 +26,7 @@ import re
 import time
 import uuid as uuid_mod
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import AsyncIterator
 
 from fastapi import HTTPException
@@ -52,6 +53,15 @@ _POLL_INTERVAL_SEC = 2.0
 _POLL_MAX_SEC = 600.0  # 单条 SSE 连接轮询封顶 10 分钟
 _MAX_CONSECUTIVE_POLL_FAILURES = 3
 _PENDING_TTL_SEC = 300.0  # 确认提案 5 分钟有效
+_QUEUED_STALE_SEC = 30.0  # queued 无人认领阈值（单测 monkeypatch）
+
+_MSG_QUEUED_STALE = (
+    "通道 L 任务长时间未被 worker 认领。请启动独立 worker："
+    "cd backend && python -m app.workers.channel_l_worker"
+)
+_MSG_QUEUED_BUSY = "前方有通道 L 任务执行中，请稍候"
+_MSG_POLL_TIMEOUT = "任务仍在执行，请稍后查询"
+_MSG_POLL_FAILURES = "进度查询失败，请稍后通过通道 L 运行列表查看"
 
 _TERMINAL_STATUSES = ("succeeded", "partial", "failed", "cancelled")
 _STATUS_LABELS = {
@@ -587,34 +597,110 @@ _EXPLAIN_REPLY = (
 
 
 # ---------------------------------------------------------------------------
-# 轮询（每次轮询用短生命周期会话；终态/封顶/连败即停）
+# 轮询（每次轮询用短生命周期会话；终态/封顶/连败/queued 诚实失败即停）
 # ---------------------------------------------------------------------------
 
 
-async def _poll_run(run_id: str) -> AsyncIterator[tuple[str, dict | None]]:
-    """轮询运行进度。产出 ("event_line", None)；终态时最后一项为 ("done", (status, summary))。
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _aware_utc(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def _has_alive_ondemand_worker(db, now: datetime | None = None) -> bool:
+    """台账中是否存在存活中的按需 worker 执行行（running + 未过期 lease）。"""
+    now = now or _utc_now()
+    row = (
+        db.query(AuditSkillRun)
+        .filter(
+            AuditSkillRun.trigger.in_(("robot", "api")),
+            AuditSkillRun.status == "running",
+            AuditSkillRun.lease_until.isnot(None),
+            AuditSkillRun.lease_until > now,
+        )
+        .limit(1)
+        .first()
+    )
+    return row is not None
+
+
+def _queued_age_sec(run: AuditSkillRun, now: datetime | None = None) -> float:
+    created = _aware_utc(run.created_at)
+    if created is None:
+        return 0.0
+    ref = now or _utc_now()
+    return max(0.0, (ref - created).total_seconds())
+
+
+async def _poll_run(run_id: str) -> AsyncIterator[tuple[str, dict | tuple[str, dict] | None]]:
+    """轮询运行进度。产出 ("event_line", None)；终态时第二元为 (status, summary)；
+    非终态结束时第二元为 {"reason": ...}（queued_stale / queued_busy / poll_timeout / poll_failures）。
 
     - 进度未变化不推（无空事件）；
     - 终态（succeeded/partial/failed/cancelled）推 channel_l_done 即停；
-    - 10 分钟封顶：推一条「仍在执行」的 progress 后停（客户端转 GET 查询）；
-    - 单次读失败跳过不断流；连续 3 次失败推提示后停。
+    - queued 超时且无人认领：推诚实文案后停（reason=queued_stale）；
+    - queued 超时但有存活 worker：推排队文案，继续轮询至封顶（reason=queued_busy 仅当封顶时仍 queued）；
+    - 10 分钟封顶：推「仍在执行」后停（reason=poll_timeout）；
+    - 连续 3 次读失败推提示后停（reason=poll_failures）。
     """
     deadline = time.monotonic() + _POLL_MAX_SEC
     last_key = None
     last_progress: dict = {}
     failures = 0
+    queued_stale_announced = False
 
     while time.monotonic() < deadline:
         await asyncio.sleep(_POLL_INTERVAL_SEC)
         run = None
+        poll_db = None
         try:
             poll_db = SessionLocal()
-            try:
-                run = await rt.get_run(poll_db, run_id)
-            finally:
-                poll_db.close()
+            run = await rt.get_run(poll_db, run_id)
+            if run is not None and run.status == "queued":
+                now = _utc_now()
+                age = _queued_age_sec(run, now)
+                if age >= _QUEUED_STALE_SEC:
+                    alive = _has_alive_ondemand_worker(poll_db, now)
+                    if not alive:
+                        if not queued_stale_announced:
+                            queued_stale_announced = True
+                            yield _sse("channel_l_progress", {
+                                "run_id": run_id,
+                                "done": 0,
+                                "total": 0,
+                                "message": _MSG_QUEUED_STALE,
+                            }), None
+                            await asyncio.sleep(_POLL_INTERVAL_SEC)
+                        yield _sse("channel_l_progress", {
+                            "run_id": run_id,
+                            "done": 0,
+                            "total": 0,
+                            "message": _MSG_QUEUED_STALE,
+                        }), {"reason": "queued_stale"}
+                        return
+                    busy_key = (0, 0, _MSG_QUEUED_BUSY)
+                    if busy_key != last_key:
+                        last_key = busy_key
+                        last_progress = {"done": 0, "total": 0, "message": _MSG_QUEUED_BUSY}
+                        yield _sse("channel_l_progress", {
+                            "run_id": run_id,
+                            "done": 0,
+                            "total": 0,
+                            "message": _MSG_QUEUED_BUSY,
+                        }), None
+                    continue
         except Exception:
             logger.warning("[ChannelL] 进度轮询读取失败 run_id=%s", run_id, exc_info=True)
+        finally:
+            if poll_db is not None:
+                poll_db.close()
+
         if run is None:
             failures += 1
             if failures >= _MAX_CONSECUTIVE_POLL_FAILURES:
@@ -622,8 +708,8 @@ async def _poll_run(run_id: str) -> AsyncIterator[tuple[str, dict | None]]:
                     "run_id": run_id,
                     "done": last_progress.get("done", 0),
                     "total": last_progress.get("total", 0),
-                    "message": "进度查询失败，请稍后通过通道 L 运行列表查看",
-                }), None
+                    "message": _MSG_POLL_FAILURES,
+                }), {"reason": "poll_failures"}
                 return
             continue
         failures = 0
@@ -648,12 +734,30 @@ async def _poll_run(run_id: str) -> AsyncIterator[tuple[str, dict | None]]:
                 "message": progress.get("message", ""),
             }), None
 
+    # 封顶：区分仍在 queued（busy）与 running（timeout）
+    poll_db = None
+    end_reason = "poll_timeout"
+    end_message = _MSG_POLL_TIMEOUT
+    try:
+        poll_db = SessionLocal()
+        run = await rt.get_run(poll_db, run_id)
+        if run is not None and run.status == "queued":
+            now = _utc_now()
+            if _queued_age_sec(run, now) >= _QUEUED_STALE_SEC and _has_alive_ondemand_worker(poll_db, now):
+                end_reason = "queued_busy"
+                end_message = _MSG_QUEUED_BUSY
+    except Exception:
+        logger.warning("[ChannelL] 封顶状态读取失败 run_id=%s", run_id, exc_info=True)
+    finally:
+        if poll_db is not None:
+            poll_db.close()
+
     yield _sse("channel_l_progress", {
         "run_id": run_id,
         "done": last_progress.get("done", 0),
         "total": last_progress.get("total", 0),
-        "message": "任务仍在执行，请稍后查询",
-    }), None
+        "message": end_message,
+    }), {"reason": end_reason}
 
 
 # ---------------------------------------------------------------------------
@@ -893,13 +997,34 @@ async def _flow_start_confirmed(msg_db, session_id: str, proposal: _PendingPropo
     })
 
     terminal: tuple[str, dict] | None = None
+    poll_end: dict | None = None
     async for line, result in _poll_run(run_id):
         yield line
-        if result is not None:
-            terminal = result
+        if result is None:
+            continue
+        if isinstance(result, dict):
+            poll_end = result
+            break
+        terminal = result
 
     if terminal is not None:
         reply = _summarize_terminal(run_id, terminal[0], terminal[1], proposal.mode)
+    elif poll_end and poll_end.get("reason") == "queued_stale":
+        reply = (
+            f"通道 L 运行（ID：{run_id}）{_MSG_QUEUED_STALE}。"
+            "也可在能力中心确认「按需 L」已开启。"
+        )
+    elif poll_end and poll_end.get("reason") == "queued_busy":
+        reply = (
+            f"通道 L 运行（ID：{run_id}）正在排队等待。"
+            f"{_MSG_QUEUED_BUSY}。"
+            "稍后可以对我说「复核跑得怎么样了」查询进度。"
+        )
+    elif poll_end and poll_end.get("reason") in ("poll_timeout", "poll_failures"):
+        reply = (
+            f"通道 L 运行已启动（ID：{run_id}），目前仍在执行中。"
+            "稍后可以对我说「复核跑得怎么样了」查询进度，或前往通道 L 运行列表查看。"
+        )
     else:
         reply = (
             f"通道 L 运行已启动（ID：{run_id}），目前仍在执行中。"
@@ -1034,6 +1159,7 @@ async def handle_issue_triage_chat(
         yield _sse("thinking", {"step": 1, "label": "识别为问题排查请求", "content": "正在定位目标问题并装配证据包..."})
 
         issue = None
+        recon_pack = None
         followup = False
         done_early = False
         active = get_active_triage(session_id, str(user_id) if user_id is not None else None, db=msg_db)
@@ -1078,7 +1204,23 @@ async def handle_issue_triage_chat(
                         done_early = True
                         error = None
                     elif issue is None:
-                        error = "没有命中要排查的问题。请前往问题中心点击「问机器人」，或换个说法。"
+                        # P3-T2.3：点名 rule_code、无 audit_issue → 尝试基于勾稽结果的临时证据包
+                        named_codes = issue_triage_service.extract_rule_codes(message)
+                        if named_codes:
+                            try:
+                                require_report_access(msg_db, user, report_id)
+                            except HTTPException:
+                                error = "问题不存在或无权查看。"
+                            else:
+                                recon_pack = issue_triage_service.assemble_recon_only_pack(
+                                    msg_db, report_id, named_codes
+                                )
+                                if recon_pack is None:
+                                    error = "没有命中要排查的问题。请前往问题中心点击「问机器人」，或换个说法。"
+                                else:
+                                    error = None
+                        else:
+                            error = "没有命中要排查的问题。请前往问题中心点击「问机器人」，或换个说法。"
                     else:
                         error = None
             if not done_early and error:
@@ -1088,29 +1230,49 @@ async def handle_issue_triage_chat(
 
         # 2. 类型校验
         if not done_early and issue is not None and not issue_triage_service.is_triage_supported(issue):
-            reply = "首期仅支持数值勾稽类问题（规则/数据校验来源）的排查，该问题暂不支持。"
+            src = issue.issue_source or ""
+            if src == "ai_audit":
+                reply = "暂不支持该类排查（文本通道 C 产出）。"
+            elif src == "channel_l":
+                reply = "暂不支持该类排查（通道 L 产出）。"
+            elif src == "manual":
+                reply = "暂不支持该类排查（人工录入）。"
+            else:
+                reply = "首期仅支持数值勾稽类问题（规则/数据校验来源）的排查，该问题暂不支持。"
             reply_parts.append(reply)
             yield _sse("chunk", {"content": reply})
             done_early = True
 
         # 3. 装配证据包 + LLM 诊断
-        if not done_early and issue is not None:
-            pack = issue_triage_service.assemble_evidence_pack(msg_db, issue)
-            history = _load_triage_history(msg_db, session_id, user_id) if followup else []
+        if not done_early and (issue is not None or recon_pack is not None):
+            if recon_pack is not None:
+                pack = recon_pack
+                history: list[dict] = []
+                followup_message = None
+            else:
+                pack = issue_triage_service.assemble_evidence_pack(msg_db, issue)
+                history = _load_triage_history(msg_db, session_id, user_id) if followup else []
+                followup_message = message if followup else None
             messages = issue_triage_service.render_diagnosis_messages(
-                pack, history=history, followup_message=message if followup else None
+                pack, history=history, followup_message=followup_message
             )
             yield _sse("thinking", {"step": 2, "label": "调用大模型排查", "content": "证据包已装配，正在分析根因（公式错误/提取异常/真实差异）..."})
+            if recon_pack is not None:
+                # P3-T2.3：无问题单可绑定——明说来源，不回写、不建立诊断标记
+                notice = "以下结论基于勾稽结果（未绑定问题单，不回写问题单）。\n"
+                reply_parts.append(notice)
+                yield _sse("chunk", {"content": notice})
             full = ""
             async for chunk_text in issue_triage_service.stream_issue_triage(messages):
                 full += chunk_text
                 reply_parts.append(chunk_text)
                 yield _sse("chunk", {"content": chunk_text})
-            # 首轮且 LLM 未失败 → 原子回写（spec §3.4）
-            if not followup and not full.startswith("（LLM"):
+            # 首轮且 LLM 未失败 → 原子回写（spec §3.4）；recon-only 无行可写，跳过
+            if issue is not None and not followup and not full.startswith("（LLM"):
                 classification = issue_triage_service.parse_root_cause(full)
                 issue_triage_service.append_triage_conclusion(msg_db, issue.id, classification, full)
-            marker = encode_triage_context_marker(str(issue.id), str(issue.report_id), user_id)
+            if issue is not None:
+                marker = encode_triage_context_marker(str(issue.id), str(issue.report_id), user_id)
 
         if reply_parts:
             content = "".join(reply_parts)

@@ -8,6 +8,9 @@ vi.mock('@/api/report', () => ({
   getIssues: vi.fn(),
   triggerAudit: vi.fn(),
   getTaskProgress: vi.fn(),
+  getUfaSummary: vi.fn(),
+  getUfaReconciliations: vi.fn(),
+  listReports: vi.fn().mockResolvedValue({ total: 0, page: 1, pageSize: 1, items: [] }),
 }))
 
 vi.mock('@/api/issue', () => ({
@@ -16,11 +19,36 @@ vi.mock('@/api/issue', () => ({
 
 vi.mock('@/api/robot', () => ({
   sendRobotMessage: vi.fn(),
+  getChatHistory: vi.fn().mockResolvedValue({ messages: [] }),
+  getChatSessions: vi.fn().mockResolvedValue({ sessions: [] }),
+  deleteChatSession: vi.fn(),
+}))
+
+vi.mock('@/api/analytics', () => ({
+  getSummary: vi.fn(),
+}))
+
+vi.mock('@/api/scanner', () => ({
+  getScannerStatus: vi.fn().mockResolvedValue({ running: false }),
+}))
+
+vi.mock('@/router', () => ({
+  default: {
+    currentRoute: {
+      value: {
+        path: '/audit',
+        query: { reportId: 'r-from-route' },
+        params: {},
+      },
+    },
+  },
 }))
 
 import { useAuditStore } from '@/stores/audit'
-import { getAllIssues, getReportContent } from '@/api/report'
-import type { Issue } from '@/api/report'
+import { getAllIssues, getReport, getReportContent, getUfaSummary } from '@/api/report'
+import { sendRobotMessage } from '@/api/robot'
+import type { Issue, Report } from '@/api/report'
+import { EXTRACT_LOG_PROMPT } from '@/views/audit-workbench/formatExtractLog'
 
 function makeIssue(id: string): Issue {
   return {
@@ -174,5 +202,192 @@ describe('useAuditStore – robotPanelIssueId（问题排查）', () => {
     store.setRobotPanelIssueId(null)
     expect(store.robotPanelIssueId).toBeNull()
     expect(store.robotPanelIssueTitle).toBeNull()
+  })
+})
+
+describe('useAuditStore – 查看报告提取日志', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+    localStorage.clear()
+  })
+
+  it('无打开报告时提示先打开工作台，且不调 SSE', async () => {
+    const { default: router } = await import('@/router')
+    router.currentRoute.value = {
+      path: '/reports',
+      query: {},
+      params: {},
+    } as any
+
+    const store = useAuditStore()
+    await store.sendRobotChat(EXTRACT_LOG_PROMPT)
+    expect(getUfaSummary).not.toHaveBeenCalled()
+    expect(getReport).not.toHaveBeenCalled()
+    expect(sendRobotMessage).not.toHaveBeenCalled()
+    expect(store.robotMessages[0]).toEqual({
+      role: 'user',
+      content: EXTRACT_LOG_PROMPT,
+    })
+    expect(store.robotMessages[1].role).toBe('assistant')
+    expect(store.robotMessages[1].content).toContain('审核工作台')
+  })
+
+  it('按工作台路由 reportId 拉取该报告的提取日志，不使用 store 里的旧报告', async () => {
+    const { default: router } = await import('@/router')
+    router.currentRoute.value = {
+      path: '/audit',
+      query: { reportId: 'r-from-route' },
+      params: {},
+    } as any
+
+    vi.mocked(getReport).mockResolvedValueOnce({
+      id: 'r-from-route',
+      fund: {
+        id: 'f1',
+        code: '000312',
+        name: '路由基金',
+        type: null,
+        manager: null,
+      },
+      reportType: '季报',
+      periodEnd: '2025-03-31',
+      status: '待审核',
+      version: '1',
+      fileUrl: null,
+      documentTree: [],
+      issueSummary: { danger: 0, warning: 0, info: 0, skip: 0 },
+      handler: null,
+      createdAt: null,
+    } as Report)
+    vi.mocked(getUfaSummary).mockResolvedValueOnce({
+      available: true,
+      channelUSupported: true,
+      fieldsPersisted: 10,
+      rulesPassed: 8,
+      rulesPassedCurrent: 5,
+      rulesPassedCross: 3,
+      rulesFailed: 1,
+      rulesSkipped: 1,
+      extractionEngine: 'fund_extractor',
+      passedChapterDistribution: [
+        {
+          chapter: '3.1',
+          label: '3.1 主要会计数据和财务指标',
+          count: 5,
+        },
+        {
+          chapter: '7.4',
+          label: '7.4 净资产变动表',
+          count: 3,
+        },
+      ],
+    })
+
+    const store = useAuditStore()
+    // store 里残留另一份报告，不应被采用
+    store.report = {
+      id: 'r-stale',
+      fund: {
+        id: 'f0',
+        code: '999999',
+        name: '过期基金',
+        type: null,
+        manager: null,
+      },
+      reportType: '年报',
+      periodEnd: '2024-12-31',
+      status: '待审核',
+      version: '1',
+      fileUrl: null,
+      documentTree: [],
+      issueSummary: { danger: 0, warning: 0, info: 0, skip: 0 },
+      handler: null,
+      createdAt: null,
+    } as Report
+
+    await store.sendRobotChat(EXTRACT_LOG_PROMPT)
+
+    expect(getReport).toHaveBeenCalledWith('r-from-route')
+    expect(getUfaSummary).toHaveBeenCalledWith('r-from-route')
+    expect(sendRobotMessage).not.toHaveBeenCalled()
+    const reply = store.robotMessages[1].content
+    expect(reply).toContain('000312 路由基金')
+    expect(reply).not.toContain('过期基金')
+    expect(reply).toContain('- 通过：8（当期比对 5 · 跨期比对 3）')
+    expect(reply).toContain('通过项章节分布')
+    expect(reply).toContain('3.1 主要会计数据和财务指标')
+    expect(reply).toContain('7.4 净资产变动表')
+  })
+
+  it('摘要无章节分布时用明细接口兜底聚合', async () => {
+    const { default: router } = await import('@/router')
+    const { getUfaReconciliations } = await import('@/api/report')
+    router.currentRoute.value = {
+      path: '/audit',
+      query: { reportId: 'r-fallback' },
+      params: {},
+    } as any
+
+    vi.mocked(getReport).mockResolvedValueOnce({
+      id: 'r-fallback',
+      fund: {
+        id: 'f1',
+        code: '000216',
+        name: '兜底基金',
+        type: null,
+        manager: null,
+      },
+      reportType: '季报',
+      periodEnd: '2025-12-31',
+      status: '待审核',
+      version: '1',
+      fileUrl: null,
+      documentTree: [],
+      issueSummary: { danger: 0, warning: 0, info: 0, skip: 0 },
+      handler: null,
+      createdAt: null,
+    } as Report)
+    vi.mocked(getUfaSummary).mockResolvedValueOnce({
+      available: true,
+      channelUSupported: true,
+      fieldsPersisted: 10,
+      rulesPassed: 2,
+      rulesPassedCurrent: 1,
+      rulesPassedCross: 1,
+      rulesFailed: 0,
+      rulesSkipped: 0,
+      passedChapterDistribution: [],
+    })
+    vi.mocked(getUfaReconciliations).mockImplementation(async (_id, scope) => ({
+      reportId: 'r-fallback',
+      runId: 'run-1',
+      scope: scope || 'current',
+      results: [
+        {
+          id: '1',
+          ruleCode: 'UFA-1',
+          ruleName: '当期勾稽',
+          formula: '四季报_3.1 主要财务指标_A_本期=四季报_3.1 主要财务指标_A_上期',
+          status: 'pass',
+          severity: 'info',
+          leftValue: null,
+          rightValue: null,
+          diffValue: null,
+          message: null,
+          missingFields: [],
+          placeholderFields: [],
+          valueOrigin: '',
+          leftItems: [],
+        },
+      ],
+    }))
+
+    const store = useAuditStore()
+    await store.sendRobotChat(EXTRACT_LOG_PROMPT)
+    const reply = store.robotMessages[1].content
+    expect(getUfaReconciliations).toHaveBeenCalled()
+    expect(reply).toContain('通过项章节分布')
+    expect(reply).toContain('3.1 主要财务指标')
   })
 })

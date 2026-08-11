@@ -23,7 +23,7 @@ from .formula_ast import (
 )
 
 
-_FUNCTIONS = {"ROUND", "SUM", "MIN"}
+_FUNCTIONS = {"ROUND", "SUM", "MIN", "NZ"}
 _NUMBER_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
 
 
@@ -58,7 +58,7 @@ class FormulaParser:
         idx = 0
         while idx < len(formula):
             matched = False
-            for name in ("sum", "min", "ROUND"):
+            for name in ("sum", "min", "ROUND", "NZ"):
                 marker = f"{name}（"
                 if formula[idx: idx + len(marker)].lower() == marker.lower():
                     result.append(formula[idx: idx + len(name)])
@@ -208,7 +208,7 @@ class _ExpressionParser:
         return FunctionCall(name=name, args=args)
 
     def _validate_function_args(self, name: str, args: list[Expression]) -> None:
-        expected = {"ROUND": (2, 2), "SUM": (1, None), "MIN": (2, None)}[name]
+        expected = {"ROUND": (2, 2), "SUM": (1, None), "MIN": (2, None), "NZ": (1, 1)}[name]
         min_args, max_args = expected
         if len(args) < min_args or (max_args is not None and len(args) > max_args):
             if max_args is None:

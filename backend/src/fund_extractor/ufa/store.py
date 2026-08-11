@@ -26,6 +26,15 @@ class UFAStore:
         "一季报": "1季度报",
     }
 
+    # 全角→半角标点归一映射。用于字段查找的兜底匹配：当公式字段地址用半角
+    # 标点（如 `减:` `(元)`）而抽取结果用全角（`减：` `（元）`），或反之，
+    # 精确匹配会失败，归一化后可命中。详见 scripts/scan_full_half_width_mismatch.py。
+    _FULLWIDTH_PUNCT = str.maketrans({
+        "：": ":", "；": ";", "，": ",", "（": "(", "）": ")",
+        "＋": "+", "－": "-", "＝": "=", "＞": ">", "＜": "<",
+        "　": " ",
+    })
+
     def __init__(self):
         self._data: dict[str, Decimal] = {}
         self._field_keys: set[str] = set()
@@ -35,6 +44,8 @@ class UFAStore:
         self._duplicates: list[tuple[str, str, str]] = []
         # Lazily built tolerant-lookup map (date-paren / 费↔费用 variants → real key)
         self._tolerant_map: dict[str, str] | None = None
+        # Lazily built full/half-width punctuation fallback map (norm → stored key)
+        self._punct_map: dict[str, str] | None = None
 
     _DATE_PAREN_RE = re.compile(r"（\d{4}年\d{1,2}月\d{1,2}日）")
     # Note-table empty cells often use ASCII/Unicode dashes — not real conflicts.
@@ -45,6 +56,16 @@ class UFAStore:
         return re.sub(r"\s+", " ", key).strip()
 
     @classmethod
+    def _punct_normalize(cls, key: str) -> str:
+        """Aggressive normalization: whitespace + full-width→half-width punctuation.
+
+        Used only for the punctuation-fallback lookup, not for stored keys, so
+        existing tolerant-lookup regexes (which match full-width parens) are
+        unaffected.
+        """
+        return re.sub(r"\s+", " ", key.translate(cls._FULLWIDTH_PUNCT)).strip()
+
+    @classmethod
     def _is_blank_placeholder(cls, raw: str | None) -> bool:
         return (raw or "").strip() in cls._BLANK_PLACEHOLDERS
 
@@ -53,6 +74,7 @@ class UFAStore:
         norm_ufa = self._norm(field.ufa)
         self._field_keys.add(norm_ufa)
         self._tolerant_map = None
+        self._punct_map = None
         incoming_raw = field.raw_value or ""
         if norm_ufa in self._raw_values:
             kept_raw = self._raw_values[norm_ufa]
@@ -83,7 +105,19 @@ class UFAStore:
                 )
 
     def get(self, ufa_key: str) -> Decimal | None:
-        return self._data.get(self._norm(ufa_key))
+        norm_key = self._norm(ufa_key)
+        value = self._data.get(norm_key)
+        if value is not None:
+            return value
+        alias = self._norm(self.formula_alias(norm_key))
+        value = self._data.get(alias)
+        if value is not None:
+            return value
+        # Full/half-width punctuation fallback (：↔:, （↔(, etc.)
+        punct_key = self._punct_lookup(norm_key) or self._punct_lookup(alias)
+        if punct_key is not None:
+            return self._data.get(punct_key)
+        return None
 
     def get_raw(self, ufa_key: str) -> str | None:
         """Return first-wins raw text for a UFA key (preserves leading zeros)."""
@@ -93,6 +127,10 @@ class UFAStore:
         alias = self._norm(self.formula_alias(norm_key))
         if alias in self._raw_values:
             return self._raw_values[alias]
+        # Full/half-width punctuation fallback
+        punct_key = self._punct_lookup(norm_key) or self._punct_lookup(alias)
+        if punct_key is not None and punct_key in self._raw_values:
+            return self._raw_values[punct_key]
         return None
 
     def get_raw_by_formula_token(self, token: str) -> str | None:
@@ -103,7 +141,15 @@ class UFAStore:
         value = self._data.get(norm_token)
         if value is not None:
             return value
-        return self._data.get(self._norm(self.formula_alias(norm_token)))
+        alias = self._norm(self.formula_alias(norm_token))
+        value = self._data.get(alias)
+        if value is not None:
+            return value
+        # Full/half-width punctuation fallback
+        punct_key = self._punct_lookup(norm_token) or self._punct_lookup(alias)
+        if punct_key is not None:
+            return self._data.get(punct_key)
+        return None
 
     def get_sub_table_values(self, token: str) -> list[tuple[str, Decimal]]:
         """Return numeric values stored under sub-table keys for a formula token."""
@@ -131,12 +177,49 @@ class UFAStore:
 
     def has_field(self, ufa_key: str) -> bool:
         norm_key = self._norm(ufa_key)
-        return norm_key in self._field_keys or self._norm(self.formula_alias(norm_key)) in self._field_keys
+        if norm_key in self._field_keys:
+            return True
+        alias = self._norm(self.formula_alias(norm_key))
+        if alias in self._field_keys:
+            return True
+        # Full/half-width punctuation fallback
+        return (
+            self._punct_lookup(norm_key) is not None
+            or self._punct_lookup(alias) is not None
+        )
 
     def is_blank_numeric_field(self, ufa_key: str) -> bool:
         norm_key = self._norm(ufa_key)
-        key = norm_key if norm_key in self._raw_values else self._norm(self.formula_alias(norm_key))
+        if norm_key in self._raw_values:
+            key = norm_key
+        else:
+            alias = self._norm(self.formula_alias(norm_key))
+            if alias in self._raw_values:
+                key = alias
+            else:
+                # Full/half-width punctuation fallback
+                key = (
+                    self._punct_lookup(norm_key)
+                    or self._punct_lookup(alias)
+                    or alias
+                )
         return self._is_blank_placeholder(self._raw_values.get(key))
+
+    def _punct_lookup(self, key: str) -> str | None:
+        """Resolve full/half-width punctuation drift (：↔:, （↔(, etc.).
+
+        Returns the stored key (whitespace-normalized original form) whose
+        punctuation-normalized form equals the punctuation-normalized form of
+        ``key``, or None. Lazily builds the mapping; invalidated on each add().
+        """
+        if self._punct_map is None:
+            mapping: dict[str, str] = {}
+            for field_key in self._field_keys:
+                pn = self._punct_normalize(field_key)
+                if pn != field_key:
+                    mapping.setdefault(pn, field_key)
+            self._punct_map = mapping
+        return self._punct_map.get(self._punct_normalize(key))
 
     def _tolerant_lookup(self, key: str) -> str | None:
         """Resolve cross-year label drift: 基金合同生效日（YYYY年M月D日）日期括号、

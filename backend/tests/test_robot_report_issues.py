@@ -73,6 +73,17 @@ def test_format_report_issue_stats_reply_four_dims():
     assert "提示**：1" in text
     assert "跳过**：4" in text
     assert "华安媒体互联网混合 q1" in text
+    assert "按审核面板「问题」统计" in text
+
+
+def test_format_report_issue_stats_reply_db_fallback_disclaimer():
+    text = format_report_issue_stats_reply(
+        "测试基金 q1",
+        {"danger": 1, "warning": 0, "info": 0, "skip": 0},
+        panel_aligned=False,
+    )
+    assert "不含面板 UFA 合成项" in text
+    assert "按审核面板「问题」统计" not in text
 
 
 def test_chat_report_issues_uses_panel_stats(chat_client, db):
@@ -101,6 +112,66 @@ def test_chat_report_issues_uses_panel_stats(chat_client, db):
     assert "提示**：7" in body
     assert "跳过**：8" in body
     assert "测试基金" in body
+
+
+def test_chat_report_issues_db_fallback_chunk_disclaimer(chat_client, db):
+    """无面板 issue_stats：启发式路径 chunk 须标注不含面板 UFA 合成项。"""
+    fund = seed_fund(db, code="000072", name="测试基金")
+    report = seed_report(db, fund=fund, report_type="q1", status="待复核")
+    seed_issue(db, report=report, severity="danger", title="严重1")
+
+    with (
+        patch("app.core.config.settings.LLM_API_KEY", "test-key"),
+        patch("app.routers.robot.SessionLocal", _TestingSessionLocal),
+    ):
+        events = _post_chat(
+            chat_client,
+            "这份报告有什么问题？",
+            report_id=str(report.id),
+        )
+
+    body = "".join(e["data"]["content"] for e in events if e.get("event") == "chunk")
+    assert "不含面板 UFA 合成项" in body
+    assert "按审核面板「问题」统计（与面板四维一致）" not in body
+    assert "严重**：1" in body
+
+
+def test_chat_report_issues_llm_path_db_fallback_chunk_disclaimer(chat_client, db):
+    """无面板 issue_stats：LLM 判 report_issues 时 chunk/thinking 均诚实标注。"""
+    from unittest.mock import AsyncMock
+
+    fund = seed_fund(db, code="000072", name="测试基金")
+    report = seed_report(db, fund=fund, report_type="q1", status="待复核")
+    seed_issue(db, report=report, severity="warning", title="警告1")
+
+    with (
+        patch("app.core.config.settings.LLM_API_KEY", "test-key"),
+        patch("app.routers.robot.SessionLocal", _TestingSessionLocal),
+        patch(
+            "app.routers.robot.understand_query",
+            new=AsyncMock(return_value={
+                "project_related": True,
+                "query_type": "report_issues",
+                "intent": "报告问题统计",
+                "keywords": [],
+            }),
+        ),
+    ):
+        events = _post_chat(
+            chat_client,
+            "帮我汇总一下问题数量",
+            report_id=str(report.id),
+        )
+
+    body = "".join(e["data"]["content"] for e in events if e.get("event") == "chunk")
+    thinking = "".join(
+        e["data"].get("content", "") for e in events if e.get("event") == "thinking"
+    )
+    assert "不含面板 UFA 合成项" in body
+    assert "按审核面板「问题」统计（与面板四维一致）" not in body
+    assert "不含面板 UFA 合成项" in thinking
+    assert "按审核面板四维" not in thinking
+    assert "警告**：1" in body
 
 
 def test_chat_report_issues_without_report_id_prompts_workbench(chat_client):

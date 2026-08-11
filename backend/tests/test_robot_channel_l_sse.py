@@ -14,6 +14,7 @@
 import json
 import time
 import uuid
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -25,6 +26,7 @@ from app.core.security import get_current_user
 from app.main import app
 from app.models.models import AuditSkill, AuditSkillRun, AuditSkillVersion, RobotChatMessage
 from app.services import robot_channel_l_tools as rct
+from app.services import robot_service
 from tests.conftest import (
     _TestingSessionLocal,
     seed_fund,
@@ -120,12 +122,55 @@ def _session_id(events):
     return _events_of(events, "session")[0]["data"]["session_id"]
 
 
-def _run_ns(run_id, status, progress, summary):
+def _run_ns(run_id, status, progress, summary, created_at=None):
+    if created_at is None:
+        created_at = datetime.now(timezone.utc)
     return SimpleNamespace(
         id=run_id, status=status, progress=progress, result_summary=summary,
         skill_id=uuid.uuid4(), skill_version_id=uuid.uuid4(), report_id=uuid.uuid4(),
-        created_by=None, error_message=None,
+        created_by=None, error_message=None, created_at=created_at,
     )
+
+
+# ---------------------------------------------------------------------------
+# 通道 L 意图矩阵（P1-T2）
+# ---------------------------------------------------------------------------
+
+
+class TestChannelLIntentMatrix:
+    @pytest.mark.parametrize(
+        "message,expect_l",
+        [
+            ("复核", False),
+            ("请复核", False),
+            ("通道L复核一下", True),
+            ("用通道 L 审一遍", True),
+            ("这份报告复核一下", True),
+            ("通道Ｌ复核", True),  # 弱词+共现「通道」，非 NFKC 强命中
+            ("通道Ｌ", False),  # 裸全角，无「复核」
+            ("channelL审一遍", True),
+            ("Channel L 复核", True),
+            ("帮我看看这条勾稽", False),
+            ("复核跑得怎么样了", True),
+        ],
+    )
+    def test_is_channel_l_intent_table(self, message, expect_l):
+        assert robot_service.is_channel_l_intent(message) is expect_l
+
+    def test_denial_not_channel_l_intent(self):
+        assert robot_service.is_channel_l_intent("不用复核了") is False
+
+    def test_bare_review_chat_not_hijacked_to_channel_l(self, chat_client, db):
+        """裸「复核」不进通道 L 路径。"""
+        _make_skill(db)
+        with (
+            patch("app.core.config.settings.LLM_API_KEY", ""),
+            patch("app.core.config.settings.LLM_CHAT_API_KEY", ""),
+            patch("app.routers.robot.SessionLocal", _TestingSessionLocal),
+        ):
+            events = _post_chat(chat_client, "复核")
+        labels = [e["data"].get("label", "") for e in events if e["event"] == "thinking"]
+        assert "识别为通道 L 请求" not in labels
 
 
 # ---------------------------------------------------------------------------
@@ -516,17 +561,25 @@ def test_llm_history_strips_proposal_marker(chat_client, db):
 
 
 def test_negated_start_intent_shows_no_preview(chat_client, db):
-    """「不用复核了」：否定守卫优先于启动关键词 —— 不出预览、不挂提案、不启动。"""
+    """「不用复核了」：不进通道 L 路由；无确认预览、无挂起提案。"""
     report = _seed_report(db)
     _make_skill(db)
 
-    with patch("app.services.channel_l_runtime.start_run", new=AsyncMock()) as mock_start:
+    assert robot_service.is_channel_l_intent("不用复核了") is False
+
+    with (
+        patch("app.services.channel_l_runtime.start_run", new=AsyncMock()) as mock_start,
+        patch("app.routers.robot.SessionLocal", _TestingSessionLocal),
+        patch("app.core.config.settings.LLM_API_KEY", ""),
+        patch("app.core.config.settings.LLM_CHAT_API_KEY", ""),
+    ):
         events = _post_chat(chat_client, "不用复核了", report_id=str(report.id))
 
     assert mock_start.await_count == 0
+    assert _events_of(events, "channel_l_started") == []
     assert _events_of(events, "tool_call") == []
     body = _chunk_text(events)
-    assert "请回复" not in body  # 确认预览未出现
+    assert "请回复" not in body
     assert not rct.has_pending_confirmation(_session_id(events))
 
 
@@ -589,12 +642,13 @@ def test_pending_cache_bounded():
 # ---------------------------------------------------------------------------
 
 
-def _seed_run(db, report, skill, ver, user_id, status="running"):
+def _seed_run(db, report, skill, ver, user_id, status="running", lease_until=None):
     run = AuditSkillRun(
         id=uuid.uuid4(), skill_id=skill.id, skill_version_id=ver.id,
         report_id=report.id, trigger="robot", status=status,
         progress={"done": 1, "total": 3, "message": "running"},
         result_summary={}, created_by=user_id,
+        lease_until=lease_until,
     )
     db.add(run)
     db.commit()
@@ -638,6 +692,121 @@ def test_cancel_run_via_chat(chat_client, db):
 def _current_user_id(db):
     from app.models.models import User
     return db.query(User).filter(User.username == "cl_user").first().id
+
+
+# ---------------------------------------------------------------------------
+# 诚实失败：queued_stale / queued_busy / poll_timeout
+# ---------------------------------------------------------------------------
+
+
+def _confirmed_start_with_poll(chat_client, db, get_run_side_effect, monkeypatch):
+    """发起确认启动并 mock get_run 轮询序列。"""
+    report = _seed_report(db)
+    _make_skill(db)
+    seed_issue(db, report=report, severity="danger", title="问题1")
+
+    first = _post_chat(chat_client, "用通道 L 复核这份报告", report_id=str(report.id))
+    sid = _session_id(first)
+
+    monkeypatch.setattr(rct, "_QUEUED_STALE_SEC", 0.02)
+    with patch("app.services.channel_l_runtime.get_run", new=AsyncMock(side_effect=get_run_side_effect)):
+        events = _post_chat(chat_client, "确认", session_id=sid, report_id=str(report.id))
+    return events
+
+
+def test_queued_stale_no_alive_worker(chat_client, db, monkeypatch):
+    """无存活 running + queued 超时 → progress 与 chunk 均含「未被认领」，不含「仍在执行」。"""
+
+    async def _fake_get_run(_db, rid):
+        return _run_ns(
+            uuid.UUID(rid),
+            "queued",
+            {},
+            {},
+            created_at=datetime.now(timezone.utc) - timedelta(seconds=60),
+        )
+
+    events = _confirmed_start_with_poll(chat_client, db, _fake_get_run, monkeypatch)
+
+    progress_msgs = [e["data"]["message"] for e in _events_of(events, "channel_l_progress")]
+    assert any("未被" in m or "认领" in m for m in progress_msgs)
+    body = _chunk_text(events)
+    assert "未被" in body or "认领" in body
+    assert "仍在执行" not in body
+
+
+def test_queued_busy_with_alive_running_worker(chat_client, db, monkeypatch):
+    """有 running 且 lease 未过期 + 本 run queued 超时 → 不报「请启动 worker」。"""
+    report = _seed_report(db)
+    skill, ver = _make_skill(db)
+    user_id = _current_user_id(db)
+    other_report = _seed_report(db, code="000073")
+    _seed_run(
+        db, other_report, skill, ver, user_id, status="running",
+        lease_until=datetime.now(timezone.utc) + timedelta(minutes=5),
+    )
+    seed_issue(db, report=report, severity="danger", title="问题1")
+
+    first = _post_chat(chat_client, "用通道 L 复核这份报告", report_id=str(report.id))
+    sid = _session_id(first)
+
+    async def _fake_get_run(_db, rid):
+        return _run_ns(
+            uuid.UUID(rid),
+            "queued",
+            {},
+            {},
+            created_at=datetime.now(timezone.utc) - timedelta(seconds=60),
+        )
+
+    monkeypatch.setattr(rct, "_QUEUED_STALE_SEC", 0.02)
+    monkeypatch.setattr(rct, "_POLL_MAX_SEC", 0.15)
+    with patch("app.services.channel_l_runtime.get_run", new=AsyncMock(side_effect=_fake_get_run)):
+        events = _post_chat(chat_client, "确认", session_id=sid, report_id=str(report.id))
+
+    combined = " ".join(
+        [e["data"].get("message", "") for e in _events_of(events, "channel_l_progress")]
+        + [_chunk_text(events)]
+    )
+    assert "请启动" not in combined and "channel-l-worker" not in combined.lower()
+    assert "排队" in combined or "稍候" in combined or "执行中" in combined
+
+
+def test_poll_timeout_running_still_executing_chunk(chat_client, db, monkeypatch):
+    """running 封顶（poll_timeout）时 chunk 仍可含「仍在执行」。"""
+    report = _seed_report(db)
+    _make_skill(db)
+    seed_issue(db, report=report, severity="danger", title="问题1")
+
+    first = _post_chat(chat_client, "用通道 L 复核这份报告", report_id=str(report.id))
+    sid = _session_id(first)
+
+    async def _always_running(_db, rid):
+        return _run_ns(uuid.UUID(rid), "running", {"done": 1, "total": 99, "message": "running"}, {})
+
+    monkeypatch.setattr(rct, "_POLL_MAX_SEC", 0.05)
+    monkeypatch.setattr(rct, "_POLL_INTERVAL_SEC", 0.01)
+    with patch("app.services.channel_l_runtime.get_run", new=AsyncMock(side_effect=_always_running)):
+        events = _post_chat(chat_client, "确认", session_id=sid, report_id=str(report.id))
+
+    assert "仍在执行" in _chunk_text(events)
+
+
+def test_requeue_old_created_at_still_queued_stale(chat_client, db, monkeypatch):
+    """requeue 后 created_at 偏旧、无活 worker → 仍可 queued_stale（偏严可接受）。"""
+
+    async def _fake_get_run(_db, rid):
+        return _run_ns(
+            uuid.UUID(rid),
+            "queued",
+            {},
+            {},
+            created_at=datetime.now(timezone.utc) - timedelta(hours=2),
+        )
+
+    events = _confirmed_start_with_poll(chat_client, db, _fake_get_run, monkeypatch)
+    body = _chunk_text(events)
+    assert "未被" in body or "认领" in body
 
 
 # ---------------------------------------------------------------------------

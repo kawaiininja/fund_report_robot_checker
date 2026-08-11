@@ -40,7 +40,7 @@ describe('issuePresentation', () => {
     expect(getIssueSourceLabel('data_validator')).toContain('Channel U')
     expect(getIssueSourceLabel('rule')).toContain('历史')
     expect(getIssueSourceLabel('ai_audit')).toBe('AI 审核')
-    expect(getIssueSourceLabel('channel_l')).toBe('通道 L / 审文技能')
+    expect(getIssueSourceLabel('channel_l')).toBe('通道 L / 审文SKILLS')
   })
 })
 

@@ -81,6 +81,189 @@ describe('FormulaEditorView.vue', () => {
     expect(leaves[0].text()).toBe('资产总计')
   })
 
+  it('双击插入字段（公式未含 =）时不触发后端校验，仅提示公式未完整', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+
+    const select = wrapper.find('.report-select')
+    await select.setValue('r1')
+    await flushPromises()
+
+    const leaf = wrapper.findAll('.key-leaf').find(l => l.text() === '资产总计')
+    expect(leaf).toBeDefined()
+    await leaf!.trigger('dblclick')
+    await vi.advanceTimersByTimeAsync(500)
+    await flushPromises()
+
+    const textarea = wrapper.find('.formula-textarea')
+    expect((textarea.element as HTMLTextAreaElement).value).toBe('[资产总计]')
+    // 中间态不应触发后端校验，也不应展示错误（如 "no '=' found"）
+    expect(validateFormula).not.toHaveBeenCalled()
+    expect(wrapper.find('.validation-error').exists()).toBe(false)
+    expect(wrapper.text()).toContain('公式尚未完整')
+  })
+
+  it('双击插入字段后，下方展示该字段实际取值', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+
+    const select = wrapper.find('.report-select')
+    await select.setValue('r1')
+    await flushPromises()
+
+    const leaf = wrapper.findAll('.key-leaf').find(l => l.text() === '资产总计')
+    await leaf!.trigger('dblclick')
+    await flushPromises()
+
+    const section = wrapper.find('.field-values')
+    expect(section.exists()).toBe(true)
+    expect(section.text()).toContain('资产总计')
+    expect(section.text()).toContain('100')
+    expect(section.text()).not.toContain('报告中未找到此字段')
+    expect(section.text()).not.toContain('本期未提取到值')
+  })
+
+  it('公式引用报告中不存在的字段时显示字段提取错误', async () => {
+    ;(validateFormula as any).mockResolvedValue({ valid: true, error: null, warnings: [] })
+    const wrapper = mountView()
+    await flushPromises()
+
+    const select = wrapper.find('.report-select')
+    await select.setValue('r1')
+    await flushPromises()
+
+    const textarea = wrapper.find('.formula-textarea')
+    await textarea.setValue('[不存在的字段] = 1')
+    await flushPromises()
+
+    const section = wrapper.find('.field-values')
+    expect(section.exists()).toBe(true)
+    expect(section.text()).toContain('不存在的字段')
+    expect(section.text()).toContain('报告中未找到此字段')
+  })
+
+  it('字段存在但取值为空时显示字段提取错误', async () => {
+    ;(listUfaFields as any).mockResolvedValue([
+      { category: '资产负债表', ufa_address: '应收款', label: '应收款', raw_value: '', numeric_value: null },
+    ])
+    const wrapper = mountView()
+    await flushPromises()
+
+    const select = wrapper.find('.report-select')
+    await select.setValue('r1')
+    await flushPromises()
+
+    const leaf = wrapper.findAll('.key-leaf').find(l => l.text() === '应收款')
+    await leaf!.trigger('dblclick')
+    await flushPromises()
+
+    const section = wrapper.find('.field-values')
+    expect(section.exists()).toBe(true)
+    expect(section.text()).toContain('应收款')
+    expect(section.text()).toContain('本期未提取到值')
+  })
+
+  it('未选择报告时提示选择报告后展示字段取值，不误报错误', async () => {
+    ;(validateFormula as any).mockResolvedValue({ valid: true, error: null, warnings: [] })
+    const wrapper = mountView()
+    await flushPromises()
+
+    const textarea = wrapper.find('.formula-textarea')
+    await textarea.setValue('[资产总计] = 1')
+    await flushPromises()
+
+    const section = wrapper.find('.field-values')
+    expect(section.exists()).toBe(true)
+    expect(section.text()).toContain('选择报告后展示字段取值')
+    expect(section.text()).not.toContain('报告中未找到此字段')
+    expect(section.text()).not.toContain('本期未提取到值')
+  })
+
+  it('快速切换报告时丢弃旧请求结果', async () => {
+    ;(listReports as any).mockResolvedValue({
+      items: [
+        { id: 'r1', fund: { code: '000001' }, reportType: 'annual', periodEnd: '2025-12-31' },
+        { id: 'r2', fund: { code: '000002' }, reportType: 'annual', periodEnd: '2025-12-31' },
+      ],
+      total: 2,
+    })
+
+    let resolveA: (v: any[]) => void = () => {}
+    let resolveB: (v: any[]) => void = () => {}
+    ;(listUfaFields as any)
+      .mockReturnValueOnce(new Promise<any[]>(r => { resolveA = r }))
+      .mockReturnValueOnce(new Promise<any[]>(r => { resolveB = r }))
+
+    const wrapper = mountView()
+    await flushPromises()
+
+    const select = wrapper.find('.report-select')
+    await select.setValue('r1')
+    await flushPromises()
+
+    // A 还在 pending，切换到 r2
+    await select.setValue('r2')
+    await flushPromises()
+
+    // B 先返回
+    resolveB([{ category: '利润表', ufa_address: '净利润', label: '净利润', raw_value: '30', numeric_value: 30 }])
+    await flushPromises()
+
+    // A 后返回（应被丢弃）
+    resolveA([{ category: '资产负债表', ufa_address: '资产总计', label: '资产总计', raw_value: '100', numeric_value: 100 }])
+    await flushPromises()
+
+    // 字段树应显示 B 的字段（净利润），不是 A 的（资产总计）
+    const leaves = wrapper.findAll('.key-leaf')
+    const texts = leaves.map(l => l.text())
+    expect(texts).toContain('净利润')
+    expect(texts).not.toContain('资产总计')
+  })
+
+  it('字段列表加载失败时显示失败提示，不误报为字段不存在', async () => {
+    ;(validateFormula as any).mockResolvedValue({ valid: true, error: null, warnings: [] })
+    ;(listUfaFields as any).mockRejectedValue(new Error('network'))
+    const wrapper = mountView()
+    await flushPromises()
+
+    const select = wrapper.find('.report-select')
+    await select.setValue('r1')
+    await flushPromises()
+
+    const textarea = wrapper.find('.formula-textarea')
+    await textarea.setValue('[资产总计] = 1')
+    await flushPromises()
+
+    const section = wrapper.find('.field-values')
+    expect(section.exists()).toBe(true)
+    expect(section.text()).toContain('字段列表加载失败')
+    expect(section.text()).not.toContain('报告中未找到此字段')
+  })
+
+  it('请求在途时取消选择报告，加载态正确复位', async () => {
+    let resolveA: (v: any[]) => void = () => {}
+    ;(listUfaFields as any).mockReturnValueOnce(new Promise<any[]>(r => { resolveA = r }))
+
+    const wrapper = mountView()
+    await flushPromises()
+
+    const select = wrapper.find('.report-select')
+    await select.setValue('r1')
+    await flushPromises()
+    expect(wrapper.text()).toContain('加载字段中')
+
+    // A 在途时取消选择（选回空项）
+    await select.setValue('')
+    await flushPromises()
+
+    // A 延迟返回（应被序号守卫丢弃，且 loading 已被取消选择分支复位）
+    resolveA([{ category: '资产负债表', ufa_address: '资产总计', label: '资产总计', raw_value: '100', numeric_value: 100 }])
+    await flushPromises()
+
+    expect(wrapper.text()).not.toContain('加载字段中')
+    expect(wrapper.text()).toContain('请选择报告')
+  })
+
   it('输入公式触发防抖校验，valid=false 时显示错误文本', async () => {
     ;(validateFormula as any).mockResolvedValue({
       valid: false,

@@ -3,7 +3,6 @@ import { ref, watch, computed, inject, onMounted, onUnmounted } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useRoute, useRouter } from 'vue-router'
 import { useAppStore } from '@/stores/app'
-import { listReports } from '@/api/report'
 import { globalSearch as apiGlobalSearch } from '@/api/search'
 import { changePassword } from '@/api/auth'
 import RobotFab from '@/components/RobotFab.vue'
@@ -15,37 +14,37 @@ const router = useRouter()
 const appStore = useAppStore()
 
 // 批量处理流程监控任务运行状态（驱动品牌区在线/离线指示灯）
-const { batchRunning } = storeToRefs(appStore)
+// 顶部 pill：处理中报告数量（待提取 + 待审核 + 审核中）
+const { batchRunning, auditingCount, isLoggedIn } = storeToRefs(appStore)
 
 let batchStatusTimer: ReturnType<typeof setInterval> | null = null
 
-// 顶部 pill：正在审核中的报告数量
-const auditingCount = ref(0)
-
-async function refreshAuditingCount() {
-  if (!appStore.isLoggedIn) return
-  try {
-    const res = await listReports({ status: '审核中', page: 1, pageSize: 1 })
-    auditingCount.value = res.total
-  } catch {
-    // 获取失败保持当前值
-  }
-}
+const STATUS_POLL_MS = 5000
 
 // 在 App 挂载时显式初始化用户信息（替代 store 模块顶层调用，避免 SSR/测试副作用）
 onMounted(() => {
   appStore.initUser()
-  // 同步批量处理任务状态与审核中数量，并每 30s 轮询（未登录时自动跳过）
+  // 同步批量处理任务状态与审核中数量，并每 5s 轮询（未登录时自动跳过）
   appStore.refreshBatchStatus()
-  refreshAuditingCount()
+  appStore.refreshAuditingCount()
   batchStatusTimer = setInterval(() => {
     appStore.refreshBatchStatus()
-    refreshAuditingCount()
-  }, 30000)
+    appStore.refreshAuditingCount()
+  }, STATUS_POLL_MS)
 })
 
 onUnmounted(() => {
   if (batchStatusTimer) clearInterval(batchStatusTimer)
+})
+
+// 登录态切换时立即刷新/清零，避免等下一轮轮询
+watch(isLoggedIn, (loggedIn) => {
+  if (loggedIn) {
+    appStore.refreshBatchStatus()
+    appStore.refreshAuditingCount()
+  } else {
+    auditingCount.value = 0
+  }
 })
 
 const isLoginPage = computed(() => route.path === '/login')

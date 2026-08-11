@@ -152,6 +152,22 @@ def _db_issue_stats(db: Session, report_id: str) -> dict[str, int]:
     return stats
 
 
+def _resolve_report_issue_stats(body: ChatRequest, db: Session) -> tuple[dict[str, int], bool]:
+    """返回 (四维统计, 是否来自审核面板 issue_stats)。"""
+    from_panel = body.issue_stats is not None
+    if from_panel:
+        stats = normalize_issue_stats(body.issue_stats.model_dump())
+    else:
+        stats = _db_issue_stats(db, body.report_id)
+    return stats, from_panel
+
+
+def _report_issue_stats_source_note(from_panel: bool) -> str:
+    if from_panel:
+        return "审核面板实时统计"
+    return "数据库 audit_issue 表（不含面板 UFA 合成项）"
+
+
 @router.post("/robot/chat")
 async def robot_chat(
     body: ChatRequest,
@@ -257,13 +273,9 @@ async def robot_chat(
 
             if wants_report_issues and body.report_id:
                 label = _report_label(stream_db, body.report_id)
-                if body.issue_stats is not None:
-                    stats = normalize_issue_stats(body.issue_stats.model_dump())
-                    source_note = "审核面板实时统计"
-                else:
-                    stats = _db_issue_stats(stream_db, body.report_id)
-                    source_note = "数据库问题表（降级，可能不含面板合成项）"
-                reply = format_report_issue_stats_reply(label, stats)
+                stats, from_panel = _resolve_report_issue_stats(body, stream_db)
+                source_note = _report_issue_stats_source_note(from_panel)
+                reply = format_report_issue_stats_reply(label, stats, panel_aligned=from_panel)
                 yield f"event: thinking\ndata: {json.dumps({'step': 2, 'label': '读取当前报告问题', 'content': f'已绑定「{label}」，统计来源：{source_note}。'})}\n\n"
                 yield f"event: chunk\ndata: {json.dumps({'content': reply})}\n\n"
                 try:
@@ -286,13 +298,10 @@ async def robot_chat(
                 # LLM 也可能判为 report_issues：有 report_id 时走确定性统计
                 if query_type == "report_issues" and body.report_id:
                     label = _report_label(stream_db, body.report_id)
-                    stats = (
-                        normalize_issue_stats(body.issue_stats.model_dump())
-                        if body.issue_stats is not None
-                        else _db_issue_stats(stream_db, body.report_id)
-                    )
-                    reply = format_report_issue_stats_reply(label, stats)
-                    yield f"event: thinking\ndata: {json.dumps({'step': 2, 'label': '识别为当前报告问题查询', 'content': f'已绑定「{label}」，按审核面板四维统计作答。'})}\n\n"
+                    stats, from_panel = _resolve_report_issue_stats(body, stream_db)
+                    source_note = _report_issue_stats_source_note(from_panel)
+                    reply = format_report_issue_stats_reply(label, stats, panel_aligned=from_panel)
+                    yield f"event: thinking\ndata: {json.dumps({'step': 2, 'label': '识别为当前报告问题查询', 'content': f'已绑定「{label}」，统计来源：{source_note}。'})}\n\n"
                     yield f"event: chunk\ndata: {json.dumps({'content': reply})}\n\n"
                     try:
                         stream_db.add(RobotChatMessage(

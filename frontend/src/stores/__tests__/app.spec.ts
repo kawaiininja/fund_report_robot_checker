@@ -8,8 +8,17 @@ vi.mock('@/api/auth', () => ({
   getCurrentUser: vi.fn(),
 }))
 
+vi.mock('@/api/report', () => ({
+  listReports: vi.fn(),
+}))
+
+vi.mock('@/api/scanner', () => ({
+  getScannerStatus: vi.fn(),
+}))
+
 import { useAppStore } from '@/stores/app'
 import { login as mockLogin } from '@/api/auth'
+import { listReports as mockListReports } from '@/api/report'
 
 describe('useAppStore', () => {
   beforeEach(() => {
@@ -45,6 +54,7 @@ describe('useAppStore', () => {
       user: { id: '1', username: 'tester', displayName: 'T', role: 'admin' },
     }
     vi.mocked(mockLogin).mockResolvedValue(mockResponse)
+    vi.mocked(mockListReports).mockResolvedValue({ total: 0, page: 1, pageSize: 1, items: [] })
 
     const store = useAppStore()
     await store.login('tester', 'pass')
@@ -57,9 +67,11 @@ describe('useAppStore', () => {
   it('logout clears user state', () => {
     const store = useAppStore()
     store.setUser({ id: '1', username: 'a', displayName: 'A', role: 'admin' })
+    store.auditingCount = 3
     store.logout()
     expect(store.currentUser).toBeNull()
     expect(store.isLoggedIn).toBe(false)
+    expect(store.auditingCount).toBe(0)
   })
 
   it('toggleRobotChat toggles state', () => {
@@ -94,5 +106,35 @@ describe('useAppStore', () => {
     expect(store.sidebarCollapsed).toBe(true)
     store.setSidebarCollapsed(false)
     expect(store.sidebarCollapsed).toBe(false)
+  })
+
+  it('refreshAuditingCount updates count when logged in', async () => {
+    vi.mocked(mockListReports).mockResolvedValue({
+      total: 2,
+      page: 1,
+      pageSize: 1,
+      items: [],
+    })
+    const store = useAppStore()
+    store.setUser({ id: '1', username: 'a', displayName: 'A', role: 'admin' })
+
+    await store.refreshAuditingCount()
+
+    expect(mockListReports).toHaveBeenCalledWith({
+      status: '待提取,待审核,审核中',
+      page: 1,
+      pageSize: 1,
+    })
+    expect(store.auditingCount).toBe(2)
+  })
+
+  it('refreshAuditingCount skips API and clears when logged out', async () => {
+    const store = useAppStore()
+    store.auditingCount = 5
+
+    await store.refreshAuditingCount()
+
+    expect(mockListReports).not.toHaveBeenCalled()
+    expect(store.auditingCount).toBe(0)
   })
 })

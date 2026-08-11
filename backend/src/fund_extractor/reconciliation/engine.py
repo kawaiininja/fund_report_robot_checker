@@ -24,6 +24,7 @@ from .formula_cache import FormulaAstCache
 from .formula_parser import FormulaParseError, FormulaParser
 from .formula_semantics import semantic_block_message, validate_formula_semantics
 from .models import ReconciliationResult, ReconciliationRule, ReconciliationSummary
+from .rule_code import build_rule_code
 
 logger = logging.getLogger(__name__)
 
@@ -145,7 +146,9 @@ class ReconciliationEngine:
                 fund_type=resolved_fund_type,
                 is_new_fund=is_new_fund,
             )
-            and f"UFA-{rule.rule_no}" not in disabled
+            # 按 sheet 前缀生成代码（跨期勾稽 → UFA-K{no}），与落库 rule_code 一致；
+            # 同号的当期/跨期规则可分别停用（issue 14e3addc 排查发现 310 个撞名编号）
+            and build_rule_code(rule.rule_sheet, rule.rule_no) not in disabled
             and str(rule.rule_no) not in disabled
         ]
         evaluator = self._evaluator_for_run(ast_cache)

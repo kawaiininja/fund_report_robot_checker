@@ -778,6 +778,10 @@ watch(activeTab, (tab) => {
           <label style="display: flex; align-items: center; gap: 8px; margin-top: 8px; padding-left: 24px;">
             <input type="checkbox" v-model="channelLOndemand"> 允许审文机器人按需触发通道 L（独立于自动管线开关）
           </label>
+          <div style="font-size: 12px; color: var(--text-sub); margin-top: 4px; padding-left: 24px;">
+            按需触发须独立运行 <code>channel-l-worker</code>，否则任务会长期排队、无法执行。
+            本地开发（方式 A）：<code>cd backend &amp;&amp; python -m app.workers.channel_l_worker</code>（详见 AGENTS.md Quick Reference）。
+          </div>
         </div>
         <div style="margin-top: 16px;">
           <button class="btn btn-primary" :disabled="channelLoading" @click="handleSaveChannels">{{ channelLoading ? '保存中...' : '保存' }}</button>

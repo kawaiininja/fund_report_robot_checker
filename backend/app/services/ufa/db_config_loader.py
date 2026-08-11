@@ -191,7 +191,10 @@ class DbConfigLoader:
                 split_col=row.split_col,
                 split_keyword=row.split_keyword,
             )
-            ext.rule_map.setdefault(rt, {})[table_name] = rule
+            # 同一表名可能配多条规则（如单/多份额类别的份额变动表），
+            # 保留全部，由 field_extractor 按实际列数选择，避免后者覆盖前者
+            # 导致单份额类别表的 row 0 数据被当表头跳过（issue c96025c4）。
+            ext.rule_map.setdefault(rt, {}).setdefault(table_name, []).append(rule)
 
         for row in self._db.query(ExtRule31).all():
             column_names = row.column_names if isinstance(row.column_names, list) else []

@@ -5,7 +5,7 @@
  * 含右栏5个Tab: 问题清单/多源比对/当期比对/跨期比对/文字校验
  * 含正文高亮联动: highlight-danger/warning/info + 点击闪烁 + 双向联动
  */
-import { inject, ref } from 'vue'
+import { inject, ref, computed } from 'vue'
 import { useAuditWorkbench } from './audit-workbench/useAuditWorkbench'
 import {
   findingSummaryText,
@@ -48,6 +48,10 @@ const {
   auditStore, appStore,
 } = useAuditWorkbench()
 void contentRef // 仅作为模板 ref 使用
+
+const hasPassedChapterDistribution = computed(() => {
+  return (ufaSummary.value?.passedChapterDistribution?.length ?? 0) > 0
+})
 
 const viewModes = [
   { key: 'original' as const, label: '报告原文' },
@@ -215,9 +219,12 @@ function crossReconTagTone(row: { status?: string | null; severity?: string | nu
                 <span class="extract-log-label">提取字段</span>
                 <span class="extract-log-value">{{ ufaSummary.fieldsPersisted ?? 0 }}</span>
               </div>
-              <div class="extract-log-row">
+              <div class="extract-log-row extract-log-row-pass">
                 <span class="extract-log-label">通过</span>
                 <span class="extract-log-value extract-log-pass">{{ ufaSummary.rulesPassed ?? 0 }}</span>
+                <span class="extract-log-pass-detail">
+                  （当期比对 {{ ufaSummary.rulesPassedCurrent ?? 0 }} · 跨期比对 {{ ufaSummary.rulesPassedCross ?? 0 }}）
+                </span>
               </div>
               <div class="extract-log-row">
                 <span class="extract-log-label">失败</span>
@@ -230,6 +237,23 @@ function crossReconTagTone(row: { status?: string | null; severity?: string | nu
               <div class="extract-log-row" v-if="ufaSummary.extractionEngine">
                 <span class="extract-log-label">引擎</span>
                 <span class="extract-log-value">{{ ufaSummary.extractionEngine }}</span>
+              </div>
+
+              <div class="extract-log-chapter" v-if="hasPassedChapterDistribution">
+                <div class="extract-log-chapter-title">
+                  通过项章节分布
+                  <span class="extract-log-scope-total">{{ ufaSummary.rulesPassed ?? 0 }} 项</span>
+                </div>
+                <div
+                  v-for="row in ufaSummary.passedChapterDistribution"
+                  :key="'p-' + row.label"
+                  class="extract-log-chapter-row"
+                >
+                  <span class="extract-log-chapter-label" :title="row.label">{{ row.label }}</span>
+                  <span class="extract-log-chapter-counts">
+                    <strong class="extract-log-pass">{{ row.count }}</strong>
+                  </span>
+                </div>
               </div>
             </template>
             <template v-else>
@@ -1075,6 +1099,65 @@ function crossReconTagTone(row: { status?: string | null; severity?: string | nu
 .extract-log-pass { color: #16a34a; }
 .extract-log-fail { color: #dc2626; }
 .extract-log-skip { color: #d97706; }
+.extract-log-row-pass {
+  flex-basis: 100%;
+}
+.extract-log-pass-detail {
+  font-size: 11px;
+  font-weight: 500;
+  color: #15803d;
+  margin-left: 2px;
+}
+.extract-log-chapter {
+  flex-basis: 100%;
+  margin-top: 4px;
+  padding-top: 8px;
+  border-top: 1px dashed #bae6fd;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.extract-log-chapter-title {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #0c4a6e;
+  margin-bottom: 2px;
+}
+.extract-log-scope-total {
+  font-weight: 500;
+  color: #64748b;
+  font-size: 11px;
+}
+.extract-log-chapter-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 2px 0;
+  font-size: 11px;
+}
+.extract-log-chapter-label {
+  color: #334155;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.extract-log-chapter-counts {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+.extract-log-chapter-counts strong {
+  font-size: 12px;
+  min-width: 1.5em;
+  text-align: right;
+}
 .extract-log-empty {
   color: #64748b;
   font-style: italic;
@@ -1083,7 +1166,7 @@ function crossReconTagTone(row: { status?: string | null; severity?: string | nu
 .extract-log-slide-enter-active,
 .extract-log-slide-leave-active {
   transition: all 0.3s ease;
-  max-height: 200px;
+  max-height: 720px;
   opacity: 1;
   overflow: hidden;
 }

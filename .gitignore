@@ -10,6 +10,7 @@ Thumbs.db
 !frontend/.vscode/extensions.json
 *.iml
 .codebuddy/
+.workbuddy/
 
 # ===== Python (backend) =====
 __pycache__/

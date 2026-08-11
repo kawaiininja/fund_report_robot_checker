@@ -27,6 +27,7 @@ from fund_extractor.extraction.field_extractor import (
     FieldExtractor,
     _resolve_column_name,
 )
+from fund_extractor.ufa.address import ExtractedField
 
 
 class TestColumnNameOverrides:
@@ -442,3 +443,282 @@ class TestPeriodKey:
             has_multiple_data_cols=False,
             include_segment_period=True,
         ) == "本年度"
+
+
+class TestMultiRuleColumnSelection:
+    """同一表名配多条规则时，按实际表格列数选择（issue c96025c4 回归）。
+
+    根因：份额变动表配了两条规则——单份额类别（total_cols=2, item_start_row=1,
+    无表头行）与多份额类别（total_cols='X', item_start_row=2, row 0 为列名表头）。
+    旧 loader 让后者覆盖前者，导致单份额类别季报的 row 0（报告期期初基金份额总额）
+    被当表头跳过，触发「[提取缺失] 字段缺失」类问题。
+    """
+
+    @staticmethod
+    def _build_rules(*rules: ExtractRule):
+        from fund_extractor.config.extraction_rules import ExtractionRules
+
+        er = ExtractionRules.__new__(ExtractionRules)
+        er.config_dir = None
+        er.rule_map = {"季报": {"6 开放式基金份额变动": list(rules)}}
+        er.rule_31 = {}
+        return er
+
+    def _share_change_grid(self):
+        """季报 6 号表（2 列、无表头行），row 0 即为数据。"""
+        return [
+            ["报告期期初基金份额总额", "727,138,424.48"],
+            ["报告期期间基金总申购份额", "-"],
+            ["减：报告期期间基金总赎回份额", "-"],
+            ["报告期期间基金拆分变动份额（份额减少以“-”填列）", "-"],
+            ["报告期期末基金份额总额", "727,138,424.48"],
+        ]
+
+    def test_single_share_table_picks_item_start_row_1_rule(self):
+        """2 列表应选 total_cols=2 规则，row 0 数据不被跳过。"""
+        rules = self._build_rules(
+            ExtractRule(
+                table_name="6 开放式基金份额变动",
+                total_cols=2, item_col="A", data_start_col="B",
+                item_start_row=1, column_names=["（份额一）"],
+            ),
+            ExtractRule(
+                table_name="6 开放式基金份额变动",
+                total_cols="X", item_col="A", data_start_col="B",
+                item_start_row=2,
+                column_names=["（份额一）", "（份额二）", "（份额三）", "（份额四）", "（份额五）"],
+            ),
+        )
+        # 按列数选择：2 列 → total_cols=2 规则
+        assert rules.get_rule_for_columns("季报", "6 开放式基金份额变动", 2).item_start_row == 1
+        # 6 列 → total_cols='X' 规则
+        assert rules.get_rule_for_columns("季报", "6 开放式基金份额变动", 6).item_start_row == 2
+
+        extractor = FieldExtractor(rules, fund_share_count=1, report_type="季报")
+        fields = extractor.extract(
+            report_type="季报",
+            table_name="6 开放式基金份额变动",
+            share="（份额一）",
+            sub_table=None,
+            row_range=(0, 5),
+            col_range=(0, 2),
+            grid=self._share_change_grid(),
+            table_index=7,
+        )
+        items = [f.item for f in fields]
+        assert "报告期期初基金份额总额" in items, "row 0 数据不应被当表头跳过"
+        assert len(fields) == 5
+
+    def test_multi_share_table_still_skips_header_row(self):
+        """多份额类别表（>2 列、有表头）仍应跳过 row 0 表头。"""
+        rules = self._build_rules(
+            ExtractRule(
+                table_name="6 开放式基金份额变动",
+                total_cols=2, item_col="A", data_start_col="B",
+                item_start_row=1, column_names=["（份额一）"],
+            ),
+            ExtractRule(
+                table_name="6 开放式基金份额变动",
+                total_cols="X", item_col="A", data_start_col="B",
+                item_start_row=2,
+                column_names=["（份额一）", "（份额二）"],
+            ),
+        )
+        # 4 列表：row 0 是表头（份额一/份额二），row 1+ 是数据
+        grid = [
+            ["项目", "（份额一）", "（份额二）"],
+            ["报告期期初基金份额总额", "100.00", "200.00"],
+            ["报告期期末基金份额总额", "150.00", "250.00"],
+        ]
+        extractor = FieldExtractor(rules, fund_share_count=2, report_type="季报")
+        fields = extractor.extract(
+            report_type="季报",
+            table_name="6 开放式基金份额变动",
+            share="（份额一）",
+            sub_table=None,
+            row_range=(0, 3),
+            col_range=(0, 3),
+            grid=grid,
+            table_index=7,
+        )
+        items = [f.item for f in fields]
+        # row 0 表头被跳过，数据行抽出
+        assert "项目" not in items
+        assert "报告期期初基金份额总额" in items
+
+    def test_single_rule_fallback_unchanged(self):
+        """只有一条规则时，get_rule_for_columns 直接返回，行为不变。"""
+        only = ExtractRule(
+            table_name="6 开放式基金份额变动",
+            total_cols=2, item_col="A", data_start_col="B",
+            item_start_row=1, column_names=["（份额一）"],
+        )
+        rules = self._build_rules(only)
+        assert rules.get_rule_for_columns("季报", "6 开放式基金份额变动", 2) is only
+        assert rules.get_rule("季报", "6 开放式基金份额变动") is only
+
+
+class TestExtract31SingleShareSemi:
+    """3.1 表单份额类别中报提取（issue ebf8a36d 回归）。
+
+    根因：extract_31 的「借 data[0] 当第二行表头」启发式对单份额类别的
+    中报/季报 3.1 表（单数据列、无份额名行）误把首行真实数据（本期已实现收益）
+    当表头吃掉。该单元格随后被 generic_extractor 用源文字列名兜底提取，
+    ufa 列名变成「报告期(日期)」而非「本期（份额一）」，与公式不匹配。
+    """
+
+    @staticmethod
+    def _build_extractor(share_count: int = 1, report_type: str = "中报") -> FieldExtractor:
+        from fund_extractor.config.extraction_rules import ExtractionRules
+
+        er = ExtractionRules.__new__(ExtractionRules)
+        er.config_dir = None
+        er.rule_map = {}
+        er.rule_31 = {}
+        return FieldExtractor(er, fund_share_count=share_count, report_type=report_type)
+
+    def _semi_31_table(self):
+        """中报 3.1 表（单份额类别）：单行表头 + 单数据列，无份额名行。
+
+        源文档（report 6da15f1f, table 5）实际结构。
+        """
+        headers = [["3.1.1 期间数据和指标", "报告期(2024年1月1日-2024年6月30日)"]]
+        data = [
+            ["本期已实现收益", "10,479,729.37"],
+            ["本期利润", "15,196,206.18"],
+            ["3.1.2 期末数据和指标", "报告期末(2024年6月30日)"],
+            ["期末可供分配利润", "73,974,604.70"],
+        ]
+        return headers, data
+
+    def test_first_data_row_not_eaten_as_header(self):
+        """首行数据（本期已实现收益）不应被借作表头，应正常提取。"""
+        extractor = self._build_extractor(share_count=1, report_type="中报")
+        headers, data = self._semi_31_table()
+        # header_offset=1 模拟源文档表头在 row 0、数据从 row 1 起
+        fields = extractor.extract_31(
+            headers=headers, data=data, table_index=5, header_offset=1,
+        )
+        items = [f.item for f in fields]
+        assert "本期已实现收益" in items, (
+            "本期已实现收益 被借表头吃掉，未进 extract_31 输出"
+            "（issue ebf8a36d）"
+        )
+
+    def test_extracted_field_has_canonical_period_and_share(self):
+        """修复后 ufa 应含标准化「本期」+「（份额一）」，而非源文字「报告期(日期)」。"""
+        extractor = self._build_extractor(share_count=1, report_type="中报")
+        headers, data = self._semi_31_table()
+        fields = extractor.extract_31(
+            headers=headers, data=data, table_index=5, header_offset=1,
+        )
+        realized = next(f for f in fields if f.item == "本期已实现收益")
+        # build_ufa_key 顺序: table_share_item_period
+        assert "（份额一）" in realized.ufa, f"ufa 缺份额标签: {realized.ufa}"
+        assert realized.ufa.endswith("_本期"), f"ufa period 非本期: {realized.ufa}"
+        assert "报告期" not in realized.ufa, f"ufa 误用源文字列名: {realized.ufa}"
+        assert realized.numeric_value is not None
+        assert realized.raw_value == "10,479,729.37"
+
+    def test_source_row_preserved_for_first_data_row(self):
+        """不借表头后，首行数据 source_row 应为 header_offset（=1），而非 header_offset+1。"""
+        extractor = self._build_extractor(share_count=1, report_type="中报")
+        headers, data = self._semi_31_table()
+        fields = extractor.extract_31(
+            headers=headers, data=data, table_index=5, header_offset=1,
+        )
+        realized = next(f for f in fields if f.item == "本期已实现收益")
+        assert realized.source_row == 1, (
+            f"source_row 应为 1（源文档 row 1），实际 {realized.source_row}"
+        )
+
+    def test_multi_share_two_row_header_unchanged(self):
+        """多份额类别双行表头（年报）行为不变（回归保护）。"""
+        extractor = self._build_extractor(share_count=2, report_type="年报")
+        # 年报双行表头：R0=期间(年份), R1=份额名(A/C)
+        headers = [
+            ["3.1.1 期间数据和指标", "2025年", "2025年", "2024年", "2024年"],
+            ["项目", "A类", "C类", "A类", "C类"],
+        ]
+        data = [
+            ["本期已实现收益", "100.00", "200.00", "50.00", "60.00"],
+            ["本期利润", "150.00", "250.00", "70.00", "80.00"],
+        ]
+        fields = extractor.extract_31(
+            headers=headers, data=data, table_index=0, header_offset=2,
+        )
+        items = [f.item for f in fields]
+        assert "本期已实现收益" in items
+        assert "本期利润" in items
+        # 双行表头不应借 data[0]，data_start_row = header_offset = 2
+        realized = next(f for f in fields if f.item == "本期已实现收益")
+        assert realized.source_row == 2
+
+
+class TestExtract31SingleShareAnnual:
+    """3.1 表单份额类别年报提取（华安安平 2024/2025 年报 5 条「提示」根因回归）。
+
+    根因：单份额类别年报 3.1 表为单行表头（项目 | 2025年 | 2024年 | 2023年），
+    有 3 个年度数据列（>1），ebf8a36d 的 data_col_count>1 守卫挡不住，
+    仍把首行真实数据（本期已实现收益）借作份额名行吃掉。该行随后被
+    generic_extractor 用源文字列名（绝对年份）兜底提取，ufa 变成
+    「…_本期已实现收益_2025年」，与公式期望的「…_（份额一）_本期已实现收益_本年度」
+    不匹配 → 跨期勾稽 UFA-13/33/34 全部 field_missing。
+    """
+
+    @staticmethod
+    def _build_extractor(share_count: int = 1, report_type: str = "年报") -> FieldExtractor:
+        from fund_extractor.config.extraction_rules import ExtractionRules
+
+        er = ExtractionRules.__new__(ExtractionRules)
+        er.config_dir = None
+        er.rule_map = {}
+        er.rule_31 = {}
+        return FieldExtractor(er, fund_share_count=share_count, report_type=report_type)
+
+    def _annual_31_table(self):
+        """年报 3.1 表（单份额类别）：单行表头 + 3 个年度数据列，无份额名行。
+
+        源文档（华安安平 2025 年报, table 5）实际结构。
+        """
+        headers = [["3.1.1 期间数据和指标", "2025年", "2024年", "2023年"]]
+        data = [
+            ["本期已实现收益", "17,018,341.55", "20,579,569.85", "26,272,814.71"],
+            ["本期利润", "30,000,000.00", "25,000,000.00", "20,000,000.00"],
+        ]
+        return headers, data
+
+    def test_first_data_row_not_eaten_as_header(self):
+        """首行数据（本期已实现收益）不应被借作表头，应正常提取。"""
+        extractor = self._build_extractor(share_count=1, report_type="年报")
+        headers, data = self._annual_31_table()
+        fields = extractor.extract_31(
+            headers=headers, data=data, table_index=5, header_offset=1,
+        )
+        items = [f.item for f in fields]
+        assert "本期已实现收益" in items, (
+            "本期已实现收益 被借表头吃掉，未进 extract_31 输出"
+            "（华安安平年报 UFA-13/33/34 提取缺失根因）"
+        )
+
+    def test_extracted_fields_use_relative_period_labels(self):
+        """修复后 ufa 应含标准化相对期间（本年度/上年度/前年度）+（份额一），
+        而非源文字绝对年份（2025年/2024年/2023年）。"""
+        extractor = self._build_extractor(share_count=1, report_type="年报")
+        headers, data = self._annual_31_table()
+        fields = extractor.extract_31(
+            headers=headers, data=data, table_index=5, header_offset=1,
+        )
+        realized = [f for f in fields if f.item == "本期已实现收益"]
+        ufas = {f.ufa for f in realized}
+        assert len(realized) == 3, f"应产出 3 个年度字段，实际 {len(realized)}: {ufas}"
+        for f in realized:
+            assert "（份额一）" in f.ufa, f"ufa 缺份额标签: {f.ufa}"
+        assert any(u.endswith("_本年度") for u in ufas), f"缺本年度键: {ufas}"
+        assert any(u.endswith("_上年度") for u in ufas), f"缺上年度键: {ufas}"
+        assert any(u.endswith("_前年度") for u in ufas), f"缺前年度键: {ufas}"
+        assert not any("2025年" in u or "2024年" in u or "2023年" in u for u in ufas), (
+            f"ufa 误用源文字绝对年份: {ufas}"
+        )
+
+

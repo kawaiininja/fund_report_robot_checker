@@ -6,6 +6,7 @@ import { useAppStore } from '@/stores/app'
 import { useAuditStore } from '@/stores/audit'
 import { proposeFromChat } from '@/api/memory'
 import { DAILY_BRIEF_PROMPT } from '@/views/analytics/formatDailyBrief'
+import { EXTRACT_LOG_PROMPT } from '@/views/audit-workbench/formatExtractLog'
 
 const appStore = useAppStore()
 const auditStore = useAuditStore()
@@ -173,8 +174,9 @@ function channelLStatusText(status: string): string {
 
 const quickChips = [
   '这份报告有什么问题？',
-  '净值增长率是否异常？',
-  '检查持仓披露合规性',
+  '最近审核质量怎么样？',
+  '用通道 L 复核一下',
+  EXTRACT_LOG_PROMPT,
   DAILY_BRIEF_PROMPT,
 ]
 
@@ -445,7 +447,11 @@ onUnmounted(() => {
       </div>
       <div v-if="auditStore.robotMessages.length === 0" class="robot-welcome">
         <div class="welcome-avatar">🤖</div>
-        <div>你好！我是审文，你的定期报告审核助手。有什么需要我帮忙的吗？</div>
+        <div>你好！我是审文，你的定期报告审核助手。</div>
+        <div class="welcome-hint">
+          主审核请在审核工作台上传报告或由流水线自动执行——我不是一键全量审核。
+          可问我：报告问题统计、审核简报、勾稽排查、按需通道 L（需启动 worker）。
+        </div>
       </div>
     </div>
     <transition name="drawer">
@@ -918,6 +924,14 @@ onUnmounted(() => {
 .welcome-avatar {
   font-size: 40px;
   margin-bottom: 12px;
+}
+
+.welcome-hint {
+  margin-top: 12px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-sub);
+  text-align: left;
 }
 
 .robot-msg {

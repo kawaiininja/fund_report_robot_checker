@@ -73,7 +73,15 @@ class FieldExtractor:
         table_index: int = 0,
     ) -> list[ExtractedField]:
         """主提取入口"""
-        rule = self.extraction_rules.get_rule(report_type, table_name)
+        # 按实际表格列数选择规则：同一表名可能配多条规则（如单/多份额类别的
+        # 份额变动表），需按 actual_cols 选最匹配的，否则单份额类别表会用
+        # 多份额类别规则（item_start_row=2）把 row 0 数据当表头跳过。
+        actual_cols = max((len(r) for r in grid), default=0)
+        getter = getattr(self.extraction_rules, "get_rule_for_columns", None)
+        if callable(getter):
+            rule = getter(report_type, table_name, actual_cols)
+        else:
+            rule = self.extraction_rules.get_rule(report_type, table_name)
         if not rule:
             return []
 
@@ -135,10 +143,29 @@ class FieldExtractor:
         # Track where the actual data starts in the full grid. If we borrow the
         # first data row as a second header row, the data shifts down by one.
         data_start_row = header_offset
-        if len(headers) < 2 and data:
-            headers = headers + [data[0]]
-            data = data[1:]
-            data_start_row = header_offset + 1
+        # 借表头是为了拿份额名行（份额一/二…）。仅多数据列（多份额类别）且缺
+        # 第二行表头时才借。单数据列（单份额类别，如中报/季报 3.1 表）无份额名行，
+        # 不借——否则会把首行真实数据（如本期已实现收益）当表头吃掉，该单元格
+        # 随后被 generic_extractor 用源文字列名兜底提取，与公式期望的
+        # 「本期（份额一）」不匹配（issue ebf8a36d）。
+        # 多列同样可能无份额名行：单份额类别年报 3.1 表为单行表头 + 3 个年度
+        # 数据列，首行仍是真实数据（本期已实现收益）。故借之前校验候选行像
+        # 份额名行（含非数值文本，如「A类」/份额名称），纯数值行不借——否则
+        # 该行会被 generic 兜底成绝对年份键（…_2025年），与公式期望的
+        # 「（份额一）_…_本年度」不匹配（华安安平年报 UFA-13/33/34 提取缺失）。
+        data_col_count = max(len(headers[0]) - 1, 0) if headers else 0
+        if len(headers) < 2 and data and data_col_count > 1:
+            candidate_cells = [(c or "").strip() for c in data[0][1:]]
+            looks_like_share_row = any(
+                cell
+                and cell not in ("-", "—", "–", "－")
+                and self.cleaner.clean(cell) is None
+                for cell in candidate_cells
+            )
+            if looks_like_share_row:
+                headers = headers + [data[0]]
+                data = data[1:]
+                data_start_row = header_offset + 1
 
         periods, shares, col_names = self.special_31.parse_two_row_header(headers)
         if not periods or not shares:

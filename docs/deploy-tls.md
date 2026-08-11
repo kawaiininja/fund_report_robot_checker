@@ -7,20 +7,22 @@
 ## 推荐架构
 
 ```
-客户端 ──HTTPS──► Nginx/Caddy ──HTTP──► api:8000 (uvicorn)
-                      │
-                 TLS 证书（/etc/letsencrypt 等）
+客户端 ──HTTPS──► Nginx/Caddy ──HTTP──► frontend:80 (nginx 静态 + 反代 /api、/uploads)
+                                              │
+                                         api:8000 (uvicorn，Compose 内网)
 ```
+
+`frontend` 镜像见 `frontend/Dockerfile`（多阶段 Node 构建 + nginx）。Compose 默认映射 `8080:80`；也可仅绑定本机并由外层再终结 TLS。
 
 ## Caddy 示例（自动 HTTPS）
 
 ```caddyfile
 your-domain.example.com {
-    reverse_proxy 127.0.0.1:8000
+    reverse_proxy 127.0.0.1:8080
 }
 ```
 
-Caddy 默认自动申请与续期 Let's Encrypt 证书。HTTP→HTTPS 重定向由 Caddy 自动处理。
+Caddy 默认自动申请与续期 Let's Encrypt 证书。HTTP→HTTPS 重定向由 Caddy 自动处理。宿主机需将 Compose `frontend` 端口绑到 `127.0.0.1:8080`。
 
 ## Nginx 示例
 
@@ -39,7 +41,7 @@ server {
     ssl_certificate_key /etc/letsencrypt/live/your-domain.example.com/privkey.pem;
 
     location / {
-        proxy_pass http://127.0.0.1:8000;
+        proxy_pass http://127.0.0.1:8080;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -50,10 +52,11 @@ server {
 
 ## Docker Compose 生产编排
 
-`docker-compose.prod.yml` 将 API 暴露为 `8000:8000`。常见做法：
+`docker-compose.prod.yml` 将 `frontend` 暴露为 `8080:80`，`api` 仅 Compose 内网 `expose: 8000`。常见做法：
 
-1. 仅在本机绑定 `127.0.0.1:8000`（修改 `ports` 为 `127.0.0.1:8000:8000`），由宿主机 Nginx/Caddy 反代。
-2. 或使用 Caddy/Nginx 容器与 `api` 服务同一 Compose 网络，反代 `http://api:8000`。
+1. 仅在本机绑定 `127.0.0.1:8080:80`，由宿主机 Nginx/Caddy 反代到 frontend。
+2. 或外层 Caddy/Nginx 与 Compose 同网，反代 `http://frontend:80`（由 frontend nginx 再转 `/api`、`/uploads` 到 `api:8000`）。
+3. 若只要直接打 API（无前端容器），可临时给 `api` 加回 `ports: ["127.0.0.1:8000:8000"]`。
 
 Compose 文件顶部注释说明了 TLS 由外部反代负责，应用容器内仍监听 HTTP。
 
@@ -72,7 +75,8 @@ docker-compose -f docker-compose.prod.yml up -d
 
 | 文件 | 说明 |
 |------|------|
-| `docker-compose.prod.yml` | Redis auth、`REDIS_URL` 含密码 |
+| `docker-compose.prod.yml` | `frontend` + Redis auth、`REDIS_URL` 含密码 |
+| `frontend/Dockerfile` | 多阶段构建：Node → nginx 静态 + 反代 |
 | `.github/workflows/ci.yml` | `pip-audit` 依赖漏洞扫描 |
 | `backend/requirements-lock.txt` | 可复现依赖锁 |
 

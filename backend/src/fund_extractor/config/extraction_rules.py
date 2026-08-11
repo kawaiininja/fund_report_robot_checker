@@ -10,8 +10,10 @@ from .models import ExtractRule, ExtractRule31
 class ExtractionRules:
     def __init__(self, config_dir: Path):
         self.config_dir = Path(config_dir)
-        # (report_type, table_name) → ExtractRule
-        self.rule_map: dict[str, dict[str, ExtractRule]] = {}
+        # (report_type, table_name) → list[ExtractRule]
+        # 同一表名可配多条规则（如份额变动表的单份额类别 total_cols=2 与
+        # 多份额类别 total_cols='X'），按实际表格列数在 get_rule_for_columns 选择。
+        self.rule_map: dict[str, dict[str, list[ExtractRule]]] = {}
         # 3.1 专项规则: 份额列数 N → ExtractRule31
         self.rule_31: dict[int, ExtractRule31] = {}
 
@@ -47,7 +49,47 @@ class ExtractionRules:
         self._load_rule_31(xlsx_path)
 
     def get_rule(self, report_type: str, table_name: str) -> ExtractRule | None:
-        return self.rule_map.get(report_type, {}).get(table_name)
+        """返回该表的第一条规则（向后兼容）。
+
+        当同一表名配了多条规则时（如单/多份额类别的份额变动表），应改用
+        ``get_rule_for_columns`` 按实际表格列数选择，否则会固定取第一条
+        而忽略列数更匹配的另一条。
+        """
+        rules = self.rule_map.get(report_type, {}).get(table_name)
+        return rules[0] if rules else None
+
+    def get_rule_for_columns(
+        self,
+        report_type: str,
+        table_name: str,
+        actual_cols: int,
+    ) -> ExtractRule | None:
+        """按实际表格列数选择最匹配的提取规则。
+
+        同一表名可能配多条规则：单份额类别表（total_cols=2, item_start_row=1,
+        无表头行）与多份额类别表（total_cols='X', item_start_row=2, row 0 为
+        列名表头）。若不加区分地用后者，会把单份额类别表的 row 0（数据行）
+        当表头跳过，导致 ``报告期期初基金份额总额`` 等首行字段丢失
+        （见 issue c96025c4）。
+
+        选择策略：
+        1. 仅有 0/1 条规则 → 直接返回；
+        2. 优先返回 ``total_cols`` 为 int 且等于 actual_cols 的规则；
+        3. 否则返回 ``total_cols`` 为 'X'（动态）的规则；
+        4. 兜底返回第一条。
+        """
+        rules = self.rule_map.get(report_type, {}).get(table_name)
+        if not rules:
+            return None
+        if len(rules) == 1:
+            return rules[0]
+        for r in rules:
+            if isinstance(r.total_cols, int) and r.total_cols == actual_cols:
+                return r
+        for r in rules:
+            if not isinstance(r.total_cols, int):
+                return r
+        return rules[0]
 
     def get_table_names(self, report_type: str) -> set[str]:
         """Return all table names that have an extraction rule for report_type."""
@@ -59,7 +101,7 @@ class ExtractionRules:
     # ---- 内部 ----
 
     def _parse_extraction_sheet(self, df: pd.DataFrame, report_type: str) -> None:
-        rules: dict[str, ExtractRule] = {}
+        rules: dict[str, list[ExtractRule]] = {}
         for _, row in df.iterrows():
             table_name = str(row.get("表格名称", "")).strip()
             if not table_name or table_name == "nan":
@@ -100,7 +142,7 @@ class ExtractionRules:
                 split_col=split_col,
                 split_keyword=split_keyword,
             )
-            rules[table_name] = rule
+            rules.setdefault(table_name, []).append(rule)
 
         self.rule_map[report_type] = rules
 

@@ -238,6 +238,14 @@ describe('能力中心 我的能力圈：L 按需触发子开关（audit_channel
       ]),
     )
   })
+
+  it('按需 L 开关旁展示 channel-l-worker 启动提示', async () => {
+    const wrapper = await mountChannelsTab([])
+    const text = wrapper.text()
+    expect(text).toContain('channel-l-worker')
+    expect(text).toContain('python -m app.workers.channel_l_worker')
+    expect(text).toContain('AGENTS.md')
+  })
 })
 
 describe('能力中心：导航与路由接入', () => {

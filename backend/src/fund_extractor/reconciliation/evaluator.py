@@ -20,6 +20,10 @@ class FormulaEvaluationError(ValueError):
     """Raised for non-field runtime failures such as division by zero."""
 
 
+# Blank ("-"/"—"/空) used as divisor — disclosure N/A, not a numeric zero.
+_DISCLOSURE_BLANK_DIVISOR = "disclosure blank as divisor"
+
+
 class FormulaEvaluator:
     # Keep in sync with ReconciliationEngine.CROSS_PERIOD_PREFIXES / PREFIX_ALIASES
     # and UFAStore.PREFIX_MAP. Used to detect cross-period formulas and to avoid
@@ -83,19 +87,29 @@ class FormulaEvaluator:
             left = self._eval(equation.left, store, missing, blank, placeholder)
             right = self._eval(equation.right, store, missing, blank, placeholder)
         except FormulaEvaluationError as exc:
-            if str(exc) == ErrorCode.E_SUBTABLE_AMBIGUOUS.value:
+            msg = str(exc)
+            if msg == ErrorCode.E_SUBTABLE_AMBIGUOUS.value:
                 return ReconciliationResult(
                     formula=equation.source,
                     status=ReconStatus.SUB_TABLE_AMBIGUOUS.value,
                     missing_fields=self._dedupe(missing),
                     message=ErrorCode.E_SUBTABLE_AMBIGUOUS.value,
                 )
+            # R1: blank ("-") as divisor → skipped (not evaluation_failed).
+            if msg == _DISCLOSURE_BLANK_DIVISOR:
+                return ReconciliationResult(
+                    formula=equation.source,
+                    status=ReconStatus.SKIPPED.value,
+                    missing_fields=self._dedupe(missing),
+                    placeholder_fields=self._dedupe(placeholder),
+                    message="披露空值（-）作除数，不适用勾稽",
+                )
             return ReconciliationResult(
                 formula=equation.source,
                 status="evaluation_failed",
                 missing_fields=missing,
                 placeholder_fields=self._dedupe(placeholder),
-                message=str(exc),
+                message=msg,
             )
 
         if missing:
@@ -108,30 +122,35 @@ class FormulaEvaluator:
                 placeholder_fields=self._dedupe(placeholder),
             )
 
-        # Blank ("—"/"") coerced to 0 on one side only.
-        # Current-period: treat as extraction gap (e.g. 股票公允价值本年度 blank
-        # while 股票投资有值) → field_missing.
-        # Cross-period: disclosure N/A on one report (e.g. C-share 过去三年 was
-        # "-" before the 3-year window) → skip equality, do not raise 提取缺失.
-        if blank and ((left == 0 and right != 0) or (right == 0 and left != 0)):
-            if self._formula_has_cross_period_ref(equation.source):
+        # Blank ("—"/"") coerced to 0. Scheme A′:
+        # - N/A-window blanks (滚动窗 / 上年度) with guards → skipped
+        # - Cross-period one-sided blank → skipped (existing)
+        # - Other current-period one-sided blank → field_missing
+        if blank:
+            na_skip = self._try_skip_na_window_blanks(
+                equation.source, left, right, blank, store, placeholder
+            )
+            if na_skip is not None:
+                return na_skip
+            if (left == 0 and right != 0) or (right == 0 and left != 0):
+                if self._formula_has_cross_period_ref(equation.source):
+                    return ReconciliationResult(
+                        formula=equation.source,
+                        status=ReconStatus.SKIPPED.value,
+                        left_value=left,
+                        right_value=right,
+                        placeholder_fields=self._dedupe(placeholder),
+                        message="跨期一侧为披露空值（-），不适用等值比对",
+                    )
                 return ReconciliationResult(
                     formula=equation.source,
-                    status=ReconStatus.SKIPPED.value,
+                    status="field_missing",
                     left_value=left,
                     right_value=right,
+                    missing_fields=self._dedupe(blank),
                     placeholder_fields=self._dedupe(placeholder),
-                    message="跨期一侧为披露空值（-），不适用等值比对",
+                    message="一侧字段为空（非数值零），按提取缺失处理",
                 )
-            return ReconciliationResult(
-                formula=equation.source,
-                status="field_missing",
-                left_value=left,
-                right_value=right,
-                missing_fields=self._dedupe(blank),
-                placeholder_fields=self._dedupe(placeholder),
-                message="一侧字段为空（非数值零），按提取缺失处理",
-            )
 
         diff = left - right
         status = "pass" if abs(diff) <= self.tolerance else "failed"
@@ -218,11 +237,132 @@ class FormulaEvaluator:
         )
 
     _SHARE_IN_TABLE_RE = re.compile(r"[（(]份额[一二三四五六][）)]")
+    _SHARE_LABEL_RE = re.compile(r"（份额([一二三四五六])）")
+
+    # Keep in sync with ReconciliationEngine._ROLLING_WINDOW_KEYWORDS.
+    _ROLLING_WINDOW_KEYWORDS = (
+        "过去一个月",
+        "过去三个月",
+        "过去六个月",
+        "过去一年",
+        "过去三年",
+        "过去五年",
+    )
+    # Balance-sheet date columns — not N/A-window for R2.
+    _PRIOR_YEAR_END_RE = re.compile(r"(上年度末|前年度末|上年末)")
+    # 上年度 / 前年度 not followed by 末 (period column, not 上年度末).
+    _PRIOR_YEAR_COL_RE = re.compile(r"(上年度|前年度)(?!末)")
+
+    _BEGINNING_SHARES_MARKERS = ("本报告期期初基金份额总额",)
 
     @classmethod
     def _formula_has_cross_period_ref(cls, formula: str) -> bool:
         """True when the formula references another report via a period prefix."""
         return any(f"{prefix}_" in formula for prefix in cls._CROSS_PERIOD_PREFIXES)
+
+    @classmethod
+    def _is_rolling_window_token(cls, token: str) -> bool:
+        return any(kw in token for kw in cls._ROLLING_WINDOW_KEYWORDS)
+
+    @classmethod
+    def _is_prior_year_token(cls, token: str) -> bool:
+        if not cls._PRIOR_YEAR_COL_RE.search(token):
+            return False
+        # Pure 上年度末-only tokens are stock dates, not prior-year flow columns.
+        if cls._PRIOR_YEAR_END_RE.search(token) and not cls._PRIOR_YEAR_COL_RE.search(
+            cls._PRIOR_YEAR_END_RE.sub("", token)
+        ):
+            return False
+        return True
+
+    @classmethod
+    def _is_na_window_token(cls, token: str) -> bool:
+        return cls._is_rolling_window_token(token) or cls._is_prior_year_token(token)
+
+    @classmethod
+    def _share_label(cls, token: str) -> str | None:
+        match = cls._SHARE_LABEL_RE.search(token)
+        return f"份额{match.group(1)}" if match else None
+
+    def _share_beginning_shares_blank(self, share: str, store: UFAStore) -> bool:
+        """True when 本报告期期初基金份额总额 for this share is disclosed as blank."""
+        marker_share = f"（{share}）"
+        for field in store.fields:
+            if marker_share not in field.ufa:
+                continue
+            if not any(m in field.ufa for m in self._BEGINNING_SHARES_MARKERS):
+                continue
+            return store.is_blank_numeric_field(field.ufa)
+        return False
+
+    def _share_has_current_nonblank(self, share: str, store: UFAStore) -> bool:
+        """True when the share has any non-blank current-period numeric field."""
+        marker_share = f"（{share}）"
+        current_markers = ("本年度", "本期", "本期末", "自基金合同生效起至今")
+        for field in store.fields:
+            if marker_share not in field.ufa:
+                continue
+            if not any(m in field.ufa for m in current_markers):
+                continue
+            if field.numeric_value is not None:
+                return True
+            if store.has_field(field.ufa) and not store.is_blank_numeric_field(field.ufa):
+                return True
+        return False
+
+    def _blank_is_disclosure_na(self, token: str, store: UFAStore) -> bool:
+        """Guard: N/A-window blank is disclosure skip-worthy (not bare word match)."""
+        if self._is_rolling_window_token(token):
+            share = self._share_label(token)
+            if share is None:
+                return True
+            return self._share_has_current_nonblank(share, store)
+        if self._is_prior_year_token(token):
+            share = self._share_label(token)
+            if share is None:
+                return False
+            # New-share heuristic: beginning shares also disclosed as "-".
+            return self._share_beginning_shares_blank(share, store)
+        return False
+
+    def _try_skip_na_window_blanks(
+        self,
+        formula: str,
+        left: Decimal,
+        right: Decimal,
+        blank: list[str],
+        store: UFAStore,
+        placeholder: list[str],
+    ) -> ReconciliationResult | None:
+        """R2/R5: skip when blank tokens are disclosure N/A windows."""
+        na_tokens = [t for t in blank if self._is_na_window_token(t)]
+        if not na_tokens:
+            return None
+
+        both_zero = left == 0 and right == 0
+        one_sided = (left == 0 and right != 0) or (right == 0 and left != 0)
+
+        # R5: bilateral blank on N/A-window tokens → skipped (avoid 0=0 pass).
+        if both_zero:
+            return ReconciliationResult(
+                formula=formula,
+                status=ReconStatus.SKIPPED.value,
+                left_value=left,
+                right_value=right,
+                placeholder_fields=self._dedupe(placeholder),
+                message="披露空值（-）窗口双侧为空，不适用等值比对",
+            )
+
+        if one_sided and any(self._blank_is_disclosure_na(t, store) for t in na_tokens):
+            return ReconciliationResult(
+                formula=formula,
+                status=ReconStatus.SKIPPED.value,
+                left_value=left,
+                right_value=right,
+                placeholder_fields=self._dedupe(placeholder),
+                message="披露空值（-）窗口不适用等值比对",
+            )
+        return None
 
     def _is_table_extracted(self, token: str, store: UFAStore) -> bool:
         """Check if the table for a missing token was successfully extracted in the current run."""
@@ -308,6 +448,7 @@ class FormulaEvaluator:
         if isinstance(expr, BinaryOp):
             missing_before = len(missing)
             left = self._eval(expr.left, store, missing, blank, placeholder)
+            blank_before_right = len(blank)
             right = self._eval(expr.right, store, missing, blank, placeholder)
             if expr.op == "+":
                 return left + right
@@ -317,6 +458,10 @@ class FormulaEvaluator:
                 if len(missing) > missing_before:
                     return Decimal("0")
                 if right == 0:
+                    # R1: blank disclosure ("-") as divisor → skip at equation level.
+                    # Placeholder / true numeric 0 still raise division by zero (R4).
+                    if len(blank) > blank_before_right:
+                        raise FormulaEvaluationError(_DISCLOSURE_BLANK_DIVISOR)
                     raise FormulaEvaluationError("division by zero")
                 return left / right
             raise FormulaEvaluationError(f"unsupported operator: {expr.op}")
@@ -359,6 +504,15 @@ class FormulaEvaluator:
         if name == "MIN":
             values = [self._eval(arg, store, missing, blank, placeholder) for arg in expr.args]
             return min(values)
+
+        if name == "NZ":
+            # 缺失按 0：参数引用的字段/表不存在时计 0 且不记入 missing
+            # （可选组成部分场景，如 UFA-271 的港股通合计——无港股通投资的
+            # 基金没有该表，不应判 field_missing 跳过整条规则）。
+            # 仅吞掉本参数产生的缺失；公式其他位置的缺失仍正常上报。
+            nz_missing: list[str] = []
+            nz_blank: list[str] = []
+            return self._eval(expr.args[0], store, nz_missing, nz_blank, placeholder)
 
         raise FormulaEvaluationError(f"unsupported function: {expr.name}")
 
@@ -447,6 +601,15 @@ class FormulaEvaluator:
             return None
         return sum(share_values, Decimal("0"))
 
+    # 期间前缀（去年报_/中报_/四季报_/4季度报_…）：_with_self_period_aliases 会把
+    # 当前侧字段同时挂上 canonical（4季度报_）与 alias（四季报_）两份前缀别名。
+    # _share_sibling_values 按 field.ufa 原样聚合会把这两份别名各计一次（季报双计），
+    # 故先剥离期间前缀得到规范 key 再去重；同一逻辑份额字段多份别名只保留一份数值。
+    _PERIOD_PREFIX_RE = re.compile(
+        r"^(?:去年报|前年报|中报|一季报|二季报|三季报|四季报|"
+        r"去年年报|前年年报|4季度报|3季度报|2季度报|1季度报)_"
+    )
+
     def _share_sibling_values(
         self,
         token: str,
@@ -469,7 +632,10 @@ class FormulaEvaluator:
                 if field.numeric_value is None:
                     continue
                 if field.ufa.startswith(f"{prefix}（份额") and field.ufa.endswith(suffix):
-                    values_by_ufa[field.ufa] = field.numeric_value
+                    # 剥离期间前缀后再去重：canonical/alias 双前缀别名与无前缀原字段
+                    # 指向同一逻辑份额字段，应合并为一份数值，避免季报双计。
+                    key = self._PERIOD_PREFIX_RE.sub("", field.ufa, count=1)
+                    values_by_ufa[key] = field.numeric_value
 
         values = list(values_by_ufa.values())
         return values if len(values) > 1 else []

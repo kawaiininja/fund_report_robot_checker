@@ -116,7 +116,7 @@ const filters = ref({
 
 const selectAll = ref(false)
 function toggleSelectAll() {
-  rules.value.forEach(r => r.selected = selectAll.value)
+  rules.value.forEach(r => { r.selected = selectAll.value })
 }
 
 // 新建规则表单（含条件配置器）
@@ -834,6 +834,9 @@ function handleExtSheetChange() {
 }
 
 function handleExtSheetChip(name: string) {
+  // 清空账务激活 sheet，否则 isAcctSheetActive 保持 true，模板仍渲染账务分支，
+  // 表现为点击 ext chip「无反应」（账务管线切回 ext 管线的关键）
+  acctExtActiveSheet.value = ''
   extActiveSheet.value = name
   handleExtSheetChange()
 }
@@ -1177,9 +1180,8 @@ async function loadAcctExtSheets() {
   try {
     const data = await listAccountRuleSheets()
     acctExtSheets.value = data.sheets || []
-    if (acctExtSheets.value.length > 0 && !acctExtActiveSheet.value) {
-      acctExtActiveSheet.value = acctExtSheets.value[0].name
-    }
+    // 不在此自动选中第一个账务 sheet：acctExtActiveSheet 为空表示 ext 管线激活，
+    // 自动选中会让 isAcctSheetActive 恒为 true，导致 ext chip 点击无法切换视图
   } catch (e) {
     console.warn('加载账务数据提取规则 sheet 列表失败', e)
     acctExtSheets.value = []

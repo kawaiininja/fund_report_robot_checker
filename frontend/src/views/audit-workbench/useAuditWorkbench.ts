@@ -26,6 +26,10 @@ import { nextLeftItemIndex } from './reconLocate'
 import type { UfaReconciliationLeftItem } from '@/api/report'
 import { loadMockData } from './mockData'
 import {
+  LAST_OPENED_REPORT_KEY,
+  MOCK_WORKBENCH_REPORT_ID,
+} from './formatExtractLog'
+import {
   buildAuditPanelModel,
   filterUfaReconciliations,
   isActionableStatus,
@@ -447,63 +451,85 @@ export function useAuditWorkbench() {
     },
   )
 
-  // ---- 生命周期 ----
-  onMounted(async () => {
-    let rid = (route.query.reportId as string) || (route.params.reportId as string) || ''
-    if (!rid) {
-      try {
-        const current = await getCurrentAuditingReport()
-        rid = current.reportId || ''
-      } catch { rid = '' }
-    }
-    // 无审核中报告时，优先加载用户最近查看的报告（localStorage 持久化）
-    if (!rid) {
-      const lastOpenedId = localStorage.getItem('lastOpenedReportId')
-      if (lastOpenedId) {
-        rid = lastOpenedId
-        isRecentReport.value = true
-      }
-    }
-    if (!rid) {
-      loadError.value = '暂无审核中的报告'
-      mockMode.value = true
-      loadMockData(auditStore, reportId)
-      return
-    }
+  async function openWorkbenchReport(rid: string, opts?: { asRecent?: boolean }) {
     reportId.value = rid
     try {
       await loadFromBackend(rid)
       mockMode.value = false
       loadError.value = ''
-      // 持久化最近打开的报告 ID，供下次无审核中报告时自动恢复
-      localStorage.setItem('lastOpenedReportId', rid)
+      isRecentReport.value = Boolean(opts?.asRecent)
+      auditStore.setWorkbenchReportId(rid)
+      localStorage.setItem(LAST_OPENED_REPORT_KEY, rid)
     } catch (e: any) {
       const status = e?.response?.status
-      if (status === 401) { router.push('/login'); return }
-      // 最近查看的报告已被删除，清除过期记录
+      if (status === 401) {
+        router.push('/login')
+        return
+      }
       if (status === 404) {
-        localStorage.removeItem('lastOpenedReportId')
+        localStorage.removeItem(LAST_OPENED_REPORT_KEY)
         isRecentReport.value = false
       }
       loadError.value = status ? `加载失败（HTTP ${status}）` : '加载失败（网络异常）'
       mockMode.value = true
+      auditStore.setWorkbenchReportId(null)
       loadMockData(auditStore, reportId)
     }
+  }
+
+  function resolveRouteReportId(): string {
+    return (
+      (route.query.reportId as string) ||
+      (route.params.reportId as string) ||
+      ''
+    )
+  }
+
+  // ---- 生命周期 ----
+  onMounted(async () => {
+    let rid = resolveRouteReportId()
+    let asRecent = false
+    if (!rid) {
+      try {
+        const current = await getCurrentAuditingReport()
+        rid = current.reportId || ''
+      } catch {
+        rid = ''
+      }
+    }
+    // 无审核中报告时，优先加载用户最近查看的报告（localStorage 持久化）
+    if (!rid) {
+      const lastOpenedId = localStorage.getItem(LAST_OPENED_REPORT_KEY)
+      if (lastOpenedId && lastOpenedId !== MOCK_WORKBENCH_REPORT_ID) {
+        rid = lastOpenedId
+        asRecent = true
+      }
+    }
+    if (!rid) {
+      loadError.value = '暂无审核中的报告'
+      mockMode.value = true
+      auditStore.setWorkbenchReportId(null)
+      loadMockData(auditStore, reportId)
+      return
+    }
+    await openWorkbenchReport(rid, { asRecent })
   })
+
+  // 同组件内切换报告（/audit?reportId=…）时重新加载，保持与路由一致
+  watch(
+    () => [route.query.reportId, route.params.reportId] as const,
+    async ([queryId, paramId]) => {
+      const rid = (queryId as string) || (paramId as string) || ''
+      if (!rid || rid === reportId.value) return
+      await openWorkbenchReport(rid)
+    },
+  )
 
   // ---- 交互处理 ----
   async function retryLoad() {
     if (!reportId.value) return
     loadError.value = ''
-    try {
-      await loadFromBackend(reportId.value)
-      mockMode.value = false
-    } catch (e: any) {
-      const status = e?.response?.status
-      if (status === 401) { router.push('/login'); return }
-      loadError.value = status ? `加载失败（HTTP ${status}）` : '加载失败（网络异常）'
-      mockMode.value = true
-    }
+    await openWorkbenchReport(reportId.value, { asRecent: isRecentReport.value })
   }
 
   function selectNode(id: string) {

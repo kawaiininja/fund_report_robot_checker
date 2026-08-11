@@ -1,9 +1,9 @@
 # 知识图谱 · 数据模型
 
-[← 返回总览](README.md) | 相关：[后端模块](backend-modules.md) · [业务流程](business-flows.md)
+[← 返回总览](README.md) | 相关：[完整知识图谱 §H](project-knowledge-graph.md#h-数据模型知识图) · [后端模块](backend-modules.md) · [业务流程](business-flows.md)
 
-> 主模型文件：`backend/app/models/models.py`（约 1328 行，~38 表）。
-> 迁移：`backend/alembic/versions/`，22 个版本单线链。
+> 主模型文件：`backend/app/models/models.py`（全量 ORM，含统一规则 / UFA / text_audit / audit_skill 等表族）。  
+> 迁移：`backend/alembic/versions/`（001–014 + 哈希前缀单线链）。
 
 ## ER 总图（核心业务族）
 
@@ -111,6 +111,15 @@ erDiagram
 
 ### 页面配置与字典
 `page_module_registry` · `module_view_state`(user_id) · `module_form_draft`(user_id) · `config_change_log`(user_id) · `dictionary` · `system_config`
+
+### 通道 C 文字审核配置
+`text_audit_rule` · `text_audit_prompt_segment` · `text_audit_config`
+
+### 通道 L 技能与运行台账
+`audit_skill` · `audit_skill_version` · `audit_skill_run`（按需运行由独立 worker SKIP LOCKED 认领）
+
+### 非 ORM 记忆存储
+文件系统：`docs/knowledge_base/memory/{pending,confirmed,archived}/`（`memory_service`，非表）
 
 ## Redis 键图谱
 

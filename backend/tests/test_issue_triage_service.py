@@ -6,7 +6,10 @@ import pytest
 from sqlalchemy.orm import Query
 
 from app.core.llm_client import LLMClientError
-from app.models.models import RuleVersion, UFAExtractionRun, UFAFieldValue, UnifiedRule
+from app.models.models import (
+    RuleVersion, UFAExtractionRun, UFAFieldValue, UFAReconciliationResult,
+    UFAReconciliationRun, UnifiedRule,
+)
 from app.services import issue_triage_service as ts
 from tests.conftest import seed_fund, seed_issue, seed_report
 
@@ -43,6 +46,34 @@ def _field_value(db, report, address="UFA.NAV.TOTAL", label="资产净值", raw=
     db.add(fv)
     db.commit()
     return fv
+
+
+def _recon_result(
+    db, report, *, rule_code="G-100", status="failed", scope="current",
+    left="100", right="200", extract_run=None,
+):
+    if extract_run is None:
+        extract_run = UFAExtractionRun(
+            id=uuid.uuid4(), report_id=report.id, fund_code="000072",
+            report_type="季报", period="2026Q2", source_file="t.docx", status="success",
+        )
+        db.add(extract_run)
+        db.flush()
+    recon_run = UFAReconciliationRun(
+        id=uuid.uuid4(), extract_run_id=extract_run.id, report_id=report.id,
+        scope=scope, status="success",
+    )
+    db.add(recon_run)
+    db.flush()
+    row = UFAReconciliationResult(
+        id=uuid.uuid4(), run_id=recon_run.id, rule_code=rule_code,
+        rule_name="测试规则", status=status,
+        left_value=left, right_value=right, diff_value="差值",
+        message="左右不一致",
+    )
+    db.add(row)
+    db.commit()
+    return row
 
 
 class TestSupport:
@@ -87,6 +118,76 @@ class TestEvidencePack:
         assert pack["rule"] is None
         assert "rule" in pack["missing"]
         assert "field_values" in pack["missing"]
+
+
+class TestEvidencePriority:
+    def test_rule_code_from_highlight_matches_recon_without_title_address(self, db):
+        report = _report(db)
+        _recon_result(db, report, rule_code="G-100", status="failed")
+        issue = seed_issue(
+            db, report, issue_source="data_validator",
+            title="勾稽结果不一致", description="左值与右值不等",
+        )
+        issue.highlight_pos = {
+            "type": "recon",
+            "recon": {"ruleCode": "G-100", "scope": "current", "status": "failed"},
+        }
+        db.commit()
+        pack = ts.assemble_evidence_pack(db, issue)
+        assert len(pack["recon_results"]) == 1
+        assert pack["recon_results"][0]["rule_code"] == "G-100"
+        assert pack["recon_results"][0]["left_value"] == "100"
+
+    def test_longest_exact_address_wins_over_substring_trap(self, db):
+        report = _report(db)
+        _field_value(db, report, address="UFA.NAV.TOTAL", label="总资产", raw="999")
+        _field_value(db, report, address="UFA.NAV.T", label="子项", raw="1")
+        issue = seed_issue(
+            db, report, issue_source="rule",
+            title="净值问题", description="字段 UFA.NAV.TOTAL 与汇总不符",
+        )
+        pack = ts.assemble_evidence_pack(db, issue)
+        addresses = [fv["ufa_address"] for fv in pack["field_values"]]
+        assert addresses == ["UFA.NAV.TOTAL"]
+
+    def test_recon_results_capped_at_ten(self, db):
+        report = _report(db)
+        extract_run = UFAExtractionRun(
+            id=uuid.uuid4(), report_id=report.id, fund_code="000072",
+            report_type="季报", period="2026Q2", source_file="t.docx", status="success",
+        )
+        db.add(extract_run)
+        db.flush()
+        recon_run = UFAReconciliationRun(
+            id=uuid.uuid4(), extract_run_id=extract_run.id, report_id=report.id,
+            scope="current", status="success",
+        )
+        db.add(recon_run)
+        db.flush()
+        for i in range(12):
+            db.add(UFAReconciliationResult(
+                id=uuid.uuid4(), run_id=recon_run.id, rule_code=f"G-{i:03d}",
+                rule_name="r", status="failed", left_value="1", right_value="2",
+            ))
+        db.commit()
+        issue = seed_issue(
+            db, report, issue_source="data_validator",
+            title=" ".join(f"G-{i:03d}" for i in range(12)),
+        )
+        pack = ts.assemble_evidence_pack(db, issue)
+        assert len(pack["recon_results"]) == 10
+        assert pack["recon_truncated"] is True
+
+    def test_prompt_includes_recon_section(self, db):
+        report = _report(db)
+        _recon_result(db, report, rule_code="G-200")
+        issue = seed_issue(db, report, issue_source="data_validator", title="x")
+        issue.highlight_pos = {"recon": {"ruleCode": "G-200"}}
+        db.commit()
+        pack = ts.assemble_evidence_pack(db, issue)
+        user = ts.render_diagnosis_messages(pack)[-1]["content"]
+        assert "【勾稽结果（UFA）】" in user
+        assert "G-200" in user
 
 
 class TestPrompt:
@@ -145,6 +246,37 @@ class TestResolveByTitle:
         seed_issue(db, report, issue_source="rule", title="净值披露不一致")
         issue, candidates = ts.resolve_issue_by_title(db, report.id, "随便说点别的什么")
         assert issue is None and candidates == []
+
+
+class TestExtractRuleCodes:
+    def test_normalizes_and_dedups(self):
+        assert ts.extract_rule_codes("帮我排查 g-301 和 CY-002，再看 G-301") == ["G-301", "CY-002"]
+
+    def test_no_codes(self):
+        assert ts.extract_rule_codes("没有编号的消息") == []
+
+
+class TestReconOnlyPack:
+    """点名 rule_code、无 audit_issue 的临时证据包（P3-T2.3）。"""
+
+    def test_pack_from_recon_without_issue(self, db):
+        report = _report(db)
+        _recon_result(db, report, rule_code="G-301", status="failed")
+        pack = ts.assemble_recon_only_pack(db, report.id, ["G-301"])
+        assert pack is not None
+        assert "未绑定问题单" in pack["issue"]["title"]
+        assert [r["rule_code"] for r in pack["recon_results"]] == ["G-301"]
+        assert pack["rule"] is None
+
+    def test_pack_none_when_no_matching_recon(self, db):
+        report = _report(db)
+        _recon_result(db, report, rule_code="G-301", status="failed")
+        assert ts.assemble_recon_only_pack(db, report.id, ["G-999"]) is None
+
+    def test_pack_none_when_only_non_actionable_rows(self, db):
+        report = _report(db)
+        _recon_result(db, report, rule_code="G-301", status="pass")
+        assert ts.assemble_recon_only_pack(db, report.id, ["G-301"]) is None
 
 
 class TestWriteback:

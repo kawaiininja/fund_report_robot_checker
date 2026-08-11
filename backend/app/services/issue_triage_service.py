@@ -15,7 +15,14 @@ from sqlalchemy.orm import Session
 
 from app.core.llm_client import LLMClientError, get_chat_client
 from app.services.channel_l_runtime import _resolve_llm_config
-from app.models.models import AuditIssue, RuleVersion, UFAFieldValue, UnifiedRule
+from app.models.models import (
+    AuditIssue,
+    RuleVersion,
+    UFAFieldValue,
+    UFAReconciliationResult,
+    UFAReconciliationRun,
+    UnifiedRule,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -30,7 +37,16 @@ ROOT_CAUSE_CATEGORIES = (
 )
 
 _MAX_FIELD_VALUES = 20
+_MAX_RECON_RESULTS = 10
 _TITLE_MIN_MATCH_CHARS = 4
+
+_ACTIONABLE_RECON_STATUSES = frozenset({
+    "failed", "evaluation_failed", "field_missing", "fail", "invalid",
+})
+_NON_ACTIONABLE_RECON_STATUSES = frozenset({
+    "pass", "passed", "skipped", "formula_parse_failed", "match", "tolerance", "success",
+})
+_RULE_CODE_IN_TEXT_RE = re.compile(r"(G-\d+|UFA-\d+|CY-\d+)", re.IGNORECASE)
 
 
 def is_triage_supported(issue: AuditIssue) -> bool:
@@ -51,6 +67,8 @@ def assemble_evidence_pack(db: Session, issue: AuditIssue) -> dict:
         "rule": None,
         "rule_version_snapshot": None,
         "field_values": [],
+        "recon_results": [],
+        "recon_truncated": False,
         "missing": [],
     }
     rule = None
@@ -71,25 +89,163 @@ def assemble_evidence_pack(db: Session, issue: AuditIssue) -> dict:
         ver = db.query(RuleVersion).filter(RuleVersion.id == issue.rule_version_id).first()
         if ver is not None:
             pack["rule_version_snapshot"] = ver.snapshot
-    pack["field_values"] = _match_field_values(db, issue)
+    rule_codes = _collect_rule_codes(issue, pack["rule"])
+    recon_results, truncated = _match_recon_results(db, issue, rule_codes)
+    pack["recon_results"] = recon_results
+    pack["recon_truncated"] = truncated
+    pack["field_values"] = _match_field_values(db, issue, recon_results)
     if not pack["field_values"]:
         pack["missing"].append("field_values")
+    recon_codes = [
+        c for c in rule_codes
+        if _highlight_rule_code(issue) == c or _RULE_CODE_IN_TEXT_RE.fullmatch(c)
+    ]
+    if recon_codes and not pack["recon_results"]:
+        pack["missing"].append("recon_results")
     return pack
 
 
-def _match_field_values(db: Session, issue: AuditIssue) -> list[dict]:
-    """按 report_id 取出底稿后，用问题标题/描述文本匹配 ufa_address 或 label。"""
+def _highlight_rule_code(issue: AuditIssue) -> str | None:
+    hp = issue.highlight_pos if isinstance(issue.highlight_pos, dict) else {}
+    recon = hp.get("recon")
+    if isinstance(recon, dict):
+        code = recon.get("ruleCode") or recon.get("rule_code")
+        if code:
+            return str(code)
+    return None
+
+
+def _collect_rule_codes(issue: AuditIssue, rule: dict | None) -> list[str]:
+    """证据匹配优先级：highlight_pos.recon.ruleCode → 标题 G-xxx → unified_rule.code。"""
+    codes: list[str] = []
+    seen: set[str] = set()
+
+    def _add(code: str | None) -> None:
+        if not code:
+            return
+        norm = str(code).strip()
+        if norm and norm not in seen:
+            seen.add(norm)
+            codes.append(norm)
+
+    _add(_highlight_rule_code(issue))
     haystack = f"{issue.title or ''}\n{issue.description or ''}"
-    rows = (
-        db.query(UFAFieldValue)
-        .filter(UFAFieldValue.report_id == issue.report_id)
+    for m in _RULE_CODE_IN_TEXT_RE.findall(haystack):
+        _add(m.upper() if m.upper().startswith("G-") else m)
+    if rule and rule.get("code"):
+        _add(str(rule["code"]))
+    return codes
+
+
+def _is_actionable_recon_status(status: str | None) -> bool:
+    if not status:
+        return True
+    if status in _ACTIONABLE_RECON_STATUSES:
+        return True
+    return status not in _NON_ACTIONABLE_RECON_STATUSES
+
+
+def _is_ufa_extract_diagnostic(rule_code: str | None) -> bool:
+    return bool(rule_code and re.match(r"^UFA-EXTRACT-\d+", rule_code, re.IGNORECASE))
+
+
+def _latest_recon_runs_by_scope(db: Session, report_id) -> dict[str, UFAReconciliationRun]:
+    runs = (
+        db.query(UFAReconciliationRun)
+        .filter(UFAReconciliationRun.report_id == report_id)
+        .order_by(UFAReconciliationRun.created_at.desc())
         .all()
     )
-    matched = [
-        r for r in rows
-        if (r.ufa_address and r.ufa_address in haystack)
-        or (r.label and r.label in haystack)
-    ][: _MAX_FIELD_VALUES]
+    latest: dict[str, UFAReconciliationRun] = {}
+    for run in runs:
+        latest.setdefault(run.scope, run)
+    return latest
+
+
+def _match_recon_results_for_report(
+    db: Session, report_id, rule_codes: list[str]
+) -> tuple[list[dict], bool]:
+    if not rule_codes:
+        return [], False
+    code_set = set(rule_codes)
+    matched: list[dict] = []
+    truncated = False
+    for run in _latest_recon_runs_by_scope(db, report_id).values():
+        rows = (
+            db.query(UFAReconciliationResult)
+            .filter(UFAReconciliationResult.run_id == run.id)
+            .all()
+        )
+        for row in rows:
+            if row.rule_code not in code_set:
+                continue
+            if _is_ufa_extract_diagnostic(row.rule_code):
+                continue
+            if not _is_actionable_recon_status(row.status):
+                continue
+            matched.append({
+                "rule_code": row.rule_code,
+                "scope": run.scope,
+                "status": row.status,
+                "left_value": row.left_value,
+                "right_value": row.right_value,
+                "diff_value": row.diff_value,
+                "message": row.message,
+            })
+    if len(matched) > _MAX_RECON_RESULTS:
+        truncated = True
+        matched = matched[:_MAX_RECON_RESULTS]
+    return matched, truncated
+
+
+def _match_recon_results(
+    db: Session, issue: AuditIssue, rule_codes: list[str]
+) -> tuple[list[dict], bool]:
+    return _match_recon_results_for_report(db, issue.report_id, rule_codes)
+
+
+def extract_rule_codes(text: str) -> list[str]:
+    """从用户消息提取规则编号（G-/UFA-/CY-），归一化大写并去重，保持出现顺序。"""
+    codes: list[str] = []
+    seen: set[str] = set()
+    for m in _RULE_CODE_IN_TEXT_RE.findall(text or ""):
+        norm = m.upper()
+        if norm not in seen:
+            seen.add(norm)
+            codes.append(norm)
+    return codes
+
+
+def assemble_recon_only_pack(db: Session, report_id, rule_codes: list[str]) -> dict | None:
+    """点名 rule_code、无 audit_issue 的临时证据包（P3-T2.3）。
+
+    仅勾稽证据：actionable 行（≤_MAX_RECON_RESULTS）+ recon 文本中精确地址的底稿值。
+    无匹配行返回 None；该路径不绑定 issue，调用方不得回写 ai_suggestion。
+    """
+    recon_results, truncated = _match_recon_results_for_report(db, report_id, rule_codes)
+    if not recon_results:
+        return None
+    codes_str = "、".join(rule_codes)
+    return {
+        "issue": {
+            "title": f"勾稽规则 {codes_str} 勾稽异常（未绑定问题单）",
+            "description": "",
+            "severity": "",
+            "section": "",
+            "section_title": "",
+            "diff_value": "",
+            "issue_source": "ufa_reconciliation",
+        },
+        "rule": None,
+        "rule_version_snapshot": None,
+        "field_values": _match_field_values_from_recon(db, report_id, recon_results),
+        "recon_results": recon_results,
+        "recon_truncated": truncated,
+        "missing": ["rule"],
+    }
+
+
+def _serialize_field_rows(rows: list[UFAFieldValue]) -> list[dict]:
     return [
         {
             "ufa_address": r.ufa_address,
@@ -100,8 +256,59 @@ def _match_field_values(db: Session, issue: AuditIssue) -> list[dict]:
             "source_row": r.source_row,
             "source_col": r.source_col,
         }
-        for r in matched
+        for r in rows[:_MAX_FIELD_VALUES]
     ]
+
+
+def _match_field_values_from_recon(db: Session, report_id, recon_results: list[dict]) -> list[dict]:
+    """recon 文本（左/右/差/说明）中精确出现的 ufa_address 对应的底稿行。"""
+    if not recon_results:
+        return []
+    recon_text = "\n".join(
+        str(part)
+        for rr in recon_results
+        for part in (
+            rr.get("left_value"), rr.get("right_value"),
+            rr.get("diff_value"), rr.get("message"),
+        )
+        if part
+    )
+    rows = (
+        db.query(UFAFieldValue)
+        .filter(UFAFieldValue.report_id == report_id)
+        .all()
+    )
+    return _serialize_field_rows([r for r in rows if r.ufa_address and r.ufa_address in recon_text])
+
+
+def _match_field_values(
+    db: Session, issue: AuditIssue, recon_results: list[dict]
+) -> list[dict]:
+    """地址匹配优先级：精确 ufa_address（取长匹配）→ recon 文本中的地址 → label/address 子串兜底。"""
+    haystack = f"{issue.title or ''}\n{issue.description or ''}"
+    rows = (
+        db.query(UFAFieldValue)
+        .filter(UFAFieldValue.report_id == issue.report_id)
+        .all()
+    )
+
+    exact_in_haystack = [r for r in rows if r.ufa_address and r.ufa_address in haystack]
+    if exact_in_haystack:
+        max_len = max(len(r.ufa_address or "") for r in exact_in_haystack)
+        exact_in_haystack = [r for r in exact_in_haystack if len(r.ufa_address or "") == max_len]
+        return _serialize_field_rows(exact_in_haystack)
+
+    if recon_results:
+        from_recon = _match_field_values_from_recon(db, issue.report_id, recon_results)
+        if from_recon:
+            return from_recon
+
+    fallback = [
+        r for r in rows
+        if (r.ufa_address and r.ufa_address in haystack)
+        or (r.label and r.label in haystack)
+    ]
+    return _serialize_field_rows(fallback)
 
 
 _TRIAGE_SYSTEM_PROMPT = """你是公募基金定期报告审核系统的问题排查专家。用户给你一条审核问题及其证据包，请定位根因。
@@ -145,6 +352,16 @@ def _format_evidence(pack: dict) -> str:
                 f"数值={fv['numeric_value']}"
                 f"（来源：表{fv['source_table_index']} 行{fv['source_row']} 列{fv['source_col']}）"
             )
+    if pack.get("recon_results"):
+        lines.append("\n【勾稽结果（UFA）】")
+        for rr in pack["recon_results"]:
+            lines.append(
+                f"- {rr['rule_code']} ({rr['scope']}) status={rr['status']} "
+                f"左={rr['left_value']} 右={rr['right_value']} "
+                f"差={rr['diff_value']} {rr['message'] or ''}".strip()
+            )
+        if pack.get("recon_truncated"):
+            lines.append(f"（勾稽结果已截断，仅展示前 {_MAX_RECON_RESULTS} 条）")
     if pack["missing"]:
         lines.append(
             f"\n【缺失证据】{','.join(pack['missing'])}（请基于已有信息判断，并说明缺失影响）"

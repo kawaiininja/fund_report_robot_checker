@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 from app.models.models import UFAReconciliationResult, UFAReconciliationRun
 from app.services.ufa.table_index import build_ufa_table_index_lookup, resolve_table_index
 from fund_extractor.reconciliation.models import ReconciliationResult
+from fund_extractor.reconciliation.rule_code import build_rule_code
 
 
 class PostgresReconciliationSink:
@@ -60,7 +61,8 @@ class PostgresReconciliationSink:
         for result, meta in zip(results, rule_meta):
             rule_no = str(meta.get("rule_no") or "").strip()
             rule_sheet = str(meta.get("rule_sheet") or "").strip()
-            rule_code = f"UFA-{rule_no}" if rule_no else "UFA-UNKNOWN"
+            # 跨期勾稽规则加 K 前缀（UFA-K{no}），与同号的当期勾稽规则区分
+            rule_code = build_rule_code(rule_sheet, rule_no)
             extra_data: dict = {}
             if result.missing_fields:
                 extra_data["missing_fields"] = result.missing_fields

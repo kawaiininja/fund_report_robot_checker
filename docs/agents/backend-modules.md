@@ -1,14 +1,14 @@
 # 知识图谱 · 后端模块依赖
 
-[← 返回总览](README.md) | 相关：[架构](architecture.md) · [业务流程](business-flows.md) · [数据模型](data-model.md) · [统计分析](analytics-page.md) · [系统管理](admin-page.md)
+[← 返回总览](README.md) | 相关：[完整知识图谱](project-knowledge-graph.md) · [架构](architecture.md) · [业务流程](business-flows.md) · [数据模型](data-model.md)
 
-> 路径根：`backend/`。主应用包为 `app/`，领域子系统为 `src/fund_extractor/`。
+> 路径根：`backend/`。主应用包为 `app/`，领域子系统为 `src/fund_extractor/`。服务清单与调用关系详见 [完整知识图谱 §E](project-knowledge-graph.md#e-后端分层与关键服务)。
 
 ## 模块依赖总图
 
 ```mermaid
 graph TB
-    MAIN["app/main.py<br/>29 个路由注册 · 3 中间件 · lifespan"]
+    MAIN["app/main.py<br/>~30 路由 · 中间件 · lifespan"]
 
     subgraph ROUTERS["app/routers/"]
         R_REPORTS["reports.py<br/>上传/审核触发/下载"]
@@ -17,23 +17,25 @@ graph TB
         R_RULES["rules.py<br/>统一规则/版本/审批/dry-run"]
         R_RULETABLES["规则表路由群<br/>extraction_rules · reconciliation_rules_excel<br/>account_extraction_rules · fund_info"]
         R_RECON["reconciliation.py<br/>勾稽矩阵/跨期/UFA 查询"]
-        R_ADMIN["admin · scanner · scan_tasks<br/>page_config · dictionary · metrics 等"]
+        R_CL["channel_l.py<br/>技能 CRUD + 按需 runs"]
+        R_ADMIN["admin · scanner · scan_tasks<br/>page_config · dictionary · metrics<br/>memory · text_audit_config"]
     end
 
     subgraph SERVICES["app/services/"]
         S_PIPE["audit_pipeline.py<br/>★ 审核总编排"]
         S_AGG["result_aggregator.py<br/>persist_pipeline_issues"]
-        S_RULES["rules_engine.py<br/>A 通道入口"]
-        S_DISP["rule_execution_dispatcher.py<br/>按 engine_type 路由 dsl/ufa_ast/regex"]
+        S_RULES["rules_engine.py<br/>仅 dry-run/管理端（A 已退役）"]
+        S_DISP["rule_execution_dispatcher.py<br/>按 engine_type 路由"]
         S_DSL["dsl_engine.py"]
         S_DBV["db_validator.py<br/>B 通道"]
         S_CU["channel_u_service.py<br/>U 通道"]
         S_TEXT["text_auditor.py<br/>C 通道"]
+        S_CL["channel_l_runtime.py<br/>L 通道唯一 LLM 循环"]
         S_ROBOT["robot_service.py<br/>对话上下文构建"]
         S_EXTR["extraction.py /<br/>extraction_dispatcher.py<br/>LLM 结构化提取"]
         S_SCAN["scanner.py → extraction_pipeline.py<br/>文件夹扫描链"]
-        S_UFA_RM["ufa/rules_manager.py<br/>UFA 规则加载+AST 预编译"]
-        S_UFA_DB["ufa/db_config_loader.py<br/>从 8 张规则表读配置"]
+        S_UFA_RM["ufa/rules_manager.py<br/>UFA 规则 DB-only"]
+        S_UFA_DB["ufa/db_config_loader.py<br/>读独立业务表"]
         S_GOV["rule_registry_service.py<br/>rule_version_service.py"]
         S_SYNC["worker_sync_service.py<br/>多 worker 规则同步"]
     end
@@ -65,14 +67,15 @@ graph TB
     R_RULETABLES --> C_MISC
     R_RECON --> S_DBV
 
+    R_CL --> S_CL
     S_PIPE --> S_EXTR
     S_PIPE --> S_CU
-    S_PIPE --> S_RULES
     S_PIPE --> S_DBV
     S_PIPE --> S_TEXT
-    S_PIPE --> S_ROBOT
+    S_PIPE -.->|可选| S_CL
     S_PIPE --> S_AGG
     S_SCAN --> S_PIPE
+    R_RULES --> S_RULES
 
     S_RULES --> S_DISP
     S_DISP --> S_DSL
@@ -86,6 +89,7 @@ graph TB
     FE_ENG --> FE_DL
 
     S_TEXT --> C_LLM
+    S_CL --> C_LLM
     S_ROBOT --> C_LLM
     S_EXTR --> C_LLM
     SERVICES --> C_SEC
@@ -93,6 +97,7 @@ graph TB
     S_SYNC --> C_REDIS
 
     style S_PIPE fill:#ffe0b2
+    style S_CL fill:#f3e5f5
     style FE fill:#f3e5f5
     style CORE fill:#e8f5e9
 ```
@@ -125,7 +130,10 @@ graph TB
 | `account_data.py` | `/api` | 报告级账务文件/字段管理 | `ufa.account_service` |
 | `audit_data.py` | `/api` | 审计报告文件/字段管理 | `ufa.audit_service` |
 | `page_config.py` | `/api/page-config` | 页面模块/视图状态/草稿持久化 | `page_config_service` |
-| `dictionary.py` / `metrics.py` / `search.py` / `docs.py` / `templates.py` / `issue_library.py` | `/api*` | 字典 / Prometheus 指标 / 全局搜索 / 文档库 / 报告模板 / 历史问题库 | 各异 |
+| `channel_l.py` | `/api`（`/channel-l/*`） | 技能 CRUD/版本/回滚/导入导出 + 按需 runs | `channel_l_runtime`, `channel_l_skills` |
+| `text_audit_config.py` | `/api/text-audit-config` | 通道 C 审核参数/提示词 | `text_audit_config_service` |
+| `memory.py` | `/api/memory` | 文件系统记忆 CRUD/propose | `memory_service` |
+| `dictionary.py` / `metrics.py` / `search.py` / `docs.py` / `templates.py` / `issue_library.py` | `/api*` | 字典 / Prometheus / 搜索 / 文档库 / 模板 / 问题库 | 各异 |
 
 ## 审核编排核心：audit_pipeline.py
 
@@ -133,15 +141,16 @@ graph TB
 graph LR
     P["audit_pipeline.run_audit_pipeline"] --> PRE["preprocessor /<br/>docx_preprocessor"]
     P --> EXT["extraction +<br/>extraction_dispatcher"]
-    P --> CH{"并行审核"}
-    CH --> A["rules_engine<br/>(A 通道)"]
-    CH --> B["db_validator<br/>(B 通道)"]
-    CH --> U["channel_u_service<br/>(U 通道)"]
-    CH --> C["text_auditor<br/>(C 通道)"]
-    A & B & U & C --> REV["_batch_llm_review<br/>LLM 批量复核"]
-    REV --> AGG["result_aggregator<br/>persist_pipeline_issues"]
+    P --> CH{"并行审核 U∥B∥C"}
+    CH --> B["db_validator<br/>(B)"]
+    CH --> U["channel_u_service<br/>(U，仅 DOCX)"]
+    CH --> C["text_auditor<br/>(C)"]
+    B & U & C --> L{"channel_l_runtime?<br/>audit_channel_l_enabled"}
+    L --> AGG["result_aggregator<br/>persist_pipeline_issues"]
     AGG --> DB[("audit_issue 表")]
 ```
+
+> 通道 A（`rules_engine`）仅管理端 dry-run；按需 L 由 `workers/channel_l_worker.py` 执行，不在 API 进程内跑。
 
 ## 统一规则执行调度：rule_execution_dispatcher.py
 

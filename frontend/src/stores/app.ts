@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import { login as apiLogin, logout as apiLogout, getCurrentUser } from '@/api/auth'
+import { listReports } from '@/api/report'
 import { getScannerStatus } from '@/api/scanner'
 
 interface NavItem {
@@ -59,6 +60,23 @@ export const useAppStore = defineStore('app', () => {
     }
   }
 
+  // 顶部 pill：处理中报告数量（待提取 + 待审核 + 审核中）
+  const AUDITING_STATUSES = '待提取,待审核,审核中'
+  const auditingCount = ref(0)
+
+  async function refreshAuditingCount() {
+    if (!isLoggedIn.value) {
+      auditingCount.value = 0
+      return
+    }
+    try {
+      const res = await listReports({ status: AUDITING_STATUSES, page: 1, pageSize: 1 })
+      auditingCount.value = Number(res.total) || 0
+    } catch {
+      // 获取失败保持当前值
+    }
+  }
+
   // 侧边栏折叠
   const sidebarCollapsed = ref(false)
 
@@ -84,6 +102,8 @@ export const useAppStore = defineStore('app', () => {
         displayName: res.user.displayName,
         role: res.user.role,
       })
+      void refreshBatchStatus()
+      void refreshAuditingCount()
     }
     return res
   }
@@ -91,6 +111,8 @@ export const useAppStore = defineStore('app', () => {
   function logout() {
     currentUser.value = null
     isLoggedIn.value = false
+    auditingCount.value = 0
+    batchRunning.value = false
     apiLogout()
   }
 
@@ -106,11 +128,14 @@ export const useAppStore = defineStore('app', () => {
           role: data.role,
         }
         isLoggedIn.value = true
+        void refreshBatchStatus()
+        void refreshAuditingCount()
       } catch {
         // token 可能过期，清除并跳转登录
         localStorage.removeItem('access_token')
         localStorage.removeItem('refresh_token')
         isLoggedIn.value = false
+        auditingCount.value = 0
       }
     }
   }
@@ -129,6 +154,8 @@ export const useAppStore = defineStore('app', () => {
     updateRobotPosition,
     batchRunning,
     refreshBatchStatus,
+    auditingCount,
+    refreshAuditingCount,
     sidebarCollapsed,
     toggleSidebar,
     setSidebarCollapsed,

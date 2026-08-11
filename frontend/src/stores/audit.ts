@@ -6,11 +6,14 @@ import {
   getAllIssues,
   triggerAudit,
   getTaskProgress,
+  getUfaSummary,
+  getUfaReconciliations,
   type Report,
   type DocNode,
   type Issue,
 } from '@/api/report'
 import { updateIssueStatus } from '@/api/issue'
+import { useAppStore } from '@/stores/app'
 import {
   sendRobotMessage,
   getChatHistory,
@@ -25,6 +28,14 @@ import {
   DAILY_BRIEF_PROMPT,
   formatDailyBrief,
 } from '@/views/analytics/formatDailyBrief'
+import {
+  EXTRACT_LOG_PROMPT,
+  LAST_OPENED_REPORT_KEY,
+  buildPassedChapterDistributionFromResults,
+  formatExtractLog,
+  resolveWorkbenchReportId,
+} from '@/views/audit-workbench/formatExtractLog'
+import router from '@/router'
 
 interface ChatMessage {
   role: 'user' | 'assistant' | 'system'
@@ -84,6 +95,8 @@ export const useAuditStore = defineStore('audit', () => {
   const robotPanelIssueTitle = ref<string | null>(null)
   /** 当前对话内通道 L 运行进度（null = 无运行） */
   const robotChannelL = ref<ChannelLProgress | null>(null)
+  /** 审核工作台当前成功加载的真实报告 ID（mock 不写入） */
+  const workbenchReportId = ref<string | null>(null)
 
   // 加载状态
   const loading = ref(false)
@@ -159,6 +172,7 @@ export const useAuditStore = defineStore('audit', () => {
     try {
       const result = await triggerAudit(reportId)
       auditTaskId.value = result.task_id
+      void useAppStore().refreshAuditingCount()
 
       // 开始轮询进度
       _pollProgress(reportId)
@@ -180,12 +194,14 @@ export const useAuditStore = defineStore('audit', () => {
 
         if (data.status === 'completed') {
           auditRunning.value = false
+          void useAppStore().refreshAuditingCount()
           await loadReport(reportId)
           await loadIssues(reportId)
           await loadContent(reportId)
           return
         } else if (data.status === 'failed') {
           auditRunning.value = false
+          void useAppStore().refreshAuditingCount()
           setError('audit', data.error || '审核失败')
           return
         }
@@ -243,6 +259,69 @@ export const useAuditStore = defineStore('audit', () => {
     }
   }
 
+  async function showReportExtractLog() {
+    if (robotLoading.value) return
+    robotMessages.value.push({ role: 'user', content: EXTRACT_LOG_PROMPT })
+    robotLoading.value = true
+    try {
+      const route = router.currentRoute.value
+      const rid = resolveWorkbenchReportId({
+        routePath: route.path,
+        routeQueryReportId: (route.query.reportId as string) || null,
+        routeParamReportId: (route.params.reportId as string) || null,
+        workbenchReportId: workbenchReportId.value,
+        storeReportId: report.value?.id ?? null,
+        lastOpenedReportId: localStorage.getItem(LAST_OPENED_REPORT_KEY),
+      })
+      if (!rid) {
+        robotMessages.value.push({
+          role: 'assistant',
+          content:
+            '当前审核工作台没有打开真实报告。请先在「审核工作台」打开一份报告，再点击「查看报告提取日志」。',
+        })
+        return
+      }
+      // 按解析到的工作台报告 ID 重新拉取元数据与稽核摘要，避免使用过期/mock 的 store.report
+      const [current, summary] = await Promise.all([
+        getReport(rid),
+        getUfaSummary(rid),
+      ])
+      // 摘要缺章节分布时，用当期/跨期明细兜底聚合，确保机器人一定能展示
+      if (
+        summary.available &&
+        (summary.rulesPassed ?? 0) > 0 &&
+        !(summary.passedChapterDistribution?.length)
+      ) {
+        try {
+          const [currentRecon, crossRecon] = await Promise.all([
+            getUfaReconciliations(rid, 'current'),
+            getUfaReconciliations(rid, 'cross'),
+          ])
+          summary.passedChapterDistribution =
+            buildPassedChapterDistributionFromResults([
+              ...currentRecon.results,
+              ...crossRecon.results,
+            ])
+        } catch {
+          // 兜底失败时仍展示摘要；formatExtractLog 会给出「暂无法解析」提示
+        }
+      }
+      robotMessages.value.push({
+        role: 'assistant',
+        content: formatExtractLog(summary, current),
+      })
+    } catch (e: any) {
+      const detail =
+        e?.response?.data?.detail || e?.message || '未知错误'
+      robotMessages.value.push({
+        role: 'assistant',
+        content: `❌ 报告提取日志加载失败：${detail}`,
+      })
+    } finally {
+      robotLoading.value = false
+    }
+  }
+
   function setRobotPanelIssueStats(stats: RobotIssueStats | null) {
     robotPanelIssueStats.value = stats
   }
@@ -252,10 +331,18 @@ export const useAuditStore = defineStore('audit', () => {
     robotPanelIssueTitle.value = id ? title : null
   }
 
+  function setWorkbenchReportId(id: string | null) {
+    workbenchReportId.value = id
+  }
+
   async function sendRobotChat(message: string) {
     const trimmed = message.trim()
     if (trimmed === DAILY_BRIEF_PROMPT) {
       await generateDailyBrief()
+      return
+    }
+    if (trimmed === EXTRACT_LOG_PROMPT) {
+      await showReportExtractLog()
       return
     }
     robotMessages.value.push({ role: 'user', content: message })
@@ -428,6 +515,7 @@ export const useAuditStore = defineStore('audit', () => {
     robotPanelIssueStats.value = null
     robotPanelIssueId.value = null
     robotPanelIssueTitle.value = null
+    workbenchReportId.value = null
     localStorage.removeItem(ROBOT_SESSION_KEY)
     stopRobotChat()
     loading.value = false
@@ -458,6 +546,7 @@ export const useAuditStore = defineStore('audit', () => {
     robotPanelIssueId,
     robotPanelIssueTitle,
     robotChannelL,
+    workbenchReportId,
     loading,
     error,
     issuesError,
@@ -470,8 +559,10 @@ export const useAuditStore = defineStore('audit', () => {
     handleIssue,
     setRobotPanelIssueStats,
     setRobotPanelIssueId,
+    setWorkbenchReportId,
     sendRobotChat,
     generateDailyBrief,
+    showReportExtractLog,
     stopRobotChat,
     newRobotChat,
     restoreRobotChat,

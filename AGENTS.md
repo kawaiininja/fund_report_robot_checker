@@ -65,9 +65,20 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 cd frontend
 npm install                                   # 首次运行
 npm run dev                                   # 端口 5173，自动代理 /api 到 localhost:8000
+
+# 4.（按需）启动 Channel L worker —— 机器人/API 触发的按需 L 必须单独运行
+# 方式 A（推荐）：独立 postgres 容器（docker start audit-postgres）+ 本地 uvicorn
+# 必须用本机 backend/.env 的 DATABASE_URL（localhost:5432），与 compose 内 postgres 服务名不互通
+cd backend && python -m app.workers.channel_l_worker
+
+# 方式 B：compose 全家桶（api+postgres+redis 均由同一 docker-compose 拉起）时才用 profile
+export POSTGRES_USER=audit POSTGRES_PASSWORD=auditpwd123 JWT_SECRET=dev-secret-change-in-production
+docker compose --profile channel-l up -d channel-l-worker
 ```
 
 访问 http://localhost:5173 即可使用。
+
+> **按需 Channel L**：未启动 worker 时，机器人确认启动 filter/discover 后 run 会长期 `queued`；SSE 会在阈值后提示「未被 worker 认领」。停 worker 不影响主流水线审核（通道 U/B/C）。
 
 生产 TLS 终结与 Redis 密码见 [`docs/deploy-tls.md`](docs/deploy-tls.md)。
 

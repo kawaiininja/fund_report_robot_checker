@@ -59,6 +59,8 @@ const ufaFields = ref<UfaField[]>([])
 const keySearch = ref('')
 const expandedCategories = ref<Set<string>>(new Set())
 const loadingFields = ref(false)
+// 字段列表加载失败标记：失败时字段取值区显示失败提示，避免把所有引用误报为「报告中未找到此字段」
+const fieldsLoadError = ref(false)
 
 const groupedFields = computed(() => {
   const groups = new Map<string, UfaField[]>()
@@ -71,21 +73,35 @@ const groupedFields = computed(() => {
   return groups
 })
 
+// 报告切换的请求序号：快速切换时丢弃过期响应，避免旧请求覆盖新选择。
+// 序号随组件实例生命期递增（script setup 顶层），单实例场景安全；多实例需改为实例级状态。
+let fieldsReqId = 0
+
 async function onReportChange() {
+  const myId = ++fieldsReqId
   ufaFields.value = []
+  fieldsLoadError.value = false
   if (!selectedReportId.value) {
     expandedCategories.value = new Set()
+    // 取消选择时若有在途请求，其 finally 因序号过期会跳过复位，需在此复位 loadingFields
+    loadingFields.value = false
     return
   }
   loadingFields.value = true
   try {
     const fields = await listUfaFields(selectedReportId.value)
+    if (myId !== fieldsReqId) return // 被后续切换覆盖，丢弃
     ufaFields.value = fields
     expandedCategories.value = new Set(fields.map(f => f.category))
   } catch (e: any) {
+    if (myId !== fieldsReqId) return
+    fieldsLoadError.value = true
     toast?.error?.(e?.response?.data?.message || '加载字段列表失败')
   } finally {
-    loadingFields.value = false
+    // loadingFields 仅由最新请求负责复位
+    if (myId === fieldsReqId) {
+      loadingFields.value = false
+    }
   }
 }
 
@@ -101,13 +117,23 @@ const formulaText = ref('')
 const formulaTextarea = ref<HTMLTextAreaElement | null>(null)
 const validationResult = ref<{ valid: boolean; error: string | null; warnings: Array<Record<string, unknown>> } | null>(null)
 const validating = ref(false)
+// 公式未含 '='（如刚从字段树插入字段/输入途中）为正常中间态，仅提示不报错
+const formulaIncomplete = ref(false)
 
 const debouncedValidate = debounce(async () => {
   const formula = formulaText.value.trim()
   if (!formula) {
     validationResult.value = null
+    formulaIncomplete.value = false
     return
   }
+  // 中间态（无 '='）不触发后端校验，避免把插入字段等组合过程当硬错误展示
+  if (!formula.includes('=')) {
+    validationResult.value = null
+    formulaIncomplete.value = true
+    return
+  }
+  formulaIncomplete.value = false
   validating.value = true
   try {
     const result = await validateFormula(formula)
@@ -140,6 +166,37 @@ function insertKey(field: UfaField) {
     ta.setSelectionRange(newPos, newPos)
   })
 }
+
+// ========== 字段取值展示 ==========
+// 从公式文本提取 [字段] 引用并与当前报告字段列表匹配，实时展示实际取值；
+// 字段不存在 → not_found；字段存在但取值为空（numeric_value 为 null / raw_value 空白）→ empty_value
+type FieldValueErrorKind = 'not_found' | 'empty_value'
+interface FieldValueRow {
+  name: string
+  value: string
+  error: FieldValueErrorKind | null
+}
+
+const fieldValueRows = computed<FieldValueRow[]>(() => {
+  const refs: string[] = []
+  for (const match of formulaText.value.matchAll(/\[([^\[\]]+)\]/g)) {
+    const name = match[1].trim()
+    if (name && !refs.includes(name)) refs.push(name)
+  }
+  return refs.map(name => {
+    const field = ufaFields.value.find(f => f.ufa_address === name)
+    const value = field?.raw_value?.trim() ?? ''
+    let error: FieldValueErrorKind | null = null
+    if (!field) {
+      error = 'not_found'
+    } else if (field.numeric_value === null || value === '') {
+      // 注：numeric_value === null 作为 empty_value 条件，前提是 UFA 字段均为数值勾稽字段；
+      // 若业务确认存在非数值字段（如文本型 UFA），应移除该子条件，仅以 raw_value 空白判定
+      error = 'empty_value'
+    }
+    return { name, value, error }
+  })
+})
 
 // ========== 右栏上：试算面板 ==========
 const dryRunResult = ref<DryRunResponse | null>(null)
@@ -306,7 +363,9 @@ onUnmounted(() => {
           />
           <div class="validation-panel">
             <div v-if="validating" class="validation-hint">校验中...</div>
-            <div v-else-if="!validationResult" class="validation-hint">输入公式后将自动校验</div>
+            <div v-else-if="!validationResult" class="validation-hint">
+              {{ formulaIncomplete ? '公式尚未完整：需要 = 及其两侧的表达式，继续输入…' : '输入公式后将自动校验' }}
+            </div>
             <div v-else-if="validationResult.valid" class="validation-success">
               <span class="validation-icon">✓</span>
               <span>公式格式正确</span>
@@ -319,6 +378,22 @@ onUnmounted(() => {
                 <span class="validation-icon">⚠</span> {{ warning.message ?? JSON.stringify(warning) }}
               </div>
             </div>
+          </div>
+
+          <!-- 字段取值：公式中所有 [字段] 引用的实际取值；字段不存在 / 取值为空时分别提示对应错误 -->
+          <div v-if="fieldValueRows.length > 0" class="field-values">
+            <div class="field-values-title">字段取值</div>
+            <div v-if="!selectedReportId" class="validation-hint">选择报告后展示字段取值</div>
+            <div v-else-if="loadingFields" class="validation-hint">字段加载中...</div>
+            <div v-else-if="fieldsLoadError" class="validation-hint">字段列表加载失败，请重新切换报告</div>
+            <template v-else>
+            <div v-for="row in fieldValueRows" :key="row.name" class="field-value-row">
+              <span class="mono field-value-name" :title="row.name">{{ row.name }}</span>
+              <span v-if="row.error === 'not_found'" class="field-value-error" role="alert">报告中未找到此字段</span>
+              <span v-else-if="row.error === 'empty_value'" class="field-value-error" role="alert">本期未提取到值</span>
+              <span v-else class="mono">= {{ row.value }}</span>
+            </div>
+            </template>
           </div>
         </div>
       </div>
@@ -624,6 +699,42 @@ onUnmounted(() => {
 
 .validation-icon {
   margin-right: 4px;
+}
+
+.field-values {
+  flex-shrink: 0;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-base);
+  font-size: 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.field-values-title {
+  font-weight: 600;
+  color: var(--text-main);
+}
+
+.field-value-row {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+}
+
+.field-value-name {
+  color: var(--text-main);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 60%;
+}
+
+.field-value-error {
+  color: var(--danger);
+  font-weight: 500;
 }
 
 .right-section {

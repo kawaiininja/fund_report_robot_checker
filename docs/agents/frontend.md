@@ -1,8 +1,8 @@
 # 知识图谱 · 前端架构
 
-[← 返回总览](README.md) | 相关：[后端模块](backend-modules.md) · [业务流程](business-flows.md) · [文档库与规则引擎](docs-and-rules-pages.md) · [知识库管理](knowledge-base-page.md) · [统计分析](analytics-page.md) · [系统管理](admin-page.md)
+[← 返回总览](README.md) | 相关：[完整知识图谱 §F](project-knowledge-graph.md#f-前端模块与页面地图) · [后端模块](backend-modules.md) · [业务流程](business-flows.md)
 
-> 路径根：`frontend/src/`。技术栈：Vue 3 + Vite + Pinia + Vue Router + axios + ECharts。
+> 路径根：`frontend/src/`。技术栈：Vue 3 + Vite + Pinia + Vue Router + axios + ECharts。生产镜像见 `frontend/Dockerfile` + `nginx.conf`。
 
 ## 前端链路总图
 

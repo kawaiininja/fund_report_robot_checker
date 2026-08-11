@@ -15,6 +15,8 @@ vi.mock('@/api/report', () => ({
   getAllIssues: vi.fn(),
   triggerAudit: vi.fn(),
   getTaskProgress: vi.fn(),
+  getUfaSummary: vi.fn(),
+  getUfaReconciliations: vi.fn(),
 }))
 vi.mock('@/api/issue', () => ({
   updateIssueStatus: vi.fn(),
@@ -29,6 +31,8 @@ vi.mock('@/api/memory', () => ({
 import RobotChatPanel from '@/components/RobotChatPanel.vue'
 import { useAuditStore } from '@/stores/audit'
 import { proposeFromChat } from '@/api/memory'
+import { DAILY_BRIEF_PROMPT } from '@/views/analytics/formatDailyBrief'
+import { EXTRACT_LOG_PROMPT } from '@/views/audit-workbench/formatExtractLog'
 
 describe('RobotChatPanel – 排查上下文胶囊', () => {
   beforeEach(() => {
@@ -81,5 +85,41 @@ describe('RobotChatPanel – 提炼为记忆', () => {
     await wrapper.find('.mem-propose-btn').trigger('click')
     await new Promise((r) => setTimeout(r, 10))
     expect(wrapper.find('.memory-hint').text()).toContain('正在提炼中')
+  })
+})
+
+describe('RobotChatPanel – quickChips', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    localStorage.clear()
+  })
+
+  it('展示已支持能力的 chips，不含误导性主审文案', () => {
+    const wrapper = mount(RobotChatPanel)
+    const chips = wrapper.findAll('.q-chip').map((c) => c.text())
+    expect(chips).toEqual([
+      '这份报告有什么问题？',
+      '最近审核质量怎么样？',
+      '用通道 L 复核一下',
+      EXTRACT_LOG_PROMPT,
+      DAILY_BRIEF_PROMPT,
+    ])
+    expect(chips.some((c) => c.includes('净值增长率'))).toBe(false)
+    expect(chips.some((c) => c.includes('持仓披露'))).toBe(false)
+  })
+})
+
+describe('RobotChatPanel – 空态文案', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    localStorage.clear()
+  })
+
+  it('欢迎语说明机器人不是一键全量审核', () => {
+    const wrapper = mount(RobotChatPanel)
+    const hint = wrapper.find('.welcome-hint')
+    expect(hint.exists()).toBe(true)
+    expect(hint.text()).toContain('不是一键全量审核')
+    expect(hint.text()).toContain('审核工作台')
   })
 })

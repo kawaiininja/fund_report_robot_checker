@@ -285,8 +285,17 @@ def is_report_issue_question(message: str) -> bool:
     return "这份报告" in text and "问题" in text
 
 
-# 通道 L 关键词（锁定 heuristic FIRST）：归一化（去空白、小写）后匹配
-_CHANNEL_L_HINTS = ("通道l", "复核", "复审", "审一遍")
+# 通道 L 意图（锁定 P1-T2）：路由层仅 is_channel_l_intent 决定是否进入 handle_channel_l_chat。
+# 强命中：归一化（去空白、lower）后单独即可。
+_CHANNEL_L_STRONG = ("通道l", "channell", "审一遍", "filter", "discover")
+# 弱词须与共现词同时出现（裸「复核」不进 L）。
+_CHANNEL_L_WEAK = ("复核", "复审")
+_CHANNEL_L_CO_OCCUR = (
+    "通道", "技能", "filter", "discover", "审一遍", "跑一遍",
+    "当前报告", "这份报告", "report",
+    # 查询进行中 L 运行状态（与弱词「复核」共现）
+    "跑得怎么样", "跑得如何", "进度", "状态", "结果",
+)
 
 
 def is_channel_l_intent(message: str) -> bool:
@@ -298,7 +307,11 @@ def is_channel_l_intent(message: str) -> bool:
     text = re.sub(r"\s+", "", (message or "").lower())
     if not text:
         return False
-    return any(h in text for h in _CHANNEL_L_HINTS)
+    if any(h in text for h in _CHANNEL_L_STRONG):
+        return True
+    if any(w in text for w in _CHANNEL_L_WEAK):
+        return any(c in text for c in _CHANNEL_L_CO_OCCUR)
+    return False
 
 
 def normalize_issue_stats(raw: dict | None) -> dict[str, int]:
@@ -317,14 +330,29 @@ def normalize_issue_stats(raw: dict | None) -> dict[str, int]:
     }
 
 
-def format_report_issue_stats_reply(report_label: str, stats: dict[str, int]) -> str:
-    """按审核面板「严重/警告/提示/跳过」四维生成确定性回复（不经 LLM，避免数字漂移）。"""
+def format_report_issue_stats_reply(
+    report_label: str,
+    stats: dict[str, int],
+    *,
+    panel_aligned: bool = True,
+) -> str:
+    """按严重/警告/提示/跳过四维生成确定性回复（不经 LLM，避免数字漂移）。
+
+    panel_aligned=True：与审核工作台面板 issueStats 一致；
+    panel_aligned=False：仅 audit_issue 表计数，chunk 须诚实标注不含面板 UFA 合成项。
+    """
     s = normalize_issue_stats(stats)
     total = s["danger"] + s["warning"] + s["info"]
+    if panel_aligned:
+        stats_header = "按审核面板「问题」统计（与面板四维一致）："
+        empty_msg = "目前面板上暂无已汇总的问题条目。"
+    else:
+        stats_header = "按数据库 audit_issue 表统计（不含面板 UFA 合成项）："
+        empty_msg = "目前 audit_issue 表中暂无问题条目（不含仅存在于面板的 UFA 合成项）。"
     lines = [
         f"当前审核工作台打开的是 **{report_label}**。",
         "",
-        "按审核面板「问题」统计（与面板四维一致）：",
+        stats_header,
         f"- **严重**：{s['danger']}",
         f"- **警告**：{s['warning']}",
         f"- **提示**：{s['info']}",
@@ -332,7 +360,7 @@ def format_report_issue_stats_reply(report_label: str, stats: dict[str, int]) ->
     ]
     if total == 0 and s["skip"] == 0:
         lines.append("")
-        lines.append("目前面板上暂无已汇总的问题条目。")
+        lines.append(empty_msg)
     else:
         lines.append("")
         lines.append(

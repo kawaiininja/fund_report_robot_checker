@@ -10,11 +10,13 @@ import { listReports, listReportPeriodYears, uploadReports, exportReports, downl
 import { uploadAccountFiles, listAccountFields, clearAccountFields } from '@/api/accountData'
 import { uploadAuditFiles, listAuditFields, clearAuditFields, downloadAuditExport } from '@/api/auditData'
 import { useAuditStore } from '@/stores/audit'
+import { useAppStore } from '@/stores/app'
 import { useQuickPagination } from '@/composables/useQuickPagination'
 import { inject } from 'vue'
 
 const router = useRouter()
 const toast: any = inject('toast')
+const appStore = useAppStore()
 
 const showAccountModal = ref(false)
 const accountReport = ref<any>(null)
@@ -315,6 +317,7 @@ async function handleTriggerAudit(reportId: string) {
       report.status = '审核中'
       report.progress = 50
     }
+    void appStore.refreshAuditingCount()
     pollTaskProgress(result.task_id)
   } catch (e: any) {
     const msg = e?.response?.data?.message || e?.response?.data?.detail || '触发审核失败'
@@ -332,11 +335,13 @@ async function pollTaskProgress(taskId: string) {
       const progress = await getTaskProgress(taskId)
       if (progress.status === 'completed') {
         loadReports()
+        void appStore.refreshAuditingCount()
         toast?.success?.('审核完成')
         return
       }
       if (progress.status === 'failed') {
         loadReports()
+        void appStore.refreshAuditingCount()
         toast?.error?.(`审核失败: ${progress.error || '未知错误'}`)
         return
       }
@@ -377,7 +382,10 @@ async function handleBatchAudit() {
     }
   }
   batchAuditing.value = false
-  if (successCount > 0) toast?.success?.(`已启动 ${successCount} 份报告审核`)
+  if (successCount > 0) {
+    toast?.success?.(`已启动 ${successCount} 份报告审核`)
+    void appStore.refreshAuditingCount()
+  }
   if (failCount > 0) toast?.error?.(`${failCount} 份报告启动失败`)
   // 延迟刷新列表
   setTimeout(loadReports, 3000)

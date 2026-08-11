@@ -12,21 +12,24 @@ flowchart LR
   EXT --> PIPE["3. 审核总编排<br/>audit_pipeline"]
   PIPE --> NUM["4. 数值稽核<br/>U + B"]
   PIPE --> TXT["5. 文字审核<br/>C"]
+  PIPE -.->|可选| SKILL["5b. 技能 LLM<br/>通道 L"]
   NUM & TXT --> WB["6. 问题与<br/>复核工作台"]
+  SKILL -.-> WB
 
   RULE["8. 规则治理"] -.->|配置| NUM
   RULE -.->|配置| EXT
-  BOT["7. 审文对话<br/>Robot"] -.->|旁路问答| WB
+  BOT["7. 审文对话<br/>Robot"] -.->|旁路问答 / 按需 L| WB
   UI["9. 前端业务页面"] --> IN & WB & RULE
   BASE["10. 基础设施<br/>与权限"] --- IN & EXT & PIPE & BOT & RULE
 
   style PIPE fill:#ffe0b2
   style NUM fill:#e8f5e9
   style TXT fill:#fff3e0
+  style SKILL fill:#f3e5f5
   style BASE fill:#f3e5f5
 ```
 
-**串起来记**：接入送报告 → 提取变数据 → 编排跑通道 → U/B 管数、C 管文 → 工作台给人改；规则库管配置、机器人管问、底座管安全与运行。
+**串起来记**：接入送报告 → 提取变数据 → 编排跑通道 → U/B 管数、C 管文、可选 L 做技能复核 → 工作台给人改；规则库管配置、机器人管问、底座管安全与运行。完整图谱见 [project-knowledge-graph.md](project-knowledge-graph.md)。
 
 ## 1. 文档接入与批量处理
 
@@ -86,12 +89,26 @@ flowchart LR
 
 **作用**：检查「写得对不对、合不合规」。
 
-- 按章节走 LLM 语义 / 合规 / 风险审核
-- 再经 `_batch_llm_review` 批量复核过滤后入库
+- 按章节走 LLM 语义 / 合规 / 风险审核（配置见 `text_audit_*` 表）
+- 可选再经通道 L filter 技能复核后入库（`audit_channel_l_enabled`）
 
 与数值通道互补：**规则管确定性，LLM 管表述**。
 
-**关键实现**：`text_auditor.py` · `core/llm_client.py`（审核模型）
+**关键实现**：`text_auditor.py` · `text_audit_config_service.py` · `core/llm_client.py`
+
+## 5b. 技能化 LLM（通道 L）
+
+**作用**：可版本化的审核技能（filter / discover）；流水线内复核或按需运行。
+
+| 模式 | 说明 |
+|---|---|
+| 流水线 filter | `run_filter_for_pipeline`；缺省关（fail-closed） |
+| 按需运行 | API/机器人写 `audit_skill_run(queued)` → **独立** `channel_l_worker` 认领执行（本地须单独启动，见 AGENTS Quick Reference 方式 A/B） |
+| 技能治理 | CRUD / 版本 / 回滚 / Markdown 导入导出 |
+
+**关键实现**：`channel_l_runtime.py` · `channel_l_skills.py` · `workers/channel_l_worker.py` · `routers/channel_l.py` · `scripts/seed_channel_l_skills.py`
+
+本地开发启动 worker（方式 A，推荐）：`cd backend && python -m app.workers.channel_l_worker`。Compose profile（方式 B，仅全家桶）：`docker compose --profile channel-l up -d channel-l-worker`。
 
 ## 6. 问题与复核工作台
 
@@ -109,17 +126,32 @@ flowchart LR
 
 ## 7. 审文对话机器人（Robot）
 
-**作用**：围绕报告/项目的 LLM 助手（SSE 流式），服务审核过程中的问答，**不是**主审核引擎。
+**作用**：围绕报告/项目的 LLM 助手（SSE 流式），服务审核过程中的问答，**不是**主审核引擎。主审核在工作台上传/流水线自动跑；机器人支持统计、简报、勾稽排查、按需通道 L（需独立 worker）。
 
 常见路由：
 
+- `report_issues` / 启发式：报告问题统计（有面板时对齐工作台；无面板时诚实标注口径）
+- `issue_triage`：勾稽/规则类问题排查（`rule` / `data_validator` 源）
+- `channel_l`：按需启动/查询/取消通道 L filter 或 discover（`audit_skill_run` + worker）
 - `data_query`：确定性指标（代码算数）
 - `project_qa`：项目概念（知识图谱增强）
 - `general`：通用闲聊
 
-挂在全局浮层（`RobotFab` + `RobotChatPanel`）。详见 [业务流程 §4](business-flows.md#4-审文对话robot流程)。
+**边界**：对话**不**触发 `run_audit_pipeline` / `POST .../audit` 主流水线（一期）；引导用户去工作台上传或等待自动审核。
 
-**关键实现**：`routers/robot.py` · `robot_service.py` · `get_chat_client()`
+**问题排查（triage，一期）**：
+
+| 项 | 说明 |
+|---|---|
+| 支持来源 | `issue_source` 为 `rule` / `data_validator`（与 `TRIAGE_SUPPORTED_SOURCES` 一致） |
+| 证据优先级 | `highlight_pos.recon.ruleCode` → `UFAReconciliationResult.rule_code` → `UFAFieldValue.ufa_address` 精确匹配 → `unified_rule.code` → 子串兜底 |
+| 勾稽证据 | 每 scope 取 `created_at` 最新 `UFAReconciliationRun` 中 actionable 失败行（`recon_results` ≤10 条） |
+| 无问题单点名 | 点名 rule_code 但无 `audit_issue` 命中时，若最新 recon 有该码 actionable 行 → 临时证据包诊断（`assemble_recon_only_pack`），chunk 标注「未绑定问题单」，不回写 `ai_suggestion`、不建诊断标记 |
+| 明确非目标 | 文本通道 C（`ai_audit`）、通道 L 产出（`channel_l`）、人工录入（`manual`）；修复闭环；对话触发主流水线 |
+
+挂在全局浮层（`RobotFab` + `RobotChatPanel`）。详见 [业务流程 §4](business-flows.md#4-审文对话robot流程) · [通道 L 设计](../channel-l/) · 排查设计 `docs/superpowers/plans/2026-08-02-issue-triage-via-robot.md`。
+
+**关键实现**：`routers/robot.py` · `robot_service.py` · `robot_channel_l_tools.py` · `issue_triage_service.py` · `get_chat_client()`
 
 ## 8. 规则治理
 
@@ -132,7 +164,7 @@ flowchart LR
 | 管理 UI | Rules 页 / 公式编辑器：导入、编辑、dry-run、批量校验 |
 | 运行时加载 | 启动加载 UFA 规则并预编译 AST；多 worker Redis 同步 |
 
-规则改这里；真正进审核主路径的主要是 Channel U/B（及 C 的 prompt），管理端 dry-run 与流水线解耦。
+规则改这里；真正进审核主路径的主要是 Channel U/B（及 C 的 prompt / L 技能），管理端 dry-run 与流水线解耦。
 
 页面六 Tab（报告分类 / 基金信息 / 数据提取 / 钩稽公式 / 公式编辑器 / 账务提取）、功能与配置→审核关系见 **[文档库与规则引擎页面](docs-and-rules-pages.md)**。
 

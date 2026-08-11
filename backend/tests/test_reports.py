@@ -37,6 +37,23 @@ class TestListReports:
         data = resp.json()
         assert data["total"] == 1
 
+    def test_filter_by_multiple_statuses(self, client, db):
+        """逗号分隔多状态：待提取+待审核+审核中合计"""
+        fund = seed_fund(db)
+        seed_report(db, fund, status="待提取")
+        seed_report(db, fund, status="待审核")
+        seed_report(db, fund, status="审核中")
+        seed_report(db, fund, status="待复核")
+        seed_report(db, fund, status="已完成")
+
+        resp = client.get(
+            "/api/reports",
+            params={"status": "待提取,待审核,审核中", "page": 1, "page_size": 1},
+        )
+        data = resp.json()
+        assert data["total"] == 3
+        assert len(data["items"]) == 1
+
     def test_pagination(self, client, db):
         """分页参数生效"""
         fund = seed_fund(db)

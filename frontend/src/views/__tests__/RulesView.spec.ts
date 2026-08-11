@@ -16,7 +16,8 @@ vi.mock('@/api/pageConfig', () => ({
   putState: vi.fn(),
   getDraft: vi.fn(),
   upsertDraft: vi.fn(),
-  deleteDraft: vi.fn()
+  deleteDraft: vi.fn(),
+  extractConflictError: vi.fn().mockReturnValue(null)
 }))
 
 vi.mock('@/api/rule', () => ({
@@ -307,6 +308,49 @@ describe('RulesView.vue', () => {
     expect(exportBtn).toBeDefined()
     await exportBtn!.trigger('click')
     expect(acctApi.exportAccountRuleSheet).toHaveBeenCalledWith('账务数据提取规则')
+  })
+
+  it('switches from acct chip to ext sheet chip on click', async () => {
+    const extApi = await import('@/api/extractionRules')
+    ;(extApi.listExtractionRuleSheets as any).mockResolvedValue({
+      sheets: [{ name: '表格要素提取规则', rows: 10 }],
+      filename: '表格提取规则表.xlsx'
+    })
+    ;(extApi.listExtractionRules as any).mockResolvedValue({
+      sheet: '表格要素提取规则', headers: ['表格名称'], items: [{ 表格名称: '资产负债表' }], total: 1
+    })
+    const acctApi = await import('@/api/accountExtractionRules')
+    ;(acctApi.listAccountRuleSheets as any).mockResolvedValue({
+      sheets: [{ name: '账务数据提取规则', rows: 12 }],
+      filename: '账务数据提取规则表.xlsx'
+    })
+    ;(acctApi.listAccountRules as any).mockResolvedValue({ sheet: '账务数据提取规则', headers: [], items: [], total: 0 })
+    ;(listStates as any).mockResolvedValue({
+      states: [
+        { moduleKey: '_global', version: 1, stateData: { activeTab: 'extraction' } },
+        { moduleKey: 'extraction', version: 1, stateData: { acctActiveSheet: '账务数据提取规则' } },
+      ],
+    })
+
+    const wrapper = mount(RulesView, {
+      global: { provide: { toast: { success: vi.fn(), error: vi.fn(), warning: vi.fn() } } }
+    })
+    await new Promise(resolve => setTimeout(resolve, 150))
+
+    // 初始：账务 chip 激活
+    const acctChipBefore = wrapper.findAll('.sub-cat-chip').find(c => c.text().includes('账务数据提取规则'))
+    expect(acctChipBefore!.classes()).toContain('active')
+
+    // 点击 ext chip：应切回表格提取管线
+    const extChip = wrapper.findAll('.sub-cat-chip').find(c => c.text().includes('表格要素提取规则'))
+    await extChip!.trigger('click')
+    await new Promise(resolve => setTimeout(resolve, 50))
+
+    expect(extApi.listExtractionRules).toHaveBeenCalledWith(expect.objectContaining({ sheet: '表格要素提取规则' }))
+    const extChipAfter = wrapper.findAll('.sub-cat-chip').find(c => c.text().includes('表格要素提取规则'))
+    const acctChipAfter = wrapper.findAll('.sub-cat-chip').find(c => c.text().includes('账务数据提取规则'))
+    expect(extChipAfter!.classes()).toContain('active')
+    expect(acctChipAfter!.classes()).not.toContain('active')
   })
 
   it('keeps ext chips usable and warns non-blockingly when acct sheets fail to load', async () => {

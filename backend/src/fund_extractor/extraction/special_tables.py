@@ -69,17 +69,23 @@ class SpecialTables31:
         R0: 期间行（含 3.1.1/3.1.2/3.1.3 段标记）
         R1: 份额名行
 
+        支持单行表头（单份额类别的中报/季报 3.1 表）：此时无份额名行，
+        share 默认「（份额一）」，period 从 R0 期间文字推断。避免「借首行
+        数据当表头」吃掉真实数据（issue ebf8a36d）。
+
         Returns:
             periods: 每列的期间标签
             shares: 每列的份额标签
             column_names: 合并标签（如 "本年度（份额一）"）
         """
-        if len(headers) < 2:
+        if not headers:
             return [], [], []
 
+        single_row = len(headers) == 1
         r0 = headers[0]
-        r1 = headers[1]
-        max_cols = min(len(r0), len(r1))
+        # 单行表头：R1 视为全空占位，share 由 share_index=0 自然得到「（份额一）」
+        r1 = headers[1] if not single_row else [""] * len(r0)
+        max_cols = len(r0) if single_row else min(len(r0), len(r1))
         if max_cols <= 1:
             return [], [], []
 
@@ -114,7 +120,11 @@ class SpecialTables31:
         for data_col_idx, col_idx in enumerate(range(1, max_cols)):
             p = (r0[col_idx] or "").strip()
             s = (r1[col_idx] or "").strip()
-            if not p or not s:
+            if not p:
+                continue
+            # 单行表头无份额名行，s 必为空——不跳过，share 由 share_index=0
+            # 得到「（份额一）」。双行表头仍要求 s 非空。
+            if not single_row and not s:
                 continue
 
             period = period_assignments[data_col_idx]

@@ -13,7 +13,7 @@ const SOURCE_LABELS: Record<string, string> = {
   rule: '规则引擎（历史）',
   ai_audit: 'AI 审核',
   manual: '人工录入',
-  channel_l: '通道 L / 审文技能',
+  channel_l: '通道 L / 审文SKILLS',
 }
 
 export function isChannelUIssue(issue: IssuePresentationInput): boolean {

@@ -14,7 +14,7 @@ flowchart TB
     EXTR --> WAIT(["人工/自动触发审核<br/>POST /api/reports/{id}/audit"])
     WAIT --> SESS["6. 创建 AuditSession<br/>异步 run_audit_pipeline"]
     SESS --> CHAN{"7. 多通道并行审核<br/>audit_pipeline.py<br/>U+B ∥ C（A 已退役）"}
-    CHAN --> REVIEW["8. LLM 批量复核<br/>_batch_llm_review"]
+    CHAN --> REVIEW["8. 可选通道 L 复核<br/>channel_l_runtime.run_filter_for_pipeline<br/>（audit_channel_l_enabled，缺省关）"]
     REVIEW --> AGG["9. 问题归并落库<br/>result_aggregator.persist_pipeline_issues"]
     AGG --> STATUS["10. 报告状态 → 待复核"]
     STATUS --> HUMAN(["人工复核<br/>POST /api/reports/{id}/submit-review"])
@@ -122,7 +122,7 @@ flowchart TB
 | 点 | 行为 | 原因 |
 |---|---|---|
 | 提取并发 | `asyncio.Semaphore(3)` | 控住解析 + LLM，避免扫多少开多少 |
-| LLM 复核并发 | `_batch_llm_review` Semaphore=5 | 同单份审核路径 |
+| LLM 复核并发 | `channel_l_runtime` Semaphore=5、timeout=300s | 同单份审核路径（开关开启时） |
 | 指纹 | 内存 `_processed_files` + 启动从 `scan_log.file_hash` 恢复 ≤5000 | 重启不整目录重跑 |
 | skip 不记指纹 | 分类不全、报告「审核中/待审核/待提取」 | 允许后续重试 |
 | error 记指纹 | 处理异常 | 避免坏文件死循环 |
@@ -143,15 +143,17 @@ flowchart TB
 
 配置环境变量：`SCAN_WATCH_DIR`、`SCAN_TARGET_DIR`（或 `SCAN_PROCESSED_DIR` 兼容旧名）、`SCAN_INTERVAL_SECONDS`。
 
-## 2. U / B / C 审核通道（A 已退役）
+## 2. U / B / C / L 审核通道（A 已退役）
 
 ```mermaid
 graph LR
-    PIPE["audit_pipeline<br/>asyncio.gather 并行"] --> B["<b>B · DB 验证</b><br/>db_validator.py<br/>跨期/阈值/完整性"]
-    PIPE --> U["<b>U · UFA 底稿勾稽</b><br/>channel_u_service.py（仅 DOCX）<br/>统一字段地址提取<br/>当期/跨期公式 AST 勾稽"]
-    PIPE --> C["<b>C · LLM 文字审核</b><br/>text_auditor.py<br/>按章节: 语义/合规/风险"]
-    B & U & C --> MERGE["_batch_llm_review<br/>批量复核"]
-    MERGE --> OUT["result_aggregator<br/>→ audit_issue"]
+    PIPE["audit_pipeline<br/>asyncio.gather 并行"] --> B["<b>B · DB 验证</b><br/>db_validator.py"]
+    PIPE --> U["<b>U · UFA 底稿勾稽</b><br/>channel_u_service.py（仅 DOCX）"]
+    PIPE --> C["<b>C · LLM 文字审核</b><br/>text_auditor.py"]
+    B & U & C --> L{"L filter?<br/>audit_channel_l_enabled"}
+    L -->|是| LF["channel_l_runtime"]
+    L -->|否| OUT
+    LF --> OUT["result_aggregator<br/>→ audit_issue"]
 ```
 
 | 通道 | 审核对象 | 实现 | 结果形态 |
@@ -160,6 +162,9 @@ graph LR
 | B | 提取数据与 DB 基准比对 | `services/db_validator.py` | 差异问题 |
 | U | 底稿字段勾稽（当期+跨期） | `services/channel_u_service.py` + `src/fund_extractor/` | 勾稽差异 |
 | C | 文字表述 | `services/text_auditor.py` → LLM | 语义问题 |
+| L | 技能化 LLM 复核/发现 | `channel_l_runtime`；按需由 `channel_l_worker` | 过滤 confirmed 或新增发现 |
+
+开关：`audit_channel_u/b/c_enabled` 缺省开（仅 `"false"` 关）；`audit_channel_l_enabled` 缺省关（仅 `"true"` 开）；按需 L：`audit_channel_l_ondemand_enabled`。
 
 ## 3. 状态机
 

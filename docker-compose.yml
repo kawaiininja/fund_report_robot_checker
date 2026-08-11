@@ -40,6 +40,31 @@ services:
     ports:
       - "6379:6379"
 
+  # Channel L 按需运行工作进程（可选 profile，默认 compose up 不拉起）
+  # 启动：docker compose --profile channel-l up -d channel-l-worker
+  # 注意：本服务 DATABASE_URL 指向 compose 内 postgres 服务名，与
+  # 「docker start audit-postgres」独立容器场景不互通——后者请用方式 A 本地进程。
+  channel-l-worker:
+    profiles:
+      - channel-l
+    build: ./backend
+    command: python -m app.workers.channel_l_worker
+    depends_on:
+      - postgres
+    environment:
+      - DATABASE_URL=postgresql://${POSTGRES_USER:?POSTGRES_USER must be set}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@postgres:5432/auditdb
+      - JWT_SECRET=${JWT_SECRET:?JWT_SECRET must be set}
+      - LLM_API_KEY=${LLM_API_KEY:-}
+      - APP_DEBUG=true
+    volumes:
+      - ./backend:/app
+    healthcheck:
+      test: ["CMD", "python", "-m", "app.workers.channel_l_worker", "--check"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+
 volumes:
   pgdata:
   redisdata:

@@ -115,10 +115,17 @@ async def list_reports(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """获取报告列表（分页 + 筛选）"""
+    """获取报告列表（分页 + 筛选）
+
+    status 支持单值或逗号分隔多值，例如 ``审核中`` 或 ``待提取,待审核,审核中``。
+    """
     query = db.query(Report).options(joinedload(Report.fund))
     if status:
-        query = query.filter(Report.status == status)
+        statuses = [s.strip() for s in status.split(",") if s.strip()]
+        if len(statuses) == 1:
+            query = query.filter(Report.status == statuses[0])
+        elif statuses:
+            query = query.filter(Report.status.in_(statuses))
     if fund_id:
         query = query.filter(Report.fund_id == fund_id)
     if report_type:
@@ -405,6 +412,25 @@ async def get_report_ufa_summary(
         status_counts = {status: count for status, count in rows}
 
     summary = extract_run.summary or {}
+    rules_passed_current = sum(
+        row.rules_passed or 0 for row in recon_runs if row.scope == "current"
+    )
+    rules_passed_cross = sum(
+        row.rules_passed or 0 for row in recon_runs if row.scope == "cross"
+    )
+
+    # 通过项的章节分布：按公式左侧 token 解析 chapter + 表名
+    from ..services.ufa.chapter_distribution import build_passed_chapter_distribution
+
+    result_rows: list = []
+    if recon_run_ids:
+        result_rows = (
+            db.query(UFAReconciliationResult)
+            .filter(UFAReconciliationResult.run_id.in_(recon_run_ids))
+            .all()
+        )
+    passed_chapter_distribution = build_passed_chapter_distribution(result_rows)
+
     return {
         "available": True,
         "channel_u_supported": True,
@@ -415,6 +441,9 @@ async def get_report_ufa_summary(
         "rules_failed": sum(row.rules_failed or 0 for row in recon_runs),
         "rules_skipped": sum(row.rules_skipped or 0 for row in recon_runs),
         "rules_passed": sum(row.rules_passed or 0 for row in recon_runs),
+        "rules_passed_current": rules_passed_current,
+        "rules_passed_cross": rules_passed_cross,
+        "passed_chapter_distribution": passed_chapter_distribution,
         "status_counts": status_counts,
         "recon_status": recon_runs[-1].status if recon_runs else None,
     }

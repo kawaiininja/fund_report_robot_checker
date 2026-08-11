@@ -101,6 +101,12 @@ export interface ReportContent {
   totalChars: number
 }
 
+export interface UfaPassedChapterItem {
+  chapter: string
+  label: string
+  count: number
+}
+
 export interface UfaSummary {
   available: boolean
   channelUSupported: boolean
@@ -111,21 +117,42 @@ export interface UfaSummary {
   rulesFailed?: number
   rulesSkipped?: number
   rulesPassed?: number
+  /** 当期比对（scope=current）通过项数 */
+  rulesPassedCurrent?: number
+  /** 跨期比对（scope=cross）通过项数 */
+  rulesPassedCross?: number
+  /** 通过项按报告章节（表）的分布 */
+  passedChapterDistribution?: UfaPassedChapterItem[]
   reconStatus?: string | null
 }
 
+function mapPassedChapterItem(data: any): UfaPassedChapterItem {
+  return {
+    chapter: String(data.chapter ?? ''),
+    label: String(data.label ?? '未分类'),
+    count: Number(data.count ?? data.total ?? 0),
+  }
+}
+
 function mapUfaSummary(data: any): UfaSummary {
+  const rawDist =
+    data.passed_chapter_distribution ?? data.passedChapterDistribution
   return {
     available: Boolean(data.available),
-    channelUSupported: Boolean(data.channel_u_supported),
+    channelUSupported: Boolean(data.channel_u_supported ?? data.channelUSupported),
     message: data.message,
-    extractionEngine: data.extraction_engine,
-    fieldsPersisted: data.fields_persisted,
-    rulesTotal: data.rules_total,
-    rulesFailed: data.rules_failed,
-    rulesSkipped: data.rules_skipped,
-    rulesPassed: data.rules_passed,
-    reconStatus: data.recon_status,
+    extractionEngine: data.extraction_engine ?? data.extractionEngine,
+    fieldsPersisted: data.fields_persisted ?? data.fieldsPersisted,
+    rulesTotal: data.rules_total ?? data.rulesTotal,
+    rulesFailed: data.rules_failed ?? data.rulesFailed,
+    rulesSkipped: data.rules_skipped ?? data.rulesSkipped,
+    rulesPassed: data.rules_passed ?? data.rulesPassed,
+    rulesPassedCurrent: data.rules_passed_current ?? data.rulesPassedCurrent,
+    rulesPassedCross: data.rules_passed_cross ?? data.rulesPassedCross,
+    passedChapterDistribution: Array.isArray(rawDist)
+      ? rawDist.map(mapPassedChapterItem)
+      : [],
+    reconStatus: data.recon_status ?? data.reconStatus ?? null,
   }
 }
 

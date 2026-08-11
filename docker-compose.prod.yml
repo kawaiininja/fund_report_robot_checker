@@ -1,7 +1,8 @@
 # 生产环境 Docker Compose 配置
-# 使用方式: docker-compose -f docker-compose.prod.yml up -d
+# 使用方式: docker-compose -f docker-compose.prod.yml up -d --build
 #
-# TLS：应用容器内仍监听 HTTP；生产 HTTPS 由宿主机 Nginx/Caddy 反代终结，见 docs/deploy-tls.md
+# 入口：frontend:8080（nginx 静态 + 反代 /api、/uploads → api:8000）
+# TLS：容器内仍为 HTTP；生产 HTTPS 由宿主机 Nginx/Caddy 终结，见 docs/deploy-tls.md
 #
 # ⚠️ 必须设置以下环境变量（不可使用空默认值）：
 #   POSTGRES_USER, POSTGRES_PASSWORD, JWT_SECRET, LLM_API_KEY, REDIS_PASSWORD
@@ -10,10 +11,20 @@
 name: audit-report-worker
 
 services:
+  frontend:
+    build: ./frontend
+    ports:
+      # 建议改为 127.0.0.1:8080:80，由宿主机 Nginx/Caddy 终结 TLS
+      - "8080:80"
+    depends_on:
+      - api
+    restart: unless-stopped
+
   api:
     build: ./backend
-    ports:
-      - "8000:8000"
+    # 仅 Docker 网络内访问；对外由 frontend nginx 或宿主机反代
+    expose:
+      - "8000"
     depends_on:
       - postgres
       - redis
@@ -23,6 +34,8 @@ services:
       - LLM_API_KEY=${LLM_API_KEY:-}
       - REDIS_URL=redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set}@redis:6379/0
       - APP_DEBUG=false
+      # 同域经 frontend 反代；若额外暴露管理入口可再追加来源
+      - 'CORS_ORIGINS=["http://localhost:8080"]'
     # 生产环境：不挂载源代码，不使用 --reload
     command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 4
     restart: unless-stopped
