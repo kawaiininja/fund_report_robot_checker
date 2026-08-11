@@ -41,6 +41,17 @@
 
 ## Quick Reference
 
+### 30 秒速查（已有环境）
+
+```bash
+docker start audit-postgres audit-redis                          # 1. 起 DB + Redis
+cd backend && uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload  # 2. 起后端
+cd frontend && npm run dev                                       # 3. 起前端
+# 可选：cd backend && python -m app.workers.channel_l_worker     # 4. 起 Channel L worker
+```
+
+> 首次运行或需 Compose 模式见下方完整说明。
+
 ### 启动服务（本地开发）
 
 > **前置依赖**：Python ≥ 3.12、Node.js ≥ 18、PostgreSQL 16、Redis 7、Docker
@@ -189,7 +200,7 @@ python scripts/run_channel_u_diagnostic.py  # 通道 U 诊断
 - 同步 Session 与 `asyncio.to_thread()` 混用，DB 操作可能运行在事件循环中，长查询会阻塞循环——注意放入线程池或控制时长。
 - `docs/字段映射与勾稽校验对应方案.md` 已引入 UFA 统一字段地址中间层，桥接勾稽规则四层定位式与提取结果扁平列名；修改抽取/勾稽字段时先查该文档。
 - 应用启动时（`main.py` lifespan）会调用 `services/ufa/rules_manager.py` 加载 UFA 钩稽规则；当前为 **DB-only 模式**（`RULE_SOURCE`/`UFA_RULES_DIR` 已从 Settings 移除，Excel/legacy 路径已弃用），解析失败默认仅打印警告，置 `UFA_RULES_FAIL_FAST=true` 则启动中止。
-- `.codebuddy/` 目录存储项目相关数据（团队协作/记忆等），不是临时缓存，禁止删除。
+- `.codebuddy/` 目录存储项目相关数据（团队协作/记忆/自动化任务配置），不是临时缓存，禁止删除。其中 `teams/` 存多 agent 协作状态，`automations/` 存定时任务 TOML 配置，记忆数据供跨会话上下文复用。
 - `.env` 中 `SCAN_WATCH_DIR` / `SCAN_TARGET_DIR` 为本机绝对路径，换环境或新实例须确认这些路径存在或置空，否则文件扫描器会异常。（`UFA_RULES_DIR` 已从应用配置移除，仅 `scripts/recon_diagnostic.py` 等诊断脚本通过 `os.environ.get()` 读取，不影响应用主路径。）
 - `fund_extractor` 包位于 `backend/src/`（非 `backend/app/`），直接 `import` 会报 `ModuleNotFoundError`；运行时由 `fund_extractor_bridge.py` 的 `ensure_fund_extractor_path()` 注入 `PYTHONPATH`。CLI 调用须确保 `backend/src` 在 `PYTHONPATH` 中。
 - **关键执行时序**：`main.py` 第 3-4 行在模块加载最顶部（早于所有其他 import）执行 `ensure_fund_extractor_path()`，这是 app 内任何位置 `import fund_extractor.*` 不报错的根本前提。直接单独 import 某个 service 文件（绕过 main.py）时需自行先调用此函数。
@@ -204,6 +215,7 @@ python scripts/run_channel_u_diagnostic.py  # 通道 U 诊断
 | `backend/alembic/versions/*` | 已应用的迁移脚本禁止修改，发现问题须新建迁移修复 |
 | `dump.rdb` | Redis 持久化快照，勿提交也勿删除 |
 | `output/` | `fund_extractor` 提取产物，非代码但可能被诊断脚本引用 |
+| `.cursor/agents/` | AI agent 定义文件（交付评审/对抗评审/技能编排），误改影响审查质量 |
 
 ---
 
@@ -297,6 +309,8 @@ python scripts/run_channel_u_diagnostic.py  # 通道 U 诊断
 - `docs/report_scanner_plan.md` — 文件扫描器设计计划。
 - `backend/config/reconciliation_rules.yaml` — 钩稽比对规则配置（`reconciliation` 路由消费）。
 - `.cursor/agents/delivery-code-reviewer.md` — 交付验收代码评审 agent（48 项检查清单 + 本仓库专项高危链路指引：`audit_pipeline.py` / `channel_u_service.py` / `rbac.py` / `sanitize.ts` / `llm_client.py`），`/code-review` 时使用。
+- `.cursor/agents/adversarial-spec-reviewer.md` — 对抗性规格评审 agent（需求/设计文档审查时使用）。
+- `.cursor/agents/channel-l-skill-orchestrator.md` — 通道 L 技能编排 agent（技能设计/编排时使用）。
 - `.github/copilot-instructions.md` → `.github/instructions/mermaid.instructions.md` — AI 绘图约定：用户要求创建/编辑/可视化图表时，须遵循 Mermaid 工作流（生成 `.mmd` 文件 → 校验语法 → 预览），勿直接输出 ASCII 图。
 
 ---
@@ -494,6 +508,7 @@ frontend/src/
 - 项目文档、注释、用户可见 UI 文本主要使用**中文**。
 - 代码命名使用英文：后端 `snake_case`，前端 TypeScript `camelCase` / `PascalCase`。
 - **提交规范**：遵循 Conventional Commits 格式 `<type>[(scope)]: <description>`，type 为 `feat`/`fix`/`chore`/`docs`/`style`/`refactor`/`perf`/`test` 之一；subject 行使用祈使语气、不加句号；body 解释 what/why 不解释 how。
+- **分支命名**：`<type>/<简短描述>`，type 与 commit type 一致（`feat/`、`fix/`、`chore/`、`refactor/` 等），描述用英文小写连字符，如 `feat/recon-attribution-and-robot-triage`。
 
 ### 后端
 
@@ -943,6 +958,7 @@ frontend/src/api/dictionary.ts   # 前端 API 层 + mapDictionary()
 - [ ] 前端修改是否引入新的 HTML 渲染？必须使用 `sanitizeReportHtml()` 或 `sanitizeChatHtml()` 消毒。
 - [ ] 安全敏感修改是否检查了 RBAC 角色校验？是否影响 JWT / 上传鉴权中间件？
 - [ ] 修改完成后：前后端分别运行测试，确认通过。
+- [ ] 是否需要创建/编辑图表？若是，须遵循 Mermaid 工作流（生成 `.mmd` 文件 → 校验语法 → 预览），勿直接输出 ASCII 图。见 `.github/instructions/mermaid.instructions.md`。
 
 ### Code Review 必查（Top 5）
 
