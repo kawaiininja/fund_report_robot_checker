@@ -11,6 +11,8 @@ Thumbs.db
 *.iml
 .codebuddy/
 .workbuddy/
+.qoder/
+docs/.wiki_build_tmp/
 
 # ===== Python (backend) =====
 __pycache__/
