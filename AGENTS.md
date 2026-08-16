@@ -1,5 +1,6 @@
 <!-- AGENTS.md — 定期报告数字员工 -->
-# AGENTS.md — This file provides guidance to CodeBuddy when working with code in this repository.
+# CODEBUDDY.md This file provides guidance to CodeBuddy when working with code in this repository.
+# （即 AGENTS.md，二者等价）
 
 > **定期报告数字员工**：面向公募基金定期报告（季报/半年报/年报）的智能审核与辅助修订系统。前后端分离（FastAPI + Vue 3），核心管线为 DOCX/PDF 解析 → 结构化数据抽取 → 规则引擎（U/B 通道，A 已退役）+ LLM 文本审核（C 通道）+ 通道 L 技能化 LLM 审核 → 问题生成与修复建议。
 
@@ -114,6 +115,7 @@ cd frontend && npx vitest run src/path/to/file.spec.ts     # 单文件
 cd frontend && npx vitest run -t "用例名"                  # 按用例名过滤
 cd frontend && npm run test:watch                          # 监听模式
 cd frontend && npm run build                               # vue-tsc 类型检查 + Vite 构建
+cd frontend && npx vue-tsc --noEmit                       # 单独类型检查（不产出 dist）
 cd frontend && npm run preview                             # 预览生产构建
 ```
 
@@ -121,6 +123,9 @@ cd frontend && npm run preview                             # 预览生产构建
 
 ```bash
 curl -s http://localhost:8000/api/health | python -m json.tool  # 启动健康检查（首选排查：worker_id / ruleset_revision / UFA 规则来源与计数 / extract pipeline 状态）
+
+# 检查 Channel L 按需任务是否被 worker 认领（queued 过久说明 worker 未启动）
+curl -s "http://localhost:8000/api/channel-l/runs?status=queued" | python -m json.tool
 ```
 
 ### 数据库
@@ -352,7 +357,7 @@ python scripts/run_channel_u_diagnostic.py  # 通道 U 诊断
 | HTML 消毒 | DOMPurify | `^3.4.2` |
 | Markdown 渲染 | marked | `^18.0.7`，报告内容 Markdown→HTML |
 | 测试 | Vitest + jsdom + @vue/test-utils | `^4.1.6` |
-| 包管理 | npm + `package-lock.json` | 无 ESLint / Prettier / Dockerfile |
+| 包管理 | npm + `package-lock.json` | 无 ESLint / Prettier；生产镜像见 `frontend/Dockerfile`（nginx 托管） |
 
 ---
 
@@ -372,7 +377,7 @@ python scripts/run_channel_u_diagnostic.py  # 通道 U 诊断
 | `frontend/tsconfig.json` / `tsconfig.app.json` / `tsconfig.node.json` | TypeScript 项目引用配置 |
 | `frontend/vitest.config.ts` | Vitest 配置：`environment: 'jsdom'`，`globals: true` |
 | `docker-compose.yml` | 开发编排：api + postgres + redis，源码挂载，暴露 DB/Redis 端口 |
-| `docker-compose.prod.yml` | 生产编排：4 workers，不暴露 DB/Redis 端口，无源码挂载 |
+| `docker-compose.prod.yml` | 生产编排：frontend nginx(:8080) + api(4 workers) + channel-l-worker，不暴露 DB/Redis 端口，无源码挂载 |
 | `.github/workflows/ci.yml` | GitHub Actions：master 分支 push/PR 触发，后端 pytest + 前端 build/test 并行 |
 
 ---
@@ -419,6 +424,7 @@ frontend/src/
 | 路径 | 说明 |
 |------|------|
 | `output/` | `fund_extractor` CLI 提取产物（SQLite/CSV），非代码，可按需清理 |
+| `deliverables/` | 阶段性交付物（分析报告等），非代码，未纳入版本控制 |
 | `dump.rdb` | Redis RDB 持久化快照，非代码，勿提交 |
 | `.codebuddy/` | CodeBuddy 项目数据（团队协作/记忆），非临时缓存，禁止删除 |
 
@@ -476,9 +482,9 @@ frontend/src/
 | `APP_DEBUG` | 未设置（默认 `false`） | `false` |
 | DB/Redis 端口 | 暴露到宿主机 | 不暴露 |
 | 重启策略 | 无 | `unless-stopped` |
-| 前端 | 单独 `npm run dev` | 需单独构建 `frontend/dist` 静态文件 |
+| 前端 | 单独 `npm run dev` | `frontend` 服务：多阶段构建（node build → nginx:8080 反代 `/api`、`/uploads`） |
 
-> **注意**：仓库没有 `frontend/Dockerfile`，前端未纳入任何 Compose 编排，生产需自行部署 `frontend/dist`。用 `docker-compose` 启动前需 `export POSTGRES_USER POSTGRES_PASSWORD JWT_SECRET`（yml 对这三项用了 `${VAR:?}` 必填语法；`LLM_API_KEY` 用 `${LLM_API_KEY:-}` 默认空值，非必填）。
+> **注意**：前端已容器化（`frontend/Dockerfile` 多阶段：node:20-alpine 构建 → nginx:1.27-alpine 托管并同域反代 `/api`、`/uploads` → api:8000），生产入口为 `frontend:8080`。用 `docker-compose` 启动前需 `export POSTGRES_USER POSTGRES_PASSWORD JWT_SECRET`（开发 yml 对这三项用了 `${VAR:?}` 必填语法；`LLM_API_KEY` 用 `${LLM_API_KEY:-}` 默认空值，非必填。生产 yml 额外必填 `REDIS_PASSWORD`）。
 
 ---
 
@@ -486,7 +492,7 @@ frontend/src/
 
 构建与测试命令见顶部 **Quick Reference**，此处仅列 Quick Reference 未覆盖的约定：
 
-- **Lint/格式化**：项目未配置 ruff、black、flake8、ESLint、Prettier 等工具，也无相关脚本；代码风格靠人工约束。
+- **Lint/格式化**：项目未配置 ruff、black、flake8、ESLint、Prettier 等工具，也无相关脚本；代码风格靠人工约束。后端如需检查语法，直接运行 `python -m py_compile <file>` 或依赖 pytest 收集时的导入错误。
 - **前端 npm scripts**：仅支持 `dev`/`build`/`preview`/`test`/`test:watch`，无 `lint`/`format` 脚本。
 - **类型检查**：前端通过 `vue-tsc -b` 在 `npm run build` 时强制执行。
 - **后端依赖锁定**：`requirements-lock.txt` 提供可复现安装；`requirements.txt` 为最低版本约束，改依赖后需重新生成 lock。
@@ -941,11 +947,10 @@ frontend/src/api/dictionary.ts   # 前端 API 层 + mapDictionary()
 |---|--------|------|------|------|
 | 1 | P1 | `frontend/src/api/fund.ts` 未做 snake_case → camelCase 映射 | `frontend/src/api/fund.ts` | 违反项目 API 层约定，组件中直接暴露 `established_date` 等后端字段 |
 | 2 | P0 | 自动化测试覆盖不足 | 全局 | 核心服务（audit_pipeline、extraction_pipeline、db_validator、text_auditor 等）直接测试有限；前端组件级测试集中在 `views/__tests__/`（AdminView/RulesView）与 `views/audit-workbench/__tests__/`，其他视图缺测 |
-| 3 | P2 | 没有前端 Dockerfile / 生产编排 | `docker-compose*.yml` | 前端未容器化，生产需单独构建并部署 `frontend/dist` |
-| 4 | P2 | 没有统一的 Lint / 格式化配置 | 根目录 / `backend` / `frontend` | 无 ruff/black/ESLint/Prettier，代码风格靠人工约束 |
-| 5 | P2 | 前端版本号未对齐 | `frontend/package.json:4` | 版本为 `0.0.0`，后端无显式版本常量；建议前后端统一版本号并接入 CI 版本一致性检查 |
+| 3 | P2 | 没有统一的 Lint / 格式化配置 | 根目录 / `backend` / `frontend` | 无 ruff/black/ESLint/Prettier，代码风格靠人工约束 |
+| 4 | P2 | 前端版本号未对齐 | `frontend/package.json:4` | 版本为 `0.0.0`，后端无显式版本常量；建议前后端统一版本号并接入 CI 版本一致性检查 |
 
-> 历史已解决问题（Issue 状态机校验、Redis 限流降级、上传路径安全、UFA 中间层、7.3 净资产变动表修复、`legacy_engine.py` 拆分、`APP_DEBUG` 字段统一、后端 `requirements-lock.txt`）详见 git log，此处不再罗列。
+> 历史已解决问题（Issue 状态机校验、Redis 限流降级、上传路径安全、UFA 中间层、7.3 净资产变动表修复、`legacy_engine.py` 拆分、`APP_DEBUG` 字段统一、后端 `requirements-lock.txt`、前端容器化 `frontend/Dockerfile` + prod compose `frontend` 服务）详见 git log，此处不再罗列。
 
 ---
 
