@@ -43,8 +43,12 @@ PREFIX_ALIAS_TO_CANONICAL = {
 }
 
 _SHARE_SUFFIX_RE = re.compile(r"^（份额[一二三四五六七八九十]）$")
+# 合成通用段：金额（元）/ 本年度（份额一）等。只剥一次段尾括号，
+# 避免把「利润总额（亏损总额以“-”号填列）」整段误判为通用。
+_TRAILING_PAREN_RE = re.compile(r"[（(][^）)]*[）)]$")
 _SECTION_NO_RE = re.compile(r"^\d+(\.\d+)*\s*")
 _WS_PIPE_RE = re.compile(r"[\s|]+")
+_RAW_SECTION_HEADING_RE = re.compile(r"^\s*§?\d+(?:\.\d+)*\s")
 
 
 @dataclass(frozen=True)
@@ -115,8 +119,56 @@ def field_is_disclosed(terms: SearchTerms, corpus_norm: str) -> bool:
     )
 
 
-def _is_generic_segment(segment: str) -> bool:
+def field_is_disclosed_in_raw_block(terms: SearchTerms, raw_text: str) -> bool:
+    """在无结构章节时，只接受同一原文表块内的披露证据。
+
+    ``raw_text`` 同时包含目录、管理人运作分析与各表格。全篇检索会把目录中的
+    表名和正文中无关的同名词拼成“已披露”假象。以表标题所在行起，截取至下一
+    编号标题的块；表格行和普通表格文本会保留在该块中。
+    """
+    if not terms.table_term or not raw_text:
+        return False
+
+    variants = [normalize_search_text(value) for value in table_term_variants(terms.table_term)]
+    lines = raw_text.splitlines()
+    for index, line in enumerate(lines):
+        line_norm = normalize_search_text(line)
+        if not any(variant and variant in line_norm for variant in variants):
+            continue
+
+        block = [line]
+        for following in lines[index + 1:]:
+            if _RAW_SECTION_HEADING_RE.match(following):
+                break
+            block.append(following)
+        block_norm = normalize_search_text("\n".join(block))
+        if not terms.item_terms:
+            return True
+        if any(normalize_search_text(item) in block_norm for item in terms.item_terms):
+            return True
+    return False
+
+
+def _is_generic_atom(segment: str) -> bool:
     return segment in GENERIC_SEGMENTS or bool(_SHARE_SUFFIX_RE.fullmatch(segment))
+
+
+def _is_generic_segment(segment: str) -> bool:
+    """列名/期间/单位段（含合成形态）不参与条目词检索。
+
+    原子停用表见 GENERIC_SEGMENTS。额外识别：
+    - 段尾括号合成：金额（元）、本年度（份额一）→ 剥括号后命中原子停用
+    - 占比列名：以「占」开头且含「比例」（如 占基金总资产的比例）
+    「账面金额」等行/列口径词不是通用段，必须保留。
+    """
+    if _is_generic_atom(segment):
+        return True
+    stripped = _TRAILING_PAREN_RE.sub("", segment).strip()
+    if stripped and stripped != segment and _is_generic_atom(stripped):
+        return True
+    if segment.startswith("占") and "比例" in segment:
+        return True
+    return False
 
 
 # ---- 结构化语料与三级判定（方案三） ----
@@ -339,12 +391,14 @@ def attribute_field_missing_results(
                     else:
                         verdict = "undisclosed"
             if verdict is None:
-                # 无章节命中或 sections 缺失 → raw_text 兜底（原两级检索，仅当其非空）
+                # 无章节命中或 sections 缺失 → raw_text 表块兜底。
+                # 不可跨全文拼接目录表名和正文同名词，否则会误把未列示的持仓项
+                # 判成已披露。
                 raw_norm = normalize_search_text(corpus.raw_text)
                 if raw_norm:
                     verdict = (
                         "disclosed"
-                        if field_is_disclosed(terms, raw_norm)
+                        if field_is_disclosed_in_raw_block(terms, corpus.raw_text)
                         else "undisclosed"
                     )
                 else:

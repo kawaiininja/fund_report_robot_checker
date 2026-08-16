@@ -72,6 +72,37 @@ class TestExtractSearchTerms:
         assert terms.table_term == "期末基金资产组合情况"
         assert terms.item_terms == ("权益投资",)
 
+    def test_compound_amount_unit_is_generic(self):
+        terms = extract_search_terms("5.11.3 其他资产构成_应收股利_金额（元）")
+        assert terms.table_term == "其他资产构成"
+        assert terms.item_terms == ("应收股利",)
+
+    def test_proportion_column_is_generic(self):
+        terms = extract_search_terms(
+            "5.1 报告期末基金资产组合情况_权益投资_占基金总资产的比例"
+        )
+        assert terms.item_terms == ("权益投资",)
+        terms2 = extract_search_terms(
+            "5.1 报告期末基金资产组合情况_其中：股票_占基金总资产的比例"
+        )
+        assert terms2.item_terms == ("其中：股票",)
+
+    def test_period_share_compound_is_generic(self):
+        terms = extract_search_terms(
+            "3.1 主要会计数据和财务指标_期末可供分配利润_本年度（份额一）"
+        )
+        assert terms.item_terms == ("期末可供分配利润",)
+
+    def test_book_amount_is_not_generic(self):
+        terms = extract_search_terms("7.4.7.7 实收基金_（份额一）_账面金额")
+        assert "账面金额" in terms.item_terms
+
+    def test_row_label_with_trailing_paren_is_not_generic(self):
+        terms = extract_search_terms(
+            '7.3 利润表_三、利润总额（亏损总额以“-”号填列）_本年度'
+        )
+        assert "三、利润总额（亏损总额以“-”号填列）" in terms.item_terms
+
     def test_empty_address(self):
         assert extract_search_terms("") == SearchTerms("", ())
         assert extract_search_terms("7.4.7") == SearchTerms("", ())
@@ -191,6 +222,80 @@ class TestAttributeFieldMissingResults:
         assert result.status == "field_missing"
         assert result.attribution_reason is None
         assert stats == {"field_missing_total": 1, "attributed_skipped": 0, "retained": 1}
+
+    def test_raw_fallback_does_not_join_toc_table_with_unrelated_body_term(self):
+        """040038：目录的 5.1 标题不能和运作分析中的「基金投资」拼成披露。"""
+        result = _missing_result(
+            "一季报_5.1 报告期末基金资产组合情况_合计_金额"
+            " = 一季报_5.1 报告期末基金资产组合情况_基金投资_金额",
+            ["一季报_5.1 报告期末基金资产组合情况_基金投资_金额"],
+        )
+        corpus = SearchCorpus.from_text(
+            "4.4 报告期内基金的投资策略和运作分析\n"
+            "基金投资、交易部门讨论了组合安排。\n"
+            "5.1 报告期末基金资产组合情况\n"
+            "5.2 报告期债券回购融资情况\n"
+        )
+        stats = attribute_field_missing_results(
+            [result],
+            self_prefix_tokens={"一季报", "1季度报"},
+            history_run_ids={},
+            current_run_id="run-cur",
+            corpus_resolver=lambda rid: corpus,
+        )
+        assert result.status == "skipped"
+        assert result.attribution_reason == REASON_SOURCE_NOT_DISCLOSED
+        assert stats["attributed_skipped"] == 1
+
+    def test_ratio_column_header_does_not_count_as_equity_disclosure(self):
+        """货基 5.1 有列名「占基金总资产的比例」但无权益投资行 → skip（问题中心 375）。"""
+        result = _missing_result(
+            "一季报_5.1 报告期末基金资产组合情况_权益投资_占基金总资产的比例"
+            " = 一季报_5.1 报告期末基金资产组合情况_其中：股票_占基金总资产的比例",
+            [
+                "一季报_5.1 报告期末基金资产组合情况_权益投资_占基金总资产的比例",
+                "一季报_5.1 报告期末基金资产组合情况_其中：股票_占基金总资产的比例",
+            ],
+        )
+        section = SectionText(
+            "5.1 报告期末基金资产组合情况",
+            "| 序号 | 项目 | 金额（元） | 占基金总资产的比例（%） |\n"
+            "| 1 | 固定收益投资 | 70,451,659,104.45 | 40.45 |\n",
+        )
+        corpus = SearchCorpus(sections=(section,), raw_text=section.full_text)
+        stats = attribute_field_missing_results(
+            [result],
+            self_prefix_tokens={"一季报", "1季度报"},
+            history_run_ids={},
+            current_run_id="run-cur",
+            corpus_resolver=lambda rid: corpus,
+        )
+        assert result.status == "skipped"
+        assert result.attribution_reason == REASON_SOURCE_NOT_DISCLOSED
+        assert stats["attributed_skipped"] == 1
+
+    def test_amount_yuan_column_does_not_count_as_dividend_disclosure(self):
+        """其他资产构成有列名「金额（元）」但无应收股利行 → skip（问题中心 477）。"""
+        result = _missing_result(
+            "一季报_5.11.3 其他资产构成_合计_金额（元）"
+            " = 一季报_5.11.3 其他资产构成_应收股利_金额（元）",
+            ["一季报_5.11.3 其他资产构成_应收股利_金额（元）"],
+        )
+        section = SectionText(
+            "5.9.3 其他资产构成",
+            "| 序号 | 名称 | 金额（元） |\n| 1 | 存出保证金 | 20,625.46 |\n| 7 | 合计 | 156,306.83 |\n",
+        )
+        corpus = SearchCorpus(sections=(section,), raw_text=section.full_text)
+        stats = attribute_field_missing_results(
+            [result],
+            self_prefix_tokens={"一季报", "1季度报"},
+            history_run_ids={},
+            current_run_id="run-cur",
+            corpus_resolver=lambda rid: corpus,
+        )
+        assert result.status == "skipped"
+        assert result.attribution_reason == REASON_SOURCE_NOT_DISCLOSED
+        assert stats["attributed_skipped"] == 1
 
     def test_unmapped_prefix_conservative_keep(self):
         # 去年报_ 前缀无对应历史 run（防御分支）→ 保留并标记原因
