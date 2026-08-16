@@ -29,6 +29,44 @@ def test_formula_evaluator_reports_missing_field():
     assert "MISSING" in result.missing_fields
 
 
+def test_asset_allocation_optional_categories_are_explicit_zeroes():
+    """货基 5.1 未列示的资产类别以 NZ 明确按零参与合计勾稽（UFA-340）。"""
+    store = UFAStore()
+    values = {
+        "5.1 报告期末基金资产组合情况_合计_金额": "174171289860.04",
+        "5.1 报告期末基金资产组合情况_固定收益投资_金额": "70451659104.45",
+        "5.1 报告期末基金资产组合情况_买入返售金融资产_金额": "30205191690.31",
+        "5.1 报告期末基金资产组合情况_银行存款和结算备付金合计_金额": "73514282758.45",
+        "5.1 报告期末基金资产组合情况_其他资产_金额": "156306.83",
+    }
+    for ufa, raw_value in values.items():
+        store.add(ExtractedField(
+            table_name="5.1 报告期末基金资产组合情况",
+            item=ufa,
+            period="",
+            raw_value=raw_value,
+            numeric_value=Decimal(raw_value),
+            ufa=f"一季报_{ufa}",
+        ))
+
+    formula = (
+        "一季报_5.1 报告期末基金资产组合情况_合计_金额"
+        " = NZ(一季报_5.1 报告期末基金资产组合情况_权益投资_金额)"
+        " + NZ(一季报_5.1 报告期末基金资产组合情况_基金投资_金额)"
+        " + 一季报_5.1 报告期末基金资产组合情况_固定收益投资_金额"
+        " + NZ(一季报_5.1 报告期末基金资产组合情况_贵金属投资_金额)"
+        " + NZ(一季报_5.1 报告期末基金资产组合情况_金融衍生品投资_金额)"
+        " + 一季报_5.1 报告期末基金资产组合情况_买入返售金融资产_金额"
+        " + 一季报_5.1 报告期末基金资产组合情况_银行存款和结算备付金合计_金额"
+        " + 一季报_5.1 报告期末基金资产组合情况_其他资产_金额"
+    )
+    result = FormulaEvaluator().evaluate_formula(formula, store)
+
+    assert result.status == "pass"
+    assert result.diff_value == Decimal("0.00")
+    assert not result.missing_fields
+
+
 def test_prefixed_lookup_hits_pg_native_key_order():
     """Regression: 带「去年报_」前缀的公式 token 必须命中 PG 落库的「项目_期间」原序 key。
 
