@@ -894,6 +894,80 @@ def test_engine_cross_scope_evaluates_semi_self_prefixed_rule(db):
     assert "缺失前缀" not in (row.message or "")
 
 
+def test_engine_current_scope_skips_untagged_annual_period_rule_on_semi(db):
+    """漏打报告类型标签的年报规则（粘合式 上年度）在中报 current scope 必须跳过。
+
+    518880 2024 中报（问题单 41df151e）：UFA-99 左值「实收基金上年度」经章节
+    映射（7.3→6.3）取到中报「上年度可比期间」期末（2023-06-30），右值附注
+    「上年度末」是 2023-12-31，期间错位产生伪 failed。current scope 补上
+    cross scope 已有的 _current_side_requires_annual_periods 闸；合法的
+    G-中报 自身前缀规则（…实收基金本年度）不受影响，照常评估。
+    """
+    from app.models.models import UFAExtractionRun, UFAFieldValue, UFAReconciliationResult
+
+    fund = seed_fund(db, code="518880")
+    semi = seed_report(db, fund=fund, report_type="semi")
+    semi_run = UFAExtractionRun(
+        report_id=semi.id, fund_code="518880", report_type="中报",
+        period="2024", source_file="semi.docx", status="success",
+    )
+    db.add(semi_run)
+    db.flush()
+
+    def _field(address: str, value: str) -> UFAFieldValue:
+        return UFAFieldValue(
+            run_id=semi_run.id, report_id=semi.id, category="6",
+            ufa_address=address, label=address, raw_value=value,
+            numeric_value=Decimal(value), extra={"ufa": address},
+        )
+
+    db.add_all([
+        # 中报 6.3 表：「上年度」列 = 上年同期可比期间（期末为 2023-06-30）
+        _field("6.3 净资产变动表_四、本期期末净资产_实收基金上年度", "6336745086.06"),
+        _field("6.3 净资产变动表_四、本期期末净资产_实收基金本年度", "11441964347.60"),
+        # 附注 6.4.7.7：上年度末 = 2023-12-31
+        _field("6.4.7.7 实收基金_（份额一）_上年度末_账面金额", "7965394243.32"),
+        _field("6.4.7.7 实收基金_（份额一）_本期末_账面金额", "11441964347.60"),
+    ])
+    db.flush()
+
+    engine = ReconciliationEngine(
+        data_loader=PostgresDataLoader(db),
+        sink=PostgresReconciliationSink(db, semi.id),
+    )
+    summary = engine.reconcile_run(
+        extract_run_id=str(semi_run.id),
+        rules=[
+            ReconciliationRule(
+                formula="7.3 净资产变动表_四、本期期末净资产_实收基金上年度"
+                        " =sum( 7.4.7.7 实收基金（份额一）_上年度末_账面金额)",
+                rule_no="99",
+                rule_sheet="当期勾稽",
+            ),
+            ReconciliationRule(
+                formula="中报_6.3 净资产变动表_四、本期期末净资产_实收基金本年度"
+                        " = SUM(中报_6.4.7.7 实收基金（份额一）_本期末_账面金额)",
+                rule_no="G-中报-100",
+                rule_sheet="当期勾稽",
+                applicable_report_types=["中报"],
+            ),
+        ],
+        scope="current",
+    )
+    engine.close()
+
+    rows = {
+        row.rule_code: row.status
+        for row in db.query(UFAReconciliationResult)
+        .filter_by(run_id=summary.recon_run_id)
+        .all()
+    }
+    # 未打标签的年报规则整规则跳过（修复前：章节映射命中可比期间块 → 伪 failed）
+    assert "UFA-99" not in rows
+    # 合法的 G-中报 自身前缀规则照常评估并通过
+    assert rows["UFA-G-中报-100"] == "pass"
+
+
 # ---- 全/半角标点兜底匹配（issue c96025c4 回归） ----
 
 def test_punct_fallback_matches_fullwidth_colon_in_stored_key():

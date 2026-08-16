@@ -586,6 +586,13 @@ class ReconciliationEngine:
                 foreign_prefixes = needed_prefixes - self_canonical
                 if foreign_prefixes:
                     continue
+                # 年报专期间列（…_本年度/_上年度/_前年度 结尾）在中报/季报口径错位：
+                # 6.3「上年度」列是上年同期可比期间（半年），粘合式 实收基金上年度
+                # 会取到可比期间块期末，与附注「上年度末」(上年 12-31) 必然不等。
+                # 规则漏打 适用报告类型=年报 标签时，cross scope 已有同款闸（见下），
+                # current scope 同样跳过，避免伪 failed（518880 中报 UFA-99 实证）。
+                if self._current_side_requires_annual_periods(refs, meta):
+                    continue
                 # Skip rules that need note tables never extracted for this fund
                 # (stock notes on bond funds, open-end tables on REITs, …).
                 if self._references_missing_current_table(
