@@ -244,15 +244,17 @@ function crossReconTagTone(row: { status?: string | null; severity?: string | nu
                   通过项章节分布
                   <span class="extract-log-scope-total">{{ ufaSummary.rulesPassed ?? 0 }} 项</span>
                 </div>
-                <div
-                  v-for="row in ufaSummary.passedChapterDistribution"
-                  :key="'p-' + row.label"
-                  class="extract-log-chapter-row"
-                >
-                  <span class="extract-log-chapter-label" :title="row.label">{{ row.label }}</span>
-                  <span class="extract-log-chapter-counts">
-                    <strong class="extract-log-pass">{{ row.count }}</strong>
-                  </span>
+                <div class="extract-log-chapter-list">
+                  <div
+                    v-for="row in ufaSummary.passedChapterDistribution"
+                    :key="'p-' + row.label"
+                    class="extract-log-chapter-row"
+                  >
+                    <span class="extract-log-chapter-label" :title="row.label">{{ row.label }}</span>
+                    <span class="extract-log-chapter-counts">
+                      <strong class="extract-log-pass">{{ row.count }}</strong>
+                    </span>
+                  </div>
                 </div>
               </div>
             </template>
@@ -1115,7 +1117,14 @@ function crossReconTagTone(row: { status?: string | null; severity?: string | nu
   border-top: 1px dashed #bae6fd;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+}
+/* 章节分布列表：默认展示 4 行（行高 22px = line-height 18px + 上下 padding 各 2px），超出部分垂直滚动 */
+.extract-log-chapter-list {
+  max-height: 88px;
+  overflow-y: auto;
+  padding-right: 4px;
+  display: flex;
+  flex-direction: column;
 }
 .extract-log-chapter-title {
   display: flex;
@@ -1138,6 +1147,7 @@ function crossReconTagTone(row: { status?: string | null; severity?: string | nu
   gap: 12px;
   padding: 2px 0;
   font-size: 11px;
+  line-height: 18px;
 }
 .extract-log-chapter-label {
   color: #334155;
