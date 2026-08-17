@@ -18,8 +18,10 @@ services:
       - LLM_API_KEY=${LLM_API_KEY:-}
       - REDIS_URL=redis://redis:6379/0
       - APP_DEBUG=true
+      - UPLOAD_DIR=/data/uploads
     volumes:
       - ./backend:/app
+      - uploaddata:/data/uploads
     command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 
   postgres:
@@ -56,8 +58,10 @@ services:
       - JWT_SECRET=${JWT_SECRET:?JWT_SECRET must be set}
       - LLM_API_KEY=${LLM_API_KEY:-}
       - APP_DEBUG=true
+      - UPLOAD_DIR=/data/uploads
     volumes:
       - ./backend:/app
+      - uploaddata:/data/uploads
     healthcheck:
       test: ["CMD", "python", "-m", "app.workers.channel_l_worker", "--check"]
       interval: 30s
@@ -68,3 +72,4 @@ services:
 volumes:
   pgdata:
   redisdata:
+  uploaddata:

@@ -34,7 +34,9 @@ class Settings(BaseSettings):
     LLM_CHAT_MODEL: str = ""
 
     # 文件上传
-    UPLOAD_DIR: str = "/tmp/audit-uploads"
+    # 禁止指向 /tmp 等系统临时目录：macOS 会定期清理 /tmp，容器内 /tmp 随重建丢失，
+    # 源文件丢失后重跑审核会无法重建 content_html（见 test_audit_pipeline_missing_docx_guard）
+    UPLOAD_DIR: str = str(Path.home() / ".audit-uploads")
     MAX_UPLOAD_SIZE_MB: int = 50
 
     # 审文对话知识图谱（留空则默认 <repo_root>/docs/agents）

@@ -41,6 +41,16 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         print(f"[startup] Database connection FAILED: {e}")
 
+    # 上传目录自检：/tmp 等临时路径会被操作系统清理，源文件丢失后
+    # 重跑审核无法重建 content_html（见 test_audit_pipeline_missing_docx_guard）
+    from .core.file_safety import UPLOAD_ROOT, ensure_upload_root
+    ensure_upload_root()
+    if str(UPLOAD_ROOT).startswith(("/tmp", "/var/folders", "/private/tmp")):
+        print(
+            f"[startup] WARNING: UPLOAD_DIR 位于系统临时目录 {UPLOAD_ROOT}，"
+            "上传的报告源文件会被操作系统清理，请改用持久目录"
+        )
+
     # 启动时自动注册/更新页面模块配置
     try:
         from scripts.seed_page_modules import seed_modules

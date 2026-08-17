@@ -93,3 +93,32 @@ class TestIsUnderAllowedDir:
         # /tmp/audit-uploads/../../../etc → /etc
         escaped = (UPLOAD_ROOT / ".." / ".." / "etc").resolve()
         assert _is_under_allowed_dir(escaped) is False
+
+
+class TestUploadDirPersistence:
+    """UPLOAD_DIR 不得指向系统临时目录。
+
+    背景：UPLOAD_DIR 曾默认为 /tmp/audit-uploads，macOS 定期清理 /tmp 导致
+    64/74 个报告的源文件丢失、重跑审核时 content_html 被静默覆盖为空。
+    根治方案把默认值改为用户主目录下的持久路径，此测试防止默认值回退。
+    """
+
+    def test_default_upload_dir_not_in_tmp(self):
+        """Settings 的 UPLOAD_DIR 默认值不得位于 /tmp 等系统临时路径"""
+        from app.core.config import Settings
+
+        default = Settings.model_fields["UPLOAD_DIR"].default
+        assert default is not None
+        resolved = str(Path(default).expanduser())
+        for tmp_prefix in ("/tmp", "/private/tmp", "/var/folders"):
+            assert not resolved.startswith(tmp_prefix), (
+                f"UPLOAD_DIR 默认值 {resolved} 位于系统临时目录，"
+                "上传文件会被操作系统清理"
+            )
+
+    def test_default_upload_dir_under_home(self):
+        """默认值应在用户主目录下（跨重启持久）"""
+        from app.core.config import Settings
+
+        default = Path(Settings.model_fields["UPLOAD_DIR"].default).expanduser()
+        assert str(default).startswith(str(Path.home()))

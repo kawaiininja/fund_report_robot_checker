@@ -690,7 +690,7 @@ const { issues, selectedIssue, handleSelectIssue } = useAuditWorkbench()
 | `JWT_ALGORITHM` | JWT 签名算法 | `HS256` |
 | `ACCESS_TOKEN_EXPIRE_MINUTES` | Access Token 过期时间 | 15 |
 | `REFRESH_TOKEN_EXPIRE_DAYS` | Refresh Token 过期时间 | 7 |
-| `UPLOAD_DIR` | 上传文件存储目录 | `/tmp/audit-uploads` |
+| `UPLOAD_DIR` | 上传文件存储目录。**禁止指向 /tmp 等系统临时目录**（会被 OS 清理，源文件丢失后重跑审核无法重建 content_html）；Docker 部署须挂 named volume（compose 中为 `uploaddata:/data/uploads`） | `~/.audit-uploads` |
 | `MAX_UPLOAD_SIZE_MB` | 最大上传文件大小 | 50 |
 | `SCAN_WATCH_DIR` | 自动扫描监控目录（空则不启用） | 空 |
 | `SCAN_TARGET_DIR` | 扫描后文件移动目标目录 | 空 |
@@ -949,8 +949,9 @@ frontend/src/api/dictionary.ts   # 前端 API 层 + mapDictionary()
 | 2 | P0 | 自动化测试覆盖不足 | 全局 | 核心服务（audit_pipeline、extraction_pipeline、db_validator、text_auditor 等）直接测试有限；前端组件级测试集中在 `views/__tests__/`（AdminView/RulesView）与 `views/audit-workbench/__tests__/`，其他视图缺测 |
 | 3 | P2 | 没有统一的 Lint / 格式化配置 | 根目录 / `backend` / `frontend` | 无 ruff/black/ESLint/Prettier，代码风格靠人工约束 |
 | 4 | P2 | 前端版本号未对齐 | `frontend/package.json:4` | 版本为 `0.0.0`，后端无显式版本常量；建议前后端统一版本号并接入 CI 版本一致性检查 |
+| 5 | P2 | 后端无 `/uploads/*` 静态服务挂载 | `backend/app/main.py` | 仅有 `AuthorizedUploadsMiddleware` 鉴权，无 StaticFiles/路由实际提供文件；开发环境 content_html 中 `<img src="/uploads/...">` 图片 404。文件下载走 `/api/reports/{id}/download`。需要图片直出时需补 StaticFiles 挂载 |
 
-> 历史已解决问题（Issue 状态机校验、Redis 限流降级、上传路径安全、UFA 中间层、7.3 净资产变动表修复、`legacy_engine.py` 拆分、`APP_DEBUG` 字段统一、后端 `requirements-lock.txt`、前端容器化 `frontend/Dockerfile` + prod compose `frontend` 服务）详见 git log，此处不再罗列。
+> 历史已解决问题（Issue 状态机校验、Redis 限流降级、上传路径安全、UFA 中间层、7.3 净资产变动表修复、`legacy_engine.py` 拆分、`APP_DEBUG` 字段统一、后端 `requirements-lock.txt`、前端容器化 `frontend/Dockerfile` + prod compose `frontend` 服务、UPLOAD_DIR 迁出 /tmp + compose `uploaddata` 卷持久化）详见 git log，此处不再罗列。
 
 ---
 

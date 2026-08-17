@@ -34,8 +34,12 @@ services:
       - LLM_API_KEY=${LLM_API_KEY:-}
       - REDIS_URL=redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set}@redis:6379/0
       - APP_DEBUG=false
+      - UPLOAD_DIR=/data/uploads
       # 同域经 frontend 反代；若额外暴露管理入口可再追加来源
       - 'CORS_ORIGINS=["http://localhost:8080"]'
+    volumes:
+      # 上传的源文件必须持久化：容器重建后重跑审核仍需原 DOCX/PDF
+      - uploaddata:/data/uploads
     # 生产环境：不挂载源代码，不使用 --reload
     command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 4
     restart: unless-stopped
@@ -54,6 +58,9 @@ services:
       # settings 校验要求：APP_DEBUG=false 时 JWT_SECRET 必须为非默认值（worker 不做鉴权，仅复用配置）
       - JWT_SECRET=${JWT_SECRET:?JWT_SECRET must be set}
       - APP_DEBUG=false
+      - UPLOAD_DIR=/data/uploads
+    volumes:
+      - uploaddata:/data/uploads
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "python", "-m", "app.workers.channel_l_worker", "--check"]
@@ -84,3 +91,4 @@ services:
 volumes:
   pgdata:
   redisdata:
+  uploaddata:
