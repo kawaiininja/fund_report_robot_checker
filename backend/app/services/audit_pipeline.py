@@ -449,6 +449,14 @@ async def run_audit_pipeline(
                         if not report.parsed_structure:
                             file_type = detect_file_type(file_path_str)
                     else:
+                        # DOCX 重跑必须拿到原文件。缺文件时若靠缓存 raw_text 静默降级，
+                        # convert_docx_to_html(None) 会命中 python-docx 的空白默认模板
+                        # （Document(None) 不报错），产出空 HTML 覆盖 content_html，
+                        # 章节树同时坍塌成单节点「全文」。宁可报错也不要损坏已有解析结果。
+                        if file_type == "docx":
+                            fail_task(task_id, f"源文件已丢失，请重新上传后再审核: {report.file_url}")
+                            _rollback_report_status()
+                            return
                         if not report.parsed_structure:
                             fail_task(task_id, f"文件不存在: {report.file_url}")
                             _rollback_report_status()
@@ -563,6 +571,11 @@ async def run_audit_pipeline(
                 content_html = await asyncio.to_thread(
                     convert_docx_to_html, file_path_str, structured.sections
                 )
+                if not content_html.strip():
+                    # 空转换结果绝不能落库——会把已有原文覆盖为空白
+                    fail_task(task_id, "DOCX 转 HTML 结果为空，已保留原有解析数据，请检查源文件")
+                    _rollback_report_status()
+                    return
             else:
                 content_parts = []
                 for sec in structured.sections:
