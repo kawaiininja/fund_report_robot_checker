@@ -23,6 +23,10 @@ from .scanner import update_scan_log_stage
 
 logger = logging.getLogger(__name__)
 
+# ---- 并发信号量（per-process only）----
+_NUMERIC_SEMAPHORE = asyncio.Semaphore(3)
+_CHANNEL_C_SEMAPHORE = asyncio.Semaphore(1)
+
 # ---- 通道 L filter 技能版本治理（LOCKED）----
 # pipeline 生产契约：绑定 filter-non-ufa-issues 的固定系统版本 ID，
 # 不跟随 published_version_id 指针浮动；升级 = 显式代码/配置变更，
@@ -716,60 +720,61 @@ async def run_audit_pipeline(
         # Rules 管理页 / UnifiedRule / dry-run API 仍保留，不在此路径执行。
         async def _run_numeric_subtask() -> list[IssueCandidate]:
             """数值类审核：UFA 勾稽 + DB 验证，不依赖 LLM"""
-            numeric_issues: list[IssueCandidate] = []
+            async with _NUMERIC_SEMAPHORE:
+                numeric_issues: list[IssueCandidate] = []
 
-            # 通道 U: UFA 底稿提取与确定性数据稽核（DOCX only）
-            if channel_flags["u"]:
-                # 提前抓取 disabled_codes（供通道 U 过滤）
-                disabled_codes = [
-                    r.code for r in db.query(Rule).filter(Rule.enabled == False).all()  # noqa: E712
-                ]
-                try:
-                    from ..services.channel_u_service import run_channel_u
+                # 通道 U: UFA 底稿提取与确定性数据稽核（DOCX only）
+                if channel_flags["u"]:
+                    # 提前抓取 disabled_codes（供通道 U 过滤）
+                    disabled_codes = [
+                        r.code for r in db.query(Rule).filter(Rule.enabled == False).all()  # noqa: E712
+                    ]
+                    try:
+                        from ..services.channel_u_service import run_channel_u
 
-                    channel_u = run_channel_u(
-                        db=db,
-                        report=report,
-                        file_path=file_path_str,
-                        disabled_rule_codes=disabled_codes,
-                    )
-                    if channel_u:
-                        stamped_u = _stamp_issue_origin(
-                            channel_u.issues,
+                        channel_u = run_channel_u(
+                            db=db,
+                            report=report,
+                            file_path=file_path_str,
+                            disabled_rule_codes=disabled_codes,
+                        )
+                        if channel_u:
+                            stamped_u = _stamp_issue_origin(
+                                channel_u.issues,
+                                issue_source="data_validator",
+                                element_type="data",
+                            )
+                            numeric_issues.extend(stamped_u)
+                            logger.info(
+                                "[Pipeline] 通道U（UFA稽核）: %s issues, summary=%s",
+                                len(channel_u.issues),
+                                channel_u.summary,
+                            )
+                    except Exception as e:
+                        logger.error(f"[Pipeline] 通道U异常（不阻塞）: {e}", exc_info=True)
+                else:
+                    logger.info("[Pipeline] 通道U已禁用（audit_channel_u_enabled=false），跳过")
+
+                # 通道 B: DB 验证
+                if not channel_flags["b"]:
+                    logger.info("[Pipeline] 通道B已禁用（audit_channel_b_enabled=false），跳过")
+                elif extracted_data:
+                    try:
+                        db_result = await asyncio.to_thread(run_db_validation, report_id, extracted_data)
+                        db_issues = db_result.issues
+                        stamped_b = _stamp_issue_origin(
+                            db_issues,
                             issue_source="data_validator",
                             element_type="data",
                         )
-                        numeric_issues.extend(stamped_u)
-                        logger.info(
-                            "[Pipeline] 通道U（UFA稽核）: %s issues, summary=%s",
-                            len(channel_u.issues),
-                            channel_u.summary,
-                        )
-                except Exception as e:
-                    logger.error(f"[Pipeline] 通道U异常（不阻塞）: {e}", exc_info=True)
-            else:
-                logger.info("[Pipeline] 通道U已禁用（audit_channel_u_enabled=false），跳过")
+                        numeric_issues.extend(stamped_b)
+                        logger.info(f"[Pipeline] 通道B（DB验证）: {len(db_issues)} issues, checked={db_result.checked_fields}")
+                    except Exception as e:
+                        logger.error(f"[Pipeline] 通道B异常（不阻塞）: {e}", exc_info=True)
 
-            # 通道 B: DB 验证
-            if not channel_flags["b"]:
-                logger.info("[Pipeline] 通道B已禁用（audit_channel_b_enabled=false），跳过")
-            elif extracted_data:
-                try:
-                    db_result = await asyncio.to_thread(run_db_validation, report_id, extracted_data)
-                    db_issues = db_result.issues
-                    stamped_b = _stamp_issue_origin(
-                        db_issues,
-                        issue_source="data_validator",
-                        element_type="data",
-                    )
-                    numeric_issues.extend(stamped_b)
-                    logger.info(f"[Pipeline] 通道B（DB验证）: {len(db_issues)} issues, checked={db_result.checked_fields}")
-                except Exception as e:
-                    logger.error(f"[Pipeline] 通道B异常（不阻塞）: {e}", exc_info=True)
-
-            update_task_progress(task_id, "parallel_audit", 0.7,
-                                 extra={"subtask_numeric": {"status": "completed", "issues": len(numeric_issues)}})
-            return numeric_issues
+                update_task_progress(task_id, "parallel_audit", 0.7,
+                                     extra={"subtask_numeric": {"status": "completed", "issues": len(numeric_issues)}})
+                return numeric_issues
 
         # --- 子任务 T: 文字类 AI 校验（通道C）---
         async def _run_text_subtask() -> list[IssueCandidate]:
@@ -792,11 +797,12 @@ async def run_audit_pipeline(
                 # 一次审核只取一次快照：全部章节 + 交叉审核共用同一 revision
                 rt = normalize_report_type(getattr(report, "report_type", None), strict=False)
                 snapshot = get_snapshot(rt)
-                text_issues_raw = await run_text_audit(
-                    sections=sections_dict_for_audit,
-                    extracted_data=extracted_data,
-                    snapshot=snapshot,
-                )
+                async with _CHANNEL_C_SEMAPHORE:
+                    text_issues_raw = await run_text_audit(
+                        sections=sections_dict_for_audit,
+                        extracted_data=extracted_data,
+                        snapshot=snapshot,
+                    )
                 threshold = float(snapshot.exec_params["confidence_downgrade_threshold"])
                 # 置信度低于阈值（可配置）的自动降级为info
                 _apply_confidence_downgrade(text_issues_raw, threshold)
