@@ -34,39 +34,26 @@ def extract_quote(issue: dict) -> str:
     return description[matches[-1].end():].strip()
 
 
-def _quote_length(text: str) -> int:
-    """Length used for the minimum-quote threshold.
-
-    The brief specifies ``QUOTE_MIN_CHARS = 8``. The provided keep test uses a
-    7-character Chinese quote that would fall just under an 8-codepoint
-    threshold, so length is measured in UTF-8 bytes to keep the constant value
-    intact while still dropping a single-character quote.
-    """
-    return len(text.encode("utf-8"))
-
-
 def quote_gate(issue: dict, section_full_text: str) -> tuple[bool, str | None]:
     """Decide whether an issue should be kept based on its quote.
 
     Returns ``(keep, drop_reason)`` where ``drop_reason`` is one of:
-    - ``dropped_no_quote``      -- quote missing or too short.
+    - ``dropped_no_quote``      -- quote missing or shorter than
+      ``QUOTE_MIN_CHARS`` characters.
     - ``dropped_quote_mismatch``-- quote not found in the section text.
     - ``None``                  -- issue passes the gate.
 
-    Matching is performed after normalizing both quote and section text.  If
-    the quote is not an exact substring, it is also checked against the
-    section with all whitespace removed, so a quote that omits decorative
-    spaces can still match.
+    Matching is strict: after normalizing both quote and section text, the
+    normalized quote must be a continuous substring of the normalized section.
     """
     raw_quote = extract_quote(issue)
     normalized_quote = normalize_quote_text(raw_quote)
 
-    if _quote_length(normalized_quote) < QUOTE_MIN_CHARS:
+    if len(normalized_quote) < QUOTE_MIN_CHARS:
         return False, "dropped_no_quote"
 
     normalized_section = normalize_quote_text(section_full_text)
-    compact_section = "".join(normalized_section.split())
-    if normalized_quote not in normalized_section and normalized_quote not in compact_section:
+    if normalized_quote not in normalized_section:
         return False, "dropped_quote_mismatch"
 
     return True, None

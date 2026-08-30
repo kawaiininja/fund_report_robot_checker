@@ -33,9 +33,16 @@ def test_drop_mismatch():
 
 
 def test_keep_substring_after_normalize():
-    body = "本期  净值收益率 为 3%"
-    keep, reason = quote_gate({"quote": "本期净值收益率"}, body)
+    # Body normalizes to "本期 净值收益率为 3%"; the quote must appear verbatim.
+    body = "本期  净值收益率为 3%"
+    keep, reason = quote_gate({"quote": "本期 净值收益率"}, body)
     assert keep is True and reason is None
+
+
+def test_drop_seven_char_quote_as_too_short():
+    # A 7-character Chinese quote is below QUOTE_MIN_CHARS (8).
+    keep, reason = quote_gate({"quote": "本期净值收益率"}, "本期净值收益率为3%")
+    assert keep is False and reason == "dropped_no_quote"
 
 
 def test_drop_log_keeps_raw_quote_and_section():
