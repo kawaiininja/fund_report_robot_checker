@@ -44,6 +44,7 @@ from ..models.models import (
 )
 from . import channel_l_persistence, robot_service
 from .memory_service import load_memory_block
+from .pipeline_c_l import c_rule_description, is_channel_c_candidate
 from .robot_service import _MAX_SECTION_TEXT_LEN, _sanitize_untrusted_text
 
 logger = logging.getLogger(__name__)
@@ -412,9 +413,14 @@ async def _review_candidates(
         if is_ufa_rule_code(getattr(candidate, "rule_code", None)):
             return {"ai_suggestion": None, "skip": False}
         rule_obj = (rule_map or {}).get(candidate.rule_code)
-        if not rule_obj:
-            # 无对应规则，不做复核，保留 issue
+        if not rule_obj and not is_channel_c_candidate(candidate):
+            # 无对应规则且非 Channel C 候选，不做复核，保留 issue
             return {"ai_suggestion": None, "skip": False}
+
+        # Channel C 候选（ai_audit / TEXT-*）无 Rule 行仍走 LLM 复核
+        rule_description = (
+            getattr(rule_obj, "description", "") if rule_obj else c_rule_description(candidate)
+        )
 
         async with semaphore:
             meter["llm_calls"] += 1
@@ -426,7 +432,7 @@ async def _review_candidates(
                         issue_title=candidate.title,
                         issue_description=candidate.description,
                         section_text=section_texts.get(candidate.section_id, ""),
-                        rule_description=getattr(rule_obj, "description", "") or "",
+                        rule_description=rule_description or "",
                         review_fn=review_fn,
                     ),
                     timeout=llm_cfg["per_item_timeout_sec"],
@@ -435,7 +441,13 @@ async def _review_candidates(
             except asyncio.TimeoutError:
                 review = {"confirmed": None, "reasoning": "LLM 复核超时", "confidence": 0.0}
             except Exception:
-                # LLM 失败不阻塞，保留 issue 但无复核建议
+                # Channel C 候选失败视为未复核；非 C 保持今日保留且无建议
+                if is_channel_c_candidate(candidate):
+                    return {
+                        "ai_suggestion": "[未复核] LLM 复核异常",
+                        "skip": False,
+                        "unreviewed": True,
+                    }
                 return {"ai_suggestion": None, "skip": False}
 
         confirmed = review.get("confirmed")
