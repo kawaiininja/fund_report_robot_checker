@@ -81,7 +81,7 @@ async function handleSaveChannels() {
       { key: 'audit_channel_u_enabled', value: String(channelU.value), description: '审核通道U：UFA 底稿勾稽（仅 DOCX）' },
       { key: 'audit_channel_b_enabled', value: String(channelB.value), description: '审核通道B：DB 数值验证' },
       { key: 'audit_channel_c_enabled', value: String(channelC.value), description: '审核通道C：文字 AI 审核' },
-      { key: 'audit_channel_l_enabled', value: String(channelL.value), description: '审核通道L：LLM 并发复核（全局总闸）' },
+      { key: 'audit_channel_l_enabled', value: String(channelL.value), description: '审核通道L：LLM 并发复核（全局总闸；关闭时管线文字项只过原文闸门、不做 LLM 复核）' },
       { key: 'audit_channel_l_ondemand_enabled', value: String(channelLOndemand.value), description: '审核通道L：允许审文机器人按需触发（独立于自动管线开关）' },
     ])
     toast?.success?.('审核通道配置已保存，下次审核生效')
@@ -774,7 +774,7 @@ watch(activeTab, (tab) => {
           <label style="display: flex; align-items: center; gap: 8px;">
             <input type="checkbox" v-model="channelL"> 通道 L · LLM 并发复核（默认关闭；开启后仍需请求 llm_review=true）
           </label>
-          <div style="font-size: 12px; color: var(--text-sub); margin-top: 4px;">对已发现问题做 LLM 二次复核（并发 ≤5、超时 5 分钟）。全局总闸：关闭时任何审核都不做 LLM 复核。</div>
+          <div style="font-size: 12px; color: var(--text-sub); margin-top: 4px;">对已发现问题做 LLM 二次复核（并发 ≤5、超时 5 分钟）。全局总闸：关闭时管线文字项只过原文闸门、不做 LLM 复核。</div>
           <label style="display: flex; align-items: center; gap: 8px; margin-top: 8px; padding-left: 24px;">
             <input type="checkbox" v-model="channelLOndemand"> 允许审文机器人按需触发通道 L（独立于自动管线开关）
           </label>

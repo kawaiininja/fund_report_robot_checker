@@ -34,6 +34,7 @@ export interface Report {
   }
   handler: string | null
   createdAt: string | null
+  auditVerdict: string | null
 }
 
 export type UfaReconciliationScope = 'current' | 'cross'
@@ -164,7 +165,7 @@ export interface ReportListResponse {
 }
 
 // 转换后端 snake_case 为前端 camelCase
-function mapReport(data: any): Report {
+export function mapReport(data: any): Report {
   return {
     id: data.id,
     fund: data.fund,
@@ -177,6 +178,7 @@ function mapReport(data: any): Report {
     issueSummary: data.issue_summary || { danger: 0, warning: 0, info: 0, skip: 0 },
     handler: data.handler ?? null,
     createdAt: data.created_at,
+    auditVerdict: data.audit_verdict ?? null,
   }
 }
 
@@ -234,9 +236,23 @@ function mapIssue(data: any): Issue {
 }
 
 // ---- 报告列表 ----
-export async function getCurrentAuditingReport(): Promise<{ reportId: string | null }> {
+export interface CurrentAuditingReport {
+  reportId: string | null
+  inProgressCount: number
+  pendingReviewCount: number
+}
+
+export function mapCurrentAuditing(data: any): CurrentAuditingReport {
+  return {
+    reportId: data.report_id ?? null,
+    inProgressCount: data.in_progress_count ?? 0,
+    pendingReviewCount: data.pending_review_count ?? 0,
+  }
+}
+
+export async function getCurrentAuditingReport(): Promise<CurrentAuditingReport> {
   const res = await client.get('/reports/current-auditing')
-  return { reportId: res.data.report_id ?? null }
+  return mapCurrentAuditing(res.data)
 }
 
 export async function listReports(params?: {
