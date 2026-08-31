@@ -28,7 +28,7 @@ from ..models.models import (
     Report, AuditIssue, Fund, AuditSession, Rule, User,
     UFAExtractionRun, UFAReconciliationRun, UFAReconciliationResult, UFAFieldValue,
 )
-from ..schemas.report import AuditRequest, ReportOut, ReportListOut, ReportContentOut
+from ..schemas.report import AuditRequest, ReportOut, ReportListOut, ReportContentOut, CurrentAuditingOut
 from ..schemas.issue import IssueOut, IssueListOut
 from ..routers.tasks import update_task_progress, complete_task, fail_task, init_task
 from ..services.audit_logger import log_action
@@ -261,22 +261,29 @@ async def batch_export(
     )
 
 
-@router.get("/reports/current-auditing")
+@router.get("/reports/current-auditing", response_model=CurrentAuditingOut)
 async def get_current_auditing_report(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """获取当前应进入工作台的报告（优先审核中，其次待复核）"""
-    query = filter_reports_query(
-        db.query(Report).filter(Report.status == "审核中"), current_user
+    """获取当前应进入工作台的报告：权限内最早的待复核报告。
+
+    不回退到审核中；返回待复核/审核中数量。"""
+    base_query = filter_reports_query(db.query(Report), current_user)
+    in_progress_count = base_query.filter(Report.status == "审核中").count()
+    pending_review_count = base_query.filter(Report.status == "待复核").count()
+
+    r = (
+        base_query.filter(Report.status == "待复核")
+        .order_by(Report.created_at.asc())
+        .first()
     )
-    r = query.order_by(Report.created_at.desc()).first()
-    if not r:
-        query = filter_reports_query(
-            db.query(Report).filter(Report.status == "待复核"), current_user
-        )
-        r = query.order_by(Report.created_at.desc()).first()
-    return {"report_id": str(r.id) if r else None}
+
+    return CurrentAuditingOut(
+        report_id=str(r.id) if r else None,
+        in_progress_count=in_progress_count,
+        pending_review_count=pending_review_count,
+    )
 
 
 @router.get("/reports/period-years")
@@ -308,7 +315,14 @@ async def get_report(
     r = require_report_access(db, current_user, report_id)
 
     issue_counts = _count_issues(r.id, db)
-    return _report_to_out(r, issue_counts)
+    session = (
+        db.query(AuditSession)
+        .filter(AuditSession.report_id == r.id)
+        .order_by(AuditSession.started_at.desc())
+        .first()
+    )
+    verdict = session.robot_verdict if session else None
+    return _report_to_out(r, issue_counts, audit_verdict=verdict)
 
 
 @router.get("/reports/{report_id}/content", response_model=ReportContentOut)

@@ -1,10 +1,10 @@
 """报告接口测试"""
 
 import uuid
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 
-from app.models.models import Fund, Report
-from tests.conftest import seed_fund, seed_report, seed_issue
+from app.models.models import AuditSession, Fund, Report
+from tests.conftest import seed_fund, seed_report, seed_issue, seed_user
 
 
 class TestListReports:
@@ -205,6 +205,32 @@ class TestReportDetail:
         data = resp.json()
         assert data["id"] == str(report.id)
         assert data["report_type"] == "季报"
+
+    def test_get_report_audit_verdict_returns_latest_session(self, client, db):
+        """GET /reports/{id} 返回最近一次的 robot_verdict"""
+        user = seed_user(db, username="verdict_tester")
+        fund = seed_fund(db)
+        report = seed_report(db, fund, status="待复核")
+        old = AuditSession(
+            id=uuid.uuid4(),
+            report_id=report.id,
+            operator=user.id,
+            robot_verdict="旧",
+            started_at=datetime.now(timezone.utc) - timedelta(hours=2),
+        )
+        new = AuditSession(
+            id=uuid.uuid4(),
+            report_id=report.id,
+            operator=user.id,
+            robot_verdict="新",
+            started_at=datetime.now(timezone.utc) - timedelta(hours=1),
+        )
+        db.add_all([old, new])
+        db.commit()
+
+        resp = client.get(f"/api/reports/{report.id}")
+        assert resp.status_code == 200
+        assert resp.json()["audit_verdict"] == "新"
 
     def test_get_nonexistent(self, client):
         """不存在的报告返回 404"""
