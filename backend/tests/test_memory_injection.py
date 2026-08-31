@@ -26,7 +26,11 @@ class TestTextAuditInjection:
             report_type="",
             revision=0,
             dimensions=[],
-            section_requirements=[],
+            # 清单式审核（Task 8 起）：无匹配 section_requirement 的章节跳过 LLM，
+            # 故此处必须给 sec1 配一条清单项才能走到记忆注入断言
+            section_requirements=[
+                SimpleNamespace(code="sec1", name="风险提示", content="应包含风险提示")
+            ],
             banned_words=[],
             prompt_segments={},
             exec_params={},
