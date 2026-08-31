@@ -16,14 +16,13 @@ report_type) 对齐；非 dimension_extra 片段 dimension_code 一律为 ""。
 exec_params 由调用方（text_auditor，Task 5）消费（如 section_max_chars 截断），
 本模块不读取，仅作为快照的一部分随带。
 
-章节 prompt 固定七段顺序（spec §4.2）：
+章节 prompt 固定六段顺序（spec §4.2）：
   1. role_instruction（可编辑片段）
   2. 维度列表（锁定标题 + 快照维度；每个维度后可跟其 dimension_extra）
-  3. 禁用词列表（锁定标题 + 快照禁用词）
-  4. 安全约束（代码锁定）
-  5. 章节标题/正文注入（代码锁定）
-  6. 章节专属要求（锁定标题 + section_id 精确匹配；无命中回落通用提示）
-  7. JSON schema + confidence 约定（代码锁定）
+  3. 安全约束（代码锁定）
+  4. 章节标题/正文注入（代码锁定）
+  5. 章节专属要求（锁定标题 + section_id 精确匹配；无命中回落通用提示）
+  6. JSON schema + confidence 约定（代码锁定）
 """
 
 from __future__ import annotations
@@ -234,13 +233,7 @@ def build_section_prompt(
                 )
         parts.append("\n".join(dim_lines))
 
-    # 3. 禁用词列表（锁定标题 + 快照禁用词；为空则整段省略）
-    if snapshot.banned_words:
-        word_lines = [BANNED_WORD_LIST_TITLE]
-        word_lines.extend(f"- {w.name}（{w.content}）" for w in snapshot.banned_words)
-        parts.append("\n".join(word_lines))
-
-    # 4. 安全约束（代码锁定）
+    # 3. 安全约束（代码锁定）
     parts.append(SAFETY_CONSTRAINT)
 
     # 5. 章节标题/正文注入（代码锁定格式）

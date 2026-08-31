@@ -72,8 +72,8 @@ def llm_api_key(monkeypatch):
     monkeypatch.setattr(text_auditor.settings, "LLM_API_KEY", "test-key")
 
 
-async def test_prompt_contains_configured_banned_word(llm_api_key):
-    """快照中配置的禁用词（非内置词）必须出现在章节审核 prompt 中。"""
+async def test_prompt_does_not_contain_configured_banned_word(llm_api_key):
+    """快照中配置的禁用词不再出现在章节审核 prompt 中，改由正则命中。"""
     snapshot = _make_snapshot(
         banned_words=(
             BannedWordItem("保本", "保本", "暗示保本保收益，禁止使用", 1),
@@ -87,8 +87,57 @@ async def test_prompt_contains_configured_banned_word(llm_api_key):
 
     assert issues == []
     assert len(client.prompts) == 1
-    assert "保本" in client.prompts[0]
-    assert "暗示保本保收益" in client.prompts[0]
+    assert "保本" not in client.prompts[0]
+    assert "暗示保本保收益" not in client.prompts[0]
+
+
+async def test_banned_word_hit_emitted_without_chapter_llm(llm_api_key):
+    """章节正文含禁用词时，不依赖章节 LLM 直接产出命中项。"""
+    snapshot = _make_snapshot(
+        banned_words=(
+            BannedWordItem("保本", "保本", "暗示保本保收益，禁止使用", 1),
+        ),
+    )
+    client = FakeLLMClient()
+
+    issues = await run_text_audit(
+        sections=[{
+            "id": "sec1",
+            "title": "重要提示",
+            "full_text": "本产品保本保收益，投资有风险。" * 5,
+        }],
+        snapshot=snapshot,
+        llm_client=client,
+    )
+
+    assert len(issues) == 1
+    assert issues[0]["rule_code"] == "保本"
+    assert issues[0]["section_id"] == "sec1"
+    assert "保本" in issues[0]["description"]
+    assert issues[0]["confidence"] == 1.0
+    assert issues[0]["dimension"] == "text_compliance"
+
+
+async def test_banned_word_hits_returned_when_llm_key_missing(monkeypatch):
+    """LLM_API_KEY 缺失时，禁用词正则命中仍返回。"""
+    monkeypatch.setattr(text_auditor.settings, "LLM_API_KEY", "")
+    snapshot = _make_snapshot(
+        banned_words=(
+            BannedWordItem("保本", "保本", "暗示保本保收益，禁止使用", 1),
+        ),
+    )
+
+    issues = await run_text_audit(
+        sections=[{
+            "id": "sec1",
+            "title": "重要提示",
+            "full_text": "本产品保本保收益，投资有风险。" * 5,
+        }],
+        snapshot=snapshot,
+    )
+
+    assert len(issues) == 1
+    assert issues[0]["rule_code"] == "保本"
 
 
 async def test_same_snapshot_for_section_and_cross_check(llm_api_key, monkeypatch):
@@ -141,9 +190,6 @@ def test_builtin_snapshot_prompt_parity():
         assert key in prompt
     # confidence 约定
     assert "confidence 为你对这条问题的确信程度" in prompt
-    # 禁用词
-    assert "保证" in prompt
-    assert "稳赚" in prompt
 
     # 内置 sec7 必须等于附录 A，而不是旧 _SECTION_AUDIT_RULES["sec7"]
     sec7_prompt = build_section_prompt(snapshot, "sec7", "第七节", "正文内容")

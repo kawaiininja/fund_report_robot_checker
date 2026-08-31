@@ -19,6 +19,7 @@ from app.main import app
 from app.models.models import ConfigChangeLog, TextAuditRule
 from app.services.rule_version_service import get_current_ruleset_revision
 from app.services import text_audit_config_service
+from app.services.text_audit_config_service import get_snapshot
 from tests.conftest import _TestingSessionLocal, seed_user
 
 BASE = "/api/text-audit-config"
@@ -769,7 +770,8 @@ class TestPreviewAndReload:
         assert body["section_id"] == "sec3"
         assert "revision" in body
 
-    def test_preview_reflects_saved_banned_word(self, rule_admin_client, db):
+    def test_preview_does_not_reflect_saved_banned_word(self, rule_admin_client, db):
+        """禁用词已改为正则扫描，不再注入 preview prompt；快照仍应包含该词。"""
         _seed_dimension(db)  # 保证快照从 DB 构建（维度非空）
         text_audit_config_service.invalidate()
 
@@ -779,7 +781,9 @@ class TestPreviewAndReload:
         _create_banned_word(rule_admin_client, code="稳赢")
 
         resp = rule_admin_client.get(f"{BASE}/preview-prompt?section_id=sec1")
-        assert "稳赢" in resp.json()["prompt"]
+        assert "稳赢" not in resp.json()["prompt"]
+        # 快照仍收录新禁用词，供正则扫描使用
+        assert "稳赢" in [w.code for w in get_snapshot("").banned_words]
 
     def test_reload_ok(self, rule_admin_client, db):
         resp = rule_admin_client.post(f"{BASE}/reload")
