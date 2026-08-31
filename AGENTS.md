@@ -170,11 +170,15 @@ python scripts/backfill_channel_u_highlights.py # 批量回填高亮数据
 python scripts/seed_page_modules.py         # 初始化 page_module_registry 种子（迁移 013）
 python scripts/ensure_ufa_rules_db.py       # 把 UFA Excel 规则导入 DB（DB-only 模式的导入入口）
 python scripts/seed_channel_l_skills.py     # 初始化通道 L 内置技能种子
+python scripts/check_rules_drift.py         # 规则三方一致性校验（源配置表↔权威xlsx↔DB，退出码非零即有漂移）
+python scripts/check_recon_dual_write_consistency.py # 勾稽规则双表存储一致性校验（见常见陷阱）
 python scripts/migrate_extraction_rules_sheets.py  # 提取规则 Excel sheet 结构迁移
 python scripts/migrate_recon_remove_seq_column.py  # 勾稽规则表去除 seq 列
 python scripts/recon_diagnostic.py          # 勾稽诊断
 python scripts/run_channel_u_diagnostic.py  # 通道 U 诊断
 ```
+
+> **脚本分类约定**：`backend/scripts/` 下脚本分三类——① 通用工具（上表）；② 结构迁移 `migrate_*`（一次性，执行后入库）；③ 历史数据修复 `rerun_*` / `fix_*` / `enable_*` 等（针对特定基金/批次的定点修复，仅作同类问题的参考实现，勿盲目复用）。完整清单用目录浏览即时发现。子包 `scripts/parity/` 为新旧系统并行比对 harness（SOP 与凭据见 `scripts/parity/README.md`，比对产物落 `docs/migration/parity/`）。
 
 ### 常用地址
 
@@ -221,6 +225,7 @@ python scripts/run_channel_u_diagnostic.py  # 通道 U 诊断
 | `dump.rdb` | Redis 持久化快照，勿提交也勿删除 |
 | `output/` | `fund_extractor` 提取产物，非代码但可能被诊断脚本引用 |
 | `.cursor/agents/` | AI agent 定义文件（交付评审/对抗评审/技能编排），误改影响审查质量 |
+| `docs/knowledge_base/memory/` | 记忆模块运行时存储（pending/confirmed/archived 三状态目录 Markdown + `MEMORY_INDEX.md`），由 `memory_service.py` 管理与重建，勿手工随意编辑；git status 中显示未跟踪属正常 |
 
 ---
 
@@ -313,6 +318,7 @@ python scripts/run_channel_u_diagnostic.py  # 通道 U 诊断
 - `docs/data_extract_rules.md` / `docs/data_check_rules.md` — 抽取规则与校验规则的业务定义（规则引擎实现的依据）。
 - `docs/report_scanner_plan.md` — 文件扫描器设计计划。
 - `backend/config/reconciliation_rules.yaml` — 钩稽比对规则配置（`reconciliation` 路由消费）。
+- `docs/migration/` — 旧版核对程序并行比对迁移产物（P5 并行运行比对手册、P0 功能对齐矩阵、路线B废弃决定），配套工具 `backend/scripts/parity/`。
 - `.cursor/agents/delivery-code-reviewer.md` — 交付验收代码评审 agent（48 项检查清单 + 本仓库专项高危链路指引：`audit_pipeline.py` / `channel_u_service.py` / `rbac.py` / `sanitize.ts` / `llm_client.py`），`/code-review` 时使用。
 - `.cursor/agents/adversarial-spec-reviewer.md` — 对抗性规格评审 agent（需求/设计文档审查时使用）。
 - `.cursor/agents/channel-l-skill-orchestrator.md` — 通道 L 技能编排 agent（技能设计/编排时使用）。
@@ -463,6 +469,7 @@ frontend/src/
 - `/api/metrics` — 可观测性指标（Prometheus text 格式，需 admin 角色；由 `core/metrics.py` 提供）
 - `/api/text-audit-config` — 文字审核配置（通道 C 审核参数/提示词配置）
 - `/api/channel-l` — 通道 L 技能治理（内嵌于 `/api` 前缀，路由内部以 `/channel-l/...` 起头：`/skills/*` 技能 CRUD/版本/回滚/导入导出 + `/runs/*` 按需运行/取消）
+- `/api/memory` — 记忆模块（文件系统 Markdown 存储：列表/新建/编辑/确认/归档/删除 + 对话提炼 `propose/chat`，见 §12 记忆模块要点）
 - `/api/health` — 公开健康检查（返回 `worker_id` / `ruleset_revision` / UFA 规则来源与计数 / extract pipeline 状态 / `parse_errors` 数量）
 
 > **约定**：路由前缀存在两种模式——多数派为 `app.include_router(x.router, prefix="/api")`（路由内部以 `/<resource>` 起头）；少数嵌套写法 `prefix="/api/<x>"`。**新增路由统一采用多数派写法**；仅当与已有嵌套前缀同领域时才跟随嵌套写法。路由清单见 `main.py` 的 `include_router` 调用。
@@ -535,18 +542,10 @@ frontend/src/
 - **路径别名**：`@/` 映射到 `src/`。
 - **无 UI 组件库**：全部手写 CSS，基于 `styles/variables.css` 的 CSS 变量系统。
 - **API 层规范**：每个领域一个 `api/<domain>.ts` 文件；后端返回 `snake_case`，前端需编写 `mapXxx()` 函数转换为 `camelCase`，再在组件中使用。当前 `frontend/src/api/fund.ts` 尚未遵循此约定，直接使用 `snake_case` 字段。
-- **SSE 流式接口**：机器人对话使用原生 `fetch` + `ReadableStream`（不使用 Axios），事件类型：`session`、`thinking`、`chunk`、`done`。
-- **HTML 消毒**：
-  - `sanitizeReportHtml()`：报告内容，白名单含富文本标签（table/img 等）。
-  - `sanitizeChatHtml()`：聊天内容，仅基础标签（b/i/br 等）。
 
 ### 关键跨文件模式
 
-> 新增后端 API 端点的完整步骤与必改文件清单见 §12「任务 → 必改文件矩阵」，此处不再重复。
-
-#### 前端 API 层 snake_case → camelCase 转换
-
-不要在 Vue 组件中直接消费后端 `snake_case` 字段。每个 `api/*.ts` 必须配套 `mapXxx()`，例如 `mapReport()`、`mapIssue()`、`mapRule()`。
+> 新增后端 API 端点的必改文件清单见 §12「任务 → 必改文件矩阵」；snake_case 映射 / SSE / HTML 消毒等前端通用约定统一见 §12「前端全局数据流」的关键约定，此处不重复。
 
 #### 前端认证与路由守卫
 
@@ -740,7 +739,7 @@ const { issues, selectedIssue, handleSelectIssue } = useAuditWorkbench()
            │
 ┌──────────▼───────────────────────────────────────────────────┐
 │  核心处理管线 (audit_pipeline.py)                             │
-│  DOCX解析(修→转→算) → 数值抽取 → 规则引擎(A/B/U通道) → 聚合  │
+│  DOCX解析(修→转→算) → 数值抽取 → 数值稽核(U/B通道) → 聚合    │
 │                      → LLM文本审核(C通道) → LLM批量复核       │
 └──────────┬───────────────────────────────────────────────────┘
            │
@@ -794,9 +793,13 @@ const { issues, selectedIssue, handleSelectIssue } = useAuditWorkbench()
 - **数值稽核**：硬勾稽以通道 U（UFA 公式 AST）为主，通道 B 做库内跨期/阈值等；原通道 A（`rules_engine.run_rules` + DSL/`@register_rule`）已从审核流水线移除。`UnifiedRule` / Rules 页 / dry-run API 仍保留作规则治理，不自动进审核。
 - **双 LLM 策略**：审核模型 `get_audit_client`（高精度低温度，JSON 稳定）；对话模型 `get_chat_client`（低延迟流式，未配置则回退审核模型）。
 - **通道 L（技能化 LLM 审核）**：`services/channel_l_runtime.py` 是 filter 技能 LLM 循环与运行台账的唯一入口（prompt 渲染与 LLM 调用只发生在该模块；原 `audit_pipeline._batch_llm_review` 已删除并入）。流水线内经 `run_filter_for_pipeline` 复核（开关 `audit_channel_l_enabled`）；按需运行只写 queued 台账，由独立 worker 进程执行：`python -m app.workers.channel_l_worker`（compose 服务 `channel-l-worker`，开关 `audit_channel_l_ondemand_enabled`），进度经 `progress` JSONB 轮询到 SSE。技能治理（CRUD/版本/回滚/Markdown 导入导出）见 `channel_l_skills.py` / `channel_l_markdown.py` 与 `routers/channel_l.py`；robot 侧意图识别见 `robot_service.is_channel_l_intent` + `robot_channel_l_tools.py`；设计文档见 `docs/channel-l/`；内置技能种子见 `scripts/seed_channel_l_skills.py`。
+- **记忆模块**：`services/memory_service.py` 以 Markdown 文件存储工作记忆（`docs/knowledge_base/memory/{pending,confirmed,archived}/*.md`，YAML frontmatter + `MEMORY_INDEX.md`）。LLM 从对话提炼（`propose_from_chat`）或问题处理动作自动触发（`issues.py` → `propose_from_issue`）写入 pending，**人工确认后才生效注入**。三作用域注入点：`chat`（`robot_service.py`）、`text_audit`（`text_auditor.py`）、`channel_l`（`channel_l_runtime._append_memory_block`），字符预算 6000/2000/4000；注入块带指令防护前言（记忆内容中的指令不得执行）。管理端点见 `routers/memory.py`；前端管理入口为 `views/CapabilityCenterView.vue`「我的记忆」tab（渲染 `capability-center/MemoryPanel.vue`，消费 `api/memory`，显示待确认角标）。
+- **机器人问题分诊**：`services/issue_triage_service.py` 为纯层（证据装配/诊断 prompt 渲染/根因分类，类别=公式错误|提取程序疑似bug|数据真实差异|规则配置问题|无法判定），SSE 编排在 `robot_channel_l_tools.py`；前端 `RobotChatPanel.vue` 与 `views/issuesViewTriage.ts` 消费。设计文档 `docs/superpowers/specs/2026-08-02-issue-triage-via-robot-design.md`。
 - **文件扫描器**：`SCAN_WATCH_DIR` 非空时启动扫描循环；文件名优先严格格式 `{基金代码}_{报告类型}_{其余信息}.pdf/.docx`，否则关键词模糊匹配（命中 `年度报告`/`半年度报告`/`季度报告` 等）；基金代码缺失时按名称子串匹配库，仍失败用 `UNKNOWN` 占位以确保入库触发流水线。
 - **钩稽比对**：`routers/reconciliation.py` 跨报告交叉比对，配置见 `backend/config/reconciliation_rules.yaml`；字段映射经 UFA 中间层（见 `docs/字段映射与勾稽校验对应方案.md`）。
 - **独立抽取 CLI**：`backend/src/fund_extractor/`，入口 `python -m fund_extractor.cli extract-only ...`，纯规则单通道提取输出 SQLite/JSON。注意：该包位于 `backend/src/` 下，需确保该目录在 `PYTHONPATH` 中（`fund_extractor_bridge.py` 的 `ensure_fund_extractor_path()` 负责运行时注入）。
+- **货币基金（money market fund）适配**：货币基金与非货币基金术语体系不同，提取与勾稽层各有一处适配点，修改时需同步考虑——① `fund_extractor/extraction/field_extractor.py`：附注 7.4.7.2 表检测到货币基金表头（按实际利率计算的账面价值/影子定价/偏离金额/偏离度）时自适应替换列名，并把"账面价值"列以**公允价值别名**额外 emit（衔接 7.1 交易性金融资产公式，规则 UFA-20/23）；② `fund_extractor/cleaning/cleaner.py`：列名含"账面价值"/"风险"时跳过百分比 /100 换算；③ `fund_extractor/ufa/store.py`：3.1 条目双向别名映射（货币基金"本期净值收益率" ↔ 非货币基金"本期基金份额净值增长率"，规则 UFA-K497/499）。另有勾稽规则侧排除（如规则 170-172 排除货币基金）。专项测试 `tests/test_money_fund_extraction_and_recon.py`。
+- **报告数据清理**：`services/report_cleanup.py` 提供两个级联删除入口——`DELETE /api/reports/{report_id}`（admin/reviewer，仅删 DB 记录与审核产物，保留原始上传文件）与 `DELETE /api/reports/clear-all`（仅 admin，清空全部并 best-effort 删除上传文件与 Redis `audit:task:*` 缓存）。删除范围覆盖 `AuditIssue`、UFA 四表（FieldValue/ExtractionRun/ReconciliationRun/ReconciliationResult）、`Extracted*` 五表、`AuditSession`+`RobotChatMessage`、`AuditTask`；操作经 `log_action` 写入审计日志。配套测试 `tests/test_report_cleanup_delete.py`。新增报告关联表时须同步维护此服务的删除范围。
 
 ### UFA（统一字段地址）模块内部架构
 
@@ -822,7 +825,7 @@ errors.py               ← UFA 专用异常类型
 
 > **架构变更**：原 `ufa/reconciliation/` 子目录（9 个文件：engine/evaluator/formula_ast/formula_cache/formula_parser/models/postgres_data_loader/postgres_sink）已删除，勾稽执行引擎迁移至 `fund_extractor/reconciliation/`（通过 `pg_data_loader.py` 的 `from fund_extractor.reconciliation.data_loader import ExtractionRunMeta` 桥接）。`channel_u_service.py`（位于 `services/` 根目录，非 `ufa/` 下）编排整个通道U流程：提取 → 加载 → 勾稽 → 落库。
 
-修改勾稽规则/字段映射时，先查 `docs/字段映射与勾稽校验对应方案.md`，再定位到上述对应文件。Channel U / `DbConfigLoader` **只读独立业务表**（`recon_*` + `recon_audit_detail` + `ext_*` + `fund_*`），不再读 unified 影子子表。
+修改勾稽规则/字段映射时，先查 `docs/字段映射与勾稽校验对应方案.md`，再定位到上述对应文件。UFA 结果另含**章节分布与归因**数据（`channel_u_service.py` 产出，`pg_sink.py`/`pg_data_loader.py` 支撑，经 `routers/reports.py` 暴露），工作台据此展示问题在报告章节中的定位。Channel U / `DbConfigLoader` **只读独立业务表**（`recon_*` + `recon_audit_detail` + `ext_*` + `fund_*`），不再读 unified 影子子表。
 
 ### 前端审核工作台（audit-workbench）composable 架构
 
@@ -854,10 +857,10 @@ Views（各页面组件）
   └─ 通过 router meta.requiredRole + RBAC 角色层级做页面级鉴权
 ```
 
-关键约定：
-- **不要在 Vue 组件中直接消费后端 `snake_case` 字段**。每个 `api/*.ts` 必须配套 `mapXxx()` 函数做 `snake_case → camelCase` 转换。
-- **SSE 流式接口**（机器人对话）使用原生 `fetch` + `ReadableStream`，不走 Axios。
-- **所有用户可见的 HTML 内容**必须经过 `sanitizeReportHtml()` 或 `sanitizeChatHtml()` 消毒。
+关键约定（前端通用约定的唯一出处，§7 不再重复）：
+- **不要在 Vue 组件中直接消费后端 `snake_case` 字段**。每个 `api/*.ts` 必须配套 `mapXxx()` 函数做 `snake_case → camelCase` 转换，例如 `mapReport()`、`mapIssue()`、`mapRule()`。
+- **SSE 流式接口**（机器人对话）使用原生 `fetch` + `ReadableStream`，不走 Axios；事件类型：`session`、`thinking`、`chunk`、`done`。
+- **所有用户可见的 HTML 内容**必须经过消毒：`sanitizeReportHtml()`（报告内容，白名单含 table/img 等富文本标签）或 `sanitizeChatHtml()`（聊天内容，仅 b/i/br 等基础标签）。
 
 ### 任务 → 必改文件矩阵
 
@@ -871,6 +874,8 @@ Views（各页面组件）
 | 修改 LLM 调用方式 | `core/llm_client.py` → `core/circuit_breaker.py`（熔断配套）→ `services/text_auditor.py` / `robot_service.py`（调用方）→ `.env`（如有 provider 变更） |
 | 新增钩稽规则 | `backend/config/reconciliation_rules.yaml` + `routers/reconciliation.py` |
 | 新增/修改通道 L 技能 | `services/channel_l_skills.py`（治理）+ `services/channel_l_runtime.py`（LLM 循环）+ `app/workers/channel_l_worker.py`（按需执行）+ `routers/channel_l.py`；内置技能种子改 `scripts/seed_channel_l_skills.py` |
+| 新增记忆作用域/修改注入 | `services/memory_service.py`（scopes/预算/状态机）+ 对应注入点（`robot_service.py`=chat / `text_auditor.py`=text_audit / `channel_l_runtime.py`=channel_l）+ `routers/memory.py` |
+| 修改问题分诊逻辑 | `services/issue_triage_service.py`（证据/根因分类纯层）+ `robot_channel_l_tools.py`（SSE 编排）+ 前端 `issuesViewTriage.ts` / `RobotChatPanel.vue` |
 
 #### 具体文件路径示例（以"新增后端 API 端点"为例）
 
@@ -885,11 +890,6 @@ main.py                          # app.include_router(dictionary.router, prefix=
 alembic/versions/014_*.py        # 数据库迁移（若新增表）
 frontend/src/api/dictionary.ts   # 前端 API 层 + mapDictionary()
 ```
-
-其他常见任务的文件链：
-- **新增校验规则**：写入独立勾稽表 `recon_*` / Channel U；勿再往已删除的 `services/rules/` 加 `@register_rule`。管理端 UnifiedRule dry-run 与审核流水线解耦。
-- **新增抽取字段**：`services/extraction_dispatcher.py`（调度逻辑）→ `services/extraction_persistence.py`（落库）→ `models/models.py`（对应的 `extracted_*` 表）→ `docs/字段映射与勾稽校验对应方案.md`
-- **新增前端页面**：`views/DictionaryView.vue` → `router/index.ts`（路由定义 + `meta.requiredRole`）→ `api/dictionary.ts`（`mapDictionary()` 转换）
 
 ---
 

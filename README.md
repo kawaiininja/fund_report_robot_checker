@@ -143,7 +143,7 @@ docker-compose down -v       # 停止容器并删除数据卷（清空数据库�
 | `LLM_CHAT_API_BASE` | 对话模型 API 地址（空则用审核模型） | 空 |
 | `LLM_CHAT_MODEL` | 对话模型名称（空则用审核模型） | 空 |
 | `JWT_SECRET` | JWT 签名密钥 | `dev-secret-change-in-production` |
-| `UPLOAD_DIR` | 上传文件存储目录 | `/tmp/audit-uploads` |
+| `UPLOAD_DIR` | 上传文件存储目录（**禁止指向 /tmp 等系统临时目录**，会被 OS 清理导致源文件丢失） | `~/.audit-uploads` |
 | `SCAN_WATCH_DIR` | 自动扫描监控目录（空则不启用） | 空 |
 | `APP_DEBUG` | 调试模式 | `false` |
 
