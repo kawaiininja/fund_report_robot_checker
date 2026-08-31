@@ -24,7 +24,6 @@
 import asyncio
 import logging
 import re
-from dataclasses import replace
 
 from ..core.config import settings
 from ..core.llm_client import get_llm_client, LLMClient, LLMClientError
@@ -72,12 +71,16 @@ def parse_checklist_items(raw_items: list[dict], allowed_codes: set[str]) -> lis
         except (ValueError, TypeError):
             confidence = 0.8
 
+        severity = item.get("severity", "warning")
+        if severity not in _VALID_SEVERITIES:
+            severity = "warning"
+
         results.append(
             {
                 "rule_code": code,
                 "quote": (item.get("quote") or "").strip(),
                 "confidence": confidence,
-                "severity": item.get("severity", "warning"),
+                "severity": severity,
             }
         )
     return results
@@ -98,8 +101,7 @@ async def run_text_audit(
         sections: 章节列表（StructuredSection 的 dict 形式）
         extracted_data: LLM 提取的结构化数据（辅助审核）
         snapshot: 文字审核配置快照；本次审核所有章节 + 交叉审核共用
-        dimensions: 审核维度过滤；None/空 表示快照内全部启用维度，
-            显式给出时章节审核 prompt 仅包含这些维度
+        dimensions: 已废弃；保留参数仅兼容旧调用，不再影响 prompt
         llm_client: LLM 客户端
 
     Returns:
@@ -151,17 +153,6 @@ async def run_text_audit(
     if settings.LLM_API_KEY:
         client = llm_client or get_llm_client()
 
-        # 维度过滤：显式给出 dimensions 时，章节审核 prompt 仅含请求的维度
-        # （交叉审核 prompt 不含维度列表，仍用原快照）
-        if dimensions:
-            requested = set(dimensions)
-            section_snapshot = replace(
-                snapshot,
-                dimensions=tuple(d for d in snapshot.dimensions if d.code in requested),
-            )
-        else:
-            section_snapshot = snapshot
-
         exec_params = snapshot.exec_params
         section_max_chars = int(exec_params.get("section_max_chars", _DEFAULT_SECTION_MAX_CHARS))
         section_timeout_sec = float(exec_params.get("section_timeout_sec", _DEFAULT_SECTION_TIMEOUT_SEC))
@@ -184,7 +175,7 @@ async def run_text_audit(
                         _audit_single_section(
                             client, section_id, section_title, full_text,
                             extracted_data,
-                            snapshot=section_snapshot,
+                            snapshot=snapshot,
                             max_chars=section_max_chars,
                             llm_timeout_sec=llm_call_timeout_sec,
                         ),

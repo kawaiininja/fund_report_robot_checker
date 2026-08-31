@@ -214,6 +214,38 @@ async def test_checklist_unknown_code_dropped(llm_api_key):
 
 
 @pytest.mark.asyncio
+async def test_checklist_invalid_severity_normalizes_to_warning(llm_api_key):
+    """LLM 返回无效 severity 时，清单项 issue 统一降级为 warning。"""
+    snapshot = _snapshot(
+        section_requirements=(
+            SectionRequirementItem("sec4-risk", "风险提示", "必须披露市场风险", 1),
+        ),
+    )
+    client = FakeLLMClient(
+        {
+            "items": [
+                {
+                    "code": "sec4-risk",
+                    "violated": True,
+                    "quote": "本基金投资于证券市场，受宏观经济影响",
+                    "confidence": 0.9,
+                    "severity": "critical",
+                },
+            ]
+        }
+    )
+
+    issues = await run_text_audit(
+        sections=[_section("sec4-risk")],
+        snapshot=snapshot,
+        llm_client=client,
+    )
+
+    assert len(issues) == 1
+    assert issues[0]["severity"] == "warning"
+
+
+@pytest.mark.asyncio
 async def test_cross_check_issue_requires_quote_and_fixed_code(llm_api_key):
     """交叉审核 issue 必须有 quote，rule_code 固定为 TEXT-CROSS-001。"""
     snapshot = _snapshot()

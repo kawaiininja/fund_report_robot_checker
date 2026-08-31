@@ -409,63 +409,6 @@ async def test_llm_filter_failure_drops_c_but_keeps_numeric(db, monkeypatch, bin
 @pytest.mark.asyncio
 async def test_non_c_confirmed_false_not_persisted(db, monkeypatch, bind_pipeline_db):
     """回归：非 C 候选在 L 成功返回 confirmed=false 时不应入库。"""
-    report, session = _make_report_with_session(db)
-    db.add(SystemConfig(key="audit_channel_u_enabled", value="false"))
-    db.add(SystemConfig(key="audit_channel_b_enabled", value="false"))
-    db.add(SystemConfig(key="audit_channel_l_enabled", value="true"))
-
-    # 为候选创建匹配的 Rule 行，确保 persist 路径能解析 rule_id
-    rule = Rule(id=uuid.uuid4(), code="DB-COMPLETE-001", name="数值规则", enabled=True)
-    db.add(rule)
-    db.commit()
-
-    monkeypatch.setattr(ap.settings, "LLM_API_KEY", "sk-test")
-
-    async def fake_run_filter_for_pipeline(*args, **kwargs):
-        return [None]
-
-    monkeypatch.setattr(channel_l_runtime, "run_filter_for_pipeline", fake_run_filter_for_pipeline)
-
-    await ap.run_audit_pipeline(
-        task_id=str(uuid.uuid4()),
-        report_id=str(report.id),
-        session_id=str(session.id),
-        audit_only=True,
-    )
-
-    issues = db.query(AuditIssue).filter(AuditIssue.report_id == report.id).all()
-    assert len(issues) == 0
-
-
-@pytest.mark.asyncio
-async def test_non_c_llm_failed_keeps_persist(db, monkeypatch, bind_pipeline_db):
-    """回归：非 C 候选在 L filter 抛错时保持原行为，仍应入库。"""
-    report, session = _make_report_with_session(db)
-    db.add(SystemConfig(key="audit_channel_u_enabled", value="false"))
-    db.add(SystemConfig(key="audit_channel_b_enabled", value="false"))
-    db.add(SystemConfig(key="audit_channel_l_enabled", value="true"))
-
-    rule = Rule(id=uuid.uuid4(), code="DB-COMPLETE-001", name="数值规则", enabled=True)
-    db.add(rule)
-    db.commit()
-
-    monkeypatch.setattr(ap.settings, "LLM_API_KEY", "sk-test")
-
-    async def failing_run_filter_for_pipeline(*args, **kwargs):
-        raise RuntimeError("LLM filter failed")
-
-    monkeypatch.setattr(channel_l_runtime, "run_filter_for_pipeline", failing_run_filter_for_pipeline)
-
-    await ap.run_audit_pipeline(
-        task_id=str(uuid.uuid4()),
-        report_id=str(report.id),
-        session_id=str(session.id),
-        audit_only=True,
-    )
-
-@pytest.mark.asyncio
-async def test_non_c_confirmed_false_not_persisted(db, monkeypatch, bind_pipeline_db):
-    """回归：非 C 候选在 L 成功返回 confirmed=false 时不应入库。"""
     report, session = _make_report_with_session(
         db,
         sections=[

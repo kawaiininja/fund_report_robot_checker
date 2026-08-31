@@ -223,7 +223,7 @@ def _render_checked(segment_key: str, template: str, values: dict[str, str]) -> 
 def build_checklist_section_prompt(
     snapshot: TextAuditSnapshot, section_id: str, title: str, text: str
 ) -> str:
-    """组装单章节清单式审核 prompt（固定六段顺序）。
+    """组装单章节清单式审核 prompt（固定五段顺序）。
 
     与 ``build_section_prompt`` 的区别：
       - 以 ``section_requirements`` 中 ``code == section_id`` 的条目作为审核清单
@@ -260,7 +260,7 @@ def build_checklist_section_prompt(
 def build_section_prompt(
     snapshot: TextAuditSnapshot, section_id: str, title: str, text: str
 ) -> str:
-    """组装单章节审核 prompt（固定七段顺序）。"""
+    """组装单章节审核 prompt（固定六段顺序）。"""
     parts: list[str] = []
 
     # 1. role_instruction（可编辑片段）
@@ -292,10 +292,10 @@ def build_section_prompt(
     # 3. 安全约束（代码锁定）
     parts.append(SAFETY_CONSTRAINT)
 
-    # 5. 章节标题/正文注入（代码锁定格式）
+    # 4. 章节标题/正文注入（代码锁定格式）
     parts.append(f"## 待审核章节\n标题：{title}\n内容：\n{text}")
 
-    # 6. 章节专属要求（锁定标题 + section_id 精确匹配；不命中回落通用提示）
+    # 5. 章节专属要求（锁定标题 + section_id 精确匹配；不命中回落通用提示）
     matched = [r for r in snapshot.section_requirements if r.code == section_id]
     rule_lines = [SECTION_RULES_TITLE]
     if matched:
@@ -304,7 +304,7 @@ def build_section_prompt(
         rule_lines.append(f"- {GENERIC_SECTION_REQUIREMENT}")
     parts.append("\n".join(rule_lines))
 
-    # 7. JSON schema + confidence 约定（代码锁定）
+    # 6. JSON schema + confidence 约定（代码锁定）
     parts.append(SECTION_JSON_SCHEMA)
 
     return "\n\n".join(parts)

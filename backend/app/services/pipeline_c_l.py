@@ -62,7 +62,7 @@ def c_rule_description(candidate) -> str:
     截断到 1000 字（与 _llm_review_item prompt 预算对齐）。
     """
     l_desc = getattr(candidate, "l_rule_description", None)
-    if l_desc:
+    if l_desc is not None:
         text = str(l_desc)
     else:
         title = getattr(candidate, "title", "") or ""

@@ -1,7 +1,7 @@
 import uuid
 from datetime import date, datetime, timedelta, timezone
 
-from app.models.models import AuditSession, Fund, Report
+from app.models.models import Fund, Report
 
 
 def _fund_report(db, status, created_delta_days, code="000001"):
