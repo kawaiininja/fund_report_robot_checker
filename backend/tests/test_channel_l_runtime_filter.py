@@ -856,6 +856,8 @@ async def test_circuit_open_pipeline_unreviewed_keep(db, llm_key, monkeypatch):
 
 
 async def test_template_path_calls_chat_json_directly(db, llm_key, monkeypatch):
+    # 工作记忆注入与本用例无关：屏蔽记忆块，聚焦模板路径的 system prompt 断言
+    monkeypatch.setattr(rt, "load_memory_block", lambda scope: "")
     fund = seed_fund(db)
     report = seed_report(db, fund)
     ver = _make_filter_version(
