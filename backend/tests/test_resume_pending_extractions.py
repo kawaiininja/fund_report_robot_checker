@@ -175,11 +175,12 @@ async def test_audit_runs_after_extraction_semaphore_released(monkeypatch):
     assert locked_during_audit == [False]
 
 
-async def test_audit_concurrency_capped_by_audit_semaphore(monkeypatch):
-    """审核并发数受 _audit_semaphore 限制"""
-    monkeypatch.setattr(
-        extraction_pipeline, "_audit_semaphore", asyncio.Semaphore(2)
-    )
+async def test_run_audit_with_limit_has_no_outer_semaphore(monkeypatch):
+    """run_audit_with_limit 是 run_audit_pipeline 的透传，不包外层信号量。
+
+    审核并发现在由 audit_pipeline 内部的 _NUMERIC_SEMAPHORE / _CHANNEL_C_SEMAPHORE
+    控制；本入口自身不应再限流。
+    """
     running = 0
     max_running = 0
 
@@ -199,4 +200,4 @@ async def test_audit_concurrency_capped_by_audit_semaphore(monkeypatch):
         )
     )
 
-    assert max_running == 2
+    assert max_running == 5

@@ -126,14 +126,14 @@ def test_current_auditing_skips_foreign_fund_report(db):
         fund_id=fund_ok.id,
         report_type="年报",
         period_end=date(2025, 12, 31),
-        status="审核中",
+        status="待复核",
     )
     r_no = Report(
         id=uuid.uuid4(),
         fund_id=fund_no.id,
         report_type="年报",
         period_end=date(2025, 12, 31),
-        status="审核中",
+        status="待复核",
     )
     db.add_all([r_ok, r_no])
     db.commit()

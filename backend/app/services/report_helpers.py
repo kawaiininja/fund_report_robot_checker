@@ -22,7 +22,7 @@ def make_download_url(report_id) -> str:
     return f"/api/reports/{report_id}/download"
 
 
-def report_to_out(r: Report, issue_counts: dict | None = None) -> ReportOut:
+def report_to_out(r: Report, issue_counts: dict | None = None, audit_verdict: str | None = None) -> ReportOut:
     """ORM 对象 → 输出 DTO。"""
     fund_out = None
     if r.fund:
@@ -47,4 +47,5 @@ def report_to_out(r: Report, issue_counts: dict | None = None) -> ReportOut:
         document_tree=r.parsed_structure.get("document_tree", []) if r.parsed_structure else [],
         issue_summary=summary,
         created_at=r.created_at.isoformat() if r.created_at else None,
+        audit_verdict=audit_verdict,
     )

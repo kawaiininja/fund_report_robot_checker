@@ -32,6 +32,7 @@ const {
   searchVisible, searchText, searchMatches, currentMatchIndex,
   mockMode, loadError, downloading, isRecentReport,
   showSubmitModal, submitting, showVersionHistory, versionHistory,
+  inboxWaitingCount,
   reconLocate,
   compareSources, compareResults, crossPeriods, crossFilter, filteredCrossResults,
   currentFilter, filteredUfaReconciliations, textChecks, ufaSummary, ufaFields,
@@ -132,12 +133,22 @@ function crossReconTagTone(row: { status?: string | null; severity?: string | nu
     <span class="mock-banner__icon">⚠</span>
     <span class="mock-banner__text">
       当前为离线演示数据<template v-if="loadError">（{{ loadError }}）</template>，不代表真实报告内容。
+      <template v-if="inboxWaitingCount > 0">还有 {{ inboxWaitingCount }} 份在审核中。</template>
     </span>
     <button class="mock-banner__retry" @click="retryLoad">重试加载</button>
   </div>
+  <div v-if="auditStore.report?.auditVerdict" class="verdict-banner" role="status">
+    <span class="verdict-banner__icon">📋</span>
+    <span class="verdict-banner__text">
+      复核结论：{{ auditStore.report.auditVerdict }}
+    </span>
+  </div>
   <div v-if="isRecentReport && !mockMode" class="recent-banner" role="status">
     <span class="recent-banner__icon">📋</span>
-    <span class="recent-banner__text">当前无审核中的报告，已加载您最近查看的报告。</span>
+    <span class="recent-banner__text">
+      Inbox 暂无待复核报告，已加载您最近查看的报告。
+      <template v-if="inboxWaitingCount > 0">还有 {{ inboxWaitingCount }} 份在审核中。</template>
+    </span>
   </div>
   <div class="workbench">
     <!-- 左侧目录树 -->
@@ -782,6 +793,21 @@ function crossReconTagTone(row: { status?: string | null; severity?: string | nu
 }
 .recent-banner__icon { font-size: 16px; line-height: 1; }
 .recent-banner__text { flex: 1; }
+
+.verdict-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 16px;
+  margin-bottom: 8px;
+  background: #f0fdf4;
+  color: #166534;
+  border: 1px solid #bbf7d0;
+  border-radius: 8px;
+  font-size: 13px;
+}
+.verdict-banner__icon { font-size: 16px; line-height: 1; }
+.verdict-banner__text { flex: 1; }
 
 /* ===== 三栏布局 ===== */
 .workbench { display: flex; height: calc(100vh - var(--header-height) - 40px); gap: 12px; }

@@ -25,6 +25,7 @@ import { flashIssueTarget, focusIssueHighlight, focusReconLeftItem, getIssueHigh
 import { nextLeftItemIndex } from './reconLocate'
 import type { UfaReconciliationLeftItem } from '@/api/report'
 import { loadMockData } from './mockData'
+import { mapWorkbenchIssueStatus } from './issueStatusMap'
 import {
   LAST_OPENED_REPORT_KEY,
   MOCK_WORKBENCH_REPORT_ID,
@@ -88,6 +89,7 @@ export function useAuditWorkbench() {
   const reportId = ref('')
   const isRecentReport = ref(false)
   const downloading = ref(false)
+  const inboxWaitingCount = ref(0)
 
   // ---- 提交复核 ----
   const showSubmitModal = ref(false)
@@ -493,6 +495,9 @@ export function useAuditWorkbench() {
       try {
         const current = await getCurrentAuditingReport()
         rid = current.reportId || ''
+        if (!rid && current.inProgressCount > 0) {
+          inboxWaitingCount.value = current.inProgressCount
+        }
       } catch {
         rid = ''
       }
@@ -772,7 +777,7 @@ export function useAuditWorkbench() {
   }
 
   async function handleIssueAction(issueId: string, status: string) {
-    await auditStore.handleIssue(issueId, status)
+    await auditStore.handleIssue(issueId, mapWorkbenchIssueStatus(status))
   }
 
   async function startAudit() {
@@ -921,8 +926,16 @@ export function useAuditWorkbench() {
         conclusion: data.conclusion,
         comment: data.comment || undefined,
       })
-      toastFn?.success?.('提交复核成功')
       showSubmitModal.value = false
+
+      const next = await getCurrentAuditingReport()
+      if (next.reportId && next.reportId !== reportId.value) {
+        await router.push({ path: '/audit', query: { reportId: next.reportId } })
+        toastFn?.success?.('提交复核成功，已打开下一份')
+      } else {
+        const extra = next.inProgressCount > 0 ? `还有 ${next.inProgressCount} 份在审核中` : 'Inbox 已空'
+        toastFn?.success?.(`提交复核成功。${extra}`)
+      }
     } catch {
       toastFn?.error?.('提交复核失败')
     } finally {
@@ -936,6 +949,7 @@ export function useAuditWorkbench() {
     searchVisible, searchText, searchMatches, currentMatchIndex,
     mockMode, loadError, reportId, downloading, isRecentReport,
     showSubmitModal, submitting, showVersionHistory, versionHistory,
+    inboxWaitingCount,
     reconLocate,
     compareSources,
     compareResults: compareResultsLegacy,

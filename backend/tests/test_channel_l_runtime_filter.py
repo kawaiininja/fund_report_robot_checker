@@ -1039,3 +1039,49 @@ async def test_try_run_idempotent_and_published_untouched(db):
     )
     db.refresh(pub_ver)
     assert pub_ver.state == "published"
+
+
+# ---------------------------------------------------------------------------
+# Task 2: Channel C candidates enter pipeline L even without Rule rows
+# ---------------------------------------------------------------------------
+
+
+async def test_c_candidate_without_rule_still_calls_llm(db, llm_key):
+    """ai_audit / TEXT-* 候选在无 Rule 行时仍应走 LLM 复核。"""
+    ver = _default_filter_version(db)
+    calls = []
+
+    async def fake_review(**kwargs):
+        calls.append(kwargs)
+        return {"confirmed": True, "reasoning": "成立", "confidence": 0.9}
+
+    results = await rt.run_filter_for_pipeline(
+        candidates=[_cand(issue_source="ai_audit", rule_code="TEXT-DIS-sec1")],
+        structured=_empty_structured(),
+        rule_map={},
+        skill_version=ver,
+        call_llm_for_review=fake_review,
+    )
+    assert len(calls) == 1
+    assert calls[0]["rule_description"] != ""
+    assert results[0] == {"ai_suggestion": "成立", "skip": False}
+
+
+async def test_non_c_candidate_without_rule_keeps_bypass(db, llm_key):
+    """非 C 候选无 Rule 行时维持今日行为：不复核、保留。"""
+    ver = _default_filter_version(db)
+    calls = []
+
+    async def fake_review(**kwargs):
+        calls.append(kwargs)
+        return {"confirmed": True, "reasoning": "成立", "confidence": 0.9}
+
+    results = await rt.run_filter_for_pipeline(
+        candidates=[_cand(issue_source="data_validator", rule_code="DB-COMPLETE-001")],
+        structured=_empty_structured(),
+        rule_map={},
+        skill_version=ver,
+        call_llm_for_review=fake_review,
+    )
+    assert calls == []
+    assert results[0] == {"ai_suggestion": None, "skip": False}

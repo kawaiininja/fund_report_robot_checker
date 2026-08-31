@@ -19,9 +19,15 @@ from datetime import datetime, timezone
 
 from ..core.config import settings
 from ..models.models import AuditSession, AuditSkill, AuditSkillVersion, Report, Rule
+from .pipeline_c_l import apply_quote_gate, compose_audit_verdict, should_persist_after_review
+from .result_aggregator import persist_pipeline_issues
 from .scanner import update_scan_log_stage
 
 logger = logging.getLogger(__name__)
+
+# ---- 并发信号量（per-process only）----
+_NUMERIC_SEMAPHORE = asyncio.Semaphore(3)
+_CHANNEL_C_SEMAPHORE = asyncio.Semaphore(1)
 
 # ---- 通道 L filter 技能版本治理（LOCKED）----
 # pipeline 生产契约：绑定 filter-non-ufa-issues 的固定系统版本 ID，
@@ -710,66 +716,70 @@ async def run_audit_pipeline(
 
         sections_dict_for_audit = _get_sections_dict()
 
+        # 文字子任务异常标志（nested def 无法直接 nonlocal，用 list 盒子）
+        text_subtask_failed = [False]
+
         # --- 子任务 N: 数值钩稽核对（通道 U + 通道 B）---
         # 通道 A（DSL / @register_rule）已从审核流水线退役：规则包删除后
         # run_rules 仅加载 UnifiedRule(enabled+production)，生产库恒为 0，无产出。
         # Rules 管理页 / UnifiedRule / dry-run API 仍保留，不在此路径执行。
         async def _run_numeric_subtask() -> list[IssueCandidate]:
             """数值类审核：UFA 勾稽 + DB 验证，不依赖 LLM"""
-            numeric_issues: list[IssueCandidate] = []
+            async with _NUMERIC_SEMAPHORE:
+                numeric_issues: list[IssueCandidate] = []
 
-            # 通道 U: UFA 底稿提取与确定性数据稽核（DOCX only）
-            if channel_flags["u"]:
-                # 提前抓取 disabled_codes（供通道 U 过滤）
-                disabled_codes = [
-                    r.code for r in db.query(Rule).filter(Rule.enabled == False).all()  # noqa: E712
-                ]
-                try:
-                    from ..services.channel_u_service import run_channel_u
+                # 通道 U: UFA 底稿提取与确定性数据稽核（DOCX only）
+                if channel_flags["u"]:
+                    # 提前抓取 disabled_codes（供通道 U 过滤）
+                    disabled_codes = [
+                        r.code for r in db.query(Rule).filter(Rule.enabled == False).all()  # noqa: E712
+                    ]
+                    try:
+                        from ..services.channel_u_service import run_channel_u
 
-                    channel_u = run_channel_u(
-                        db=db,
-                        report=report,
-                        file_path=file_path_str,
-                        disabled_rule_codes=disabled_codes,
-                    )
-                    if channel_u:
-                        stamped_u = _stamp_issue_origin(
-                            channel_u.issues,
+                        channel_u = run_channel_u(
+                            db=db,
+                            report=report,
+                            file_path=file_path_str,
+                            disabled_rule_codes=disabled_codes,
+                        )
+                        if channel_u:
+                            stamped_u = _stamp_issue_origin(
+                                channel_u.issues,
+                                issue_source="data_validator",
+                                element_type="data",
+                            )
+                            numeric_issues.extend(stamped_u)
+                            logger.info(
+                                "[Pipeline] 通道U（UFA稽核）: %s issues, summary=%s",
+                                len(channel_u.issues),
+                                channel_u.summary,
+                            )
+                    except Exception as e:
+                        logger.error(f"[Pipeline] 通道U异常（不阻塞）: {e}", exc_info=True)
+                else:
+                    logger.info("[Pipeline] 通道U已禁用（audit_channel_u_enabled=false），跳过")
+
+                # 通道 B: DB 验证
+                if not channel_flags["b"]:
+                    logger.info("[Pipeline] 通道B已禁用（audit_channel_b_enabled=false），跳过")
+                elif extracted_data:
+                    try:
+                        db_result = await asyncio.to_thread(run_db_validation, report_id, extracted_data)
+                        db_issues = db_result.issues
+                        stamped_b = _stamp_issue_origin(
+                            db_issues,
                             issue_source="data_validator",
                             element_type="data",
                         )
-                        numeric_issues.extend(stamped_u)
-                        logger.info(
-                            "[Pipeline] 通道U（UFA稽核）: %s issues, summary=%s",
-                            len(channel_u.issues),
-                            channel_u.summary,
-                        )
-                except Exception as e:
-                    logger.error(f"[Pipeline] 通道U异常（不阻塞）: {e}", exc_info=True)
-            else:
-                logger.info("[Pipeline] 通道U已禁用（audit_channel_u_enabled=false），跳过")
+                        numeric_issues.extend(stamped_b)
+                        logger.info(f"[Pipeline] 通道B（DB验证）: {len(db_issues)} issues, checked={db_result.checked_fields}")
+                    except Exception as e:
+                        logger.error(f"[Pipeline] 通道B异常（不阻塞）: {e}", exc_info=True)
 
-            # 通道 B: DB 验证
-            if not channel_flags["b"]:
-                logger.info("[Pipeline] 通道B已禁用（audit_channel_b_enabled=false），跳过")
-            elif extracted_data:
-                try:
-                    db_result = await asyncio.to_thread(run_db_validation, report_id, extracted_data)
-                    db_issues = db_result.issues
-                    stamped_b = _stamp_issue_origin(
-                        db_issues,
-                        issue_source="data_validator",
-                        element_type="data",
-                    )
-                    numeric_issues.extend(stamped_b)
-                    logger.info(f"[Pipeline] 通道B（DB验证）: {len(db_issues)} issues, checked={db_result.checked_fields}")
-                except Exception as e:
-                    logger.error(f"[Pipeline] 通道B异常（不阻塞）: {e}", exc_info=True)
-
-            update_task_progress(task_id, "parallel_audit", 0.7,
-                                 extra={"subtask_numeric": {"status": "completed", "issues": len(numeric_issues)}})
-            return numeric_issues
+                update_task_progress(task_id, "parallel_audit", 0.7,
+                                     extra={"subtask_numeric": {"status": "completed", "issues": len(numeric_issues)}})
+                return numeric_issues
 
         # --- 子任务 T: 文字类 AI 校验（通道C）---
         async def _run_text_subtask() -> list[IssueCandidate]:
@@ -792,11 +802,12 @@ async def run_audit_pipeline(
                 # 一次审核只取一次快照：全部章节 + 交叉审核共用同一 revision
                 rt = normalize_report_type(getattr(report, "report_type", None), strict=False)
                 snapshot = get_snapshot(rt)
-                text_issues_raw = await run_text_audit(
-                    sections=sections_dict_for_audit,
-                    extracted_data=extracted_data,
-                    snapshot=snapshot,
-                )
+                async with _CHANNEL_C_SEMAPHORE:
+                    text_issues_raw = await run_text_audit(
+                        sections=sections_dict_for_audit,
+                        extracted_data=extracted_data,
+                        snapshot=snapshot,
+                    )
                 threshold = float(snapshot.exec_params["confidence_downgrade_threshold"])
                 # 置信度低于阈值（可配置）的自动降级为info
                 _apply_confidence_downgrade(text_issues_raw, threshold)
@@ -809,13 +820,17 @@ async def run_audit_pipeline(
                         description=ti.get("description", ""),
                         issue_source="ai_audit",
                         element_type="text",
+                        l_rule_description=ti.get("l_rule_description"),
                     ))
                 logger.info(f"[Pipeline] 通道C（文字AI审核）: {len(text_issues_raw)} issues")
             except Exception as e:
+                text_subtask_failed[0] = True
                 logger.error(f"[Pipeline] 通道C异常（不阻塞）: {e}", exc_info=True)
 
-            update_task_progress(task_id, "parallel_audit", 0.7,
-                                 extra={"subtask_text": {"status": "completed", "issues": len(text_issues)}})
+            update_task_progress(
+                task_id, "parallel_audit", 0.7,
+                extra={"subtask_text": {"status": "failed" if text_subtask_failed[0] else "completed", "issues": len(text_issues)}}
+            )
             return text_issues
 
         # --- 并行执行双子任务 ---
@@ -825,6 +840,13 @@ async def run_audit_pipeline(
         )
 
         issue_candidates = list(numeric_result) + list(text_result)
+
+        # ---- 闸门：C 候选 quote 校验（在 L 复核之前） ----
+        sections_by_id = {
+            sec.id: (sec.full_text or "")
+            for sec in getattr(structured, "sections", [])
+        }
+        issue_candidates = apply_quote_gate(issue_candidates, sections_by_id)
 
         update_task_progress(task_id, "parallel_audit", 1.0, len(issue_candidates))
         logger.info(f"[Pipeline] Stage 3.5 完成（并行双子任务合计）: "
@@ -843,35 +865,55 @@ async def run_audit_pipeline(
 
         # 批量并发 LLM 复核 —— 唯一循环在共享运行时 channel_l_runtime，
         # 本处只负责 effective_llm_review 门与技能版本治理（固定版本 ID 契约）
+        llm_failed = False
+        review_results: list[dict | None] = []
         if effective_llm_review:
-            # 版本解析单点归 _resolve_pipeline_filter_version（固定 ID + 模板守卫
-            # + degrade-safe）；其 None 结果为权威 —— 以 db=None 调用，阻止
-            # runtime 的 _load_default_filter_version 二次解析（该回退仅服务
-            # 按需路径/测试）。version=None 时 runtime 本就跳过台账写入，
-            # 行为无损，过滤降级走 call_llm_for_review 内置 prompt。
-            filter_version = _resolve_pipeline_filter_version(db)
-            review_results = await channel_l_runtime.run_filter_for_pipeline(
-                db=db if filter_version is not None else None,
-                report_id=str(report.id),
-                candidates=issue_candidates,
-                structured=structured,
-                rule_map=rule_map,
-                created_by=None,
-                trigger="pipeline",
-                skill_version=filter_version,
-                call_llm_for_review=call_llm_for_review,
-            )
+            try:
+                # 版本解析单点归 _resolve_pipeline_filter_version（固定 ID + 模板守卫
+                # + degrade-safe）；其 None 结果为权威 —— 以 db=None 调用，阻止
+                # runtime 的 _load_default_filter_version 二次解析（该回退仅服务
+                # 按需路径/测试）。version=None 时 runtime 本就跳过台账写入，
+                # 行为无损，过滤降级走 call_llm_for_review 内置 prompt。
+                filter_version = _resolve_pipeline_filter_version(db)
+                review_results = await channel_l_runtime.run_filter_for_pipeline(
+                    db=db if filter_version is not None else None,
+                    report_id=str(report.id),
+                    candidates=issue_candidates,
+                    structured=structured,
+                    rule_map=rule_map,
+                    created_by=None,
+                    trigger="pipeline",
+                    skill_version=filter_version,
+                    call_llm_for_review=call_llm_for_review,
+                )
+            except Exception as e:
+                llm_failed = True
+                logger.error(f"[Pipeline] LLM 复核异常（不阻塞）: {e}", exc_info=True)
+                update_task_progress(
+                    task_id, "llm_review", 1.0,
+                    extra={"status": "failed", "skipped": False}
+                )
+                # L 复核失败：C 候选视为未复核/不通过，不应入库；非 C 候选保持原有行为
+                review_results = [None for _ in issue_candidates]
         else:
+            if channel_flags["l"]:
+                update_task_progress(task_id, "llm_review", 1.0, extra={"skipped": True})
             review_results = [{"ai_suggestion": None, "skip": False} for _ in issue_candidates]
 
-        from ..services.result_aggregator import persist_pipeline_issues
-
         issue_dicts: list[dict] = []
+        unreviewed_c = 0
         for idx, candidate in enumerate(issue_candidates):
             review_result = review_results[idx]
 
-            # review_result 为 None 表示 LLM 明确否决，跳过
-            if review_result is None:
+            persist, skip_reason = should_persist_after_review(
+                candidate=candidate,
+                review_result=review_result,
+                llm_review_enabled=effective_llm_review,
+                llm_failed=llm_failed,
+            )
+            if not persist:
+                if skip_reason == "l_unreviewed":
+                    unreviewed_c += 1
                 continue
 
             rule_obj = rule_map.get(candidate.rule_code)
@@ -883,7 +925,7 @@ async def run_audit_pipeline(
                     section_title = (sec.title or "")[:500]
                     break
 
-            ai_suggestion = review_result.get("ai_suggestion")
+            ai_suggestion = (review_result or {}).get("ai_suggestion")
             highlight_pos = _build_highlight_pos(candidate)
             issue_source, element_type = _resolve_issue_origin(candidate)
 
@@ -912,7 +954,12 @@ async def run_audit_pipeline(
         session = db.query(AuditSession).filter(AuditSession.id == session_id).first()
         if session:
             session.completed_at = datetime.now(timezone.utc)
-            session.robot_verdict = f"审文完成，待人工复核，发现 {saved_count} 个问题"
+            session.robot_verdict = compose_audit_verdict(
+                saved_count=saved_count,
+                text_failed=text_subtask_failed[0],
+                llm_failed=llm_failed,
+                unreviewed_c=unreviewed_c,
+            )
             session.confidence = 0.80
 
         db.commit()

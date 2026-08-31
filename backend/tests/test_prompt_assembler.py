@@ -26,6 +26,7 @@ from app.services.prompt_assembler import (
     CROSS_CHECK_JSON_SCHEMA,
     GENERIC_SECTION_REQUIREMENT,
     DIMENSION_LIST_TITLE,
+    BANNED_WORD_LIST_TITLE,
 )
 
 ROLE = "你是一名基金定期报告文字审核专家。"
@@ -115,15 +116,17 @@ def test_section_requirement_no_startswith_inheritance():
 
 # ---- 禁用词 ----
 
-def test_banned_words_injected():
+def test_banned_words_not_injected():
     prompt = build_section_prompt(make_snapshot(), "sec3", "t", "x")
-    assert "保证" in prompt
-    assert "稳赚" in prompt
+    assert BANNED_WORD_LIST_TITLE not in prompt
+    assert "保证" not in prompt
+    assert "稳赚" not in prompt
 
 
-def test_banned_word_omitted():
-    banned = tuple(w for w in _banned() if w.code != "稳赚")
-    prompt = build_section_prompt(make_snapshot(banned_words=banned), "sec3", "t", "x")
+def test_banned_word_snapshot_still_carries_words_but_not_injected():
+    snapshot = make_snapshot()
+    assert any(w.code == "稳赚" for w in snapshot.banned_words)
+    prompt = build_section_prompt(snapshot, "sec3", "t", "x")
     assert "暗示保本保收益" not in prompt
 
 
@@ -250,12 +253,11 @@ def test_section_prompt_locked_order():
     prompt = build_section_prompt(make_snapshot(), "sec3", "章节标题", "章节正文")
     i_role = prompt.index(ROLE)
     i_dim = prompt.index("1. 法定披露完整性")
-    i_ban = prompt.index("保证")
     i_safe = prompt.index(SAFETY_CONSTRAINT)
     i_sec = prompt.index("章节正文")
     i_req = prompt.index("数据必须有文字说明")
     i_schema = prompt.index(SECTION_JSON_SCHEMA)
-    assert i_role < i_dim < i_ban < i_safe < i_sec < i_req < i_schema
+    assert i_role < i_dim < i_safe < i_sec < i_req < i_schema
 
 
 # ---- 交叉审核 ----

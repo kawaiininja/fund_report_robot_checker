@@ -31,6 +31,7 @@ class ReportOut(BaseModel):
     document_tree: list = []
     issue_summary: IssueSummary = IssueSummary()
     created_at: str | None = None
+    audit_verdict: str | None = None
 
     model_config = {"from_attributes": True}
 
@@ -40,6 +41,14 @@ class ReportListOut(BaseModel):
     page: int
     page_size: int
     items: list[ReportOut]
+
+
+class CurrentAuditingOut(BaseModel):
+    report_id: str | None = None
+    in_progress_count: int = 0
+    pending_review_count: int = 0
+
+    model_config = {"from_attributes": True}
 
 
 class ReportContentOut(BaseModel):

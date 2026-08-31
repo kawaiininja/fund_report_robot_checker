@@ -18,9 +18,7 @@ from .scanner import update_scan_log_stage
 logger = logging.getLogger(__name__)
 
 _MAX_CONCURRENT_EXTRACTIONS = 3
-_MAX_CONCURRENT_AUDITS = 3
 _extraction_semaphore = asyncio.Semaphore(_MAX_CONCURRENT_EXTRACTIONS)
-_audit_semaphore = asyncio.Semaphore(_MAX_CONCURRENT_AUDITS)
 
 
 def _markdown_table_to_html(markdown_text: str) -> str:
@@ -88,14 +86,13 @@ def _structured_from_sections(sections_data: list[dict]) -> SimpleNamespace:
 
 
 async def run_audit_with_limit(task_id: str, report_id: str, session_id: str) -> None:
-    """审核是 LLM 密集型阶段，用独立信号量限流，不占用提取槽位。"""
-    async with _audit_semaphore:
-        await run_audit_pipeline(
-            task_id=task_id,
-            report_id=report_id,
-            session_id=session_id,
-            audit_only=True,
-        )
+    """审核入口：与手动 POST /audit 共用 pipeline 内部的两把锁。"""
+    await run_audit_pipeline(
+        task_id=task_id,
+        report_id=report_id,
+        session_id=session_id,
+        audit_only=True,
+    )
 
 
 async def run_extraction_pipeline(task_id: str, report_id: str) -> None:
