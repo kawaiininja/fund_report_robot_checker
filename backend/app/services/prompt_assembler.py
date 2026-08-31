@@ -99,6 +99,23 @@ SECTION_JSON_SCHEMA = """请以 JSON 格式返回审核结果，不得输出其�
 confidence 为你对这条问题的确信程度（0-1），1.0 表示绝对确定，0.5 以下表示可能误报。
 如果没有发现问题，返回 {"issues": [], "overall_assessment": "合规"}"""
 
+CHECKLIST_JSON_SCHEMA = """请以 JSON 格式返回审核结果，不得输出其他内容：
+{
+  "items": [
+    {
+      "code": "清单项代码",
+      "violated": true,
+      "quote": "原文引用",
+      "confidence": 0.85
+    }
+  ]
+}
+
+violated 表示该项是否被违反；true 表示违反，false 表示未违反。
+quote 必须为原文连续子串，且不少于 8 个字符。
+confidence 为你对这条违反的确信程度（0-1），1.0 表示绝对确定，0.5 以下表示可能误报。
+如果所有项均未违反，返回 {"items": []}"""
+
 CROSS_CHECK_JSON_SCHEMA = """请以 JSON 格式返回审核结果：
 {
   "issues": [
@@ -106,11 +123,13 @@ CROSS_CHECK_JSON_SCHEMA = """请以 JSON 格式返回审核结果：
       "title": "不一致问题标题",
       "description": "具体描述哪些章节之间存在矛盾",
       "sections": ["涉及的章节ID"],
-      "severity": "warning"
+      "severity": "warning",
+      "quote": "原文引用"
     }
   ]
 }
 
+quote 必须为原文连续子串，且不少于 8 个字符。
 如果没有发现不一致，返回 {"issues": []}"""
 
 CROSS_CHECK_SUMMARIES_TITLE = "## 各章节摘要"
@@ -199,6 +218,43 @@ def _render_checked(segment_key: str, template: str, values: dict[str, str]) -> 
 
 
 # ---- 组装函数 ----
+
+
+def build_checklist_section_prompt(
+    snapshot: TextAuditSnapshot, section_id: str, title: str, text: str
+) -> str:
+    """组装单章节清单式审核 prompt（固定六段顺序）。
+
+    与 ``build_section_prompt`` 的区别：
+      - 以 ``section_requirements`` 中 ``code == section_id`` 的条目作为审核清单
+      - 不再把 dimensions 当作自由发现入口
+      - 输出 schema 为 ``{ "items": [ { code, violated, quote, confidence } ] }``
+    """
+    parts: list[str] = []
+
+    # 1. role_instruction（可编辑片段）
+    role_template = snapshot.prompt_segments.get(
+        ("role_instruction", ""), DEFAULT_ROLE_INSTRUCTION
+    )
+    parts.append(_render_checked("role_instruction", role_template, {}))
+
+    # 2. 章节审核清单
+    matched = [r for r in snapshot.section_requirements if r.code == section_id]
+    checklist_lines = ["## 章节审核清单"]
+    for index, req in enumerate(matched, start=1):
+        checklist_lines.append(f"{index}. {req.name}（code={req.code}）：{req.content}")
+    parts.append("\n".join(checklist_lines))
+
+    # 3. 安全约束（代码锁定）
+    parts.append(SAFETY_CONSTRAINT)
+
+    # 4. 章节标题/正文注入（代码锁定格式）
+    parts.append(f"## 待审核章节\n标题：{title}\n内容：\n{text}")
+
+    # 5. JSON schema + confidence 约定（代码锁定）
+    parts.append(CHECKLIST_JSON_SCHEMA)
+
+    return "\n\n".join(parts)
 
 
 def build_section_prompt(

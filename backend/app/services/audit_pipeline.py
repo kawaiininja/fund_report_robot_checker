@@ -820,6 +820,7 @@ async def run_audit_pipeline(
                         description=ti.get("description", ""),
                         issue_source="ai_audit",
                         element_type="text",
+                        l_rule_description=ti.get("l_rule_description"),
                     ))
                 logger.info(f"[Pipeline] 通道C（文字AI审核）: {len(text_issues_raw)} issues")
             except Exception as e:

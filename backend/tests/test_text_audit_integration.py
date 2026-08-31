@@ -130,6 +130,29 @@ def _seed_dimension(
     return row
 
 
+def _seed_section_requirement(
+    db: Session,
+    code: str = "sec1",
+    name: str = "",
+    content: str = "必须披露内容",
+    report_type: str = "",
+    sort_order: int = 1,
+) -> TextAuditRule:
+    row = TextAuditRule(
+        rule_type="section_requirement",
+        code=code,
+        name=name or code,
+        content=content,
+        report_type=report_type,
+        enabled=True,
+        sort_order=sort_order,
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return row
+
+
 def _section(section_id: str = "sec1") -> dict:
     return {
         "id": section_id,
@@ -208,7 +231,8 @@ class TestHotReload:
         self, db, rule_admin_client, llm_api_key
     ):
         """API 写接口 commit + invalidate 后，快照收录新禁用词，但 prompt 不再注入。"""
-        _seed_dimension(db)  # 保证快照从 DB 构建（维度非空）
+        _seed_dimension(db)
+        _seed_section_requirement(db, code="sec1")
         warm = get_snapshot("")
         assert "稳赢" not in [w.code for w in warm.banned_words]
 
@@ -230,6 +254,7 @@ class TestHotReload:
     ):
         """service 层改库（不经 API）→ _do_reload → run_text_audit 拿到新配置，prompt 不再注入。"""
         _seed_dimension(db)
+        _seed_section_requirement(db, code="sec1")
         warm = get_snapshot("")
 
         # 直接改库，不调 invalidate：缓存照旧
@@ -281,11 +306,13 @@ class TestSnapshotConsistency:
         """DB 构建的快照在章节审核与交叉审核间为同一对象、同一 revision。"""
         db.add(RulesetRevision(id=1, revision=42))
         _seed_dimension(db)
+        _seed_section_requirement(db, code="sec1", sort_order=1)
+        _seed_section_requirement(db, code="sec2", sort_order=2)
         snapshot = get_snapshot("")
         assert snapshot.revision == 42
 
         captured: list[tuple[str, object]] = []
-        real_build_section = text_auditor.build_section_prompt
+        real_build_section = text_auditor.build_checklist_section_prompt
         real_build_cross = text_auditor.build_cross_check_prompt
 
         def spy_build_section(snapshot, *args):
@@ -296,7 +323,7 @@ class TestSnapshotConsistency:
             captured.append(("cross", snapshot))
             return real_build_cross(snapshot, *args)
 
-        monkeypatch.setattr(text_auditor, "build_section_prompt", spy_build_section)
+        monkeypatch.setattr(text_auditor, "build_checklist_section_prompt", spy_build_section)
         monkeypatch.setattr(text_auditor, "build_cross_check_prompt", spy_build_cross)
 
         await run_text_audit(

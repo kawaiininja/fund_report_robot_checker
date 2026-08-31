@@ -31,11 +31,11 @@ from ..core.llm_client import get_llm_client, LLMClient, LLMClientError
 from .memory_service import load_memory_block
 from .prompt_assembler import (
     TextAuditSnapshot,
+    build_checklist_section_prompt,
     build_cross_check_prompt,
-    build_section_prompt,
 )
 from .text_banned_word_hits import iter_banned_word_hits
-from .text_quote_gate import normalize_quote_text
+from .text_quote_gate import QUOTE_MIN_CHARS, normalize_quote_text
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +50,37 @@ _DEFAULT_CROSS_CHECK_MAX_SECTIONS = 10
 _DEFAULT_CROSS_CHECK_EXCERPT_CHARS = 500
 
 _VALID_SEVERITIES = ("danger", "warning", "info")
+
+
+def parse_checklist_items(raw_items: list[dict], allowed_codes: set[str]) -> list[dict]:
+    """解析 LLM 返回的清单项，仅保留 violated=true 且在允许 code 集合内的项。
+
+    返回的 dict 包含：rule_code, quote, confidence, severity（默认为 warning）。
+    """
+    results: list[dict] = []
+    for item in raw_items or []:
+        code = item.get("code")
+        if not item.get("violated"):
+            continue
+        if code not in allowed_codes:
+            continue
+
+        confidence = item.get("confidence", 0.8)
+        try:
+            confidence = float(confidence)
+            confidence = max(0.0, min(1.0, confidence))
+        except (ValueError, TypeError):
+            confidence = 0.8
+
+        results.append(
+            {
+                "rule_code": code,
+                "quote": (item.get("quote") or "").strip(),
+                "confidence": confidence,
+                "severity": item.get("severity", "warning"),
+            }
+        )
+    return results
 
 
 async def run_text_audit(
@@ -220,6 +251,7 @@ async def run_text_audit(
             "description": desc,
             "dimension": getattr(issue, "_dimension", "text_compliance"),
             "confidence": confidence,
+            "l_rule_description": getattr(issue, "l_rule_description", None),
         })
 
     if _section_retry_count > 0:
@@ -240,15 +272,22 @@ async def _audit_single_section(
     max_chars: int,
     llm_timeout_sec: float,
 ) -> list:
-    """审核单个章节"""
+    """按章节清单审核单个章节。"""
     from .rules_engine import IssueCandidate
+
+    matched = [r for r in snapshot.section_requirements if r.code == section_id]
+    if not matched:
+        # 无匹配清单项：跳过本章 LLM，禁用词命中已在前面处理
+        return []
 
     # 截断过长文本
     truncated_text = full_text[:max_chars]
     if len(full_text) > max_chars:
         truncated_text += "\n...[已截断]"
 
-    prompt = build_section_prompt(snapshot, section_id, section_title, truncated_text)
+    prompt = build_checklist_section_prompt(
+        snapshot, section_id, section_title, truncated_text
+    )
 
     try:
         input_tokens = LLMClient.estimate_tokens(prompt)
@@ -269,46 +308,31 @@ async def _audit_single_section(
         if not data:
             return []
 
-        issues_data = data.get("issues", [])
-        dim_map = {d.code: d for d in snapshot.dimensions}
+        allowed_codes = {r.code for r in matched}
+        req_map = {r.code: r for r in matched}
+        parsed_items = parse_checklist_items(data.get("items", []), allowed_codes)
         results = []
 
-        for issue in issues_data:
-            dimension = issue.get("dimension", "text_compliance")
-            dim_info = dim_map.get(dimension)
-            default_severity = dim_info.severity if dim_info else "warning"
+        for item in parsed_items:
+            code = item["rule_code"]
+            req = req_map[code]
+            quote = item.get("quote", "")
+            confidence = item.get("confidence", 0.8)
 
-            severity = issue.get("severity", default_severity)
-            # 归一化 severity
-            if severity not in _VALID_SEVERITIES:
-                severity = default_severity
-
-            # 提取 confidence，默认 0.8
-            confidence = issue.get("confidence", 0.8)
-            try:
-                confidence = float(confidence)
-                confidence = max(0.0, min(1.0, confidence))
-            except (ValueError, TypeError):
-                confidence = 0.8
-
-            description = issue.get("description", "")
-            if issue.get("quote"):
-                description += f"\n原文引用: {issue['quote']}"
-            # 在 description 末尾附加置信度标记，供上层提取
+            description = req.content
+            if quote:
+                description += f"\n原文引用: {quote}"
             description += f" [置信度: {confidence:.2f}]"
 
             candidate = IssueCandidate(
-                rule_code=f"TEXT-{dimension.upper()[:3]}-{section_id}",
-                severity=severity,
+                rule_code=code,
+                severity=item.get("severity", "warning"),
                 section_id=section_id,
-                title=issue.get(
-                    "title",
-                    f"文字审核问题: {dim_info.name if dim_info else dimension}",
-                ),
+                title=req.name,
                 description=description,
+                l_rule_description=req.content,
             )
-            # 附加 dimension 属性供 run_text_audit 使用
-            candidate._dimension = dimension
+            candidate._dimension = "text_compliance"
             results.append(candidate)
 
         return results
@@ -373,6 +397,10 @@ async def _audit_cross_section_consistency(
 
         results = []
         for issue in data.get("issues", []):
+            quote = (issue.get("quote") or "").strip()
+            if len(normalize_quote_text(quote)) < QUOTE_MIN_CHARS:
+                continue
+
             section_ids = issue.get("sections", [])
             primary_section = section_ids[0] if section_ids else "sec1"
 
@@ -380,12 +408,20 @@ async def _audit_cross_section_consistency(
             if severity not in _VALID_SEVERITIES:
                 severity = "warning"
 
+            # 交叉审核 code 固定为 TEXT-CROSS-001；出现未知 code 则丢弃
+            code = issue.get("code")
+            if code and code != "TEXT-CROSS-001":
+                continue
+
+            description = issue.get("description", "")
+            description += f"\n原文引用: {quote}"
+
             results.append(IssueCandidate(
                 rule_code="TEXT-CROSS-001",
                 severity=severity,
                 section_id=primary_section,
                 title=issue.get("title", "跨章节表述不一致"),
-                description=issue.get("description", ""),
+                description=description,
             ))
 
         return results
