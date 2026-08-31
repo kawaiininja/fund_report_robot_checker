@@ -90,7 +90,7 @@ vi.mock('./mockData', () => ({
 }))
 
 vi.mock('./formatExtractLog', () => ({
-  LAST_OPENED_REPORT_KEY: 'last_opened_report_id',
+  LAST_OPENED_REPORT_KEY: 'lastOpenedReportId',
   MOCK_WORKBENCH_REPORT_ID: 'mock-workbench-report',
 }))
 
@@ -112,6 +112,7 @@ vi.mock('./auditPanelClassification', () => ({
 
 import { useAuditWorkbench } from '../useAuditWorkbench'
 import { getCurrentAuditingReport, submitReview } from '@/api/report'
+import { LAST_OPENED_REPORT_KEY } from '../formatExtractLog'
 
 const TestComponent = defineComponent({
   setup() {
@@ -123,8 +124,36 @@ const TestComponent = defineComponent({
   },
 })
 
+const BannerTestComponent = defineComponent({
+  setup() {
+    const {
+      mockMode,
+      isRecentReport,
+      inboxWaitingCount,
+    } = useAuditWorkbench()
+    return { mockMode, isRecentReport, inboxWaitingCount }
+  },
+  render() {
+    return h('div', [
+      this.isRecentReport && !this.mockMode
+        ? h('div', { class: 'recent-banner' }, [
+            'Inbox 暂无待复核报告，已加载您最近查看的报告。',
+            this.inboxWaitingCount > 0 ? `还有 ${this.inboxWaitingCount} 份在审核中。` : null,
+          ])
+        : null,
+    ])
+  },
+})
+
 async function mountWorkbench() {
   const wrapper = mount(TestComponent)
+  await nextTick()
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  return wrapper
+}
+
+async function mountBanner() {
+  const wrapper = mount(BannerTestComponent)
   await nextTick()
   await new Promise((resolve) => setTimeout(resolve, 10))
   return wrapper
@@ -202,10 +231,14 @@ describe('useAuditWorkbench inbox logic', () => {
     expect(toast.success).toHaveBeenCalledWith('提交复核成功。还有 3 份在审核中')
   })
 
-  it('用例 4：初始化加载时 reportId=null 且 inProgressCount=2 → inboxWaitingCount 为 2', async () => {
-    vi.mocked(getCurrentAuditingReport).mockResolvedValue({ reportId: null, inProgressCount: 2, pendingReviewCount: 0 })
+  it('用例 4-var：非 mock 态 Inbox 为空且还有在审报告时，recent-banner 显示等待份数', async () => {
+    localStorage.setItem(LAST_OPENED_REPORT_KEY, 'r-last')
+    vi.mocked(getCurrentAuditingReport).mockResolvedValue({ reportId: null, inProgressCount: 5, pendingReviewCount: 0 })
 
-    const wrapper = await mountWorkbench()
-    expect(wrapper.vm.workbench.inboxWaitingCount.value).toBe(2)
+    const wrapper = await mountBanner()
+    expect(wrapper.vm.isRecentReport).toBe(true)
+    expect(wrapper.vm.mockMode).toBe(false)
+    expect(wrapper.vm.inboxWaitingCount).toBe(5)
+    expect(wrapper.find('.recent-banner').text()).toContain('还有 5 份在审核中')
   })
 })
