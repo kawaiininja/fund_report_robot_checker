@@ -139,7 +139,7 @@ function crossReconTagTone(row: { status?: string | null; severity?: string | nu
   </div>
   <div v-if="isRecentReport && !mockMode" class="recent-banner" role="status">
     <span class="recent-banner__icon">📋</span>
-    <span class="recent-banner__text">当前无审核中的报告，已加载您最近查看的报告。</span>
+    <span class="recent-banner__text">Inbox 暂无待复核报告，已加载您最近查看的报告。</span>
   </div>
   <div class="workbench">
     <!-- 左侧目录树 -->
