@@ -1,5 +1,6 @@
 """问题排查定位服务 · 纯层测试（证据包/prompt/分类解析/点名匹配/流式诊断）"""
 
+import logging
 import uuid
 
 import pytest
@@ -312,10 +313,12 @@ class TestWriteback:
 
 
 class _FakeClient:
-    def __init__(self, chunks=None, error=None):
+    def __init__(self, chunks=None, error=None, fallback_content=None):
         self._chunks = chunks or []
         self._error = error
+        self._fallback_content = fallback_content
         self.calls = []
+        self.chat_calls = []
 
     async def chat_stream(self, messages, **kwargs):
         self.calls.append({"messages": messages, "kwargs": kwargs})
@@ -324,6 +327,9 @@ class _FakeClient:
         for c in self._chunks:
             yield c
 
+    async def chat(self, messages, **kwargs):
+        self.chat_calls.append({"messages": messages, "kwargs": kwargs})
+        return {"content": self._fallback_content or ""}
 
 class TestStream:
     async def test_streams_chunks(self, monkeypatch):
@@ -343,3 +349,38 @@ class TestStream:
         async for chunk in ts.stream_issue_triage([{"role": "user", "content": "x"}]):
             out += chunk
         assert out.startswith("（LLM")
+
+    async def test_empty_stream_falls_back_to_non_stream(self, monkeypatch):
+        # 推理模型思维链耗尽预算 → 流式无正式答案；回退非流式取回完整结论
+        fake = _FakeClient(chunks=[], fallback_content="根因分类：真实差异\n依据：本期确有偏差。")
+        monkeypatch.setattr(ts, "get_chat_client", lambda: fake)
+        out = ""
+        async for chunk in ts.stream_issue_triage([{"role": "user", "content": "x"}]):
+            out += chunk
+        assert "根因分类：真实差异" in out
+        assert len(fake.chat_calls) == 1  # 确实触发了非流式回退
+
+    async def test_empty_stream_and_empty_fallback_yields_hint(self, monkeypatch):
+        fake = _FakeClient(chunks=[], fallback_content="")
+        monkeypatch.setattr(ts, "get_chat_client", lambda: fake)
+        out = ""
+        async for chunk in ts.stream_issue_triage([{"role": "user", "content": "x"}]):
+            out += chunk
+        assert "未返回有效内容" in out
+
+    async def test_max_tokens_floor_covers_reasoning_budget(self, monkeypatch):
+        # 推理模型（deepseek-v4-flash）思维链实测需 ~8k tokens，
+        # 下限必须 ≥16384，否则思维链耗尽预算导致正文为空
+        fake = _FakeClient(chunks=["根因分类：公式错误"])
+        monkeypatch.setattr(ts, "get_chat_client", lambda: fake)
+        async for _ in ts.stream_issue_triage([{"role": "user", "content": "x"}]):
+            pass
+        assert fake.calls[0]["kwargs"]["max_tokens"] >= 16384
+
+    async def test_empty_fallback_logs_reasoning_diagnostics(self, monkeypatch, caplog):
+        fake = _FakeClient(chunks=[], fallback_content="")
+        monkeypatch.setattr(ts, "get_chat_client", lambda: fake)
+        with caplog.at_level(logging.WARNING, logger="app.services.issue_triage_service"):
+            async for _ in ts.stream_issue_triage([{"role": "user", "content": "x"}]):
+                pass
+        assert any("非流式回退仍无正文" in r.message for r in caplog.records)

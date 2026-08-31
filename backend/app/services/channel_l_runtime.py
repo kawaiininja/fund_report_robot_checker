@@ -60,7 +60,15 @@ ONDEMAND_FLAG_KEY = "audit_channel_l_ondemand_enabled"
 _DEFAULT_FILTER_SKILL_SLUG = "filter-non-ufa-issues"
 
 _AI_SUGGESTION_PREFIX = "[通道L复核]"
+# 复核否决 = 疑似误报：前端据此前缀打「疑似误报」标记并可过滤
+_AI_SUGGESTION_REJECTED_PREFIX = "[通道L·疑似误报]"
 _AI_SUGGESTION_PREFIX_RE = re.compile(r"^\[通道L[^\]]*\]\s*")
+
+# result_summary["items"] 逐条明细上限：供机器人「否决的是哪条」类追问做
+# 确定性渲染。条数封顶防 JSONB 膨胀；理由/标题截断防超长文本灌入对话。
+_MAX_SUMMARY_ITEMS = 50
+_MAX_ITEM_TITLE_CHARS = 120
+_MAX_ITEM_REASON_CHARS = 200
 
 _SEVERITY_RANK = {"danger": 0, "warning": 1, "info": 2}
 
@@ -223,11 +231,31 @@ def resolve_issue_rule_code(db, issue: AuditIssue) -> str | None:
     return code or None
 
 
-def apply_channel_l_prefix(existing: str | None, reasoning: str) -> str:
-    """幂等写入 [通道L…] 前缀：先剥离旧前缀再写入新内容，重复运行不叠加。"""
+def apply_channel_l_prefix(
+    existing: str | None, reasoning: str, prefix: str = _AI_SUGGESTION_PREFIX
+) -> str:
+    """幂等写入 [通道L…] 前缀：先剥离旧前缀再写入新内容，重复运行不叠加。
+
+    prefix 默认为 [通道L复核]（成立）；否决项传 [通道L·疑似误报]。
+    剥离正则统一匹配任意 [通道L…]，故成立↔误报之间反复运行不会叠加或残留旧标记。
+    """
     body = _AI_SUGGESTION_PREFIX_RE.sub("", existing or "").strip()
     content = (reasoning or "").strip() or body
-    return f"{_AI_SUGGESTION_PREFIX} {content}" if content else _AI_SUGGESTION_PREFIX
+    return f"{prefix} {content}" if content else prefix
+
+
+def _record_summary_item(
+    items: list[dict], issue: AuditIssue, verdict: str, reason: str | None
+) -> None:
+    """逐条复核明细（截断 + 条数封顶）：机器人「否决的是哪条」追问的确定性数据源。"""
+    if len(items) >= _MAX_SUMMARY_ITEMS:
+        return
+    items.append({
+        "issue_id": str(issue.id),
+        "title": (issue.title or "")[:_MAX_ITEM_TITLE_CHARS],
+        "verdict": verdict,
+        "reason": (reason or "").strip()[:_MAX_ITEM_REASON_CHARS],
+    })
 
 
 # ---------------------------------------------------------------------------
@@ -982,6 +1010,7 @@ async def _execute_filter_run(db, run: AuditSkillRun) -> AuditSkillRun:
     review_fn = robot_service.call_llm_for_review
     meter = {"llm_calls": 0, "prompt": 0, "completion": 0}
     counts = {"confirmed": 0, "rejected": 0, "unreviewed": 0, "bypassed_ufa": 0, "item_errors": 0}
+    items: list[dict] = []  # 逐条明细（终态写入 result_summary["items"]，供机器人追问）
     timed_out = False
     semaphore = asyncio.Semaphore(_LLM_REVIEW_CONCURRENCY)
     cancelled = False
@@ -1077,13 +1106,23 @@ async def _execute_filter_run(db, run: AuditSkillRun) -> AuditSkillRun:
                     issue.ai_suggestion, review.get("reasoning") or ""
                 )
                 counts["confirmed"] += 1
+                _record_summary_item(items, issue, "confirmed", review.get("reasoning"))
             elif confirmed is False:
+                # 疑似误报：写入独立前缀供前端标注/过滤（仍不改 status、不删除）
+                issue.ai_suggestion = apply_channel_l_prefix(
+                    issue.ai_suggestion,
+                    review.get("reasoning") or "",
+                    prefix=_AI_SUGGESTION_REJECTED_PREFIX,
+                )
                 counts["rejected"] += 1
+                _record_summary_item(items, issue, "rejected", review.get("reasoning"))
             else:
                 counts["unreviewed"] += 1
+                _record_summary_item(items, issue, "unreviewed", review.get("reasoning"))
             completed = True
         except Exception:
             counts["item_errors"] += 1
+            _record_summary_item(items, issue, "error", "单项复核异常")
             completed = True
             logger.warning(
                 "[ChannelL] 单项复核异常 run_id=%s issue_id=%s",
@@ -1132,6 +1171,9 @@ async def _execute_filter_run(db, run: AuditSkillRun) -> AuditSkillRun:
                 "item_errors": counts["item_errors"],
                 "not_dispatched": len(kept) - done,
                 "cancelled": True,
+                "items": items,
+                # done 含 bypassed_ufa（不入明细），截断判定须剔除
+                "items_truncated": (done - counts["bypassed_ufa"]) > len(items),
                 "llm_calls": meter["llm_calls"],
                 "token_usage": {"prompt": meter["prompt"], "completion": meter["completion"]},
                 "elapsed_ms": int((time.monotonic() - started) * 1000),
@@ -1154,6 +1196,9 @@ async def _execute_filter_run(db, run: AuditSkillRun) -> AuditSkillRun:
         return run
 
     summary = dict(run.result_summary or {})  # 保留 queued 时写入的 input 范围
+    reviewed_items = (
+        counts["confirmed"] + counts["rejected"] + counts["unreviewed"] + counts["item_errors"]
+    )
     summary.update(
         {
             "total": len(issues),
@@ -1165,6 +1210,8 @@ async def _execute_filter_run(db, run: AuditSkillRun) -> AuditSkillRun:
             "item_errors": counts["item_errors"],
             "truncated": dropped > 0,
             "dropped": dropped,
+            "items": items,
+            "items_truncated": reviewed_items > len(items),
             "llm_calls": meter["llm_calls"],
             "token_usage": {"prompt": meter["prompt"], "completion": meter["completion"]},
             "elapsed_ms": int((time.monotonic() - started) * 1000),

@@ -281,8 +281,13 @@ class LLMClient:
                         try:
                             chunk = json.loads(data)
                             delta = chunk["choices"][0].get("delta", {})
-                            if "content" in delta:
-                                yield delta["content"]
+                            # 推理模型（如 DeepSeek reasoner）思维链阶段 delta 形如
+                            # {"content": null, "reasoning_content": "..."}，正式答案
+                            # 才在 content 出现。只下发非空 content，绝不 yield None
+                            # （否则下游 "".join 崩溃、SSE 推空块）。
+                            content = delta.get("content")
+                            if content:
+                                yield content
                         except (json.JSONDecodeError, KeyError, IndexError):
                             continue
                 break

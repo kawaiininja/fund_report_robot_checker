@@ -24,6 +24,7 @@ import { shortUfaKey } from './audit-workbench/reconLocate'
 const toast: any = inject('toast')
 
 const showExtractLog = ref(false)
+const showConclusion = ref(false)
 
 const {
   // 状态
@@ -45,7 +46,7 @@ const {
   performSearch, searchNext, searchPrev,
   handleDownload, openVersionHistory, handleSubmitReview,
   // Store
-  auditStore, appStore,
+  auditStore,
 } = useAuditWorkbench()
 void contentRef // 仅作为模板 ref 使用
 
@@ -68,6 +69,11 @@ function findingAsIssue(finding: PanelFinding): Issue | null {
 
 function findingAiSuggestion(finding: PanelFinding): string | null {
   return findingAsIssue(finding)?.aiSuggestion ?? null
+}
+
+// 通道L复核否决的问题在 ai_suggestion 写入 [通道L·疑似误报] 前缀（后端 channel_l_runtime）
+function isSuspectedFalsePositive(aiSuggestion: string | null | undefined): boolean {
+  return typeof aiSuggestion === 'string' && aiSuggestion.startsWith('[通道L·疑似误报]')
 }
 
 function findingDiffValue(finding: PanelFinding): string | null {
@@ -264,25 +270,6 @@ function crossReconTagTone(row: { status?: string | null; severity?: string | nu
           </div>
         </div>
       </transition>
-      <div class="robot-insight-bar" v-if="auditStore.issues.length > 0">
-        <div class="ib-avatar">🤖</div>
-        <div class="ib-body">
-          <div class="ib-title">审文审核结论</div>
-          <div>
-            发现 <strong>{{ issueStats.danger }} 个严重问题</strong>、{{ issueStats.warning }} 个警告、{{ issueStats.info }} 个提示。
-            <span v-if="auditStore.auditRunning">正在审核中... ({{ Math.round(auditStore.auditProgress * 100) }}%)</span>
-          </div>
-          <div class="robot-confidence">审文置信度：<strong>92.3%</strong></div>
-          <div class="robot-thinking">
-            我对比了估值系统、TA系统和上期报告的数据，发现净值增长率存在微小偏差(25.03% vs 24.98%)，同时前十大重仓股集中度超出60%阈值，需要关注。
-          </div>
-          <div class="ib-actions" style="margin-top: 8px;">
-            <button class="btn btn-sm btn-primary">采纳建议</button>
-            <button class="btn btn-sm" @click="appStore?.toggleRobotChat?.()">追问审文</button>
-            <button class="btn btn-sm" @click="startAudit" :disabled="auditStore.auditRunning">重新审核</button>
-          </div>
-        </div>
-      </div>
       <div class="doc-viewport" ref="contentRef" @click="handleContentClick">
         <div class="doc-page" :style="{ transform: `scale(${contentScale})`, transformOrigin: 'top center' }">
           <div class="doc-title">{{ reportTitle }}</div>
@@ -338,9 +325,35 @@ function crossReconTagTone(row: { status?: string | null; severity?: string | nu
           <button class="btn btn-sm btn-primary" @click="startAudit" :disabled="auditStore.auditRunning">
             {{ auditStore.auditRunning ? '审核中...' : '🤖 让审文审核' }}
           </button>
+          <button
+            class="btn btn-sm"
+            :class="{ 'btn-primary': showConclusion }"
+            @click="showConclusion = !showConclusion"
+          >审核结论</button>
           <button class="btn btn-sm" @click="showSubmitModal = true">提交复核</button>
         </div>
       </div>
+      <transition name="extract-log-slide">
+        <div v-if="showConclusion" class="conclusion-panel">
+          <div class="conclusion-header">
+            <span class="conclusion-title">🤖 审文审核结论</span>
+            <button class="btn btn-sm conclusion-close" @click="showConclusion = false">✕</button>
+          </div>
+          <div class="conclusion-body">
+            <template v-if="auditStore.issues.length > 0">
+              <div>
+                发现 <strong>{{ issueStats.danger }} 个严重问题</strong>、{{ issueStats.warning }} 个警告、{{ issueStats.info }} 个提示。
+                <span v-if="auditStore.auditRunning">正在审核中... ({{ Math.round(auditStore.auditProgress * 100) }}%)</span>
+              </div>
+              <div class="robot-confidence">审文置信度：<strong>92.3%</strong></div>
+              <div class="robot-thinking">
+                我对比了估值系统、TA系统和上期报告的数据，发现净值增长率存在微小偏差(25.03% vs 24.98%)，同时前十大重仓股集中度超出60%阈值，需要关注。
+              </div>
+            </template>
+            <div v-else class="conclusion-empty">暂无审核结论，点击「让审文审核」开始审核</div>
+          </div>
+        </div>
+      </transition>
       <div class="issue-stats">
         <div class="issue-stat-item">
           <div class="issue-stat-num" style="color: var(--danger);">{{ issueStats.danger }}</div>
@@ -673,6 +686,12 @@ function crossReconTagTone(row: { status?: string | null; severity?: string | nu
               <div class="tc-header">
                 <span class="tag" :class="'tag-' + check.level">{{ severityLabel(check.level) }}</span>
                 <span class="issue-source-tag">{{ check.displayId }}</span>
+                <span
+                  v-if="isSuspectedFalsePositive(check.aiSuggestion)"
+                  class="tag tag-skip"
+                  style="margin-left: 4px; cursor: help;"
+                  :title="check.aiSuggestion || ''"
+                >疑似误报</span>
                 <span class="tc-section" style="margin-left: 4px;">{{ check.section }}</span>
               </div>
               <div class="tc-content" style="margin-top: 4px; font-weight: 500;">"{{ check.content || '未命名问题' }}"</div>
@@ -964,6 +983,47 @@ function crossReconTagTone(row: { status?: string | null; severity?: string | nu
 .robot-confidence strong { color: #6366F1; font-weight: 700; }
 
 /* ===== 右栏：审核面板 ===== */
+/* 审核结论面板 */
+.conclusion-panel {
+  margin: 8px 12px;
+  border-radius: 6px;
+  background: #EEF2FF;
+  border: 1px solid #E0E7FF;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+.conclusion-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 12px;
+  border-bottom: 1px solid #E0E7FF;
+  background: #E0E7FF;
+}
+.conclusion-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--robot, #6366F1);
+}
+.conclusion-close {
+  padding: 2px 8px;
+  font-size: 14px;
+  line-height: 1;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  color: var(--robot, #6366F1);
+  opacity: 0.6;
+}
+.conclusion-close:hover { opacity: 1; }
+.conclusion-body {
+  padding: 10px 12px;
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--text-main);
+}
+.conclusion-empty { color: var(--text-sub); }
+
 .issue-stats { display: flex; gap: 6px; padding: 0 12px 12px; border-bottom: 1px solid var(--border); margin-bottom: 0; }
 .issue-stat-item { flex: 1; text-align: center; padding: 8px; border-radius: 6px; background: var(--bg-base); }
 .issue-stat-num { font-size: 18px; font-weight: 700; }

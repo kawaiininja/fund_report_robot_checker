@@ -139,6 +139,8 @@ def _classify(text: str) -> str:
     """通道 L 路径内的意图细分；默认值永远是 explain（解释永不启动运行）。"""
     if any(m in text for m in _CANCEL_MARKERS):
         return "cancel"
+    if looks_like_run_detail_query(text):
+        return "detail"
     if any(m in text for m in _GET_MARKERS):
         return "get"
     if any(m in text for m in _LIST_MARKERS):
@@ -361,8 +363,9 @@ def looks_like_triage_intent(message: str) -> bool:
 
 
 def strip_internal_markers(content: str) -> str:
-    """剔除全部内部标记（提案 + 诊断），供 LLM 上下文与历史 API 输出使用。"""
-    return _TRIAGE_MARKER_ANYWHERE_RE.sub("", strip_proposal_marker(content or ""))
+    """剔除全部内部标记（提案 + 诊断 + 运行），供 LLM 上下文与历史 API 输出使用。"""
+    stripped = _TRIAGE_MARKER_ANYWHERE_RE.sub("", strip_proposal_marker(content or ""))
+    return _CHANNEL_L_RUN_MARKER_ANYWHERE_RE.sub("", stripped)
 
 
 def _encode_triage_marker(payload: dict) -> str:
@@ -455,6 +458,80 @@ def has_active_triage(session_id: str, user_id: str | None = None) -> bool:
 def has_pending_triage_selection(session_id: str, user_id: str | None = None) -> bool:
     payload = get_active_triage(session_id, user_id)
     return payload is not None and payload.get("kind") == "triage-select"
+
+
+# ---------------------------------------------------------------------------
+# 运行上下文标记（复核明细追问路由；与诊断标记同持久化模式，DB 为权威来源）
+# ---------------------------------------------------------------------------
+
+_CHANNEL_L_RUN_MARKER_RE = re.compile(r"<!--channel-l-run:([0-9a-fA-F-]{36})-->")
+_CHANNEL_L_RUN_MARKER_ANYWHERE_RE = re.compile(r"\n?<!--channel-l-run:[0-9a-fA-F-]{36}-->")
+
+# 本轮刚跑到终态/刚查看过的运行（进程内快路径；落库标记为权威来源）。
+# 值在 assistant 消息落库时消费（追加标记后即弹出），不长期驻留。
+_TERMINAL_RUN: dict[str, str] = {}
+
+# 明细追问启发式：结论词 + 追问词共现才命中（单「确认一下」「哪条」均不命中）
+_DETAIL_VERDICT_WORDS = ("否决", "误报", "未复核", "确认")
+_DETAIL_QUESTION_WORDS = ("哪", "具体", "明细", "清单", "是什么", "都是")
+
+_VERDICT_LABELS = {"confirmed": "确认", "rejected": "否决", "unreviewed": "未复核", "error": "复核异常"}
+
+
+def _encode_run_marker(run_id: str) -> str:
+    return f"\n<!--channel-l-run:{run_id}-->"
+
+
+def looks_like_run_detail_query(message: str) -> bool:
+    """复核明细追问启发式（「否决的是哪条」「确认了哪些」「未复核的具体是哪些」）。"""
+    text = _normalize(message)
+    return any(v in text for v in _DETAIL_VERDICT_WORDS) and any(
+        q in text for q in _DETAIL_QUESTION_WORDS
+    )
+
+
+def get_active_channel_l_run(session_id: str, user_id: str | None = None, db=None) -> str | None:
+    """从会话最新一批 assistant 消息派生活动运行 id（规则同 get_active_triage：
+    并列最新批次全部携带同一运行标记才算活动；缺标记/读库失败一律 None）。
+    权限不在此校验（_flow_detail 走 _can_manage_run）。"""
+    own_db = db is None
+    if own_db:
+        db = SessionLocal()
+    try:
+        rows = (
+            db.query(RobotChatMessage.content, RobotChatMessage.created_at)
+            .filter(
+                RobotChatMessage.session_id == session_id,
+                RobotChatMessage.role == "assistant",
+            )
+            .order_by(RobotChatMessage.created_at.desc())
+            .limit(_PENDING_LOOKUP_LIMIT)
+            .all()
+        )
+    except Exception:
+        logger.warning("[ChannelL] 读取会话运行标记失败 session_id=%s", session_id, exc_info=True)
+        return None
+    finally:
+        if own_db:
+            db.close()
+    if not rows:
+        return None
+    latest_ts = rows[0].created_at
+    run_id = None
+    for content, ts in rows:
+        if ts != latest_ts:
+            break
+        m = _CHANNEL_L_RUN_MARKER_RE.search(content or "")
+        if m is None:
+            return None
+        if run_id is not None and m.group(1) != run_id:
+            return None
+        run_id = m.group(1)
+    return run_id
+
+
+def has_active_channel_l_run(session_id: str, user_id: str | None = None) -> bool:
+    return get_active_channel_l_run(session_id, user_id) is not None
 
 
 # ---------------------------------------------------------------------------
@@ -805,7 +882,7 @@ async def _flow_list(msg_db, text: str, user, reply_parts: list[str]) -> AsyncIt
     yield _sse("chunk", {"content": reply})
 
 
-async def _flow_get(msg_db, message: str, report_id: str | None, user, reply_parts: list[str]) -> AsyncIterator[str]:
+async def _flow_get(msg_db, session_id: str, message: str, report_id: str | None, user, reply_parts: list[str]) -> AsyncIterator[str]:
     run = _resolve_run(msg_db, message, report_id, getattr(user, "id", None))
     if run is None:
         reply = "未找到相关的通道 L 运行。可以先让我「用通道 L 复核这份报告」启动一次运行。"
@@ -831,8 +908,123 @@ async def _flow_get(msg_db, message: str, report_id: str | None, user, reply_par
             str(run.id), run.status, dict(run.result_summary or {}),
             skill.mode if skill is not None else "filter",
         ).split("\n", 1)[1]
+        _TERMINAL_RUN[session_id] = str(run.id)  # 落库时挂运行标记，支持「否决的是哪条」追问
     reply_parts.append(reply)
     yield _sse("chunk", {"content": reply})
+
+
+def _detail_wanted_verdicts(text: str) -> list[str]:
+    """按追问措辞选定结论桶；无结论词时给全量（否决→未复核→确认→异常）。"""
+    if "否决" in text or "误报" in text:
+        return ["rejected"]
+    if "未复核" in text:
+        return ["unreviewed"]
+    if "确认" in text:
+        return ["confirmed"]
+    return ["rejected", "unreviewed", "confirmed", "error"]
+
+
+def _render_detail_items(items: list[dict], verdicts: list[str]) -> str:
+    lines: list[str] = []
+    for v in verdicts:
+        group = [it for it in items if it.get("verdict") == v]
+        if not group:
+            continue
+        lines.append(f"**{_VERDICT_LABELS[v]} {len(group)} 条：**")
+        for i, it in enumerate(group, 1):
+            line = f"{i}. {it.get('title') or it.get('issue_id')}"
+            reason = (it.get("reason") or "").strip()
+            if reason:
+                line += f"\n   理由：{reason}"
+            lines.append(line)
+    return "\n".join(lines)
+
+
+async def _flow_detail(msg_db, session_id: str, message: str, report_id: str | None, user, reply_parts: list[str]) -> AsyncIterator[str]:
+    """复核明细追问：从 result_summary["items"] 确定性渲染（不经 LLM，数字不漂移）。
+
+    运行解析优先级：消息显式 run_id → 会话活动运行标记 → 本人最新运行。
+    旧运行无 items 时回退按问题单 [通道L·疑似误报] 标注列举（明说语义差异）。
+    """
+    user_id = getattr(user, "id", None)
+    run = None
+    if _RUN_ID_RE.search(message or ""):
+        run = _resolve_run(msg_db, message, report_id, user_id)
+    if run is None:
+        active_run_id = get_active_channel_l_run(
+            session_id, str(user_id) if user_id is not None else None, db=msg_db
+        )
+        if active_run_id:
+            try:
+                run = msg_db.get(AuditSkillRun, uuid_mod.UUID(active_run_id))
+            except ValueError:
+                run = None
+    if run is None:
+        run = _resolve_run(msg_db, message, report_id, user_id)
+    if run is None:
+        reply = "未找到相关的通道 L 运行。可以先让我「用通道 L 复核这份报告」启动一次运行。"
+        reply_parts.append(reply)
+        yield _sse("chunk", {"content": reply})
+        return
+    if not _can_manage_run(run, user):
+        reply = "仅运行触发者或 rule_admin 及以上可查看该运行。"
+        reply_parts.append(reply)
+        yield _sse("chunk", {"content": reply})
+        return
+    if run.status not in _TERMINAL_STATUSES:
+        label = _STATUS_LABELS.get(run.status, run.status)
+        reply = f"运行 {run.id} 尚未结束（当前：{label}），结束后再问我明细。"
+        reply_parts.append(reply)
+        yield _sse("chunk", {"content": reply})
+        return
+
+    yield _sse("tool_call", {
+        "tool": "get_channel_l_run_detail",
+        "arguments": {"run_id": str(run.id)},
+        "tool_call_id": str(uuid_mod.uuid4()),
+    })
+    verdicts = _detail_wanted_verdicts(_normalize(message))
+    summary = dict(run.result_summary or {})
+    items = summary.get("items") or []
+    if items:
+        body = _render_detail_items(items, verdicts)
+        if body:
+            header = f"运行 {run.id} 复核明细"
+            if summary.get("items_truncated"):
+                header += f"（条目较多，仅记录前 {rt._MAX_SUMMARY_ITEMS} 条）"
+            reply = f"{header}：\n{body}"
+        else:
+            labels = "、".join(_VERDICT_LABELS[v] for v in verdicts)
+            reply = f"运行 {run.id} 没有「{labels}」的条目。"
+    else:
+        # 旧运行（无逐条明细）回退：按问题单上的通道 L 否决标注列举
+        rejected = (
+            msg_db.query(AuditIssue)
+            .filter(AuditIssue.report_id == run.report_id)
+            .filter(AuditIssue.ai_suggestion.like(f"{rt._AI_SUGGESTION_REJECTED_PREFIX}%"))
+            .order_by(AuditIssue.created_at)
+            .all()
+        )
+        if rejected and verdicts == ["rejected"]:
+            lines = [
+                "该运行未记录逐条明细（旧版本运行）。按问题单上的通道 L 标注，"
+                "被否决（疑似误报）的问题如下（可能混合历次运行的标注）："
+            ]
+            for i, iss in enumerate(rejected[:20], 1):
+                lines.append(f"{i}. {iss.title}")
+            if len(rejected) > 20:
+                lines.append(f"（共 {len(rejected)} 条，仅列前 20 条）")
+            reply = "\n".join(lines)
+        elif rejected:
+            reply = (
+                "该运行未记录逐条明细（旧版本运行），只能按问题单标注列出被否决项；"
+                "请改用「否决的是哪条」追问。"
+            )
+        else:
+            reply = "该运行未记录逐条明细（旧版本运行），问题单上也没有通道 L 标注可查。"
+    reply_parts.append(reply)
+    yield _sse("chunk", {"content": reply})
+    _TERMINAL_RUN[session_id] = str(run.id)  # 追问链延续：本轮回复同样挂运行标记
 
 
 async def _flow_cancel(msg_db, message: str, report_id: str | None, user, reply_parts: list[str]) -> AsyncIterator[str]:
@@ -1009,6 +1201,7 @@ async def _flow_start_confirmed(msg_db, session_id: str, proposal: _PendingPropo
 
     if terminal is not None:
         reply = _summarize_terminal(run_id, terminal[0], terminal[1], proposal.mode)
+        _TERMINAL_RUN[session_id] = run_id  # 落库时挂运行标记，支持「否决的是哪条」追问
     elif poll_end and poll_end.get("reason") == "queued_stale":
         reply = (
             f"通道 L 运行（ID：{run_id}）{_MSG_QUEUED_STALE}。"
@@ -1056,7 +1249,7 @@ async def handle_channel_l_chat(
     msg_db = SessionLocal()
     try:
         _save_message(msg_db, session_id, "user", message, user_id)
-        yield _sse("thinking", {"step": 1, "label": "识别为通道 L 请求", "content": "正在判断通道 L 意图（解释/列表/启动/查询/取消）..."})
+        yield _sse("thinking", {"step": 1, "label": "识别为通道 L 请求", "content": "正在判断通道 L 意图（解释/列表/启动/查询/明细/取消）..."})
 
         text = _normalize(message)
         pending = _get_pending(session_id, str(user_id) if user_id is not None else None, db=msg_db)
@@ -1080,7 +1273,10 @@ async def handle_channel_l_chat(
                 async for line in _flow_list(msg_db, text, user, reply_parts):
                     yield line
             elif intent == "get":
-                async for line in _flow_get(msg_db, message, report_id, user, reply_parts):
+                async for line in _flow_get(msg_db, session_id, message, report_id, user, reply_parts):
+                    yield line
+            elif intent == "detail":
+                async for line in _flow_detail(msg_db, session_id, message, report_id, user, reply_parts):
                     yield line
             elif intent == "cancel":
                 async for line in _flow_cancel(msg_db, message, report_id, user, reply_parts):
@@ -1099,6 +1295,10 @@ async def handle_channel_l_chat(
             proposal = _PENDING.get(session_id)
             if proposal is not None:
                 content += _encode_proposal_marker(proposal)
+            # 终态总结/明细回复 → 追加运行标记，供「否决的是哪条」类追问派生活动运行
+            terminal_run = _TERMINAL_RUN.pop(session_id, None)
+            if terminal_run is not None:
+                content += _encode_run_marker(terminal_run)
             _save_message(msg_db, session_id, "assistant", content, user_id)
     finally:
         msg_db.close()

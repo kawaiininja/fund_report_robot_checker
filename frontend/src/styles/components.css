@@ -474,50 +474,6 @@ tr:hover td {
   font-style: normal;
 }
 
-/* 审文见解横幅 */
-.robot-insight-bar {
-  display: flex;
-  gap: 12px;
-  align-items: flex-start;
-  padding: 10px 14px;
-  background: linear-gradient(90deg, #EEF2FF, #ECFEFF, transparent);
-  border-bottom: 1px solid #E0E7FF;
-}
-
-.robot-insight-bar .ib-avatar {
-  width: 32px;
-  height: 32px;
-  border-radius: 10px;
-  background: linear-gradient(135deg, #A78BFA, #6366F1);
-  color: white;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 16px;
-  flex-shrink: 0;
-}
-
-.robot-insight-bar .ib-body {
-  flex: 1;
-  font-size: 12px;
-  line-height: 1.7;
-}
-
-.robot-insight-bar .ib-title {
-  font-weight: 600;
-  color: var(--robot);
-  margin-bottom: 2px;
-}
-
-.robot-insight-bar .ib-body strong {
-  color: var(--text-main);
-}
-
-.robot-insight-bar .ib-actions {
-  display: flex;
-  gap: 6px;
-}
-
 /* 悬浮召唤球 */
 .robot-fab {
   position: fixed;

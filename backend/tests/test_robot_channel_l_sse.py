@@ -79,10 +79,12 @@ def chat_client(db):
 def _fast_tools(monkeypatch):
     """隔离 pending 状态；加速轮询；工具层会话走测试库。"""
     rct._PENDING.clear()
+    rct._TERMINAL_RUN.clear()
     monkeypatch.setattr(rct, "_POLL_INTERVAL_SEC", 0.01)
     monkeypatch.setattr(rct, "SessionLocal", _TestingSessionLocal)
     yield
     rct._PENDING.clear()
+    rct._TERMINAL_RUN.clear()
 
 
 def _make_skill(db, slug="filter-non-ufa-issues", mode="filter", name="非 UFA 问题复核"):
@@ -670,6 +672,116 @@ def test_get_run_status_via_chat(chat_client, db):
     body = _chunk_text(events)
     assert "运行中" in body
     assert "1/3" in body
+
+
+# ---------------------------------------------------------------------------
+# 复核明细追问（detail 意图 + 运行标记路由）
+# ---------------------------------------------------------------------------
+
+
+class TestRunDetailHeuristic:
+    @pytest.mark.parametrize("message,expect", [
+        ("否决的是哪1条", True),
+        ("哪些被否决了", True),
+        ("未复核的5条具体是哪些", True),
+        ("确认了哪些", True),
+        ("复核结果", False),    # 无结论词 → get
+        ("确认一下", False),    # 无追问词
+        ("明细", False),        # 无结论词
+    ])
+    def test_detail_heuristic(self, message, expect):
+        assert rct.looks_like_run_detail_query(message) is expect
+
+    def test_classify_detail_precedence(self):
+        assert rct._classify(rct._normalize("否决的是哪1条")) == "detail"
+        assert rct._classify(rct._normalize("复核结果")) == "get"
+        assert rct._classify(rct._normalize("取消运行")) == "cancel"
+
+
+def _seed_terminal_run_with_items(db, report, skill, ver, user_id):
+    run = AuditSkillRun(
+        id=uuid.uuid4(), skill_id=skill.id, skill_version_id=ver.id,
+        report_id=report.id, trigger="robot", status="succeeded",
+        progress={"done": 3, "total": 3, "message": "done"},
+        result_summary={
+            "total": 3, "reviewed_scope": 3,
+            "confirmed": 1, "rejected": 1, "unreviewed": 1,
+            "items": [
+                {"issue_id": str(uuid.uuid4()), "title": "被否决的问题甲",
+                 "verdict": "rejected", "reason": "误报：左右值口径一致"},
+                {"issue_id": str(uuid.uuid4()), "title": "未复核的问题乙",
+                 "verdict": "unreviewed", "reason": "LLM 复核超时"},
+                {"issue_id": str(uuid.uuid4()), "title": "被确认的问题丙",
+                 "verdict": "confirmed", "reason": "成立"},
+            ],
+        },
+        created_by=user_id,
+    )
+    db.add(run)
+    db.commit()
+    db.refresh(run)
+    return run
+
+
+def test_detail_followup_after_terminal_summary(chat_client, db):
+    """终态总结挂运行标记 → 无关键词追问「否决的是哪条」→ 确定性明细回复；
+    明细回复同样挂标记，追问链延续。"""
+    report = _seed_report(db)
+    skill, ver = _make_skill(db)
+    _seed_terminal_run_with_items(db, report, skill, ver, _current_user_id(db))
+
+    # 第一轮：查询结果（建立活动运行标记）
+    events1 = _post_chat(chat_client, "复核结果", report_id=str(report.id))
+    sid = _session_id(events1)
+    assert "确认 1 条" in _chunk_text(events1)
+
+    # 第二轮：明细追问（无任何通道 L 关键词，靠运行标记路由进 detail）
+    events2 = _post_chat(
+        chat_client, "否决的是哪1条", session_id=sid, report_id=str(report.id)
+    )
+    tool_calls = _events_of(events2, "tool_call")
+    assert len(tool_calls) == 1
+    assert tool_calls[0]["data"]["tool"] == "get_channel_l_run_detail"
+    body = _chunk_text(events2)
+    assert "否决 1 条" in body
+    assert "被否决的问题甲" in body
+    assert "误报：左右值口径一致" in body
+    assert "被确认的问题丙" not in body  # 只答所问
+
+    # 第三轮：追问链延续 —— 明细回复也挂标记，可继续问其他结论桶
+    events3 = _post_chat(
+        chat_client, "那未复核的具体是哪些", session_id=sid, report_id=str(report.id)
+    )
+    body3 = _chunk_text(events3)
+    assert "未复核的问题乙" in body3
+    assert "被否决的问题甲" not in body3
+
+
+def test_detail_followup_without_marker_falls_through(chat_client, db):
+    """无活动运行标记时，「否决的是哪条」不进通道 L 路径（不劫持普通对话）。"""
+    report = _seed_report(db)
+    skill, ver = _make_skill(db)
+    _seed_terminal_run_with_items(db, report, skill, ver, _current_user_id(db))
+
+    events = _post_chat(chat_client, "否决的是哪1条", report_id=str(report.id))
+    assert not _events_of(events, "tool_call")  # 未触发 get_channel_l_run_detail
+
+
+def test_detail_old_run_falls_back_to_issue_prefix(chat_client, db):
+    """旧运行（无 items 明细）：回退按问题单 [通道L·疑似误报] 标注列举否决项。"""
+    report = _seed_report(db)
+    skill, ver = _make_skill(db)
+    _seed_run(db, report, skill, ver, _current_user_id(db), status="succeeded")
+    seed_issue(db, report, title="历史否决的问题", ai_suggestion="[通道L·疑似误报] 口径一致")
+
+    events1 = _post_chat(chat_client, "复核结果", report_id=str(report.id))
+    sid = _session_id(events1)
+    events2 = _post_chat(
+        chat_client, "否决的是哪条", session_id=sid, report_id=str(report.id)
+    )
+    body = _chunk_text(events2)
+    assert "旧版本运行" in body
+    assert "历史否决的问题" in body
 
 
 def test_cancel_run_via_chat(chat_client, db):

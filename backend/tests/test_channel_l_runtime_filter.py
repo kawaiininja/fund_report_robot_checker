@@ -538,6 +538,48 @@ async def test_execute_run_item_error_marks_partial(db, llm_key, monkeypatch):
     assert run.progress == {"done": 2, "total": 2, "message": "done"}
 
 
+async def test_execute_run_records_items_detail(db, llm_key, monkeypatch):
+    """逐条明细落盘（机器人「否决的是哪条」追问的确定性数据源）：
+    confirmed/rejected/unreviewed 各一条写入 result_summary["items"]，
+    含 issue_id/title/verdict/reason，items_truncated 为 False。"""
+    fund = seed_fund(db)
+    report = seed_report(db, fund)
+    rule = seed_rule(db, code="R1")
+    seed_issue(db, report, rule_id=rule.id, title="确认的问题")
+    seed_issue(db, report, rule_id=rule.id, title="否决的问题")
+    seed_issue(db, report, rule_id=rule.id, title="未复核的问题")
+    ver = _default_filter_version(db)
+
+    verdicts = {
+        "确认的问题": {"confirmed": True, "reasoning": "成立", "confidence": 0.9},
+        "否决的问题": {"confirmed": False, "reasoning": "误报：左右值口径一致", "confidence": 0.8},
+        "未复核的问题": {"confirmed": None, "reasoning": "LLM 输出解析失败", "confidence": 0.0},
+    }
+
+    async def fake_review(**kwargs):
+        return verdicts[kwargs["issue_title"]]
+
+    monkeypatch.setattr("app.services.robot_service.call_llm_for_review", fake_review)
+
+    run = await rt.start_run(
+        db, rt.StartRunRequest(report_id=str(report.id), skill_id=str(ver.skill_id), trigger="api")
+    )
+    await rt._execute_filter_run(db, run)
+
+    db.refresh(run)
+    assert run.status == "succeeded"
+    items = run.result_summary["items"]
+    assert len(items) == 3
+    by_title = {it["title"]: it for it in items}
+    assert by_title["确认的问题"]["verdict"] == "confirmed"
+    assert by_title["确认的问题"]["reason"] == "成立"
+    assert by_title["否决的问题"]["verdict"] == "rejected"
+    assert by_title["否决的问题"]["reason"] == "误报：左右值口径一致"
+    assert by_title["未复核的问题"]["verdict"] == "unreviewed"
+    assert all(it["issue_id"] for it in items)
+    assert run.result_summary["items_truncated"] is False
+
+
 async def test_execute_run_writes_progress_per_item(db, llm_key, monkeypatch):
     """每条目至多一次写库（spec §4.3-1 锁定）：多条目运行中 progress.done
     单调推进，且至少一个 0 < done < total 的中间值落库可被 SSE 轮询观测。"""
@@ -636,6 +678,62 @@ async def test_ai_suggestion_prefix_idempotent_two_runs(db, llm_key, monkeypatch
     assert issue.ai_suggestion == "[通道L复核] 理由二"
     assert issue.ai_suggestion.count("[通道L") == 1
     assert run2.status == "succeeded"
+
+
+async def test_rejected_issue_marked_suspected_false_positive(db, llm_key, monkeypatch):
+    """复核否决（confirmed=False）：写入 [通道L·疑似误报] 前缀供前端标注，仍不改 status。"""
+    fund = seed_fund(db)
+    report = seed_report(db, fund)
+    rule = seed_rule(db, code="R1")
+    issue = seed_issue(db, report, rule_id=rule.id)
+    ver = _default_filter_version(db)  # 空模板 → fallback 路径
+
+    async def fake_review(**kwargs):
+        return {"confirmed": False, "reasoning": "口径一致，非问题", "confidence": 0.9}
+
+    monkeypatch.setattr("app.services.robot_service.call_llm_for_review", fake_review)
+
+    run = await rt.start_run(
+        db, rt.StartRunRequest(report_id=str(report.id), skill_id=str(ver.skill_id), trigger="api")
+    )
+    await rt._execute_filter_run(db, run)
+    db.refresh(issue)
+
+    assert issue.ai_suggestion == "[通道L·疑似误报] 口径一致，非问题"
+    assert issue.status == "待处理"  # 永不改 status、永不删除
+    assert run.result_summary["rejected"] == 1
+
+
+async def test_rejected_then_confirmed_prefix_switches_no_stack(db, llm_key, monkeypatch):
+    """误报↔成立之间重复运行：前缀切换不叠加、不残留旧标记。"""
+    fund = seed_fund(db)
+    report = seed_report(db, fund)
+    rule = seed_rule(db, code="R1")
+    issue = seed_issue(db, report, rule_id=rule.id)
+    ver = _default_filter_version(db)
+
+    verdict = {"confirmed": False, "reasoning": "疑似误报"}
+
+    async def fake_review(**kwargs):
+        return {**verdict, "confidence": 0.9}
+
+    monkeypatch.setattr("app.services.robot_service.call_llm_for_review", fake_review)
+
+    run1 = await rt.start_run(
+        db, rt.StartRunRequest(report_id=str(report.id), skill_id=str(ver.skill_id), trigger="api")
+    )
+    await rt._execute_filter_run(db, run1)
+    db.refresh(issue)
+    assert issue.ai_suggestion == "[通道L·疑似误报] 疑似误报"
+
+    verdict.update(confirmed=True, reasoning="成立")
+    run2 = await rt.start_run(
+        db, rt.StartRunRequest(report_id=str(report.id), skill_id=str(ver.skill_id), trigger="api")
+    )
+    await rt._execute_filter_run(db, run2)
+    db.refresh(issue)
+    assert issue.ai_suggestion == "[通道L复核] 成立"
+    assert issue.ai_suggestion.count("[通道L") == 1
 
 
 async def test_execute_run_ufa_bypass_and_unresolvable_not_ufa(db, llm_key, monkeypatch):

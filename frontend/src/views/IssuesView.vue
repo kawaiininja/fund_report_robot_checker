@@ -118,6 +118,12 @@ function statusClass(s: string) {
   return map[s] || 'tag-skip'
 }
 
+// 通道L复核否决的问题会在 ai_suggestion 写入 [通道L·疑似误报] 前缀（后端 channel_l_runtime）
+const FALSE_POSITIVE_PREFIX = '[通道L·疑似误报]'
+function isSuspectedFalsePositive(issue: any): boolean {
+  return typeof issue?.aiSuggestion === 'string' && issue.aiSuggestion.startsWith(FALSE_POSITIVE_PREFIX)
+}
+
 async function handleStatusUpdate(issueId: string, newStatus: string) {
   try {
     await updateIssueStatus(issueId, newStatus)
@@ -314,7 +320,14 @@ async function handleExport() {
               <td><span class="mono">{{ issue.id.substring(0, 8) }}</span></td>
               <td><span class="tag" :class="severityClass(issue.severity)">{{ severityLabel(issue.severity) }}</span></td>
               <td><span class="tag tag-primary">{{ issue.type }}</span></td>
-              <td>{{ issue.title }}</td>
+              <td>
+                {{ issue.title }}
+                <span
+                  v-if="isSuspectedFalsePositive(issue)"
+                  class="tag tag-skip fp-badge"
+                  :title="issue.aiSuggestion || ''"
+                >疑似误报</span>
+              </td>
               <td>{{ issue.sectionTitle || issue.section }}</td>
               <td>{{ issue.report }}</td>
               <td><span class="tag tag-info">{{ issue.fundType }}</span></td>
@@ -456,6 +469,11 @@ async function handleExport() {
 .mono {
   font-family: 'SF Mono', 'Menlo', monospace;
   font-size: 12px;
+}
+
+.fp-badge {
+  margin-left: 6px;
+  cursor: help;
 }
 
 .row-selected {

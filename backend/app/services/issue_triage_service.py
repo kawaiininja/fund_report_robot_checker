@@ -448,18 +448,49 @@ def append_triage_conclusion(db: Session, issue_id, classification: str, reply: 
 
 
 async def stream_issue_triage(messages: list[dict]):
-    """诊断 LLM 流式调用；配置复用通道 L 默认值。异常转为文本块（与 stream_general_chat 同口径）。"""
+    """诊断 LLM 流式调用；配置复用通道 L 默认值。异常转为文本块（与 stream_general_chat 同口径）。
+
+    推理模型（如 DeepSeek reasoner / v4-flash）会先输出思维链再给答案，思维链
+    同样计入 max_tokens。实测 deepseek-v4-flash 光思维链就要 ~8k tokens，
+    4096 会被耗尽导致答案为空（finish_reason=length, content=""），故此处给足
+    预算与超时；若流式仍无正式答案（被思维链饿死/空输出），回退一次非流式调用
+    （可靠返回完整答案），确保排查结论一定有输出，而不是面板「无反应」。
+    """
     cfg = _resolve_llm_config(None)
+    max_tokens = max(cfg["max_tokens"], 16384)  # 思维链实测需 ~8k，留 2x 余量
+    timeout = max(cfg["per_item_timeout_sec"], 120.0)  # 推理耗时更长
     try:
         client = get_chat_client()
+        produced = False
         async for chunk_text in client.chat_stream(
             messages,
             temperature=cfg["temperature"],
-            max_tokens=cfg["max_tokens"],
-            timeout=cfg["per_item_timeout_sec"],
+            max_tokens=max_tokens,
+            timeout=timeout,
         ):
             if chunk_text:
+                produced = True
                 yield chunk_text
+        if not produced:
+            logger.info("[Triage] 流式无正文输出（疑似思维链耗尽预算），回退非流式调用")
+            result = await client.chat(
+                messages,
+                temperature=cfg["temperature"],
+                max_tokens=max_tokens,
+                timeout=timeout,
+            )
+            content = (result.get("content") or "").strip()
+            if not content:
+                usage = result.get("usage") or {}
+                details = usage.get("completion_tokens_details") or {}
+                logger.warning(
+                    "[Triage] 非流式回退仍无正文: model=%s finish_reason=%s "
+                    "completion_tokens=%s reasoning_tokens=%s max_tokens=%s",
+                    result.get("model"), result.get("finish_reason"),
+                    usage.get("completion_tokens"), details.get("reasoning_tokens"),
+                    max_tokens,
+                )
+            yield content if content else "（LLM 未返回有效内容，请重试）"
     except LLMClientError as e:
         yield f"（LLM 调用失败：{e}）"
     except Exception as e:

@@ -201,9 +201,15 @@ async def robot_chat(
             return
 
         # 通道 L 工具编排（spec §3.1-3：明确意图优先于诊断追问/点名）。
-        if robot_channel_l_tools.looks_like_channel_l_intent(
-            body.message
-        ) or robot_channel_l_tools.is_confirmation_reply(session_id, body.message, user_id):
+        # 明细追问（「否决的是哪条」）无通道 L 关键词，靠会话活动运行标记放行。
+        if (
+            robot_channel_l_tools.looks_like_channel_l_intent(body.message)
+            or robot_channel_l_tools.is_confirmation_reply(session_id, body.message, user_id)
+            or (
+                robot_channel_l_tools.looks_like_run_detail_query(body.message)
+                and robot_channel_l_tools.has_active_channel_l_run(session_id, user_id)
+            )
+        ):
             async for line in robot_channel_l_tools.handle_channel_l_chat(
                 session_id=session_id,
                 message=body.message,

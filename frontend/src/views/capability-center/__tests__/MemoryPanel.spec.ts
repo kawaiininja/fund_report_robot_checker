@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { mount } from '@vue/test-utils'
 import MemoryPanel from '../MemoryPanel.vue'
-import { listMemories, getMemory, confirmMemory, archiveMemory } from '@/api/memory'
+import { listMemories, getMemory, confirmMemory } from '@/api/memory'
 
 vi.mock('@/api/memory', () => ({
   listMemories: vi.fn().mockResolvedValue({ items: [], total: 0 }),
