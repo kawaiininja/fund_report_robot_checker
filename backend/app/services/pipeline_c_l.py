@@ -72,20 +72,33 @@ def c_rule_description(candidate) -> str:
 
 
 def should_persist_after_review(
-    *, candidate, review_result, llm_review_enabled: bool
+    *, candidate, review_result, llm_review_enabled: bool, llm_failed: bool = False
 ) -> tuple[bool, str]:
-    """根据 L 复核结果判定 C 候选是否应入库/保留。
+    """根据 L 复核结果判定候选是否应入库/保留。
 
     返回 (persist, skip_reason)。
     skip_reason: "" / "l_false" / "l_unreviewed"
+
+    语义：
+    - 非 C 候选保持 2026-07-29 语义：L 未开启、L 运行失败或返回任意 dict
+      （含 confirmed=true / unreviewed）时均保留；仅当 L 成功运行并明确
+      返回 confirmed=false（review_result is None）时不入库。
+    - C 候选：L 未开启时保留；L 开启后只有 confirmed=true 才入库；
+      L 运行失败时按未复核处理，不入库。
     """
     if not is_channel_c_candidate(candidate):
-        # 非 C 候选保持原有行为：始终保留
-        return True, ""
+        if not llm_review_enabled or llm_failed or isinstance(review_result, dict):
+            return True, ""
+        # L 成功运行且返回 confirmed=false
+        return False, ""
 
     if not llm_review_enabled:
         # L 未开启：C 候选直接保留
         return True, ""
+
+    if llm_failed:
+        # L 运行失败：C 候选按未复核处理，不入库
+        return False, "l_unreviewed"
 
     if review_result is None:
         # LLM 明确否决（confirmed=False 在 runtime 层被翻译为 None）

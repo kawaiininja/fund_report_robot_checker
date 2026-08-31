@@ -45,6 +45,41 @@ def test_b_unreviewed_still_persists():
     assert persist is True
 
 
+def test_non_c_false_drops_when_l_ran():
+    """非 C 候选：L 成功并返回 confirmed=false 时不入库（保持 2026-07-29 语义）。"""
+    b = SimpleNamespace(issue_source="data_validator", rule_code="DB-COMPLETE-001")
+    persist, reason = should_persist_after_review(
+        candidate=b,
+        review_result=None,
+        llm_review_enabled=True,
+    )
+    assert persist is False
+
+
+def test_non_c_persists_when_l_failed():
+    """非 C 候选：L 运行失败时保留原有行为，仍入库。"""
+    b = SimpleNamespace(issue_source="data_validator", rule_code="DB-COMPLETE-001")
+    persist, reason = should_persist_after_review(
+        candidate=b,
+        review_result=None,
+        llm_review_enabled=True,
+        llm_failed=True,
+    )
+    assert persist is True
+
+
+def test_c_drops_when_l_failed():
+    """C 候选：L 运行失败时按未复核处理，不入库。"""
+    c = SimpleNamespace(issue_source="ai_audit", rule_code="TEXT-A")
+    persist, reason = should_persist_after_review(
+        candidate=c,
+        review_result=None,
+        llm_review_enabled=True,
+        llm_failed=True,
+    )
+    assert persist is False and reason == "l_unreviewed"
+
+
 def test_c_persists_when_l_off():
     c = SimpleNamespace(issue_source="ai_audit", rule_code="TEXT-A")
     persist, reason = should_persist_after_review(

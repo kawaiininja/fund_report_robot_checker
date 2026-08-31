@@ -11,7 +11,7 @@ from datetime import date, datetime, timezone
 import pytest
 
 from app.core.security import get_password_hash
-from app.models.models import AuditIssue, AuditSession, Fund, Report, SystemConfig, User
+from app.models.models import AuditIssue, AuditSession, Fund, Report, Rule, SystemConfig, User
 from app.routers import tasks as router_tasks
 from app.services import audit_pipeline as ap
 from app.services import channel_l_runtime, db_validator, text_auditor
@@ -404,6 +404,210 @@ async def test_llm_filter_failure_drops_c_but_keeps_numeric(db, monkeypatch, bin
         c.get("kwargs", {}).get("extra", {}).get("status") == "failed"
         for c in llm_review_calls
     )
+
+
+@pytest.mark.asyncio
+async def test_non_c_confirmed_false_not_persisted(db, monkeypatch, bind_pipeline_db):
+    """回归：非 C 候选在 L 成功返回 confirmed=false 时不应入库。"""
+    report, session = _make_report_with_session(db)
+    db.add(SystemConfig(key="audit_channel_u_enabled", value="false"))
+    db.add(SystemConfig(key="audit_channel_b_enabled", value="false"))
+    db.add(SystemConfig(key="audit_channel_l_enabled", value="true"))
+
+    # 为候选创建匹配的 Rule 行，确保 persist 路径能解析 rule_id
+    rule = Rule(id=uuid.uuid4(), code="DB-COMPLETE-001", name="数值规则", enabled=True)
+    db.add(rule)
+    db.commit()
+
+    monkeypatch.setattr(ap.settings, "LLM_API_KEY", "sk-test")
+
+    async def fake_run_filter_for_pipeline(*args, **kwargs):
+        return [None]
+
+    monkeypatch.setattr(channel_l_runtime, "run_filter_for_pipeline", fake_run_filter_for_pipeline)
+
+    await ap.run_audit_pipeline(
+        task_id=str(uuid.uuid4()),
+        report_id=str(report.id),
+        session_id=str(session.id),
+        audit_only=True,
+    )
+
+    issues = db.query(AuditIssue).filter(AuditIssue.report_id == report.id).all()
+    assert len(issues) == 0
+
+
+@pytest.mark.asyncio
+async def test_non_c_llm_failed_keeps_persist(db, monkeypatch, bind_pipeline_db):
+    """回归：非 C 候选在 L filter 抛错时保持原行为，仍应入库。"""
+    report, session = _make_report_with_session(db)
+    db.add(SystemConfig(key="audit_channel_u_enabled", value="false"))
+    db.add(SystemConfig(key="audit_channel_b_enabled", value="false"))
+    db.add(SystemConfig(key="audit_channel_l_enabled", value="true"))
+
+    rule = Rule(id=uuid.uuid4(), code="DB-COMPLETE-001", name="数值规则", enabled=True)
+    db.add(rule)
+    db.commit()
+
+    monkeypatch.setattr(ap.settings, "LLM_API_KEY", "sk-test")
+
+    async def failing_run_filter_for_pipeline(*args, **kwargs):
+        raise RuntimeError("LLM filter failed")
+
+    monkeypatch.setattr(channel_l_runtime, "run_filter_for_pipeline", failing_run_filter_for_pipeline)
+
+    await ap.run_audit_pipeline(
+        task_id=str(uuid.uuid4()),
+        report_id=str(report.id),
+        session_id=str(session.id),
+        audit_only=True,
+    )
+
+@pytest.mark.asyncio
+async def test_non_c_confirmed_false_not_persisted(db, monkeypatch, bind_pipeline_db):
+    """回归：非 C 候选在 L 成功返回 confirmed=false 时不应入库。"""
+    report, session = _make_report_with_session(
+        db,
+        sections=[
+            {
+                "id": "sec1",
+                "title": "测试章节",
+                "full_text": "本章正文内容足够长，包含一段合法引用文本。",
+                "paragraphs": [{"text": "本章正文内容足够长，包含一段合法引用文本。"}],
+            }
+        ],
+    )
+    # 让 Channel B 产出一个非 C 候选
+    report.parsed_structure = {
+        **report.parsed_structure,
+        "extracted_data": {"fund_name": "测"},
+    }
+    db.add(report)
+    db.commit()
+
+    db.add(SystemConfig(key="audit_channel_u_enabled", value="false"))
+    db.add(SystemConfig(key="audit_channel_b_enabled", value="true"))
+    db.add(SystemConfig(key="audit_channel_l_enabled", value="true"))
+
+    # 为候选创建匹配的 Rule 行，确保 persist 路径能解析 rule_id
+    rule = Rule(
+        id=uuid.uuid4(),
+        code="DB-COMPLETE-001",
+        name="数值规则",
+        category="data",
+        expression="",
+        severity="warning",
+        enabled=True,
+    )
+    db.add(rule)
+    db.commit()
+
+    monkeypatch.setattr(ap.settings, "LLM_API_KEY", "sk-test")
+
+    def fake_run_db_validation(report_id, extracted_data):
+        result = DBValidationResult()
+        result.checked_fields = 1
+        result.add_issue(
+            IssueCandidate(
+                rule_code="DB-COMPLETE-001",
+                severity="warning",
+                section_id="sec1",
+                title="数值问题",
+                description="数值问题描述",
+                issue_source="data_validator",
+                element_type="data",
+            )
+        )
+        return result
+
+    async def fake_run_filter_for_pipeline(*args, **kwargs):
+        return [None]
+
+    monkeypatch.setattr(db_validator, "run_db_validation", fake_run_db_validation)
+    monkeypatch.setattr(channel_l_runtime, "run_filter_for_pipeline", fake_run_filter_for_pipeline)
+
+    await ap.run_audit_pipeline(
+        task_id=str(uuid.uuid4()),
+        report_id=str(report.id),
+        session_id=str(session.id),
+        audit_only=True,
+    )
+
+    issues = db.query(AuditIssue).filter(AuditIssue.report_id == report.id).all()
+    assert len(issues) == 0
+
+
+@pytest.mark.asyncio
+async def test_non_c_llm_failed_keeps_persist(db, monkeypatch, bind_pipeline_db):
+    """回归：非 C 候选在 L filter 抛错时保持原行为，仍应入库。"""
+    report, session = _make_report_with_session(
+        db,
+        sections=[
+            {
+                "id": "sec1",
+                "title": "测试章节",
+                "full_text": "本章正文内容足够长，包含一段合法引用文本。",
+                "paragraphs": [{"text": "本章正文内容足够长，包含一段合法引用文本。"}],
+            }
+        ],
+    )
+    report.parsed_structure = {
+        **report.parsed_structure,
+        "extracted_data": {"fund_name": "测"},
+    }
+    db.add(report)
+    db.commit()
+
+    db.add(SystemConfig(key="audit_channel_u_enabled", value="false"))
+    db.add(SystemConfig(key="audit_channel_b_enabled", value="true"))
+    db.add(SystemConfig(key="audit_channel_l_enabled", value="true"))
+
+    rule = Rule(
+        id=uuid.uuid4(),
+        code="DB-COMPLETE-001",
+        name="数值规则",
+        category="data",
+        expression="",
+        severity="warning",
+        enabled=True,
+    )
+    db.add(rule)
+    db.commit()
+
+    monkeypatch.setattr(ap.settings, "LLM_API_KEY", "sk-test")
+
+    def fake_run_db_validation(report_id, extracted_data):
+        result = DBValidationResult()
+        result.checked_fields = 1
+        result.add_issue(
+            IssueCandidate(
+                rule_code="DB-COMPLETE-001",
+                severity="warning",
+                section_id="sec1",
+                title="数值问题",
+                description="数值问题描述",
+                issue_source="data_validator",
+                element_type="data",
+            )
+        )
+        return result
+
+    async def failing_run_filter_for_pipeline(*args, **kwargs):
+        raise RuntimeError("LLM filter failed")
+
+    monkeypatch.setattr(db_validator, "run_db_validation", fake_run_db_validation)
+    monkeypatch.setattr(channel_l_runtime, "run_filter_for_pipeline", failing_run_filter_for_pipeline)
+
+    await ap.run_audit_pipeline(
+        task_id=str(uuid.uuid4()),
+        report_id=str(report.id),
+        session_id=str(session.id),
+        audit_only=True,
+    )
+
+    issues = db.query(AuditIssue).filter(AuditIssue.report_id == report.id).all()
+    assert len(issues) == 1
+    assert issues[0].title == "数值问题"
 
 
 @pytest.mark.asyncio

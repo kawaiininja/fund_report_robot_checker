@@ -909,6 +909,7 @@ async def run_audit_pipeline(
                 candidate=candidate,
                 review_result=review_result,
                 llm_review_enabled=effective_llm_review,
+                llm_failed=llm_failed,
             )
             if not persist:
                 if skip_reason == "l_unreviewed":
