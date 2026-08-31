@@ -892,7 +892,8 @@ async def run_audit_pipeline(
                     task_id, "llm_review", 1.0,
                     extra={"status": "failed", "skipped": False}
                 )
-                review_results = [{"ai_suggestion": None, "skip": False} for _ in issue_candidates]
+                # L 复核失败：C 候选视为未复核/不通过，不应入库；非 C 候选保持原有行为
+                review_results = [None for _ in issue_candidates]
         else:
             if channel_flags["l"]:
                 update_task_progress(task_id, "llm_review", 1.0, extra={"skipped": True})

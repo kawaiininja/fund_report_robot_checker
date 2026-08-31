@@ -12,8 +12,10 @@ import pytest
 
 from app.core.security import get_password_hash
 from app.models.models import AuditIssue, AuditSession, Fund, Report, SystemConfig, User
+from app.routers import tasks as router_tasks
 from app.services import audit_pipeline as ap
-from app.services import channel_l_runtime, text_auditor
+from app.services import channel_l_runtime, db_validator, text_auditor
+from app.services.db_validator import DBValidationResult
 from app.services.pipeline_c_l import apply_quote_gate
 from app.services.rule_models import IssueCandidate
 
@@ -310,3 +312,136 @@ async def test_no_half_package_regression(db, monkeypatch, bind_pipeline_db):
     db.refresh(report)
     assert len(issues) == 1
     assert report.status == "待复核"
+
+
+@pytest.mark.asyncio
+async def test_llm_filter_failure_drops_c_but_keeps_numeric(db, monkeypatch, bind_pipeline_db):
+    """L filter 抛错时 C 候选不入库，数值/B 候选仍入库，verdict 提示 LLM 复核未完成。"""
+    report, session = _make_report_with_session(
+        db,
+        sections=[
+            {
+                "id": "sec1",
+                "title": "测试章节",
+                "full_text": "本章正文内容足够长，包含一段合法引用文本。",
+                "paragraphs": [{"text": "本章正文内容足够长，包含一段合法引用文本。"}],
+            }
+        ],
+    )
+    # 让 Channel B 能跑到：parsed_structure 里有 extracted_data
+    report.parsed_structure = {
+        **report.parsed_structure,
+        "extracted_data": {"fund_name": "测"},
+    }
+    db.add(report)
+    db.commit()
+
+    db.add(SystemConfig(key="audit_channel_u_enabled", value="false"))
+    db.add(SystemConfig(key="audit_channel_b_enabled", value="true"))
+    db.add(SystemConfig(key="audit_channel_l_enabled", value="true"))
+    db.commit()
+
+    monkeypatch.setattr(ap.settings, "LLM_API_KEY", "sk-test")
+
+    async def fake_run_text_audit(*args, **kwargs):
+        return [
+            {
+                "rule_code": "TEXT-DIS-sec1",
+                "severity": "warning",
+                "section_id": "sec1",
+                "title": "文字问题",
+                "description": "描述\n原文引用: 包含一段合法引用文本",
+            },
+        ]
+
+    def fake_run_db_validation(report_id, extracted_data):
+        result = DBValidationResult()
+        result.checked_fields = 1
+        result.add_issue(
+            IssueCandidate(
+                rule_code="DB-COMPLETE-001",
+                severity="warning",
+                section_id="sec1",
+                title="数值问题",
+                description="数值问题描述",
+                issue_source="data_validator",
+                element_type="data",
+            )
+        )
+        return result
+
+    async def failing_run_filter_for_pipeline(*args, **kwargs):
+        raise RuntimeError("LLM filter failed")
+
+    progress_calls = []
+    original_update_task_progress = router_tasks.update_task_progress
+
+    def capture_update_task_progress(task_id, stage, progress, *args, **kwargs):
+        progress_calls.append({"stage": stage, "progress": progress, "args": args, "kwargs": kwargs})
+        return original_update_task_progress(task_id, stage, progress, *args, **kwargs)
+
+    monkeypatch.setattr(text_auditor, "run_text_audit", fake_run_text_audit)
+    monkeypatch.setattr(router_tasks, "update_task_progress", capture_update_task_progress)
+    monkeypatch.setattr(db_validator, "run_db_validation", fake_run_db_validation)
+    monkeypatch.setattr(channel_l_runtime, "run_filter_for_pipeline", failing_run_filter_for_pipeline)
+
+    await ap.run_audit_pipeline(
+        task_id=str(uuid.uuid4()),
+        report_id=str(report.id),
+        session_id=str(session.id),
+        audit_only=True,
+    )
+
+    issues = db.query(AuditIssue).filter(AuditIssue.report_id == report.id).order_by(AuditIssue.title).all()
+    assert len(issues) == 1
+    assert issues[0].title == "数值问题"
+
+    db.refresh(session)
+    assert "LLM 复核未完成" in (session.robot_verdict or "")
+
+    llm_review_calls = [c for c in progress_calls if c.get("stage") == "llm_review"]
+    assert any(
+        c.get("kwargs", {}).get("extra", {}).get("status") == "failed"
+        for c in llm_review_calls
+    )
+
+
+@pytest.mark.asyncio
+async def test_text_audit_failure_sets_text_failed_and_verdict(db, monkeypatch, bind_pipeline_db):
+    """run_text_audit 抛错时 subtask_text extra 报 failed，verdict 提示文字审核未完成。"""
+    report, session = _make_report_with_session(db)
+    db.add(SystemConfig(key="audit_channel_u_enabled", value="false"))
+    db.add(SystemConfig(key="audit_channel_b_enabled", value="false"))
+    db.add(SystemConfig(key="audit_channel_l_enabled", value="false"))
+    db.commit()
+
+    monkeypatch.setattr(ap.settings, "LLM_API_KEY", "sk-test")
+
+    async def failing_run_text_audit(*args, **kwargs):
+        raise RuntimeError("text audit failed")
+
+    progress_calls = []
+    original_update_task_progress = router_tasks.update_task_progress
+
+    def capture_update_task_progress(task_id, stage, progress, *args, **kwargs):
+        progress_calls.append({"stage": stage, "progress": progress, "args": args, "kwargs": kwargs})
+        return original_update_task_progress(task_id, stage, progress, *args, **kwargs)
+
+    monkeypatch.setattr(text_auditor, "run_text_audit", failing_run_text_audit)
+    monkeypatch.setattr(router_tasks, "update_task_progress", capture_update_task_progress)
+
+    await ap.run_audit_pipeline(
+        task_id=str(uuid.uuid4()),
+        report_id=str(report.id),
+        session_id=str(session.id),
+        audit_only=True,
+    )
+
+    db.refresh(session)
+    assert "文字审核未完成" in (session.robot_verdict or "")
+
+    text_calls = [c for c in progress_calls if c.get("stage") == "parallel_audit"]
+    assert any(
+        c.get("kwargs", {}).get("extra", {}).get("subtask_text", {}).get("status") == "failed"
+        for c in text_calls
+    )

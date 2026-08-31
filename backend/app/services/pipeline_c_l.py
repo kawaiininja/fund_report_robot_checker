@@ -5,7 +5,7 @@ C 候选判定、L 复核结果过滤、审文完成 verdict 文案组合、quot
 
 import logging
 
-from .text_quote_gate import extract_quote, quote_drop_log_fields, quote_gate
+from .text_quote_gate import quote_drop_log_fields, quote_gate
 
 logger = logging.getLogger(__name__)
 
