@@ -229,7 +229,23 @@ class FieldExtractor:
         extra_item_cols=0,
     ) -> list[ExtractedField]:
         fields = []
-        col_name_set = {c for c in column_names if c}
+        effective_column_names = list(column_names)
+        is_money_fund_7472 = False
+        if any(sec in table_name for sec in ("7.4.7.2", "6.4.7.2", "7.4.8.2")) and "交易性金融资产" in table_name:
+            has_money_fund_header = any(
+                any(cell and any(kw in cell for kw in ("按实际利率计算的账面价值", "影子定价", "偏离金额", "偏离度"))
+                    for cell in r)
+                for r in grid[seg_start:seg_end]
+            ) or any(
+                any(cell and any(kw in cell for kw in ("按实际利率计算的账面价值", "影子定价", "偏离金额", "偏离度"))
+                    for cell in r)
+                for r in grid[:min(3, len(grid))]
+            )
+            if has_money_fund_header:
+                effective_column_names = ["按实际利率计算的账面价值", "影子定价", "偏离金额", "偏离度"]
+                is_money_fund_7472 = True
+
+        col_name_set = {c for c in effective_column_names if c}
         for row_idx in range(seg_start, seg_end):
             if row_idx < item_start:
                 continue
@@ -242,7 +258,7 @@ class FieldExtractor:
             # (e.g. 7.4.7.2 上年度 block starts with 项目/成本/…).
             # Use the raw item-column cell so merged hierarchy labels such as
             # "项目成本" do not bypass the header filter.
-            if raw_item in self._HEADER_ITEMS or item in col_name_set:
+            if raw_item in self._HEADER_ITEMS or item in col_name_set or (is_money_fund_7472 and ("账面价值" in raw_item or "影子定价" in raw_item)):
                 continue
 
             max_data_cols = len(row) - data_start
@@ -254,7 +270,7 @@ class FieldExtractor:
 
                 col_name = _resolve_column_name(
                     table_name,
-                    column_names[c] if c < len(column_names) else "",
+                    effective_column_names[c] if c < len(effective_column_names) else "",
                     col_idx,
                     max_data_cols > 1,
                 )
@@ -285,6 +301,32 @@ class FieldExtractor:
                     source_row=row_idx,
                     source_col=col_idx,
                 ))
+
+                # For money fund 7.4.7.2, "按实际利率计算的账面价值" (c=0) is the fair-value equivalent
+                # that ties to balance sheet 7.1 交易性金融资产. Emit fair value alias field for formula compatibility.
+                if is_money_fund_7472 and c == 0:
+                    fv_period_key = self._period_key(
+                        segment_period=period,
+                        column_name="公允价值",
+                        col_idx=col_idx,
+                        has_multiple_data_cols=max_data_cols > 1,
+                        include_segment_period=include_segment_period,
+                    )
+                    fv_ufa = build_ufa_key(table_name, item, fv_period_key, share, sub_table)
+                    fields.append(ExtractedField(
+                        table_name=table_name,
+                        share=share,
+                        sub_table=sub_table,
+                        item=item,
+                        period=fv_period_key,
+                        column_name="公允价值",
+                        raw_value=text,
+                        numeric_value=numeric,
+                        ufa=fv_ufa,
+                        source_table_index=table_index,
+                        source_row=row_idx,
+                        source_col=col_idx,
+                    ))
 
         return fields
 

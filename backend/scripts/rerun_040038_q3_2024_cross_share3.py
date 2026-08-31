@@ -105,7 +105,16 @@ def main() -> int:
             })
             for c in result.issues
         ]
-        persist_pipeline_issues(db, report.id, [c.model_dump() for c in issues])
+        # persist_pipeline_issues 的 merge key 含 section：生产管道由 audit_pipeline
+        # 显式写入 section=candidate.section_id（通道 U 为「数据稽核」）。model_dump
+        # 的字段名是 section_id 而非 section，须显式映射，否则 section=None 导致
+        # merge key 错位——旧单被误置「已消除」并插入重复行。
+        issue_dicts = []
+        for c in issues:
+            d = c.model_dump()
+            d["section"] = getattr(c, "section_id", None) or "数据稽核"
+            issue_dicts.append(d)
+        persist_pipeline_issues(db, report.id, issue_dicts)
         db.commit()
 
         # 取重跑后的最新 cross 运行结果

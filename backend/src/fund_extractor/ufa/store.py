@@ -308,10 +308,55 @@ class UFAStore:
             ret = f"{prefix}{table}_（份额{share_no}）_{item}_{period}"
             if ret in self._field_keys:
                 return ret
-            # Period alias fallback: try swapping 本期↔本年度, 上期↔上年度, etc.
-            ret_alt = self._try_period_alias(ret)
-            if ret_alt is not None:
-                return ret_alt
+            # 3.1 Item alias variants: 货币基金 (本期净值收益率 / 净值收益率 / 本期净收益率) ↔ 非货币基金 (本期基金份额净值增长率 / 份额净值增长率)
+            item_variants = [item]
+            if any(k in item for k in ("本期基金份额净值增长率", "份额净值增长率", "净值增长率")):
+                for alt_item in ("本期净值收益率", "净值收益率", "本期净收益率"):
+                    if alt_item not in item_variants:
+                        item_variants.append(alt_item)
+            elif any(k in item for k in ("本期净值收益率", "净值收益率", "本期净收益率")):
+                for alt_item in ("本期基金份额净值增长率", "份额净值增长率"):
+                    if alt_item not in item_variants:
+                        item_variants.append(alt_item)
+            for iv in item_variants:
+                ret_iv = f"{prefix}{table}_（份额{share_no}）_{iv}_{period}"
+                if ret_iv in self._field_keys:
+                    return ret_iv
+                ret_alt = self._try_period_alias(ret_iv)
+                if ret_alt is not None:
+                    return ret_alt
+
+        # Fallback for 3.1 item aliases when formatted as table_share_item_period or table_item_period
+        if "3.1 主要会计数据和财务指标" in main_token:
+            for growth_kw in ("本期基金份额净值增长率", "份额净值增长率"):
+                if growth_kw in main_token:
+                    for yield_kw in ("本期净值收益率", "净值收益率", "本期净收益率"):
+                        alt_31 = main_token.replace(growth_kw, yield_kw)
+                        if f"{prefix}{alt_31}" in self._field_keys:
+                            return f"{prefix}{alt_31}"
+                        ret_alt = self._try_period_alias(f"{prefix}{alt_31}")
+                        if ret_alt is not None:
+                            return ret_alt
+            for yield_kw in ("本期净值收益率", "净值收益率", "本期净收益率"):
+                if yield_kw in main_token:
+                    for growth_kw in ("本期基金份额净值增长率", "份额净值增长率"):
+                        alt_31 = main_token.replace(yield_kw, growth_kw)
+                        if f"{prefix}{alt_31}" in self._field_keys:
+                            return f"{prefix}{alt_31}"
+                        ret_alt = self._try_period_alias(f"{prefix}{alt_31}")
+                        if ret_alt is not None:
+                            return ret_alt
+
+        # Fallback for 7.4.7.2 / 6.4.7.2 交易性金融资产 (货币基金: 按实际利率计算的账面价值 ↔ 公允价值)
+        if any(sec in main_token for sec in ("7.4.7.2", "6.4.7.2", "7.4.8.2")) and "交易性金融资产" in main_token:
+            if "公允价值" in main_token:
+                alt_nav = main_token.replace("公允价值", "按实际利率计算的账面价值")
+                if f"{prefix}{alt_nav}" in self._field_keys:
+                    return f"{prefix}{alt_nav}"
+            elif "按实际利率计算的账面价值" in main_token:
+                alt_nav = main_token.replace("按实际利率计算的账面价值", "公允价值")
+                if f"{prefix}{alt_nav}" in self._field_keys:
+                    return f"{prefix}{alt_nav}"
 
         # Match other tables with share class
         match_other = re.match(r"^(.+)（份额([一二三四五六])）_(.+)$", main_token)

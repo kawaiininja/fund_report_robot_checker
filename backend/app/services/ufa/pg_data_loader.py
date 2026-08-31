@@ -52,10 +52,21 @@ class PostgresDataLoader:
     def load_store(self, run_id: str, prefix: str | None = None) -> UFAStore:
         store = UFAStore()
         normalized_prefix = self._normalize_prefix(prefix)
+        # 同一 run 内所有行的 created_at 相同（批量同事务写入），仅按它排序是
+        # 不稳定的：Postgres 对相同键返回任意物理顺序，而 UFAStore 对重复地址
+        # 是 first-wins —— 多重出现地址（如货币资金表活期/定期子块各有
+        # 「加：应计利息」行）的胜者会在两次重跑间翻转，造成勾稽结果漂移
+        # （007746 年报 K140/当期 108 事故）。补上文档坐标次序作为决胜键，
+        # 让胜者恒等于「文档中第一次出现」，与提取时内存 store 的行为一致。
         rows = (
             self.db.query(UFAFieldValue)
             .filter(UFAFieldValue.run_id == run_id)
-            .order_by(UFAFieldValue.created_at)
+            .order_by(
+                UFAFieldValue.created_at,
+                UFAFieldValue.source_table_index.asc().nulls_last(),
+                UFAFieldValue.source_row.asc().nulls_last(),
+                UFAFieldValue.source_col.asc().nulls_last(),
+            )
             .all()
         )
         for row in rows:

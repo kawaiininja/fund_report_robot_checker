@@ -144,7 +144,8 @@ class DataCleaner:
 
         # 列名关键词检测（方案 3.4 补充策略）
         if column_name and not is_percent:
-            if any(kw in column_name for kw in _PERCENT_KEYWORDS):
-                value = value / Decimal("100")
+            if "账面价值" not in column_name and "风险" not in column_name:
+                if any(kw in column_name for kw in _PERCENT_KEYWORDS):
+                    value = value / Decimal("100")
 
         return value
