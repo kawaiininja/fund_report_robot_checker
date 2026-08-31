@@ -3,12 +3,14 @@
 import logging
 
 from fastapi import HTTPException
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from ..models.models import (
     Report,
     AuditIssue,
     AuditSession,
+    AuditSkillRun,
     AuditTask,
     RobotChatMessage,
     ExtractedBasicInfo,
@@ -16,6 +18,7 @@ from ..models.models import (
     ExtractedNavPerformance,
     ExtractedPortfolio,
     ExtractedShareChange,
+    RuleExecutionLog,
     UFAExtractionRun,
     UFAReconciliationRun,
     UFAReconciliationResult,
@@ -92,9 +95,33 @@ def delete_single_report(
     logger.info("开始删除报告: %s (id=%s)", report_title, report_id)
 
     try:
+        # 0. 解除规则执行日志的外键引用（rule_execution_log 的 report_id /
+        #    issue_id / task_id 在 PG 均为 NO ACTION 约束，不解除会挡住
+        #    后续 issue/task/report 删除；置 NULL 保留治理日志本身）
+        _issue_ids = db.query(AuditIssue.id).filter(AuditIssue.report_id == rid)
+        _task_ids = db.query(AuditTask.id).filter(
+            AuditTask.source_id == rid, AuditTask.task_type == "report"
+        )
+        db.query(RuleExecutionLog).filter(
+            or_(
+                RuleExecutionLog.report_id == rid,
+                RuleExecutionLog.issue_id.in_(_issue_ids),
+                RuleExecutionLog.task_id.in_(_task_ids),
+            )
+        ).update(
+            {"report_id": None, "issue_id": None, "task_id": None},
+            synchronize_session=False,
+        )
+
         # 1. 删除审核问题
         deleted_issues = db.query(AuditIssue).filter(
             AuditIssue.report_id == rid,
+        ).delete(synchronize_session=False)
+
+        # 1.5 删除 Channel L 技能运行台账（audit_skill_run.report_id 为
+        #     NO ACTION 约束；问题的 skill_run_id 引用已随步骤 1 删除）
+        db.query(AuditSkillRun).filter(
+            AuditSkillRun.report_id == rid,
         ).delete(synchronize_session=False)
 
         # 2. 删除 UFA 数据（按外键依赖顺序）
@@ -220,7 +247,15 @@ def clear_all_reports_and_issues(
                 RobotChatMessage.session_id.in_(session_ids)
             ).delete(synchronize_session=False)
 
+        # 解除规则执行日志的全部报告/问题/任务外键引用（NO ACTION 约束，
+        # 否则挡住下方 AuditIssue/AuditTask/Report 清空）；置 NULL 保留日志
+        db.query(RuleExecutionLog).update(
+            {"report_id": None, "issue_id": None, "task_id": None},
+            synchronize_session=False,
+        )
+
         db.query(AuditIssue).delete(synchronize_session=False)
+        db.query(AuditSkillRun).delete(synchronize_session=False)  # Channel L 台账，NO ACTION 约束
         db.query(AuditSession).delete(synchronize_session=False)
         db.query(ExtractedBasicInfo).delete(synchronize_session=False)
         db.query(ExtractedFinancialIndicator).delete(synchronize_session=False)
