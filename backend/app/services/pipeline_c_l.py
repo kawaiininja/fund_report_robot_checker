@@ -1,7 +1,13 @@
 """Pipeline Channel-C candidate helpers.
 
-C 候选判定、L 复核结果过滤、审文完成 verdict 文案组合。
+C 候选判定、L 复核结果过滤、审文完成 verdict 文案组合、quote 闸门过滤。
 """
+
+import logging
+
+from .text_quote_gate import extract_quote, quote_drop_log_fields, quote_gate
+
+logger = logging.getLogger(__name__)
 
 
 def is_channel_c_candidate(candidate) -> bool:
@@ -12,6 +18,41 @@ def is_channel_c_candidate(candidate) -> bool:
     issue_source = getattr(candidate, "issue_source", None)
     rule_code = getattr(candidate, "rule_code", None) or ""
     return issue_source == "ai_audit" or str(rule_code).startswith("TEXT-")
+
+
+def apply_quote_gate(candidates: list, sections_by_id: dict[str, str]) -> list:
+    """C 候选过 quote 闸门；非 C 原样保留。丢弃打 info 日志。
+
+    Parameters
+    ----------
+    candidates: list
+        IssueCandidate 列表。
+    sections_by_id: dict[str, str]
+        section_id -> full_text 映射。
+
+    Returns
+    -------
+    list
+        通过闸门的候选列表（保持输入顺序）。
+    """
+    kept = []
+    for candidate in candidates:
+        if not is_channel_c_candidate(candidate):
+            kept.append(candidate)
+            continue
+
+        section_id = getattr(candidate, "section_id", None) or ""
+        section_text = sections_by_id.get(section_id, "")
+        issue_dict = candidate.model_dump()
+        keep, drop_reason = quote_gate(issue_dict, section_text)
+        if keep:
+            kept.append(candidate)
+        else:
+            logger.info(
+                "quote_gate dropped %s",
+                quote_drop_log_fields(issue_dict, drop_reason, section_id),
+            )
+    return kept
 
 
 def c_rule_description(candidate) -> str:
