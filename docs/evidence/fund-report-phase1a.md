@@ -1,7 +1,8 @@
 # 定期报告基金 · Phase 1a 验证证据（确定性核心）
 
-- **分支 / 代码验证 HEAD**：`feat/fund-report-integration` @ `5a50bcf3a385f2530cba4bea8a2820a06e01623b`（迁移往返、50 页基线、全部 pytest 命令均在此外发前 HEAD 上运行）
-- **证据定稿说明**：本文件在代码验证 HEAD `5a50bcf3` 之后由后续 docs 提交定稿（Task 8 提交 `b85fcf1` 及本 fix 轮的证据提交）；证据提交 SHA 不等同于被验证代码 HEAD
+- **分支 / 代码验证 HEAD（主运行）**：`feat/fund-report-integration` @ `5a50bcf3a385f2530cba4bea8a2820a06e01623b`（迁移往返、50 页基线、§3.1–§3.2 全量 pytest 的实际运行代码 HEAD）
+- **fix 轮运行 HEAD**：§3.3 双排除命令与 §3.4 基点/HEAD 对照的运行发生在 `b85fcf1`（Task 8 fix 轮提交，晚于主运行 HEAD `5a50bcf3`）
+- **证据定稿提交**：本文件由后续 docs/证据提交定稿（`b85fcf1` 之后的证据提交及本 final-review fix 轮的证据提交）；证据提交 SHA 不等同于被验证代码 HEAD
 - **验证日期**：2026-12-13（CST / UTC+8）
 - **机器**：macOS Darwin 27.0.1，arm64；后端 Python 3.12.12（`backend/.venv`），pytest 9.1.1
 - **数据库 / 缓存**：Docker `audit-postgres`（PostgreSQL 16.13）；`audit-redis`（redis:7-alpine，server v7.4.9）
@@ -145,3 +146,24 @@ git status --short # 四个既有 PDF 删除保持未暂存/未提交
 ## 修订记录
 
 - 2026-12-13（fix 轮 1，evidence-only，未改产品代码与测试）：按控制器裁定登记第二条既有基线失败（robot SSE），新增 §3.3 双排除 exit-0 命令与 §3.4 基点 `a03563a` 复现 receipt（含 HEAD 同命令对照与 worktree 清理确认）；§3 开头补充零外发口径范围说明；头部区分代码验证 HEAD `5a50bcf3` 与证据定稿提交。
+- 2026-12-13（final-review fix 轮）：见 §6。修复代码+测试提交 `324fec0`；本证据定稿为紧随其后的独立 docs 提交（Git 提交 SHA 由内容寻址得出，同一文件无法声明其自身所在提交的 SHA）。
+
+## 6. Final-review fix wave（最终评审修复轮）
+
+final fix HEAD: `324fec053748538eb19b88ec4008c81e5d025be0`（修复代码+新增测试提交；§6 全部计数均在此 HEAD 产出。证据定稿为紧随其后的独立 docs 提交，与上一轮 `b85fcf1` → `c28a28a` 的既有惯例一致。）
+
+- 改动范围：
+  - Finding 1（零 LLM 模式保留既有 LLM 提取产物）：`app/services/extraction_pipeline.py` 在零 LLM 且无新提取结果时跳过 `persist_extracted_data`（该函数会先删后插五张 `extracted_*` 表）；`app/services/audit_pipeline.py` 全量重解析重建 `parsed_structure` 时，零 LLM 下沿用既有 `extracted_data` / `extraction_output`。标准模式与非空提取行为不变。
+  - Finding 2（调度失败不得卡死「审核中」）：`app/routers/integration.py` 端点 #3 包裹 `schedule_audit_pipeline`，异常时 best-effort `fail_task` 并回退报告状态「待审核」，再抛 500 由 `IntegrationAPIRoute` 包络为 `SCHEDULE_FAILED`。
+  - Finding 3（文档对齐）：本文件头部 HEAD 口径修订；`app/services/channel_u_service.py` merge key 说明改为与本函数实际 key 一致，并注明与 `persist_pipeline_issues` 的 `(issue_source, ...)` key 在 Phase 1a 后刻意不同。
+- 新增行为测试 3 条（`tests/test_phase1a_zero_llm_pipeline.py` 2 条：提取表保留、全量重解析产物沿用；`tests/test_phase1a_integration_audit.py` 1 条：调度失败回退）。修复前 RED（既有提取行被删 `ObjectDeletedError`；新 `parsed_structure` 缺失 `KeyError: 'extracted_data'`；端点无调度失败保护路径），修复后 GREEN。
+- 聚焦套件（fix HEAD）：
+  `.venv/bin/python -m pytest tests/test_phase1a_zero_llm_pipeline.py tests/test_phase1a_integration_audit.py tests/test_extraction_pipeline.py tests/test_audit_pipeline_c_gate.py tests/test_persist_pipeline_issues.py -q`
+  → 退出码 **0**，`53 passed`。
+- 50 页零 LLM 基线（同 §2 命令与零外发覆盖环境变量 `SERVER_ZERO_LLM_MODE=true LLM_API_KEY="" LLM_CHAT_API_KEY=""`，在 fix HEAD 复跑）：退出码 **0**，脚本输出 JSON（原样）：
+
+```json
+{"report_id": "ebb8a3e1-1f43-42d3-a964-b16c19fc3777", "seconds": 0.635, "status": "待复核", "issues_found": 32, "sections": 50, "rules_loaded": true, "warnings": [], "reconciliation_current": 837, "reconciliation_cross": 602, "llm_mode": "zero_llm"}
+```
+
+- 全量双排除（同 §3.3 命令，在 fix HEAD 复跑）：退出码 **0**，`1810 passed, 14 skipped, 2 deselected, 4 warnings in 280.91s (0:04:40)`。1810 = 原 1807 + 本轮新增 3 条；2 deselected 仍为两条已登记既有失败（未修改）。
