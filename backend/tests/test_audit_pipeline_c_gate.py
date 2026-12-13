@@ -16,7 +16,11 @@ from app.routers import tasks as router_tasks
 from app.services import audit_pipeline as ap
 from app.services import channel_l_runtime, db_validator, text_auditor
 from app.services.db_validator import DBValidationResult
-from app.services.pipeline_c_l import apply_quote_gate
+from app.services.pipeline_c_l import (
+    apply_quote_gate,
+    is_channel_c_candidate,
+    should_persist_after_review,
+)
 from app.services.rule_models import IssueCandidate
 
 
@@ -127,6 +131,63 @@ def test_apply_quote_gate_non_c_never_goes_through_gate():
         issue_source="data_validator",
     )
     assert apply_quote_gate([b], sections_by_id) == [b]
+
+
+def test_apply_quote_gate_keeps_c_with_description_quote_when_quote_none():
+    """quote 为 None/空白时，回退 description 的「原文引用」仍通过闸门。"""
+    sections_by_id = {"sec1": "本章正文内容足够长，包含一段合法引用文本。"}
+    none_quote = IssueCandidate(
+        rule_code="TEXT-DIS-sec1",
+        severity="warning",
+        section_id="sec1",
+        title="问题A",
+        description="描述\n原文引用: 包含一段合法引用文本",
+        issue_source="ai_audit",
+        quote=None,
+    )
+    blank_quote = IssueCandidate(
+        rule_code="TEXT-DIS-sec1",
+        severity="warning",
+        section_id="sec1",
+        title="问题B",
+        description="描述\n原文引用: 包含一段合法引用文本",
+        issue_source="ai_audit",
+        quote="  ",
+    )
+
+    assert apply_quote_gate([none_quote, blank_quote], sections_by_id) == [
+        none_quote,
+        blank_quote,
+    ]
+
+
+def test_banned_word_with_text_prefix_is_not_c_candidate_and_survives_l_verdict():
+    """banned_word 即使 rule_code 以 TEXT- 开头也不是 C 候选；L 否决/未复核后仍保留。"""
+    banned = IssueCandidate(
+        rule_code="TEXT-保本",
+        severity="danger",
+        section_id="sec1",
+        title="禁用词：保本",
+        description="命中禁用词「保本」\n原文引用: 本产品保本保收益",
+        issue_source="banned_word",
+        element_type="text",
+    )
+
+    assert is_channel_c_candidate(banned) is False
+    # L 明确否决（review_result=None）仍保留
+    assert should_persist_after_review(
+        candidate=banned, review_result=None, llm_review_enabled=True,
+    ) == (True, "")
+    # L 未复核（unreviewed）也保留
+    assert should_persist_after_review(
+        candidate=banned,
+        review_result={"ai_suggestion": "[未复核] x", "skip": False, "unreviewed": True},
+        llm_review_enabled=True,
+    ) == (True, "")
+    # L 运行失败也保留
+    assert should_persist_after_review(
+        candidate=banned, review_result=None, llm_review_enabled=True, llm_failed=True,
+    ) == (True, "")
 
 
 @pytest.mark.asyncio

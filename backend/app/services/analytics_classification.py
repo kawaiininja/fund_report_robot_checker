@@ -10,6 +10,9 @@ SOURCE_LABEL_MAP = {
     "data_validator": "数值比对",
     "ai_audit": "文字表述",
     "manual": "人工标注",
+    "banned_word": "文字表述",
+    "huaanwork_compliance": "文字表述",
+    "huaanwork_typo": "文字表述",
 }
 
 ELEMENT_LABEL_MAP = {

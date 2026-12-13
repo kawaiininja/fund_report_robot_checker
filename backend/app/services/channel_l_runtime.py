@@ -437,6 +437,9 @@ async def _review_candidates(
 
     async def _compute_one(candidate) -> dict | None:
         """计算单个候选的最终结果；自身不抛异常（总超时取消由外层传播）。"""
+        # 确定性禁用词扫描结果不做 LLM 否决（无条件绕过）
+        if getattr(candidate, "issue_source", None) == "banned_word":
+            return {"ai_suggestion": None, "skip": False}
         # Channel U 确定性勾稽结果不做 LLM 否决（无条件绕过）
         if is_ufa_rule_code(getattr(candidate, "rule_code", None)):
             return {"ai_suggestion": None, "skip": False}
@@ -730,6 +733,9 @@ def _finish_pipeline_run(
 
 def _circuit_open_entry(candidate, rule_map: dict | None) -> dict:
     """熔断打开时的逐项结果，与今日逐项调用失败（confirmed=None）等价。"""
+    # 确定性禁用词扫描结果不做 LLM 否决（避免 word.code 恰命中 rule_map 时被误标 unreviewed）
+    if getattr(candidate, "issue_source", None) == "banned_word":
+        return {"ai_suggestion": None, "skip": False}
     if is_ufa_rule_code(getattr(candidate, "rule_code", None)):
         return {"ai_suggestion": None, "skip": False}
     if not (rule_map or {}).get(candidate.rule_code):
@@ -830,9 +836,20 @@ async def run_filter_for_pipeline(
         )
         return results
 
-    kept_idx, dropped = _truncate_candidates(candidates, scope["max_candidates"])
-    kept_set = set(kept_idx)
-    subset = [candidates[i] for i in kept_idx]
+    # 确定性禁用词（banned_word）在截断之前分流：结果槽直接绕过，
+    # 既不挤占通道 C 的 max_candidates 配额，也不会自身被截断标为未复核；
+    # 仅对剩余候选执行截断与复核，并按原索引回填结果。
+    banned_indices = [
+        i
+        for i, candidate in enumerate(candidates)
+        if getattr(candidate, "issue_source", None) == "banned_word"
+    ]
+    banned_set = set(banned_indices)
+    reviewable_indices = [i for i in range(len(candidates)) if i not in banned_set]
+    reviewable = [candidates[i] for i in reviewable_indices]
+    kept_idx, dropped = _truncate_candidates(reviewable, scope["max_candidates"])
+    kept_set = {reviewable_indices[pos] for pos in kept_idx}
+    subset = [reviewable[pos] for pos in kept_idx]
     sub_results = await _review_candidates(
         candidates=subset,
         structured=structured,
@@ -843,9 +860,11 @@ async def run_filter_for_pipeline(
     )
 
     results: list[dict | None] = [None] * len(candidates)
+    for i in banned_indices:
+        results[i] = {"ai_suggestion": None, "skip": False}
     for pos, orig_idx in enumerate(kept_idx):
-        results[orig_idx] = sub_results[pos]
-    for i in range(len(candidates)):
+        results[reviewable_indices[orig_idx]] = sub_results[pos]
+    for i in reviewable_indices:
         if i not in kept_set:
             results[i] = {
                 "ai_suggestion": "[未复核] 超出本次复核条数上限",
@@ -1006,8 +1025,14 @@ async def _execute_filter_run(db, run: AuditSkillRun) -> AuditSkillRun:
     issues = query.all()
 
     scope = _resolve_scope_config(version)
-    kept_idx, dropped = _truncate_candidates(issues, scope["max_candidates"])
-    kept = [issues[i] for i in kept_idx]
+    # banned_word 走确定性扫描结果：Python 侧过滤后再截断（SQL != 会误滤 NULL 来源行），
+    # 不计入 counts["bypassed_ufa"]，也不参与 max_candidates 配额。
+    reviewable_issues = [
+        issue for issue in issues
+        if getattr(issue, "issue_source", None) != "banned_word"
+    ]
+    kept_idx, dropped = _truncate_candidates(reviewable_issues, scope["max_candidates"])
+    kept = [reviewable_issues[i] for i in kept_idx]
 
     # 运行起点一次性提交：状态 + 真实 total（SSE 轮询不再看到 0/0）；
     # 此后每条目完成时由 _advance_item_progress 推进 done（spec §4.3-1）

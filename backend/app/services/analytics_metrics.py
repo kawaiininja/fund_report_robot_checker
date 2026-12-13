@@ -22,8 +22,8 @@ HOURLY_RATE = DEFAULT_HOURLY_RATE
 # 命中率越低分越高，下限 50 —— 「该通道发现问题越少 → 能力分越高」
 ROBOT_DIMENSIONS = [
     {"label": "数值勾稽", "issue_sources": ["data_validator"]},
-    {"label": "文字审核", "issue_sources": ["ai_audit"]},
-    {"label": "规则引擎", "issue_sources": ["rule"]},
+    {"label": "文字审核", "issue_sources": ["ai_audit", "huaanwork_compliance", "huaanwork_typo"]},
+    {"label": "规则引擎", "issue_sources": ["rule", "banned_word"]},
     {"label": "人工标注", "issue_sources": ["manual"]},
     # 通道 L 技能发现的问题（Task 9）：无 channel_l 问题的旧数据该维度满分，
     # 与其他通道的既有打分行为一致

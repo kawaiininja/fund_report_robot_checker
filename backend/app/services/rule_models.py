@@ -164,6 +164,8 @@ class IssueCandidate(BaseModel):
     issue_source: str | None = None
     element_type: str | None = None
     l_rule_description: str | None = None
+    quote: str | None = None
+    highlight_pos: dict | None = None
 
 class RuleContext(BaseModel):
     """规则执行上下文"""

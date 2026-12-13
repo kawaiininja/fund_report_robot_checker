@@ -367,6 +367,44 @@ class TestRobotPerformance:
         assert by_label["人工标注"] == 100
 
 
+class TestPhase1aSourceMapping:
+    """Phase 1a Task 2：新增来源映射（banned_word / huaanwork_*）。"""
+
+    def test_banned_word_maps_to_text_expression_and_rule_engine(self, client, db):
+        """banned_word 同时进入「文字表述」分类与「规则引擎」雷达。"""
+        fund = seed_fund(db)
+        report = seed_report(db, fund)
+        seed_issue(db, report, severity="danger", issue_source="banned_word")
+
+        resp = client.get("/api/analytics/issue-distribution")
+        assert resp.status_code == 200
+        stacked = {item["type"]: item for item in resp.json()["stacked_by_source"]}
+        assert stacked["文字表述"]["danger"] == 1
+
+        resp = client.get("/api/analytics/robot-performance")
+        assert resp.status_code == 200
+        by_label = {d["label"]: d["value"] for d in resp.json()["dimensions"]}
+        assert by_label["规则引擎"] == 50
+
+    def test_huaanwork_sources_map_to_text_expression_and_text_audit(self, client, db):
+        """huaanwork_compliance/huaanwork_typo 进入「文字表述」与「文字审核」。"""
+        fund = seed_fund(db)
+        report = seed_report(db, fund)
+        seed_issue(db, report, severity="warning", issue_source="huaanwork_compliance")
+        seed_issue(db, report, severity="warning", issue_source="huaanwork_typo")
+
+        resp = client.get("/api/analytics/issue-distribution")
+        assert resp.status_code == 200
+        stacked = {item["type"]: item for item in resp.json()["stacked_by_source"]}
+        assert stacked["文字表述"]["warning"] == 2
+
+        resp = client.get("/api/analytics/robot-performance")
+        assert resp.status_code == 200
+        by_label = {d["label"]: d["value"] for d in resp.json()["dimensions"]}
+        assert by_label["文字审核"] == 50
+        assert by_label["规则引擎"] == 100
+
+
 class TestGrowthTimeline:
     def test_growth_timeline_empty(self, client):
         resp = client.get("/api/analytics/growth-timeline")

@@ -13,8 +13,11 @@ logger = logging.getLogger(__name__)
 def is_channel_c_candidate(candidate) -> bool:
     """判定候选是否来自文字/AI 审核通道（Channel C）。
 
-    C 候选 = issue_source == "ai_audit" OR rule_code 以 TEXT- 开头。
+    C 候选 = issue_source == "ai_audit" OR rule_code 以 TEXT- 开头；
+    确定性禁用词扫描（banned_word）永不计入 C 通道。
     """
+    if getattr(candidate, "issue_source", None) == "banned_word":
+        return False
     issue_source = getattr(candidate, "issue_source", None)
     rule_code = getattr(candidate, "rule_code", None) or ""
     return issue_source == "ai_audit" or str(rule_code).startswith("TEXT-")
@@ -43,7 +46,10 @@ def apply_quote_gate(candidates: list, sections_by_id: dict[str, str]) -> list:
 
         section_id = getattr(candidate, "section_id", None) or ""
         section_text = sections_by_id.get(section_id, "")
-        issue_dict = candidate.model_dump()
+        # 新增 quote 字段后，None/空白引用必须丢弃，才能回退 description 的「原文引用」
+        issue_dict = candidate.model_dump(exclude_none=True)
+        if not str(issue_dict.get("quote") or "").strip():
+            issue_dict.pop("quote", None)
         keep, drop_reason = quote_gate(issue_dict, section_text)
         if keep:
             kept.append(candidate)
@@ -86,6 +92,9 @@ def should_persist_after_review(
     - C 候选：L 未开启时保留；L 开启后只有 confirmed=true 才入库；
       L 运行失败时按未复核处理，不入库。
     """
+    if getattr(candidate, "issue_source", None) == "banned_word":
+        # 确定性禁用词扫描结果：与 L 复核结果无关，始终保留
+        return True, ""
     if not is_channel_c_candidate(candidate):
         if not llm_review_enabled or llm_failed or isinstance(review_result, dict):
             return True, ""

@@ -33,7 +33,6 @@ from .prompt_assembler import (
     build_checklist_section_prompt,
     build_cross_check_prompt,
 )
-from .text_banned_word_hits import iter_banned_word_hits
 from .text_quote_gate import QUOTE_MIN_CHARS, normalize_quote_text
 
 logger = logging.getLogger(__name__)
@@ -121,35 +120,7 @@ async def run_text_audit(
     all_issues: list[IssueCandidate] = []
     _section_retry_count = 0
 
-    # ---- 1. 确定性禁用词正则扫描（不经过章节 LLM） ----
-    for section in sections:
-        section_id = section.get("id", "")
-        full_text = section.get("full_text", "")
-
-        if not full_text or len(full_text.strip()) < 50:
-            continue  # 跳过空章节或极短章节
-
-        if not snapshot.banned_words:
-            continue
-
-        normalized_text = normalize_quote_text(full_text)
-        banned_hits = iter_banned_word_hits(
-            normalized_text,
-            full_text,
-            tuple(snapshot.banned_words),
-        )
-        for hit in banned_hits:
-            candidate = IssueCandidate(
-                rule_code=hit["rule_code"],
-                severity=hit["severity"],
-                section_id=section_id,
-                title=hit["title"],
-                description=hit["description"],
-            )
-            candidate._dimension = hit.get("dimension", "text_compliance")
-            all_issues.append(candidate)
-
-    # ---- 2. LLM 章节审核与交叉一致性审核 ----
+    # ---- LLM 章节审核与交叉一致性审核 ----
     if settings.LLM_API_KEY:
         client = llm_client or get_llm_client()
 
@@ -268,7 +239,7 @@ async def _audit_single_section(
 
     matched = [r for r in snapshot.section_requirements if r.code == section_id]
     if not matched:
-        # 无匹配清单项：跳过本章 LLM，禁用词命中已在前面处理
+        # 无匹配清单项：跳过本章 LLM
         return []
 
     # 截断过长文本

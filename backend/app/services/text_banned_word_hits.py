@@ -5,36 +5,10 @@ from __future__ import annotations
 import re
 from typing import TYPE_CHECKING
 
-from .text_quote_gate import QUOTE_MIN_CHARS
+from .text_quote_gate import QUOTE_MIN_CHARS, normalize_with_map
 
 if TYPE_CHECKING:
     from .prompt_assembler import BannedWordItem
-
-
-def _normalize_with_map(text: str) -> tuple[str, list[int]]:
-    """将文本规范化（折叠空白字符）并返回原文字符映射表。
-
-    返回的映射表长度与规范化后文本相同，第 i 项为规范化后第 i 个字符
-    在原文中的起始下标。用于把规范化文本中的命中区间映射回原文引用。
-    """
-    chars: list[str] = []
-    indices: list[int] = []
-    prev_space = True
-    for j, ch in enumerate(text):
-        if ch.isspace():
-            if not prev_space:
-                chars.append(" ")
-                indices.append(j)
-                prev_space = True
-        else:
-            chars.append(ch)
-            indices.append(j)
-            prev_space = False
-    # 去除尾部由折叠产生的空格
-    if chars and chars[-1] == " ":
-        chars.pop()
-        indices.pop()
-    return "".join(chars), indices
 
 
 def _expand_quote(
@@ -87,7 +61,7 @@ def iter_banned_word_hits(
     if not words:
         return []
 
-    normalized_from_orig, char_map = _normalize_with_map(original_text)
+    normalized_from_orig, char_map = normalize_with_map(original_text)
     # 若调用方传入的规范化文本与由原文推导不一致，仍用传入文本做匹配，
     # 但 quote 映射可能失效，此时回退到规范化文本片段。
     use_mapping = normalized_text == normalized_from_orig
