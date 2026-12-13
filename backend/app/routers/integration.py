@@ -19,7 +19,7 @@ from ..services import audit_pipeline
 from ..services.audit_logger import log_action
 from ..services.external_issue_writer import ConcurrentWriteError, write_external_issues
 from ..services.integration_http import IntegrationAPIRoute, integration_error, integration_ok
-from .tasks import init_task
+from .tasks import fail_task, init_task
 
 logger = logging.getLogger(__name__)
 
@@ -117,12 +117,33 @@ async def integration_trigger_audit(
             task_id, exc_info=True,
         )
 
-    audit_pipeline.schedule_audit_pipeline(
-        task_id=task_id,
-        report_id=str(report.id),
-        session_id=task_id,
-        force_rerun=force_rerun,
-    )
+    # 调度失败不得把报告卡死在「审核中」：best-effort 写任务失败状态后回退待审核，
+    # 再抛 500 由 IntegrationAPIRoute 包装为 SCHEDULE_FAILED 包络。
+    try:
+        audit_pipeline.schedule_audit_pipeline(
+            task_id=task_id,
+            report_id=str(report.id),
+            session_id=task_id,
+            force_rerun=force_rerun,
+        )
+    except Exception as e:  # noqa: BLE001 — 任何调度异常都必须回退状态
+        logger.error(
+            "集成重跑调度失败，回退报告状态 task_id=%s report_id=%s",
+            task_id, report.id, exc_info=True,
+        )
+        try:
+            fail_task(task_id, str(e))
+        except Exception:  # noqa: BLE001 — Redis 故障仅告警
+            logger.warning(
+                "集成重跑 fail_task 写入失败（Redis 暂不可用）task_id=%s",
+                task_id, exc_info=True,
+            )
+        report.status = "待审核"
+        db.commit()
+        raise HTTPException(
+            status_code=500,
+            detail={"code": "SCHEDULE_FAILED", "message": "审核任务调度失败"},
+        ) from e
     return integration_ok(
         {"report_id": str(report.id), "task_id": task_id, "state": "审核中"}
     )

@@ -304,14 +304,23 @@ async def _run_extraction_pipeline_body(task_id: str, report_id: str) -> str | N
             except Exception as e:
                 logger.error("[Extraction] 内容提取调度异常: %s", e, exc_info=True)
 
-        persist_extracted_data(
-            db,
-            report_id,
-            extracted_data,
-            file_path=file_path_str,
-            file_name=Path(file_path_str).name,
-            fund_type=fund_type,
-        )
+        # 零 LLM 模式无法重建 LLM 提取产物：无新提取结果时不得重写 extracted_* 表
+        # （persist_extracted_data 会先删后插），否则重跑/中断会静默清空历史 LLM 提取数据。
+        if settings.SERVER_ZERO_LLM_MODE and not extracted_data:
+            logger.info(
+                "[Extraction] 零 LLM 模式且无新提取结果，保留既有 extracted_* 数据"
+                "（跳过 persist_extracted_data）report_id=%s",
+                report_id,
+            )
+        else:
+            persist_extracted_data(
+                db,
+                report_id,
+                extracted_data,
+                file_path=file_path_str,
+                file_name=Path(file_path_str).name,
+                fund_type=fund_type,
+            )
 
         report.status = "待审核"
         db.commit()

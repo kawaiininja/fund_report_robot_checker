@@ -9,6 +9,7 @@
 - 禁用词候选的 quote/highlight_pos 经 _build_highlight_pos 合并后不丢失。
 """
 
+import uuid
 from types import SimpleNamespace
 
 import httpx
@@ -17,7 +18,7 @@ from docx import Document
 
 from app.core import file_safety
 from app.core.llm_client import LLMClient
-from app.models.models import AuditIssue, SystemConfig
+from app.models.models import AuditIssue, ExtractedBasicInfo, SystemConfig
 from app.routers import tasks as router_tasks
 from app.services import (
     audit_pipeline,
@@ -313,3 +314,99 @@ async def test_zero_llm_extraction_pipeline_skips_llm_extraction(
         "管理人报告" in (s.get("title") or "")
         for s in prepared_report.parsed_structure["sections"]
     )
+
+
+async def test_zero_llm_extraction_preserves_existing_extracted_rows(
+    db, monkeypatch, prepared_report, bind_pipeline_db, stub_numeric_channels
+):
+    """零 LLM 重跑提取不得清空既有 LLM 提取产物（extracted_* 表原样保留）。"""
+    seeded = ExtractedBasicInfo(
+        id=uuid.uuid4(),
+        report_id=prepared_report.id,
+        file_path="/legacy/llm-extraction.docx",
+        file_name="legacy-llm-extraction.docx",
+        fund_code="000312",
+        fund_name="历史提取基金",
+        report_date="2025-12-31",
+        fund_type="混合型",
+        share_class="总",
+        report_type="年报",
+    )
+    db.add(seeded)
+    db.commit()
+
+    # extraction_pipeline 按值导入任务函数，需在源模块命名空间替换
+    for name in ("init_task", "update_task_progress", "fail_task"):
+        monkeypatch.setattr(extraction_pipeline, name, lambda *args, **kwargs: None)
+    monkeypatch.setattr(router_tasks, "_save", lambda *args, **kwargs: None)
+    monkeypatch.setattr(router_tasks, "_load", lambda *args, **kwargs: None)
+    monkeypatch.setattr(audit_pipeline.settings, "SERVER_ZERO_LLM_MODE", True)
+    monkeypatch.setattr(audit_pipeline.settings, "LLM_API_KEY", "sk-nonempty")
+
+    async def fake_run_text_audit(*args, **kwargs):
+        return []
+
+    monkeypatch.setattr(text_auditor, "run_text_audit", fake_run_text_audit)
+    _ban_llm_and_network(monkeypatch)
+
+    await extraction_pipeline.run_extraction_pipeline(
+        "task-extract-preserve", str(prepared_report.id)
+    )
+
+    rows = (
+        db.query(ExtractedBasicInfo)
+        .filter(ExtractedBasicInfo.report_id == prepared_report.id)
+        .all()
+    )
+    assert [row.id for row in rows] == [seeded.id], (
+        "zero-LLM 重跑不得删除既有 extracted_* 行"
+    )
+    assert rows[0].file_name == "legacy-llm-extraction.docx"
+    db.refresh(prepared_report)
+    assert prepared_report.parsed_structure["sections"]
+
+
+async def test_zero_llm_fresh_parse_preserves_llm_extraction_artifacts(
+    db, monkeypatch, prepared_report, bind_pipeline_db, stub_numeric_channels
+):
+    """零 LLM 全量重解析重建 parsed_structure 时，保留既有 LLM 提取产物。"""
+    _ban_llm_and_network(monkeypatch)
+    old_extracted = {
+        "report_info": {"fund_code": "000312", "fund_name": "历史提取基金"},
+        "financial_indicators": [{"name": "本期已实现收益", "amounts": "12345"}],
+    }
+    old_output = {"data_points": [{"field": "nav_growth_rate", "value": "1.23"}]}
+    # 旧 parsed_structure 只含 LLM 提取产物，无 sections / source_format
+    prepared_report.parsed_structure = {
+        "extracted_data": old_extracted,
+        "extraction_output": old_output,
+    }
+    # 旧结构缺 source_format 时管线按 pdf 文本路径处理；正文经独立列提供（H-5）
+    prepared_report.raw_text = (
+        "重要提示\n"
+        "本基金基金管理人保证本报告所载资料不存在虚假记载、误导性陈述或重大遗漏。\n\n"
+        "管理人报告\n"
+        "本基金力争为投资者实现稳健保证保本收益的目标，但任何收益均不构成承诺。"
+        "基金管理人提醒投资者，过往业绩不预示未来表现，投资需谨慎。"
+    )
+    db.commit()
+
+    monkeypatch.setattr(audit_pipeline.settings, "SERVER_ZERO_LLM_MODE", True)
+    monkeypatch.setattr(audit_pipeline.settings, "LLM_API_KEY", "sk-nonempty")
+
+    await audit_pipeline.run_audit_pipeline(
+        "task-fresh-carry",
+        str(prepared_report.id),
+        str(prepared_report.sessions[0].id),
+        audit_only=False,
+    )
+
+    db.refresh(prepared_report)
+    new_structure = prepared_report.parsed_structure
+    assert new_structure["sections"], "全量重解析必须重建 sections"
+    assert new_structure["source_format"]
+    assert new_structure["extracted_data"] == old_extracted
+    assert new_structure["extraction_output"] == old_output
+    # 零 LLM 绝不消费旧 extracted_data 走通道 B
+    assert stub_numeric_channels["u"] == 1
+    assert stub_numeric_channels["b"] == 0

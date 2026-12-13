@@ -226,8 +226,12 @@ _CHANNEL_U_TITLE_MARKERS = (
 def eliminate_stale_channel_u_issues(db: Session, report_id, new_issues: list) -> int:
     """重跑后消除通道 U 不再检出的旧问题单（作用域 diff，置「已消除」）。
 
-    merge key 与 result_aggregator.persist_pipeline_issues 一致：
-    (section, title, severity, description)。仅 flush，由调用方 commit。
+    本函数 merge key 为 (section, title, severity, description)；Phase 1a 起
+    result_aggregator.persist_pipeline_issues 按
+    (issue_source, section, title, severity, description) 合并（来源隔离：
+    同一内容在不同来源下是不同问题）。两者刻意不同——本函数只消除
+    issue_source=data_validator 的通道 U 行，无需来源字段参与比对。
+    仅 flush，由调用方 commit。
     """
     new_keys = {
         (

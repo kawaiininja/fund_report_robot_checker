@@ -262,6 +262,35 @@ def test_init_task_failure_is_best_effort(
     assert structured_report.status == "审核中"
 
 
+def test_schedule_failure_rolls_back_report_status(
+    db, unauthenticated_client, fund, structured_report, stub_init_task, monkeypatch
+):
+    """调度异常不得把报告卡在「审核中」：回退待审核并返回 500 包络。"""
+
+    def _schedule_raises(**kwargs):
+        raise RuntimeError("event loop unavailable")
+
+    fail_calls = []
+    monkeypatch.setattr(audit_pipeline, "schedule_audit_pipeline", _schedule_raises)
+    monkeypatch.setattr(
+        "app.routers.integration.fail_task",
+        lambda task_id, error: fail_calls.append((task_id, error)),
+    )
+    user = seed_user(db, username="schedule-fail-reviewer", role="reviewer")
+
+    resp = unauthenticated_client.post(
+        AUDIT_URL.format(report_id=structured_report.id), headers=_bearer(user),
+    )
+    assert resp.status_code == 500
+    body = resp.json()
+    assert body["ok"] is False
+    assert body["code"] == "SCHEDULE_FAILED"
+    assert "审核中" not in resp.text
+    assert fail_calls, "调度失败应 best-effort 写入任务失败状态"
+    db.refresh(structured_report)
+    assert structured_report.status == "待审核", "调度失败后报告状态不得停留在审核中"
+
+
 # ---------------------------------------------------------------------------
 # 端点 #3：audit_pipeline Redis 故障回滚（不卡死「审核中」）
 # ---------------------------------------------------------------------------

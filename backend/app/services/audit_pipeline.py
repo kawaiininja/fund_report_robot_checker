@@ -625,7 +625,7 @@ async def run_audit_pipeline(
             # 大字段存入独立列，parsed_structure 仅保留元数据（H-5 修复）
             report.raw_text = raw_text
             report.content_html = content_html
-            report.parsed_structure = {
+            new_parsed_structure = {
                 "document_tree": [n for n in document_tree],
                 "sections": [section.model_dump() for section in structured.sections],
                 "total_chars": structured.metadata.get("total_chars", 0),
@@ -635,6 +635,13 @@ async def run_audit_pipeline(
                 "template_display_name": preprocessing_ctx.template.display_name,
                 "section_framework": preprocessing_ctx.section_framework,
             }
+            # 零 LLM 模式无法重建 LLM 提取产物：全量重解析重建 parsed_structure 时
+            # 沿用既有 extracted_data / extraction_output，防止一次重跑抹掉历史提取结果。
+            if settings.SERVER_ZERO_LLM_MODE and isinstance(report.parsed_structure, dict):
+                for _artifact_key in ("extracted_data", "extraction_output"):
+                    if _artifact_key in report.parsed_structure:
+                        new_parsed_structure[_artifact_key] = report.parsed_structure[_artifact_key]
+            report.parsed_structure = new_parsed_structure
             db.commit()
 
             # ---- Stage 2.5: LLM 结构化数据提取 ----
