@@ -47,6 +47,8 @@ from app.models.models import (  # noqa: F401 — ensure all models are imported
     AuditSkill,
     AuditSkillVersion,
     AuditSkillRun,
+    # 集成 API Key（Phase 1a）
+    IntegrationApiKey,
 )
 
 config = context.config

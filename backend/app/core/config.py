@@ -64,6 +64,11 @@ class Settings(BaseSettings):
     # Channel U / UFA
     UFA_RULES_FAIL_FAST: bool = False
 
+    # 周期性基金报告数字员工 × HuaAnWork 集成
+    SERVER_ZERO_LLM_MODE: bool = False
+    INTEGRATION_WEB_BASE_URL: str = ""
+    ALLOW_SELF_SERVICE_API_KEYS: bool = False
+
     @property
     def repo_root(self) -> Path:
         return Path(__file__).resolve().parents[3]
@@ -80,6 +85,16 @@ class Settings(BaseSettings):
     def parse_ufa_rules_fail_fast(cls, v):
         if isinstance(v, str):
             return v.lower() in ("true", "1", "yes")
+        return bool(v)
+
+    @field_validator(
+        "SERVER_ZERO_LLM_MODE", "ALLOW_SELF_SERVICE_API_KEYS", mode="before"
+    )
+    @classmethod
+    def parse_integration_bool_flags(cls, v):
+        # 容忍 .env 尾随空白：先去首尾空白再小写
+        if isinstance(v, str):
+            return v.strip().lower() in ("true", "1", "yes")
         return bool(v)
 
     @model_validator(mode="after")
