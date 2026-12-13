@@ -981,7 +981,9 @@ async def run_audit_pipeline(
             })
 
         mode = "replace" if force_rerun else "diff"
-        saved_count = persist_pipeline_issues(db, report_id, issue_dicts, mode=mode)
+        saved_count = persist_pipeline_issues(
+            db, report_id, issue_dicts, mode=mode, executed_scopes=executed_scopes
+        )
 
         # ---- Stage 5: 完成 ----
         report.status = "待复核"

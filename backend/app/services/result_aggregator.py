@@ -16,18 +16,61 @@ from ..models.models import AuditIssue, AuditTask
 logger = logging.getLogger(__name__)
 
 # pipeline 自有来源：仅这些来源的问题允许在 diff/replace 中被消除/删除/覆盖；
-# channel_l（技能发现）、manual（人工登记）等外来来源永不被 pipeline 触碰。
+# channel_l（技能发现）、manual（人工登记）、huaanwork_*（集成回写）等外来来源永不被 pipeline 触碰。
 # 注意：SQL IN (...) 不含 NULL，issue_source=NULL 的历史行同样永不消除/删除（fail-safe，force_rerun 也清不掉）
-_PIPELINE_OWNED_SOURCES = ("ai_audit", "data_validator", "rule")
+_PIPELINE_OWNED_SOURCES = ("ai_audit", "data_validator", "rule", "banned_word")
 
 
 def _issue_merge_key(issue: Dict[str, Any]) -> tuple:
+    # 来源隔离：issue_source 参与 merge key，同一内容在不同来源下是不同问题，永不跨来源合并/覆盖
     return (
+        issue.get("issue_source"),
         issue.get("section") or "",
-        issue.get("title", ""),
-        issue.get("severity", "warning"),
+        issue.get("title") or "",
+        issue.get("severity") or "warning",
         issue.get("description") or "",
     )
+
+
+def _row_merge_key(row: AuditIssue) -> tuple:
+    """ORM 行转成与 _issue_merge_key 相同字段组（含 issue_source）。"""
+    return (
+        row.issue_source,
+        row.section or "",
+        row.title or "",
+        row.severity or "warning",
+        row.description or "",
+    )
+
+
+def is_legacy_banned(row: AuditIssue) -> bool:
+    """旧版禁用词行形态（Phase 1a 前 text_auditor 内嵌扫描的 ai_audit 产物）。"""
+    return (
+        row.issue_source == "ai_audit"
+        and (row.title or "").startswith("禁用词：")
+        and (row.description or "").startswith("命中禁用词「")
+    )
+
+
+def in_executed_scope(row: AuditIssue, scopes: dict[str, bool] | None) -> bool:
+    """行是否处于本次实际执行通道的作用域内（决定 diff 是否允许消除）。
+
+    scopes=None 表示调用方未提供执行作用域（脚本/旧调用）：沿用旧的
+    全自有来源消除语义；显式 scopes 时按通道收窄，未执行的通道永不消除。
+    """
+    if scopes is None:
+        return row.issue_source in _PIPELINE_OWNED_SOURCES
+    if row.issue_source == "banned_word" or is_legacy_banned(row):
+        return bool(scopes.get("banned_words"))
+    if row.issue_source == "ai_audit":
+        return bool(scopes.get("c"))
+    if row.issue_source == "data_validator":
+        # 延迟导入：channel_u_service 顶层会加载 fund_extractor，避免聚合器导入即付出该开销
+        from app.services.channel_u_service import _CHANNEL_U_TITLE_MARKERS
+
+        is_u = any(marker in (row.title or "") for marker in _CHANNEL_U_TITLE_MARKERS)
+        return bool(scopes.get("u") if is_u else scopes.get("b"))
+    return False
 
 
 def _audit_issue_from_dict(report_id: UUID, issue: Dict[str, Any]) -> AuditIssue:
@@ -68,8 +111,14 @@ def persist_pipeline_issues(
     issues: List[Dict[str, Any]],
     *,
     mode: Literal["diff", "replace"] = "diff",
+    executed_scopes: dict[str, bool] | None = None,
 ) -> int:
-    """将 pipeline 检出问题写入 AuditIssue；flush 但不 commit。"""
+    """将 pipeline 检出问题写入 AuditIssue；flush 但不 commit。
+
+    diff 按带 issue_source 的 merge key 合并、按本次实际执行作用域（executed_scopes）
+    收窄消除范围；executed_scopes=None 时保持旧的全自有来源消除语义。
+    replace 物理删除全部自有来源行后重建（端点侧仅限 rule_admin 触发）。
+    """
     rid = report_id if isinstance(report_id, UUID) else UUID(str(report_id))
 
     if mode == "replace":
@@ -83,12 +132,7 @@ def persist_pipeline_issues(
         return len(issues)
 
     existing_issues = db.query(AuditIssue).filter(AuditIssue.report_id == rid).all()
-    existing_map = {_issue_merge_key({
-        "section": i.section,
-        "title": i.title,
-        "severity": i.severity,
-        "description": i.description,
-    }): i for i in existing_issues}
+    existing_map = {_row_merge_key(i): i for i in existing_issues}
     new_keys: set[tuple] = set()
     skipped_foreign = 0
 
@@ -105,11 +149,12 @@ def persist_pipeline_issues(
         else:
             db.add(_audit_issue_from_dict(rid, issue))
 
-    for key, existing in existing_map.items():
+    # 遍历完整 existing_issues（而非 existing_map.items()），避免历史库同键重复待处理行漏网
+    for existing in existing_issues:
         if (
-            key not in new_keys
-            and existing.status == "待处理"
-            and existing.issue_source in _PIPELINE_OWNED_SOURCES
+            existing.status == "待处理"
+            and in_executed_scope(existing, executed_scopes)
+            and _row_merge_key(existing) not in new_keys
         ):
             existing.status = "已消除"
 

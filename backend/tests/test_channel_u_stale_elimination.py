@@ -5,9 +5,12 @@
 45 条勾稽误报 + 2 条数值过时）。
 
 设计：run_channel_u 收尾时按 merge key（section/title/severity/description，
-与 result_aggregator 一致）对「待处理 + data_validator + 通道 U 自产标题」
-的行做作用域 diff——本次未再检出 → 置「已消除」。人工已处理、其他来源
-（channel_l/manual）、非通道 U 标题（DBValidator 的净值/份额类）永不触碰。
+与 result_aggregator.persist_pipeline_issues 行键除 issue_source 外的字段组相同）
+对「待处理 + data_validator + 通道 U 自产标题」的行做作用域 diff——本次未再
+检出 → 置「已消除」。人工已处理、其他来源（channel_l/manual）、非通道 U 标题
+（DBValidator 的净值/份额类）永不触碰。Task 4 起聚合器的 Scoped Diff 以同一
+``_CHANNEL_U_TITLE_MARKERS`` 口径区分 U/B 作用域；本文件锁住 U 侧收尾消除不受
+来源复合键改造影响。
 """
 
 import uuid

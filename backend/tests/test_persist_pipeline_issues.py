@@ -112,6 +112,7 @@ def test_replace_deletes_only_pipeline_owned(db):
 
 
 def test_merge_hit_on_foreign_issue_preserves_provenance(db):
+    # merge key 带 issue_source：同形外来行原样保留，新 ai_audit 行并存插入，不跨来源合并
     r = _report(db)
     _seed_issue(db, r, title="t1", issue_source="channel_l", highlight_pos={"start": 1})
     persist_pipeline_issues(db, r.id, [{
@@ -120,9 +121,12 @@ def test_merge_hit_on_foreign_issue_preserves_provenance(db):
         "highlight_pos": {"start": 999},
     }], mode="diff")
     rows = db.query(AuditIssue).filter(AuditIssue.report_id == r.id).all()
-    assert len(rows) == 1
-    assert rows[0].issue_source == "channel_l"
-    assert rows[0].highlight_pos == {"start": 1}
+    assert len(rows) == 2
+    foreign = next(row for row in rows if row.issue_source == "channel_l")
+    inserted = next(row for row in rows if row.issue_source == "ai_audit")
+    assert foreign.title == "t1"
+    assert foreign.highlight_pos == {"start": 1}
+    assert inserted.highlight_pos == {"start": 999}
 
 
 def test_null_issue_source_survives_diff_and_replace(db):
