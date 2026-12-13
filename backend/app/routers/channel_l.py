@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 
 from ..core.data_access import require_report_access
 from ..core.database import get_db
+from ..core.llm_client import assert_llm_mode_allowed
 from ..core.rbac import ROLE_HIERARCHY
 from ..core.security import get_current_user, require_role
 from ..models.models import AuditSkill, AuditSkillRun, AuditSkillVersion, User
@@ -386,6 +387,8 @@ async def create_run(
     - 报告不存在与无权访问统一 404（反枚举）；
     - 同报告已有进行中运行 → 409 且 detail.active_run_id 指向该运行。
     """
+    # 零 LLM 模式硬熔断：先于权限检查与写 queued 台账，绝不产生半副作用
+    assert_llm_mode_allowed()
     if body.skill_version_id is not None and not _is_rule_admin(current_user):
         raise _err(403, "FORBIDDEN", "skill_version_id 仅 rule_admin 及以上可指定（试用版本）")
     _get_report_or_404(db, current_user, body.report_id)

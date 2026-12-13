@@ -22,6 +22,7 @@ from ..core.data_access import (
     require_report_access,
 )
 from ..core.database import get_db
+from ..core.llm_client import assert_llm_mode_allowed
 from ..core.rbac import ROLE_HIERARCHY
 from ..core.security import get_current_user, require_role
 from ..models.models import (
@@ -629,6 +630,9 @@ async def extract_report_data(
 ):
     """单独触发/重新提取报告的结构化数据"""
     r = require_report_access(db, current_user, report_id)
+
+    # 零 LLM 模式硬熔断：先于 LLM_API_KEY 判空，统一 503 ZERO_LLM_MODE_ENABLED
+    assert_llm_mode_allowed()
 
     if not settings.LLM_API_KEY:
         raise HTTPException(status_code=503, detail={"code": "LLM_NOT_CONFIGURED", "message": "LLM API Key 未配置"})

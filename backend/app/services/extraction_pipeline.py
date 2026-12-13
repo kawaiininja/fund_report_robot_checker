@@ -265,7 +265,11 @@ async def _run_extraction_pipeline_body(task_id: str, report_id: str) -> str | N
         db.commit()
 
         extracted_data: dict = {}
-        if settings.LLM_API_KEY:
+        # Stage 2.5 LLM 结构化提取门禁：零 LLM 模式或未配置 Key 均不执行
+        llm_extraction_enabled = bool(
+            settings.LLM_API_KEY and not settings.SERVER_ZERO_LLM_MODE
+        )
+        if llm_extraction_enabled:
             try:
                 extraction_result = await extract_structured_data(
                     sections=sections_dict,
@@ -282,18 +286,20 @@ async def _run_extraction_pipeline_body(task_id: str, report_id: str) -> str | N
             except Exception as e:
                 logger.error("[Extraction] LLM 提取异常: %s", e, exc_info=True)
 
-        llm_for_extraction = get_audit_client() if settings.LLM_API_KEY else None
-        try:
-            extraction_output = await ExtractionDispatcher.dispatch(
-                sections=sections_dict,
-                preprocessing_ctx=preprocessing_ctx,
-                llm_client=llm_for_extraction,
-            )
-            if extraction_output:
-                report.parsed_structure["extraction_output"] = extraction_output.to_dict()
-                db.commit()
-        except Exception as e:
-            logger.error("[Extraction] 内容提取调度异常: %s", e, exc_info=True)
+        # Stage 3 内容提取调度：零 LLM 模式彻底跳过（不构造 LLM 客户端、不调度）
+        if not settings.SERVER_ZERO_LLM_MODE:
+            llm_for_extraction = get_audit_client() if llm_extraction_enabled else None
+            try:
+                extraction_output = await ExtractionDispatcher.dispatch(
+                    sections=sections_dict,
+                    preprocessing_ctx=preprocessing_ctx,
+                    llm_client=llm_for_extraction,
+                )
+                if extraction_output:
+                    report.parsed_structure["extraction_output"] = extraction_output.to_dict()
+                    db.commit()
+            except Exception as e:
+                logger.error("[Extraction] 内容提取调度异常: %s", e, exc_info=True)
 
         persist_extracted_data(
             db,

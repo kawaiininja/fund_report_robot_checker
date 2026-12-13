@@ -40,21 +40,23 @@ PIPELINE_FILTER_SKILL_VERSION_ID = "00000000-0000-0000-0000-0000000000f1"
 # （与 channel_l_runtime._DEFAULT_FILTER_SKILL_SLUG 同源，避免跨模块私有访问）
 _PIPELINE_FILTER_SKILL_SLUG = "filter-non-ufa-issues"
 
-# ---- 审核通道开关（system_config 键值；U/B/C fail-open，L fail-closed）----
+# ---- 审核通道开关（system_config 键值；U/B/C/禁用词 fail-open，L fail-closed）----
 _AUDIT_CHANNEL_FLAG_KEYS = {
     "u": "audit_channel_u_enabled",
     "b": "audit_channel_b_enabled",
     "c": "audit_channel_c_enabled",
     "l": "audit_channel_l_enabled",
 }
+# 确定性禁用词扫描独立开关（与通道 C 解耦：Task 3 起禁用词不再依赖文字 AI 审核）
+_AUDIT_CHANNEL_FLAG_KEYS["banned_words"] = "audit_channel_banned_words_enabled"
 
 
 def _read_channel_flags(db) -> dict[str, bool]:
     """读取审核通道开关。
 
-    U/B/C：只有值明确为 "false"（大小写不敏感、去空白）才关闭（fail-open，审核可用性优先）。
+    U/B/C/禁用词：只有值明确为 "false"（大小写不敏感、去空白）才关闭（fail-open，审核可用性优先）。
     L：只有值明确为 "true" 才开启（fail-closed，LLM 复核按需开启）；
-    key 缺失、其他值或读取异常时，U/B/C 默认开、L 默认关。
+    key 缺失、其他值或读取异常时，U/B/C/禁用词默认开、L 默认关。
     """
     flags = {ch: ch != "l" for ch in _AUDIT_CHANNEL_FLAG_KEYS}
     try:
@@ -73,7 +75,7 @@ def _read_channel_flags(db) -> dict[str, bool]:
             elif raw == "false":
                 flags[channel] = False
     except Exception:
-        logger.warning("[Pipeline] 读取审核通道开关失败，U/B/C 默认开、L 默认关", exc_info=True)
+        logger.warning("[Pipeline] 读取审核通道开关失败，U/B/C/禁用词默认开、L 默认关", exc_info=True)
     return flags
 
 
@@ -202,25 +204,24 @@ def _build_highlight_pos(candidate) -> dict | None:
 
     历史缺陷：仅在 node_id 非空时写入，导致无表锚点的 UFA 问题丢失
     ruleCode/scope，前端问题清单无法与 UFA 结果去重。
+
+    独立禁用词扫描器已把 quote/startOffset/endOffset 写入候选的
+    highlight_pos（Task 2），此处必须合并（setdefault）而不是重建，
+    否则主管线落库时会丢失原文引用与偏移。
     """
-    if not candidate.node_id and not candidate.recon_detail:
+    if not candidate.node_id and not candidate.recon_detail and not candidate.highlight_pos:
         return None
 
+    pos = dict(candidate.highlight_pos or {})
     if candidate.node_id:
-        highlight_type = "table" if candidate.node_id.startswith("table_") else "text"
-        pos: dict = {
-            "type": highlight_type,
-            "nodeId": candidate.node_id,
-        }
-    else:
-        pos = {
-            "type": "recon",
-            "nodeId": "",
-        }
-
+        pos.setdefault("type", "table" if candidate.node_id.startswith("table_") else "text")
+        pos.setdefault("nodeId", candidate.node_id)
+    elif candidate.recon_detail:
+        pos.setdefault("type", "recon")
+        pos.setdefault("nodeId", "")
     if candidate.recon_detail:
         pos["recon"] = candidate.recon_detail
-    return pos
+    return pos or None
 
 
 def _markdown_table_to_html(markdown_text: str) -> str:
@@ -305,6 +306,10 @@ async def run_audit_pipeline(
         3.5. 三通道审核（通道U UFA勾稽 + 通道B DB验证 + 通道C 文字AI审核，可经 system_config 开关禁用）
         4. 问题入库 + LLM 并发复核
         5. 完成
+
+    零 LLM 模式（settings.SERVER_ZERO_LLM_MODE）：仅执行解析（含 2.5 文本结构化）
+    + 通道 U + 单次确定性禁用词扫描；Stage 2.5 LLM 提取、Stage 3 调度、
+    通道 B/C/L 一律跳过，绝不发生任何 LLM 外发。
     """
     from ..core.database import SessionLocal
     from ..services.parser import parse_pdf
@@ -315,6 +320,7 @@ async def run_audit_pipeline(
     from ..services.rule_models import IssueCandidate
     from ..services.robot_service import call_llm_for_review
     from ..services import channel_l_runtime
+    from ..services.banned_word_service import run_banned_word_scan
     from ..services.db_validator import run_db_validation
     from ..services.report_template import ReportTemplateRegistry, PreprocessingContext
     from ..services.text_auditor import run_text_audit
@@ -353,8 +359,13 @@ async def run_audit_pipeline(
 
         channel_flags = _read_channel_flags(db)
         logger.info(
-            "[Pipeline] 审核通道开关: U=%s B=%s C=%s L=%s",
+            "[Pipeline] 审核通道开关: U=%s B=%s C=%s L=%s 禁用词=%s",
             channel_flags["u"], channel_flags["b"], channel_flags["c"], channel_flags["l"],
+            channel_flags["banned_words"],
+        )
+        # Stage 2.5 LLM 结构化提取门禁：零 LLM 模式或未配置 Key 均不执行
+        llm_extraction_enabled = bool(
+            settings.LLM_API_KEY and not settings.SERVER_ZERO_LLM_MODE
         )
 
         skip_extraction = audit_only and bool(
@@ -613,6 +624,7 @@ async def run_audit_pipeline(
             report.content_html = content_html
             report.parsed_structure = {
                 "document_tree": [n for n in document_tree],
+                "sections": [section.model_dump() for section in structured.sections],
                 "total_chars": structured.metadata.get("total_chars", 0),
                 "total_sections": len(structured.sections),
                 "source_format": file_type,
@@ -626,16 +638,7 @@ async def run_audit_pipeline(
             update_task_progress(task_id, "llm_extraction", 0.4)
             update_scan_log_stage(task_id, sub_stage="llm_extraction")
 
-            # 缓存 sections 序列化结果，避免重复 model_dump()
-            _cached_sections_dict: list[dict] | None = None
-
-            def _get_sections_dict() -> list[dict]:
-                nonlocal _cached_sections_dict
-                if _cached_sections_dict is None:
-                    _cached_sections_dict = [s.model_dump() for s in structured.sections]
-                return _cached_sections_dict
-
-            if settings.LLM_API_KEY:
+            if llm_extraction_enabled:
                 try:
                     sections_dict = _get_sections_dict()
                     extraction_result = await extract_structured_data(
@@ -664,7 +667,7 @@ async def run_audit_pipeline(
                 except Exception as e:
                     logger.error(f"LLM 结构化提取异常（不阻塞后续流程）: {e}", exc_info=True)
             else:
-                logger.info("LLM_API_KEY 未配置，跳过结构化数据提取")
+                logger.info("零 LLM 模式或 LLM_API_KEY 未配置，跳过结构化数据提取")
 
             update_task_progress(task_id, "llm_extraction", 1.0)
 
@@ -677,32 +680,35 @@ async def run_audit_pipeline(
             from ..core.llm_client import get_audit_client
 
             extraction_output = None
-            try:
-                llm_for_extraction = None
-                if settings.LLM_API_KEY:
-                    llm_for_extraction = get_audit_client()
-
-                sections_for_extraction = _get_sections_dict()
-                extraction_output = await ExtractionDispatcher.dispatch(
-                    sections=sections_for_extraction,
-                    preprocessing_ctx=preprocessing_ctx,
-                    llm_client=llm_for_extraction,
-                )
-
-                if extraction_output:
-                    report.parsed_structure["extraction_output"] = extraction_output.to_dict()
-                    from sqlalchemy.orm.attributes import flag_modified
-                    flag_modified(report, "parsed_structure")
-                    db.commit()
-                    logger.info(
-                        f"[Pipeline] Stage 3 完成: "
-                        f"numerical={extraction_output.total_numerical_values} values "
-                        f"({len(extraction_output.failed_checks)} failed), "
-                        f"text={extraction_output.total_text_findings} findings"
+            if not settings.SERVER_ZERO_LLM_MODE:
+                try:
+                    llm_for_extraction = (
+                        get_audit_client() if llm_extraction_enabled else None
                     )
 
-            except Exception as e:
-                logger.error(f"[Pipeline] Stage 3 内容提取异常（不阻塞后续流程）: {e}", exc_info=True)
+                    sections_for_extraction = _get_sections_dict()
+                    extraction_output = await ExtractionDispatcher.dispatch(
+                        sections=sections_for_extraction,
+                        preprocessing_ctx=preprocessing_ctx,
+                        llm_client=llm_for_extraction,
+                    )
+
+                    if extraction_output:
+                        report.parsed_structure["extraction_output"] = extraction_output.to_dict()
+                        from sqlalchemy.orm.attributes import flag_modified
+                        flag_modified(report, "parsed_structure")
+                        db.commit()
+                        logger.info(
+                            f"[Pipeline] Stage 3 完成: "
+                            f"numerical={extraction_output.total_numerical_values} values "
+                            f"({len(extraction_output.failed_checks)} failed), "
+                            f"text={extraction_output.total_text_findings} findings"
+                        )
+
+                except Exception as e:
+                    logger.error(f"[Pipeline] Stage 3 内容提取异常（不阻塞后续流程）: {e}", exc_info=True)
+            else:
+                logger.info("[Pipeline] 零 LLM 模式，跳过 Stage 3 内容提取调度")
 
             update_task_progress(task_id, "content_extraction", 1.0)
 
@@ -715,6 +721,24 @@ async def run_audit_pipeline(
             extracted_data = report.parsed_structure.get("extracted_data")
 
         sections_dict_for_audit = _get_sections_dict()
+
+        # ---- 实际执行作用域（子任务定义前初始化，gather 后绝不重设）----
+        # U/B/C 仅在调用成功返回后标记；禁用词在确定性扫描成功返回后标记。
+        executed_scopes = {"u": False, "b": False, "banned_words": False, "c": False}
+
+        # 通道 B 仅在标准模式且存在结构化提取数据时执行（零 LLM 绝不消费旧 extracted_data）
+        channel_b_enabled = bool(
+            not settings.SERVER_ZERO_LLM_MODE and channel_flags["b"] and extracted_data
+        )
+
+        # 单次快照：禁用词扫描（确定性）与通道 C（LLM）共用同一 revision；
+        # 必须先在子任务定义与 asyncio.gather 之前加载，内层不得重复 get_snapshot。
+        snapshot = None
+        if channel_flags["banned_words"] or (
+            channel_flags["c"] and settings.LLM_API_KEY and not settings.SERVER_ZERO_LLM_MODE
+        ):
+            rt = normalize_report_type(getattr(report, "report_type", None), strict=False)
+            snapshot = get_snapshot(rt)
 
         # 文字子任务异常标志（nested def 无法直接 nonlocal，用 list 盒子）
         text_subtask_failed = [False]
@@ -743,6 +767,9 @@ async def run_audit_pipeline(
                             file_path=file_path_str,
                             disabled_rule_codes=disabled_codes,
                         )
+                        # 返回 None（非 DOCX）不算执行；抛异常同样不标记
+                        if channel_u is not None:
+                            executed_scopes["u"] = True
                         if channel_u:
                             stamped_u = _stamp_issue_origin(
                                 channel_u.issues,
@@ -760,10 +787,8 @@ async def run_audit_pipeline(
                 else:
                     logger.info("[Pipeline] 通道U已禁用（audit_channel_u_enabled=false），跳过")
 
-                # 通道 B: DB 验证
-                if not channel_flags["b"]:
-                    logger.info("[Pipeline] 通道B已禁用（audit_channel_b_enabled=false），跳过")
-                elif extracted_data:
+                # 通道 B: DB 验证（零 LLM 模式绝不消费旧 extracted_data）
+                if channel_b_enabled:
                     try:
                         db_result = await asyncio.to_thread(run_db_validation, report_id, extracted_data)
                         db_issues = db_result.issues
@@ -773,9 +798,14 @@ async def run_audit_pipeline(
                             element_type="data",
                         )
                         numeric_issues.extend(stamped_b)
+                        executed_scopes["b"] = True
                         logger.info(f"[Pipeline] 通道B（DB验证）: {len(db_issues)} issues, checked={db_result.checked_fields}")
                     except Exception as e:
                         logger.error(f"[Pipeline] 通道B异常（不阻塞）: {e}", exc_info=True)
+                elif not channel_flags["b"]:
+                    logger.info("[Pipeline] 通道B已禁用（audit_channel_b_enabled=false），跳过")
+                else:
+                    logger.info("[Pipeline] 通道B跳过（零 LLM 模式或无结构化提取数据）")
 
                 update_task_progress(task_id, "parallel_audit", 0.7,
                                      extra={"subtask_numeric": {"status": "completed", "issues": len(numeric_issues)}})
@@ -786,8 +816,8 @@ async def run_audit_pipeline(
             """文字类审核：LLM逐章节审核，含单章节重试"""
             text_issues: list[IssueCandidate] = []
 
-            if not channel_flags["c"]:
-                logger.info("[Pipeline] 通道C已禁用（audit_channel_c_enabled=false），跳过文字类AI审核")
+            if not channel_flags["c"] or settings.SERVER_ZERO_LLM_MODE:
+                logger.info("[Pipeline] 通道C已禁用（audit_channel_c_enabled=false 或零 LLM 模式），跳过文字类AI审核")
                 update_task_progress(task_id, "parallel_audit", 0.7,
                                      extra={"subtask_text": {"status": "skipped", "issues": 0}})
                 return text_issues
@@ -799,15 +829,14 @@ async def run_audit_pipeline(
                 return text_issues
 
             try:
-                # 一次审核只取一次快照：全部章节 + 交叉审核共用同一 revision
-                rt = normalize_report_type(getattr(report, "report_type", None), strict=False)
-                snapshot = get_snapshot(rt)
+                # 复用外层单次快照：全部章节 + 交叉审核共用同一 revision
                 async with _CHANNEL_C_SEMAPHORE:
                     text_issues_raw = await run_text_audit(
                         sections=sections_dict_for_audit,
                         extracted_data=extracted_data,
                         snapshot=snapshot,
                     )
+                executed_scopes["c"] = True
                 threshold = float(snapshot.exec_params["confidence_downgrade_threshold"])
                 # 置信度低于阈值（可配置）的自动降级为info
                 _apply_confidence_downgrade(text_issues_raw, threshold)
@@ -841,6 +870,16 @@ async def run_audit_pipeline(
 
         issue_candidates = list(numeric_result) + list(text_result)
 
+        # ---- 确定性禁用词扫描（单次，gather 后聚合一次；软失败不阻塞）----
+        if channel_flags["banned_words"] and snapshot is not None:
+            try:
+                issue_candidates.extend(run_banned_word_scan(
+                    sections_dict_for_audit, banned_words=snapshot.banned_words
+                ))
+                executed_scopes["banned_words"] = True
+            except Exception as e:
+                logger.error(f"[Pipeline] 禁用词扫描异常（不阻塞）: {e}", exc_info=True)
+
         # ---- 闸门：C 候选 quote 校验（在 L 复核之前） ----
         sections_by_id = {
             sec.id: (sec.full_text or "")
@@ -852,10 +891,10 @@ async def run_audit_pipeline(
         logger.info(f"[Pipeline] Stage 3.5 完成（并行双子任务合计）: "
                      f"numeric={len(numeric_result)}, text={len(text_result)}, total={len(issue_candidates)}")
 
-        # ---- Stage 4: 问题入库 + LLM 并发复核（通道 L，全局总闸 AND 请求级参数）----
-        effective_llm_review = channel_flags["l"] and llm_review
-        if not channel_flags["l"]:
-            logger.info('[Pipeline] 通道L未开启（audit_channel_l_enabled 缺失或非 "true"），跳过 LLM 复核')
+        # ---- Stage 4: 问题入库 + LLM 并发复核（通道 L，全局总闸 AND 请求级参数 AND 非零 LLM）----
+        effective_llm_review = channel_flags["l"] and llm_review and not settings.SERVER_ZERO_LLM_MODE
+        if not effective_llm_review:
+            logger.info('[Pipeline] LLM 复核未执行（通道L未开启、请求级关闭或零 LLM 模式），跳过 LLM 复核')
             update_task_progress(task_id, "llm_review", 1.0, extra={"skipped": True})
         else:
             update_task_progress(task_id, "llm_review", 0.8)
@@ -896,8 +935,6 @@ async def run_audit_pipeline(
                 # L 复核失败：C 候选视为未复核/不通过，不应入库；非 C 候选保持原有行为
                 review_results = [None for _ in issue_candidates]
         else:
-            if channel_flags["l"]:
-                update_task_progress(task_id, "llm_review", 1.0, extra={"skipped": True})
             review_results = [{"ai_suggestion": None, "skip": False} for _ in issue_candidates]
 
         issue_dicts: list[dict] = []

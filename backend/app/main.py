@@ -4,10 +4,12 @@ from .services.ufa.fund_extractor_bridge import ensure_fund_extractor_path
 ensure_fund_extractor_path()
 
 from contextlib import asynccontextmanager
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from .core.config import settings
+from .core.llm_client import ZeroLlmModeEnabled
 from .routers import auth, reports, issues, tasks, robot, analytics, admin, rules, scanner
 from .routers import search, scan_tasks, audit_tasks, extraction_profiles, docs
 from .routers import reconciliation, rule_config, funds
@@ -181,6 +183,19 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+
+@app.exception_handler(ZeroLlmModeEnabled)
+async def zero_llm_mode_handler(request: Request, exc: ZeroLlmModeEnabled):
+    """零 LLM 模式统一 503（顶层 JSON，与 response_model/LLM_API_KEY 判空不冲突）。"""
+    return JSONResponse(
+        status_code=503,
+        content={
+            "code": "ZERO_LLM_MODE_ENABLED",
+            "message": "服务端已切换为纯规则模式，文字与智能对话审核请通过 HuaAnWork 平台执行",
+        },
+    )
+
+
 # CORS
 app.add_middleware(
     CORSMiddleware,
@@ -264,6 +279,7 @@ async def health():
     return {
         "status": "ok",
         "version": "1.1.0",
+        "llm_mode": "zero_llm" if settings.SERVER_ZERO_LLM_MODE else "standard",
         "worker_id": worker_id,
         "ruleset_revision": revision,
         "channel_l_ondemand_enabled": channel_l_ondemand,

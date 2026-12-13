@@ -350,6 +350,10 @@ async def propose_from_chat(session_id: str) -> str | None:
 
 async def propose_from_issue(issue_id: str) -> None:
     """异步提炼已处理的问题（issue 状态钩子，fire-and-forget）。吞掉所有异常。"""
+    if settings.SERVER_ZERO_LLM_MODE:
+        # 零 LLM 模式：不提炼、不构造 LLM 客户端，直接跳过
+        logger.info("零 LLM 模式：跳过问题记忆提炼 issue=%s", issue_id)
+        return
     try:
         from ..models.models import AuditIssue
         db = SessionLocal()

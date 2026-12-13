@@ -26,6 +26,26 @@ class LLMClientError(Exception):
         self.retry_after = retry_after
 
 
+class ZeroLlmModeEnabled(RuntimeError):
+    """零 LLM 模式硬熔断异常。
+
+    明确不继承 LLMClientError：chat_json() 只捕获 LLMClientError 并在
+    非 503 时自动重试，若继承会被吞掉/重试；RuntimeError 保证一路穿透到
+    全局异常处理器统一返回 503 ZERO_LLM_MODE_ENABLED。
+    """
+
+
+_ZERO_LLM_MODE_MESSAGE = (
+    "服务端已切换为纯规则模式，文字与智能对话审核请通过 HuaAnWork 平台执行"
+)
+
+
+def assert_llm_mode_allowed() -> None:
+    """零 LLM 模式总闸：任何 LLM 入口（工厂 / 方法 / 端点）先过此守卫。"""
+    if settings.SERVER_ZERO_LLM_MODE:
+        raise ZeroLlmModeEnabled(_ZERO_LLM_MODE_MESSAGE)
+
+
 class LLMClient:
     """
     通用 LLM 客户端，封装 OpenAI 兼容 API 调用
@@ -108,6 +128,7 @@ class LLMClient:
                 "finish_reason": str,     # 停止原因
             }
         """
+        assert_llm_mode_allowed()
         use_model = model or self.model
         body: dict[str, Any] = {
             "model": use_model,
@@ -236,6 +257,7 @@ class LLMClient:
         timeout: float | None = None,
     ) -> AsyncIterator[str]:
         """流式聊天接口，逐 chunk 返回文本"""
+        assert_llm_mode_allowed()
         if not self._breaker.allow():
             inc("llm_calls_total", {"result": "circuit_open"})
             raise LLMClientError("circuit_open", status_code=503)
@@ -463,6 +485,7 @@ _chat_client: LLMClient | None = None
 def get_audit_client() -> LLMClient:
     """获取审核/提取模型客户端（精度优先）"""
     global _audit_client
+    assert_llm_mode_allowed()
     if _audit_client is None:
         _audit_client = LLMClient(breaker=get_audit_breaker())  # 使用默认 LLM_API_KEY/BASE/MODEL
     return _audit_client
@@ -474,6 +497,7 @@ def get_chat_client() -> LLMClient:
     对话模型配置留空时自动回退到审核模型配置。
     """
     global _chat_client
+    assert_llm_mode_allowed()
     if _chat_client is None:
         _chat_client = LLMClient(
             api_key=settings.LLM_CHAT_API_KEY or None,  # None → 回退到 LLM_API_KEY
@@ -486,6 +510,7 @@ def get_chat_client() -> LLMClient:
 
 def get_llm_client() -> LLMClient:
     """获取 LLM 客户端（向后兼容，等同于 get_audit_client）"""
+    assert_llm_mode_allowed()
     return get_audit_client()
 
 

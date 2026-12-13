@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from ..core.database import get_db
-from ..core.llm_client import LLMClientError
+from ..core.llm_client import LLMClientError, assert_llm_mode_allowed
 from ..core.security import get_current_user, require_role
 from ..models.models import User
 from ..services import memory_service
@@ -50,6 +50,8 @@ async def propose_chat(
     current_user: User = Depends(get_current_user),
 ):
     """手动触发对话提炼（同步）。任何登录用户可调用——仅写 pending，生效需确认。"""
+    # 零 LLM 模式硬熔断：先于空会话早退，统一返回 503 ZERO_LLM_MODE_ENABLED
+    assert_llm_mode_allowed()
     try:
         name = await memory_service.propose_from_chat(body.session_id)
     except memory_service.ProposeInFlight:

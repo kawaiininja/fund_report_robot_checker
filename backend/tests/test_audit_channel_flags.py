@@ -11,7 +11,7 @@ class TestReadChannelFlags:
 
     def test_default_l_disabled_others_enabled(self, db):
         flags = _read_channel_flags(db)
-        assert flags == {"u": True, "b": True, "c": True, "l": False}
+        assert flags == {"u": True, "b": True, "c": True, "l": False, "banned_words": True}
 
     def test_l_explicit_true_enables(self, db):
         db.add(SystemConfig(key="audit_channel_l_enabled", value="true"))
@@ -53,13 +53,22 @@ class TestReadChannelFlags:
         assert flags["b"] is True
         assert flags["c"] is True
 
+    def test_banned_words_explicit_false_disables(self, db):
+        db.add(SystemConfig(key="audit_channel_banned_words_enabled", value="false"))
+        db.commit()
+        flags = _read_channel_flags(db)
+        assert flags["banned_words"] is False
+        assert flags["u"] is True
+        assert flags["b"] is True
+        assert flags["c"] is True
+
     def test_read_error_l_fail_closed(self, db, monkeypatch):
         def _boom(*args, **kwargs):
             raise RuntimeError("db down")
 
         monkeypatch.setattr(db, "query", _boom)
         flags = _read_channel_flags(db)
-        assert flags == {"u": True, "b": True, "c": True, "l": False}
+        assert flags == {"u": True, "b": True, "c": True, "l": False, "banned_words": True}
 
 
 import inspect

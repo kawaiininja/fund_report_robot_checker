@@ -5,6 +5,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 
 from ..core.database import get_db
+from ..core.llm_client import assert_llm_mode_allowed
 from ..core.security import require_role
 from ..models.models import User, AuditLog
 from ..schemas.auth import UserOut, UserUpdateRequest
@@ -222,6 +223,9 @@ async def reset_llm_circuit(
     手动重置以立即恢复服务。重置后两个熔断器（审核/对话）均回到
     closed 状态，下次 LLM 调用将使用全新 HTTP 连接池。
     """
+    # 零 LLM 模式硬熔断：先于重置连接池（避免半副作用后再因工厂守卫抛 503）
+    assert_llm_mode_allowed()
+
     from ..core.llm_client import reset_llm_clients, get_chat_client, get_audit_client
     from ..core.circuit_breaker import get_audit_breaker, get_chat_breaker
 

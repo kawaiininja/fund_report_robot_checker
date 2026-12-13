@@ -12,6 +12,7 @@ from starlette.responses import StreamingResponse
 from ..core.config import settings
 from ..core.data_access import require_report_access
 from ..core.database import get_db, SessionLocal
+from ..core.llm_client import assert_llm_mode_allowed
 from ..core.security import get_current_user
 from ..models.models import RobotChatMessage, Report, AuditIssue, User
 from ..services import kg_service
@@ -176,6 +177,9 @@ async def robot_chat(
     current_user: User = Depends(get_current_user),
 ):
     """审文对话 — SSE 流式响应"""
+    # 零 LLM 模式硬熔断：SSE 流启动后无法回退 HTTP 503，必须在创建生成器前熔断
+    # （显式裁定：一并阻断确定性的「报告问题统计」子分支，符合规格 §3.1 契约）
+    assert_llm_mode_allowed()
     session_id = body.session_id or str(uuid.uuid4())
     user_id = current_user.id
 

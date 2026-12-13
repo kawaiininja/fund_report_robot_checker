@@ -121,7 +121,8 @@ async def run_text_audit(
     _section_retry_count = 0
 
     # ---- LLM 章节审核与交叉一致性审核 ----
-    if settings.LLM_API_KEY:
+    # 零 LLM 模式下一律不发起 LLM 调用（确定性禁用词扫描已独立到 banned_word_service）
+    if settings.LLM_API_KEY and not settings.SERVER_ZERO_LLM_MODE:
         client = llm_client or get_llm_client()
 
         exec_params = snapshot.exec_params
@@ -188,7 +189,7 @@ async def run_text_audit(
             except Exception as e:
                 logger.error(f"交叉审核异常: {e}", exc_info=True)
     else:
-        logger.info("LLM_API_KEY 未配置，跳过文字类 AI 审核的 LLM 章节审核与交叉审核")
+        logger.info("LLM_API_KEY 未配置或零 LLM 模式，跳过文字类 AI 审核的 LLM 章节审核与交叉审核")
 
     # 转为 dict 输出（含 confidence 字段）
     result = []

@@ -10,6 +10,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel as _PydBaseModel
 from sqlalchemy.orm import Session, joinedload
 
+from ..core.config import settings
 from ..core.database import get_db
 from ..core.data_access import filter_issues_query, require_report_access
 from ..core.security import get_current_user, require_role
@@ -268,8 +269,9 @@ async def update_issue_status(
     db.commit()
     db.refresh(item)
 
-    # 记忆提炼钩子：已修订/已关闭代表处理动作完成，异步提炼（失败不影响响应）
-    if body.status in ("已修订", "已关闭"):
+    # 记忆提炼钩子：已修订/已关闭代表处理动作完成，异步提炼（失败不影响响应）。
+    # 零 LLM 模式：不创建后台提炼任务、不触发任何 LLM。
+    if body.status in ("已修订", "已关闭") and not settings.SERVER_ZERO_LLM_MODE:
         try:
             asyncio.create_task(memory_service.propose_from_issue(str(item.id)))
         except Exception as e:
