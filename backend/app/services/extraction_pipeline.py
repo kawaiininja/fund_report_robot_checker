@@ -168,10 +168,13 @@ async def _run_extraction_pipeline_body(task_id: str, report_id: str) -> str | N
     from ..services.report_template import ReportTemplateRegistry, PreprocessingContext
     from ..core.llm_client import get_audit_client
 
-    init_task(task_id)
-    update_scan_log_stage(task_id, status="extracting", sub_stage="init")
-    db = SessionLocal()
+    db = None
     try:
+        # Redis 故障不得让报告卡在「待提取/审核中」：init_task 与
+        # update_scan_log_stage 移入 try，SessionLocal 延迟到其后创建。
+        init_task(task_id, report_id=str(report_id))
+        update_scan_log_stage(task_id, status="extracting", sub_stage="init")
+        db = SessionLocal()
         report = db.query(Report).filter(Report.id == report_id).first()
         if not report:
             fail_task(task_id, "报告不存在")
@@ -325,7 +328,14 @@ async def _run_extraction_pipeline_body(task_id: str, report_id: str) -> str | N
         return str(session.id)
     except Exception as e:
         logger.error("[Extraction] 信息提取失败: %s", e, exc_info=True)
-        fail_task(task_id, str(e))
+        if db is not None:
+            db.rollback()
+        try:
+            fail_task(task_id, str(e))
+        except Exception:  # noqa: BLE001 — Redis 故障仅告警
+            logger.warning(
+                "[Extraction] 失败状态写入 Redis 失败 task_id=%s", task_id, exc_info=True,
+            )
         recovery_db = SessionLocal()
         try:
             r = recovery_db.query(Report).filter(Report.id == report_id).first()
@@ -338,4 +348,5 @@ async def _run_extraction_pipeline_body(task_id: str, report_id: str) -> str | N
             recovery_db.close()
         return None
     finally:
-        db.close()
+        if db is not None:
+            db.close()

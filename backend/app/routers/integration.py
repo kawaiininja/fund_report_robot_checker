@@ -1,14 +1,27 @@
 """精简版集成网关（Phase 1a 最小切片）。
 
+Phase 1a Task 6：health；Task 7：外部回写端点 #11 与集成重跑端点 #3。
 Phase 1b 扩展 health 字段并新增其余端点；禁止再注册第二条 health。
 """
 
-from fastapi import APIRouter, Depends
+import logging
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from sqlalchemy.orm import Session
 
 from ..core.config import settings
-from ..core.security import require_scope
-from ..models.models import User
-from ..services.integration_http import IntegrationAPIRoute, integration_ok
+from ..core.data_access import require_report_access
+from ..core.database import get_db
+from ..core.security import assert_force_rerun_allowed, require_scope
+from ..models.models import AuditSession, User
+from ..schemas.integration import ExternalIssuesWriteRequest, IntegrationAuditRequest
+from ..services import audit_pipeline
+from ..services.audit_logger import log_action
+from ..services.external_issue_writer import ConcurrentWriteError, write_external_issues
+from ..services.integration_http import IntegrationAPIRoute, integration_error, integration_ok
+from .tasks import init_task
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/v1/integration", route_class=IntegrationAPIRoute)
 
@@ -19,4 +32,97 @@ async def integration_health(
 ):
     return integration_ok(
         {"llm_mode": "zero_llm" if settings.SERVER_ZERO_LLM_MODE else "standard"}
+    )
+
+
+@router.post("/reports/{report_id}/external-issues")
+async def integration_write_external_issues(
+    report_id: str,
+    payload: ExternalIssuesWriteRequest,
+    request: Request,
+    current_user: User = Depends(require_scope("issues:write_external")),
+    db: Session = Depends(get_db),
+):
+    """端点 #11：外部问题回写（Quote Gate + 并发锁 + Per-source Scoped Diff）。"""
+    report = require_report_access(db, current_user, report_id)
+    api_key = getattr(request.state, "api_key", None)
+    try:
+        result = write_external_issues(
+            db,
+            report=report,
+            user=current_user,
+            api_key=api_key,
+            req=payload,
+            ip_address=request.client.host if request.client else None,
+            user_agent=request.headers.get("user-agent"),
+            auto_commit=True,
+        )
+    except ConcurrentWriteError:
+        return integration_error(409, "CONCURRENT_WRITE", "相同报告与来源正在回写，请稍后重试")
+    return integration_ok(result.model_dump())
+
+
+@router.post("/reports/{report_id}/audit")
+async def integration_trigger_audit(
+    report_id: str,
+    request: Request,
+    body: IntegrationAuditRequest | None = None,
+    current_user: User = Depends(require_scope("reports:audit")),
+    db: Session = Depends(get_db),
+):
+    """端点 #3：触发重跑纯规则审核（默认 Scoped Diff，force_rerun 仅限 rule_admin+）。"""
+    force_rerun = bool(body and body.force_rerun)
+
+    # 破坏性 replace 重跑仅限 rule_admin 及以上（level >= 3）
+    assert_force_rerun_allowed(current_user, force_rerun)
+    report = require_report_access(db, current_user, report_id)
+
+    # 延续 /api/reports/{id}/audit 的冲突保护
+    if report.status == "审核中" and not force_rerun:
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "AUDIT_IN_PROGRESS", "message": "审核正在进行中"},
+        )
+
+    api_key = getattr(request.state, "api_key", None)
+    session = AuditSession(report_id=report.id, operator=current_user.id)
+    db.add(session)
+    db.flush()
+    # task_id 与 AuditSession 主键绑定（Phase 1b 降级查询同一主键）
+    task_id = str(session.id)
+
+    report.status = "审核中"
+    log_action(
+        db,
+        user_id=current_user.id,
+        action="trigger_audit",
+        target_type="report",
+        target_id=str(report.id),
+        new_value={
+            "key_prefix": api_key.key_prefix if api_key is not None else None,
+            "force_rerun": force_rerun,
+        },
+        ip_address=request.client.host if request.client else None,
+        user_agent=request.headers.get("user-agent"),
+    )
+    db.commit()
+
+    # best-effort：Redis 暂不可用时不得在已置「审核中」后返回 500 卡死报告；
+    # pipeline 入口会以自己的 init_task(report_id=...) 兜底补写任务归属。
+    try:
+        init_task(task_id, report_id=str(report.id))
+    except Exception:  # noqa: BLE001 — Redis 故障仅告警
+        logger.warning(
+            "集成重跑 init_task 失败（Redis 暂不可用），由 pipeline 兜底 task_id=%s",
+            task_id, exc_info=True,
+        )
+
+    audit_pipeline.schedule_audit_pipeline(
+        task_id=task_id,
+        report_id=str(report.id),
+        session_id=task_id,
+        force_rerun=force_rerun,
+    )
+    return integration_ok(
+        {"report_id": str(report.id), "task_id": task_id, "state": "审核中"}
     )

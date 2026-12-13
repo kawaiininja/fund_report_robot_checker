@@ -345,12 +345,15 @@ async def run_audit_pipeline(
 
     logger.info(f"[Pipeline] 开始审核 pipeline: report_id={report_id}, task_id={task_id}")
 
-    # 立即初始化任务条目，避免后续 fail_task 在 _task_store 未创建时静默失效
-    init_task(task_id)
-    update_scan_log_stage(task_id, status="validating", sub_stage="audit_init")
-
-    db = SessionLocal()
+    db = None
     try:
+        # 立即初始化任务条目（回填 report_id 归属），避免后续 fail_task 在
+        # Redis 条目未创建时静默失效；Redis 故障不得让报告卡在「审核中」，
+        # 因此 init_task / update_scan_log_stage / SessionLocal 全部放在 try 内。
+        init_task(task_id, report_id=str(report_id))
+        update_scan_log_stage(task_id, status="validating", sub_stage="audit_init")
+
+        db = SessionLocal()
         report = db.query(Report).filter(Report.id == report_id).first()
         if not report:
             fail_task(task_id, "报告不存在")
@@ -1002,12 +1005,109 @@ async def run_audit_pipeline(
             session.confidence = 0.80
 
         db.commit()
-        complete_task(task_id, saved_count)
+        try:
+            complete_task(task_id, saved_count)
+        except Exception:  # noqa: BLE001 — Redis 故障不得影响已完成结果
+            logger.warning(
+                "[Pipeline] 完成任务状态写入 Redis 失败 task_id=%s", task_id, exc_info=True,
+            )
 
     except Exception as e:
         logger.error(f"[Pipeline] 审核管道异常: {e}", exc_info=True)
-        db.rollback()
-        fail_task(task_id, str(e))
+        if db is not None:
+            db.rollback()
+        try:
+            fail_task(task_id, str(e))
+        except Exception:  # noqa: BLE001 — Redis 故障仅告警
+            logger.warning(
+                "[Pipeline] 失败状态写入 Redis 失败 task_id=%s", task_id, exc_info=True,
+            )
         _rollback_report_status()
     finally:
-        db.close()
+        if db is not None:
+            db.close()
+
+
+# ---- 集成 / 后台重跑调度（Phase 1a Task 7）----
+# 供路由器与 Phase 1b integration_service / mcp_tools 共用；模块级集合持引用
+# 防 asyncio 对悬空 Task 的 GC 回收。
+_BACKGROUND_TASKS: set[asyncio.Task] = set()
+
+
+def _ensure_report_not_auditing(report_id: str) -> None:
+    """后台任务异常退出后的兜底：报告不得残留在「审核中」。"""
+    from ..core.database import SessionLocal
+
+    recovery_db = None
+    try:
+        recovery_db = SessionLocal()
+        report = recovery_db.query(Report).filter(Report.id == report_id).first()
+        if report and report.status == "审核中":
+            report.status = "待审核"
+            recovery_db.commit()
+            logger.warning(
+                "[Pipeline] schedule 兜底：报告状态回滚为待审核 report_id=%s", report_id,
+            )
+    except Exception:
+        logger.warning(
+            "[Pipeline] schedule 兜底回滚报告状态失败 report_id=%s", report_id, exc_info=True,
+        )
+    finally:
+        if recovery_db is not None:
+            recovery_db.close()
+
+
+async def _run_scheduled_audit(
+    task_id: str,
+    report_id: str,
+    session_id: str,
+    force_rerun: bool,
+    rule_scope: str | None,
+    llm_review: bool,
+    audit_only: bool,
+) -> None:
+    try:
+        await run_audit_pipeline(
+            task_id,
+            report_id,
+            session_id,
+            force_rerun,
+            rule_scope,
+            llm_review,
+            audit_only,
+        )
+    except Exception as exc:  # noqa: BLE001 — 后台任务不得静默失败
+        logger.error(
+            "[Pipeline] 后台审核任务异常 task_id=%s report_id=%s err=%s",
+            task_id, report_id, exc, exc_info=True,
+        )
+        try:
+            from ..routers.tasks import fail_task
+
+            fail_task(task_id, str(exc))
+        except Exception:  # noqa: BLE001 — Redis 故障仅告警
+            logger.warning(
+                "[Pipeline] 后台任务失败状态写入 Redis 失败 task_id=%s", task_id, exc_info=True,
+            )
+        _ensure_report_not_auditing(report_id)
+
+
+def schedule_audit_pipeline(
+    *,
+    task_id: str,
+    report_id: str,
+    session_id: str,
+    force_rerun: bool = False,
+    rule_scope: str | None = None,
+    llm_review: bool = True,
+    audit_only: bool = False,
+) -> asyncio.Task:
+    """以 asyncio.Task 调度审核流水线并返回（响应先于流水线完成返回）。"""
+    task = asyncio.get_running_loop().create_task(
+        _run_scheduled_audit(
+            task_id, report_id, session_id, force_rerun, rule_scope, llm_review, audit_only,
+        )
+    )
+    _BACKGROUND_TASKS.add(task)
+    task.add_done_callback(_BACKGROUND_TASKS.discard)
+    return task

@@ -143,16 +143,22 @@ async def task_events(
     return StreamingResponse(event_stream(), media_type="text/event-stream")
 
 
-def init_task(task_id: str) -> dict:
+def init_task(task_id: str, *, report_id: str | None = None) -> dict:
     """显式初始化任务条目。
 
     供 pipeline 入口调用，避免后续 fail_task / update_task_progress
-    在 Redis 条目不存在时静默失效。若已存在则直接返回现有条目。
+    在 Redis 条目不存在时静默失效。若已存在则直接返回现有条目
+    （仅在缺少 ``report_id`` 时回填任务归属）。
     """
     existing = _load(task_id)
     if existing is not None:
+        if report_id and not existing.get("report_id"):
+            existing["report_id"] = report_id
+            _save(task_id, existing)
         return existing
     data = _empty_task(task_id)
+    if report_id:
+        data["report_id"] = report_id
     _save(task_id, data)
     return data
 
