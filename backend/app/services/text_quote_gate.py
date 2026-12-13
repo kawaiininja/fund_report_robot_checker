@@ -4,9 +4,23 @@ Pure functions for deciding whether an audit issue survives the quote gate.
 """
 
 import re
+from dataclasses import dataclass
 
 QUOTE_MIN_CHARS = 8
 QUOTE_LOG_MAX_CHARS = 200
+
+# 外部回写引擎（Task 7）可落盘的拒绝原因全集。
+# ``invalid_field`` 与 ``duplicate_in_batch`` 由 Task 7 的字段/批次层产生，
+# 在本层冻结以保证枚举完整、不遗漏。
+QUOTE_REJECT_REASONS = frozenset({
+    "invalid_field",
+    "section_not_found",
+    "quote_too_short",
+    "dropped_quote_mismatch",
+    "original_missing",
+    "original_not_in_quote",
+    "duplicate_in_batch",
+})
 
 
 def normalize_quote_text(text: str) -> str:
@@ -83,6 +97,63 @@ def quote_gate(issue: dict, section_full_text: str) -> tuple[bool, str | None]:
         return False, "dropped_quote_mismatch"
 
     return True, None
+
+
+@dataclass(frozen=True)
+class QuoteValidationResult:
+    """外部 quote 校验结果；偏移缺失时仅降级为 ``None``，不拒绝问题。"""
+
+    ok: bool
+    reason: str | None = None
+    start_offset: int | None = None
+    end_offset: int | None = None
+
+
+def validate_external_issue_quote(
+    section_full_text,
+    quote,
+    *,
+    original=None,
+    require_original=False,
+) -> QuoteValidationResult:
+    """校验外部问题（Task 7 回写引擎）的 quote 并映射回原文偏移。
+
+    拒绝顺序固定：``section_not_found`` -> ``invalid_field``（quote /
+    original 类型）-> ``quote_too_short`` -> ``dropped_quote_mismatch`` ->
+    ``original_missing`` -> ``original_not_in_quote``。
+
+    偏移映射（``normalize_with_map`` / ``find`` / char_map 边界）失败时
+    仅降级为 ``ok=True`` 且两个偏移均为 ``None``；内容校验不在该
+    try/except 内，真实编程异常不被吞掉。
+    """
+    if section_full_text is None:
+        return QuoteValidationResult(False, "section_not_found")
+    if not isinstance(quote, str):
+        return QuoteValidationResult(False, "invalid_field")
+    if original is not None and not isinstance(original, str):
+        return QuoteValidationResult(False, "invalid_field")
+    normalized_quote = normalize_quote_text(quote)
+    if len(normalized_quote) < QUOTE_MIN_CHARS:
+        return QuoteValidationResult(False, "quote_too_short")
+    if normalized_quote not in normalize_quote_text(section_full_text):
+        return QuoteValidationResult(False, "dropped_quote_mismatch")
+    if require_original and not (isinstance(original, str) and original.strip()):
+        return QuoteValidationResult(False, "original_missing")
+    if original and normalize_quote_text(original) not in normalized_quote:
+        return QuoteValidationResult(False, "original_not_in_quote")
+    try:
+        normalized_section, char_map = normalize_with_map(section_full_text)
+        start = normalized_section.find(normalized_quote)
+        last = start + len(normalized_quote) - 1
+        if start < 0 or len(char_map) != len(normalized_section) or last >= len(char_map):
+            raise IndexError("invalid normalized offset")
+        start_offset = char_map[start]
+        end_offset = char_map[last] + 1
+        if start_offset < 0 or end_offset <= start_offset or end_offset > len(section_full_text):
+            raise IndexError("invalid normalized offset")
+        return QuoteValidationResult(True, None, start_offset, end_offset)
+    except (IndexError, TypeError, ValueError):
+        return QuoteValidationResult(True)
 
 
 def quote_drop_log_fields(issue: dict, reason: str, section_id: str) -> dict:
