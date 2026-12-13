@@ -28,6 +28,8 @@ from .routers import metrics
 from .routers import text_audit_config
 from .routers import channel_l
 from .routers import memory
+from .routers import api_keys
+from .routers import integration
 
 
 @asynccontextmanager
@@ -247,6 +249,8 @@ app.include_router(metrics.router, prefix="/api", tags=["可观测性"])
 app.include_router(text_audit_config.router, prefix="/api/text-audit-config", tags=["文字审核配置"])
 app.include_router(channel_l.router, prefix="/api", tags=["通道L"])
 app.include_router(memory.router, prefix="/api/memory", tags=["记忆模块"])
+app.include_router(api_keys.router, prefix="/api", tags=["集成 API Key"])
+app.include_router(integration.router, prefix="/api", tags=["集成网关"])
 
 
 @app.get("/api/health")

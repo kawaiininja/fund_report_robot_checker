@@ -20,7 +20,9 @@ logger = logging.getLogger(__name__)
 # ARGV[4] = max_requests (integer string)
 # ARGV[5] = window_seconds + 1 (expire TTL, integer string)
 #
-# 返回: 当前窗口内请求数（含本次，若未超限则已写入；若超限则未写入）
+# 返回: 当前窗口内请求数（含本次，若未超限则已写入）。
+# 桶已满时不写入并返回 max_req + 1，保证调用方以 `count > max_requests`
+# 判定拒绝：第 max_requests 次写入并放行，第 max_requests + 1 次起拒绝。
 _RATE_LIMIT_LUA = """
 local bucket = KEYS[1]
 local now = tonumber(ARGV[1])
@@ -36,6 +38,8 @@ if count < max_req then
     redis.call('ZADD', bucket, now, member)
     redis.call('EXPIRE', bucket, ttl)
     count = count + 1
+else
+    count = max_req + 1
 end
 
 return count
@@ -66,7 +70,8 @@ class RedisRateLimiter:
                 str(max_requests), str(int(window_seconds) + 1),
             )
 
-            if count >= max_requests:
+            # 超限时 Lua 不写入并返回 max_requests + 1
+            if count > max_requests:
                 # 获取最早请求时间以计算 Retry-After
                 earliest = r.zrange(bucket_key, 0, 0, withscores=True)
                 if earliest:
