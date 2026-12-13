@@ -1,6 +1,7 @@
 # 定期报告基金 · Phase 1a 验证证据（确定性核心）
 
-- **分支 / HEAD**：`feat/fund-report-integration` @ `5a50bcf3a385f2530cba4bea8a2820a06e01623b`
+- **分支 / 代码验证 HEAD**：`feat/fund-report-integration` @ `5a50bcf3a385f2530cba4bea8a2820a06e01623b`（迁移往返、50 页基线、全部 pytest 命令均在此外发前 HEAD 上运行）
+- **证据定稿说明**：本文件在代码验证 HEAD `5a50bcf3` 之后由后续 docs 提交定稿（Task 8 提交 `b85fcf1` 及本 fix 轮的证据提交）；证据提交 SHA 不等同于被验证代码 HEAD
 - **验证日期**：2026-12-13（CST / UTC+8）
 - **机器**：macOS Darwin 27.0.1，arm64；后端 Python 3.12.12（`backend/.venv`），pytest 9.1.1
 - **数据库 / 缓存**：Docker `audit-postgres`（PostgreSQL 16.13）；`audit-redis`（redis:7-alpine，server v7.4.9）
@@ -58,6 +59,8 @@ SERVER_ZERO_LLM_MODE=true LLM_API_KEY="" LLM_CHAT_API_KEY="" \
 
 环境：`backend/.env` 存在且未修改（其 LLM Key 为既有本地配置，测试命令未额外覆盖）。
 
+> **零外发口径范围**：§2 的零外发结论仅适用于基线脚本命令（显式 `SERVER_ZERO_LLM_MODE=true` 且清空两个 LLM Key）。全量 pytest 中个别未 patch LLM Key 的既有测试（如 §3.1 失败的 robot SSE 用例）会真实外发并收到 401，属既有测试夹具缺陷；这不改变基线脚本零外发的结论，也不代表全量测试套件零外发。
+
 ### 3.1 全量
 
 ```bash
@@ -71,7 +74,7 @@ SERVER_ZERO_LLM_MODE=true LLM_API_KEY="" LLM_CHAT_API_KEY="" \
 失败项：
 
 1. **既有基线失败（任务书已登记）**：`tests/test_h1_h2_fix.py::TestH1_ArchitectureRefactor::test_reports_router_line_count_reduced` —— `reports.py 仍有 870 行，预期 < 800 行`（当前 `app/routers/reports.py` 实测 870 行 ≥ 800）。
-2. **既有、非 Phase 1a 引入**：`tests/test_robot_channel_l_sse.py::test_detail_followup_without_marker_falls_through` —— 该测试由 `4655925`（2026-08-31，早于 Phase 1a）引入，缺少同文件相邻用例的 `patch("app.routers.robot.SessionLocal", _TestingSessionLocal)` 与 LLM Key patch；fall-through 进入普通对话后，`app/routers/robot.py` 用真实 `SessionLocal` 向 PostgreSQL 写入仅存在于测试用户中的 `user_id`，触发 `fk_robot_chat_message_user_id` 外键冲突（users 表无该用户），SSE 流 500。已在 Phase 1a 起点 `a03563a` 的临时 worktree 上复跑该单测，同样失败（exit 1），证明与 Phase 1a 改动无关。未修改任何测试。
+2. **既有、非 Phase 1a 引入**：`tests/test_robot_channel_l_sse.py::test_detail_followup_without_marker_falls_through` —— 该测试由 `4655925`（2026-08-31，早于 Phase 1a）引入，缺少同文件相邻用例的 `patch("app.routers.robot.SessionLocal", _TestingSessionLocal)` 与 LLM Key patch；fall-through 进入普通对话后，`app/routers/robot.py` 用真实 `SessionLocal` 向 PostgreSQL 写入仅存在于测试用户中的 `user_id`，触发 `fk_robot_chat_message_user_id` 外键冲突（users 表无该用户），SSE 流 500。已在 Phase 1a 起点 `a03563a` 的临时 worktree 上复跑该单测，同样失败（exit 1，复现 receipt 见 §3.4），证明与 Phase 1a 改动无关。未修改任何测试。
 
 ### 3.2 排除既有行数基线失败
 
@@ -83,7 +86,48 @@ SERVER_ZERO_LLM_MODE=true LLM_API_KEY="" LLM_CHAT_API_KEY="" \
 
 `1 failed, 1807 passed, 14 skipped, 1 deselected, 4 warnings in 279.72s (0:04:39)`
 
-唯一失败仍为 `tests/test_robot_channel_l_sse.py::test_detail_followup_without_marker_falls_through`（既有缺陷，非新增回归）。除该既有失败外，零新增失败：1807 通过、14 跳过与全量一致。
+唯一失败仍为 `tests/test_robot_channel_l_sse.py::test_detail_followup_without_marker_falls_through`（既有缺陷，非新增回归）。除该既有失败外，零新增失败：1807 通过、14 跳过与全量一致。该命令退出码 1 按任务书原样保留；按控制器裁定，exit-0 门禁证明改用同时排除两条已知既有失败的命令（§3.3），未修改测试、未放宽断言。
+
+### 3.3 同时排除两条已知既有失败（控制器裁定后的 exit-0 门禁）
+
+```bash
+.venv/bin/python -m pytest -k "not test_reports_router_line_count_reduced and not test_detail_followup_without_marker_falls_through" --tb=short -q
+```
+
+退出码：**0**
+
+`1807 passed, 14 skipped, 2 deselected, 4 warnings in 265.70s (0:04:25)`
+
+- 2 deselected 恰为上述两条既有失败（行数基线 `test_reports_router_line_count_reduced` + robot SSE `test_detail_followup_without_marker_falls_through`）
+- 1807 passed / 14 skipped 与 §3.1 全量运行完全一致 ⇒ 除两条已登记既有失败外，零新增回归
+- 说明：任务书字面命令（§3.2，仅排除行数基线）实测退出码 1，如实保留；按控制器裁定，exit-0 证明以本条双排除命令为准
+
+### 3.4 robot SSE 既有失败在基点的复现 receipt
+
+基点为 Phase 1a 起点 `a03563a0eab6a0c08ea3d0a917cb5e2411950a4d`（早于分支全部 Phase 1a 提交）。在仓根执行：
+
+```bash
+git worktree add --detach /tmp/phase1a-base-a03563a a03563a0eab6a0c08ea3d0a917cb5e2411950a4d
+ln -s "<主检出的 backend/.env>" /tmp/phase1a-base-a03563a/backend/.env    # 仅符号链接；未复制、未打印任何内容
+cd /tmp/phase1a-base-a03563a/backend
+/Users/amonmiao/Downloads/cursor/智能办公平台/数字员工/backend/.venv/bin/python -m pytest \
+  tests/test_robot_channel_l_sse.py::test_detail_followup_without_marker_falls_through -q
+```
+
+基点结果：退出码 **1**，`1 failed, 4 warnings in 1.51s`。
+失败位置：`tests/test_robot_channel_l_sse.py:766`（进入 `_post_chat`，其 `tests/test_robot_channel_l_sse.py:48` 的 SSE 请求在进入流阶段即抛错）。
+失败机制（traceback 摘录；请求参数中的消息内容已省略）：
+
+```
+E   psycopg2.errors.ForeignKeyViolation: insert or update on table "robot_chat_message"
+    violates foreign key constraint "fk_robot_chat_message_user_id"
+E   DETAIL:  Key (user_id)=(e7f1c5bc-ef82-4c04-81fe-6bdefacc6511) is not present in table "users".
+E   [SQL: INSERT INTO robot_chat_message (id, session_id, user_id, role, content) VALUES (...) RETURNING robot_chat_message.created_at]
+```
+
+HEAD `b85fcf1`（含全部 Phase 1a 提交）同一条命令：退出码 **1**，`1 failed, 4 warnings in 1.41s`；失败位置（`:766` → `_post_chat`）与 `fk_robot_chat_message_user_id` 冲突机制与基点完全一致 ⇒ 该失败为既有缺陷，与 Phase 1a 改动无关。
+
+清理确认：删除 worktree 内 `.env` 符号链接 → `git worktree remove --force /tmp/phase1a-base-a03563a`；`git worktree list` 中无该 worktree 残留，目录已不存在；主工作区除四个既有 PDF 删除外无变化。
 
 ## 4. 工作区核对
 
@@ -97,3 +141,7 @@ git status --short # 四个既有 PDF 删除保持未暂存/未提交
 ## 5. 未执行项
 
 无。本任务书要求的迁移往返、50 页基线、两条 pytest、证据与工作区核对均在上述真实环境中执行完毕。
+
+## 修订记录
+
+- 2026-12-13（fix 轮 1，evidence-only，未改产品代码与测试）：按控制器裁定登记第二条既有基线失败（robot SSE），新增 §3.3 双排除 exit-0 命令与 §3.4 基点 `a03563a` 复现 receipt（含 HEAD 同命令对照与 worktree 清理确认）；§3 开头补充零外发口径范围说明；头部区分代码验证 HEAD `5a50bcf3` 与证据定稿提交。
