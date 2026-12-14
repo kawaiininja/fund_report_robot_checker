@@ -379,6 +379,70 @@ describe('useAuditWorkbench inbox logic', () => {
     )
   })
 
+  it('does not let a superseded report open consume the newer route issueId when opens overlap', async () => {
+    routeParams.reportId = 'r1'
+    routeQuery.issueId = 'i-a'
+    auditStore.issues = [{ id: 'i-a', section: 'sec_1', highlightPos: { nodeId: 'sec_1' } }]
+    await mountWorkbench()
+    await settle()
+    expect(auditStore.selectIssue).toHaveBeenLastCalledWith('i-a')
+
+    auditStore.selectIssue.mockClear()
+    vi.mocked(focusIssueHighlight).mockClear()
+    toast.warning.mockClear()
+
+    let releaseR2Issues: () => void = () => {}
+    let releaseR3Issues: () => void = () => {}
+    mockLoadIssues.mockImplementation((rid: string) => {
+      if (rid === 'r2') {
+        return new Promise<void>((resolve) => {
+          releaseR2Issues = () => {
+            auditStore.issues = [{ id: 'i-b', section: 'sec_2', highlightPos: { nodeId: 'sec_2' } }]
+            resolve()
+          }
+        })
+      }
+      if (rid === 'r3') {
+        return new Promise<void>((resolve) => {
+          releaseR3Issues = () => {
+            auditStore.issues = [{ id: 'i-c', section: 'sec_3', highlightPos: { nodeId: 'sec_3' } }]
+            resolve()
+          }
+        })
+      }
+      return Promise.resolve()
+    })
+
+    // 打开 r2?issueId=i-b，r2 仍在加载时切到 r3?issueId=i-c（两次打开重叠，r3 持有加载）
+    routeParams.reportId = 'r2'
+    routeQuery.issueId = 'i-b'
+    await settle()
+    expect(mockLoadIssues).toHaveBeenCalledWith('r2')
+
+    routeParams.reportId = 'r3'
+    routeQuery.issueId = 'i-c'
+    await settle()
+    expect(mockLoadIssues).toHaveBeenCalledWith('r3')
+
+    // r2 的加载先结束（此时已被 r3 取代）：不得消费当前路由的 i-c，也不得误报「未找到指定的问题」
+    releaseR2Issues()
+    await settle()
+    expect(auditStore.selectIssue).not.toHaveBeenCalled()
+    expect(focusIssueHighlight).not.toHaveBeenCalled()
+    expect(toast.warning).not.toHaveBeenCalledWith('未找到指定的问题，可能已删除或不属于当前报告')
+
+    // r3 就绪后 i-c 被消费并选中恰好一次
+    releaseR3Issues()
+    await settle()
+    expect(auditStore.selectIssue).toHaveBeenCalledTimes(1)
+    expect(auditStore.selectIssue).toHaveBeenCalledWith('i-c')
+    expect(focusIssueHighlight).toHaveBeenCalledTimes(1)
+    expect(focusIssueHighlight).toHaveBeenCalledWith(
+      expect.anything(), expect.objectContaining({ id: 'i-c' }), 'sec_3',
+    )
+    expect(toast.warning).not.toHaveBeenCalledWith('未找到指定的问题，可能已删除或不属于当前报告')
+  })
+
   it('drops a stale selection when a newer selectIssue supersedes it', async () => {
     routeParams.reportId = 'r1'
     auditStore.issues = [

@@ -65,7 +65,14 @@ export function useAuditWorkbench() {
   const toast = inject('toast', null) as { warning?: (message: string) => void } | null
   let selectIssueSeq = 0
   let lastConsumedRouteIssueId = ''
-  let isOpeningReport = false
+  // 报告打开令牌（单调递增）：每次 openWorkbenchReport 取新令牌，仅最新一次打开可复位门闩并消费路由 issueId
+  let reportOpenSeq = 0
+  // 在途打开令牌（0 表示无进行中的打开）：被取代的旧打开不得改写它
+  let inFlightReportOpenSeq = 0
+
+  function isReportOpening(): boolean {
+    return inFlightReportOpenSeq !== 0 && inFlightReportOpenSeq === reportOpenSeq
+  }
 
   // ---- 本地 UI 状态 ----
   const contentRef = ref<HTMLElement | null>(null)
@@ -469,17 +476,21 @@ export function useAuditWorkbench() {
   )
 
   async function openWorkbenchReport(rid: string, opts?: { asRecent?: boolean }) {
+    const openSeq = ++reportOpenSeq
     reportId.value = rid
-    isOpeningReport = true
+    inFlightReportOpenSeq = openSeq
     lastConsumedRouteIssueId = ''
     try {
       await loadFromBackend(rid)
+      // 已被更新的打开取代：不再改写状态、不消费路由 issueId
+      if (openSeq !== reportOpenSeq) return
       mockMode.value = false
       loadError.value = ''
       isRecentReport.value = Boolean(opts?.asRecent)
       auditStore.setWorkbenchReportId(rid)
       localStorage.setItem(LAST_OPENED_REPORT_KEY, rid)
     } catch (e: any) {
+      if (openSeq !== reportOpenSeq) return
       const status = e?.response?.status
       if (status === 401) {
         router.push('/login')
@@ -494,9 +505,11 @@ export function useAuditWorkbench() {
       auditStore.setWorkbenchReportId(null)
       loadMockData(auditStore, reportId)
     } finally {
-      isOpeningReport = false
+      // 只有令牌仍属当前打开时才复位在途门闩，避免旧打开把新打开的门闩翻回空闲
+      if (inFlightReportOpenSeq === openSeq) inFlightReportOpenSeq = 0
     }
     await nextTick()
+    if (openSeq !== reportOpenSeq) return
     consumeRouteIssueId()
   }
 
@@ -564,7 +577,7 @@ export function useAuditWorkbench() {
   watch(
     () => route.query.issueId,
     () => {
-      if (isOpeningReport || resolveRouteReportId() !== reportId.value) return
+      if (isReportOpening() || resolveRouteReportId() !== reportId.value) return
       consumeRouteIssueId()
     },
   )
