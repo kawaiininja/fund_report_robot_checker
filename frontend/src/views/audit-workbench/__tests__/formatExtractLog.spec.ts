@@ -26,6 +26,7 @@ function baseReport(overrides: Partial<Report> = {}): Report {
     issueSummary: { danger: 0, warning: 0, info: 0, skip: 0 },
     handler: null,
     createdAt: null,
+    auditVerdict: null,
     ...overrides,
   }
 }

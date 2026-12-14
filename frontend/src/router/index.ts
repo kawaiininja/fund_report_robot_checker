@@ -1,5 +1,6 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import { useAppStore } from '@/stores/app'
+import { sanitizeInternalRedirect } from '@/utils/redirect'
 
 /** 解码 JWT payload，检查 exp 是否已过期。无效/过期返回 true */
 function isTokenExpired(token: string): boolean {
@@ -123,8 +124,8 @@ router.beforeEach((to, _from, next) => {
   // 公开页面不需要登录
   if (to.meta.public) {
     // 已登录用户访问 /login 时跳转首页
-    if (to.path === '/login' && token) {
-      next('/dashboard')
+    if (to.path === '/login' && token && !isTokenExpired(token)) {
+      next(sanitizeInternalRedirect(to.query.redirect))
       return
     }
     next()

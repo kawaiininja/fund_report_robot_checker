@@ -148,6 +148,12 @@ export function classifyIssue(issue: Issue): 'text' | 'data' | 'general' | 'unkn
   if (issue.issueSource === 'ai_audit') return 'text'
   // 通道 L 技能发现的是章节文字类合规问题，与 ai_audit 同桶
   if (issue.issueSource === 'channel_l') return 'text'
+  // 禁用词 / HuaAnWork 合规 / 错别字同样属于文字类问题
+  if (
+    issue.issueSource === 'banned_word' ||
+    issue.issueSource === 'huaanwork_compliance' ||
+    issue.issueSource === 'huaanwork_typo'
+  ) return 'text'
   if (issue.issueSource === 'data_validator') return 'data'
 
   const ruleCode = resolveIssueRuleCode(issue)

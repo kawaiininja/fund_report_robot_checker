@@ -50,6 +50,17 @@ export interface ReconciliationDetail {
   scope?: UfaReconciliationScope
 }
 
+export interface IssueHighlightPos {
+  type: string
+  nodeId: string
+  pageNumber?: number
+  startOffset?: number
+  endOffset?: number
+  quote?: string
+  externalKey?: string
+  recon?: ReconciliationDetail
+}
+
 export interface Issue {
   id: string
   reportId: string
@@ -59,14 +70,7 @@ export interface Issue {
   title: string
   description: string
   ruleId: string | null
-  highlightPos: {
-    type: string
-    nodeId: string
-    pageNumber?: number
-    startOffset?: number
-    endOffset?: number
-    recon?: ReconciliationDetail
-  } | null
+  highlightPos: IssueHighlightPos | null
   status: string
   handler: string | null
   handledAt: string | null
@@ -199,6 +203,8 @@ function mapIssue(data: any): Issue {
           pageNumber: data.highlight_pos.pageNumber ?? data.highlight_pos.page_number,
           startOffset: data.highlight_pos.startOffset ?? data.highlight_pos.start_offset,
           endOffset: data.highlight_pos.endOffset ?? data.highlight_pos.end_offset,
+          quote: typeof data.highlight_pos.quote === 'string' ? data.highlight_pos.quote : undefined,
+          externalKey: data.highlight_pos.externalKey ?? data.highlight_pos.external_key ?? undefined,
           recon: data.highlight_pos.recon
             ? {
                 formula: data.highlight_pos.recon.formula,

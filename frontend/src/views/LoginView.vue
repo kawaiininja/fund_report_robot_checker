@@ -47,6 +47,7 @@
 import { ref } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { useAppStore } from '@/stores/app'
+import { sanitizeInternalRedirect } from '@/utils/redirect'
 
 const router = useRouter()
 const route = useRoute()
@@ -72,8 +73,7 @@ async function handleLogin() {
 
   try {
     await appStore.login(username.value, password.value)
-    const redirect = (route.query.redirect as string) || '/dashboard'
-    router.push(redirect)
+    router.push(sanitizeInternalRedirect(route.query.redirect))
   } catch (e: any) {
     const msg = e?.response?.data?.detail?.message || e?.response?.data?.detail || '登录失败，请检查用户名和密码'
     error.value = typeof msg === 'string' ? msg : '登录失败'

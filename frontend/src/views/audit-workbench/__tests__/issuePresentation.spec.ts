@@ -148,3 +148,11 @@ describe('isReconFinding', () => {
     expect(isChannelUIssue({ issueSource: 'ai_audit' })).toBe(false)
   })
 })
+
+it.each([
+  ['banned_word', '禁用词扫描'],
+  ['huaanwork_compliance', 'HuaAnWork · 文字合规'],
+  ['huaanwork_typo', 'HuaAnWork · 错别字'],
+])('labels %s', (source, label) => {
+  expect(getIssueSourceLabel(source)).toBe(label)
+})

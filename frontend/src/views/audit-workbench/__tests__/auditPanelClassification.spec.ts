@@ -939,3 +939,21 @@ describe('mapUfaCrossResultToCrossPanelRow', () => {
     expect(row.status).toBe('failed')
   })
 })
+
+// ---- classifyIssue: 新增文字来源（禁用词 / HuaAnWork 合规 / 错别字） ----
+
+describe('classifyIssue – 新增文字来源', () => {
+  it.each(['banned_word', 'huaanwork_compliance', 'huaanwork_typo'])(
+    'issueSource=%s 缺 elementType 时分类为 text',
+    (source) => {
+      expect(classifyIssue(issue({ issueSource: source }))).toBe('text')
+    },
+  )
+
+  it.each(['banned_word', 'huaanwork_compliance', 'huaanwork_typo'])(
+    'elementType=data 优先于 issueSource=%s',
+    (source) => {
+      expect(classifyIssue(issue({ elementType: 'data', issueSource: source }))).toBe('data')
+    },
+  )
+})

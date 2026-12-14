@@ -259,6 +259,7 @@ describe('useAuditStore – 查看报告提取日志', () => {
       issueSummary: { danger: 0, warning: 0, info: 0, skip: 0 },
       handler: null,
       createdAt: null,
+      auditVerdict: null,
     } as Report)
     vi.mocked(getUfaSummary).mockResolvedValueOnce({
       available: true,
@@ -304,6 +305,7 @@ describe('useAuditStore – 查看报告提取日志', () => {
       issueSummary: { danger: 0, warning: 0, info: 0, skip: 0 },
       handler: null,
       createdAt: null,
+      auditVerdict: null,
     } as Report
 
     await store.sendRobotChat(EXTRACT_LOG_PROMPT)
@@ -347,6 +349,7 @@ describe('useAuditStore – 查看报告提取日志', () => {
       issueSummary: { danger: 0, warning: 0, info: 0, skip: 0 },
       handler: null,
       createdAt: null,
+      auditVerdict: null,
     } as Report)
     vi.mocked(getUfaSummary).mockResolvedValueOnce({
       available: true,

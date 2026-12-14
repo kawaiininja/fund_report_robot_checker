@@ -14,6 +14,9 @@ const SOURCE_LABELS: Record<string, string> = {
   ai_audit: 'AI 审核',
   manual: '人工录入',
   channel_l: '通道 L / 审文SKILLS',
+  banned_word: '禁用词扫描',
+  huaanwork_compliance: 'HuaAnWork · 文字合规',
+  huaanwork_typo: 'HuaAnWork · 错别字',
 }
 
 export function isChannelUIssue(issue: IssuePresentationInput): boolean {
