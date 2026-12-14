@@ -848,6 +848,109 @@ async def test_missing_llm_key_execute_run_fails(db, no_llm_key):
     assert run.result_summary["error_code"] == "llm_key_missing"
 
 
+# ---------------------------------------------------------------------------
+# 零 LLM 模式服务入口守卫（FR-M6）：start_run / run_filter_for_pipeline /
+# _execute_filter_run 三个入口全部显式终止，零 LLM 调用、无 queued 副作用
+# ---------------------------------------------------------------------------
+
+
+async def test_start_run_zero_llm_rejected_without_queued_side_effect(db, monkeypatch):
+    """零 LLM 模式：start_run 直接拒绝（ZeroLlmModeEnabled），不落 queued 台账。"""
+    from app.core.llm_client import ZeroLlmModeEnabled
+
+    fund = seed_fund(db)
+    report = seed_report(db, fund)
+    ver = _default_filter_version(db)
+    monkeypatch.setattr(
+        rt, "settings", SimpleNamespace(LLM_API_KEY="test-key", SERVER_ZERO_LLM_MODE=True)
+    )
+
+    with pytest.raises(ZeroLlmModeEnabled):
+        await rt.start_run(
+            db,
+            rt.StartRunRequest(
+                report_id=str(report.id), skill_id=str(ver.skill_id), trigger="api"
+            ),
+        )
+    assert db.query(AuditSkillRun).count() == 0
+
+
+async def test_run_filter_for_pipeline_zero_llm_keeps_candidates_without_llm(
+    db, monkeypatch
+):
+    """零 LLM 模式：pipeline 入口不进入复核循环（不得被吞成
+    「[未复核] LLM 复核异常」），全部候选保留，台账 failed/zero_llm_mode。"""
+    fund = seed_fund(db)
+    report = seed_report(db, fund)
+    ver = _default_filter_version(db)
+    monkeypatch.setattr(
+        rt, "settings", SimpleNamespace(LLM_API_KEY="test-key", SERVER_ZERO_LLM_MODE=True)
+    )
+
+    async def boom(**kwargs):
+        raise AssertionError("零 LLM 模式不应调用 LLM")
+
+    monkeypatch.setattr(rt, "get_audit_client", lambda: SimpleNamespace(chat_json=boom))
+
+    results = await rt.run_filter_for_pipeline(
+        db=db,
+        report_id=str(report.id),
+        candidates=[_cand()],
+        structured=_empty_structured(),
+        rule_map={"R1": _rule()},
+        skill_version=ver,
+        call_llm_for_review=boom,
+    )
+    assert results == [{"ai_suggestion": None, "skip": False}]
+    run = db.query(AuditSkillRun).filter(AuditSkillRun.trigger == "pipeline").one()
+    assert run.status == "failed"
+    assert run.result_summary["error_code"] == "zero_llm_mode"
+    assert run.result_summary["llm_calls"] == 0
+    assert "零 LLM 模式" in (run.error_message or "")
+
+
+async def test_execute_filter_run_zero_llm_fails_before_item_loop(db, monkeypatch):
+    """零 LLM 模式：执行入口直接 failed/zero_llm_mode，
+    条目不得被吞成 item_errors/partial，零 LLM 调用。"""
+    fund = seed_fund(db)
+    report = seed_report(db, fund)
+    rule = seed_rule(db, code="R1")
+    issue = seed_issue(db, report, rule_id=rule.id)
+    ver = _default_filter_version(db)
+    run = AuditSkillRun(
+        id=uuid.uuid4(),
+        skill_id=ver.skill_id,
+        skill_version_id=ver.id,
+        report_id=report.id,
+        trigger="api",
+        status="queued",
+        progress={"done": 0, "total": 0, "message": ""},
+        result_summary={},
+    )
+    db.add(run)
+    db.commit()
+    db.refresh(run)
+
+    monkeypatch.setattr(
+        rt, "settings", SimpleNamespace(LLM_API_KEY="test-key", SERVER_ZERO_LLM_MODE=True)
+    )
+
+    async def boom(**kwargs):
+        raise AssertionError("零 LLM 模式不应调用 LLM")
+
+    monkeypatch.setattr("app.services.robot_service.call_llm_for_review", boom)
+
+    await rt._execute_filter_run(db, run)
+
+    db.refresh(run)
+    db.refresh(issue)
+    assert run.status == "failed"
+    assert run.result_summary["error_code"] == "zero_llm_mode"
+    assert "item_errors" not in run.result_summary
+    assert run.result_summary["llm_calls"] == 0
+    assert issue.ai_suggestion is None
+
+
 async def test_circuit_open_execute_run_fails(db, llm_key, monkeypatch):
     fund = seed_fund(db)
     report = seed_report(db, fund)

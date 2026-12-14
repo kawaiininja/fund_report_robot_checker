@@ -109,10 +109,10 @@ def _payload(issues=None, **overrides):
     return ExternalIssuesWriteRequest(**data)
 
 
-def _write(db, report, reviewer, payload, **kwargs):
+def _write(db, report, reviewer, payload):
     return write_external_issues(
         db, report=report, user=reviewer, api_key=None,
-        req=payload, ip_address="127.0.0.1", **kwargs,
+        req=payload, ip_address="127.0.0.1",
     )
 
 
@@ -589,21 +589,19 @@ def test_audit_log_records_key_prefix_only(db, report, reviewer, request_payload
     assert "haw_ak_super-secret-raw" not in json.dumps(log.new_value, ensure_ascii=False)
 
 
-def test_auto_commit_controls_commit_boundary(db, report, reviewer, request_payload, monkeypatch):
-    commits = []
+def test_commit_happens_before_lock_release(
+    db, report, reviewer, request_payload, monkeypatch, fake_redis_available,
+):
+    """FR-M17a：commit 固定在 write_external_issues 内、同一 Redis 锁内完成，
+    锁释放（eval delete）必然发生在 commit 之后。"""
+    events = []
     original_commit = db.commit
-
-    def commit_spy():
-        commits.append(True)
-        original_commit()
-
-    monkeypatch.setattr(db, "commit", commit_spy)
+    monkeypatch.setattr(db, "commit", lambda: (events.append("commit"), original_commit()))
+    fake_redis_available.eval = lambda *args, **kwargs: events.append("release")
 
     _write(db, report, reviewer, request_payload)
-    assert commits == []
-
-    _write(db, report, reviewer, request_payload, auto_commit=True)
-    assert commits == [True]
+    assert events[0] == "commit"
+    assert events[-1] == "release"
 
 
 def test_audit_log_failure_rolls_back_and_releases_lock(db, report, reviewer, request_payload, monkeypatch, fake_redis_available):
@@ -615,7 +613,7 @@ def test_audit_log_failure_rolls_back_and_releases_lock(db, report, reviewer, re
 
     monkeypatch.setattr("app.services.external_issue_writer.log_action", _boom)
     with pytest.raises(RuntimeError):
-        _write(db, report, reviewer, request_payload, auto_commit=True)
+        _write(db, report, reviewer, request_payload)
     assert releases, "Redis 锁必须在 finally 中释放"
     assert db.query(AuditIssue).filter_by(report_id=report.id).count() == 0
 

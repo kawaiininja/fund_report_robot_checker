@@ -55,7 +55,6 @@ async def integration_write_external_issues(
             req=payload,
             ip_address=request.client.host if request.client else None,
             user_agent=request.headers.get("user-agent"),
-            auto_commit=True,
         )
     except ConcurrentWriteError:
         return integration_error(409, "CONCURRENT_WRITE", "相同报告与来源正在回写，请稍后重试")

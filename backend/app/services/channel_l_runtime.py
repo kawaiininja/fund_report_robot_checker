@@ -13,6 +13,7 @@
 错误码约定（写入 result_summary["error_code"] 与 error_message）：
 - llm_key_missing：LLM_API_KEY 未配置
 - circuit_open：审核熔断器打开（进程本地状态，无跨进程共享）
+- zero_llm_mode：服务端处于零 LLM 模式（SERVER_ZERO_LLM_MODE=true），运行终止
 """
 
 from __future__ import annotations
@@ -31,7 +32,7 @@ from sqlalchemy import update as sa_update
 
 from ..core.circuit_breaker import get_audit_breaker
 from ..core.config import settings
-from ..core.llm_client import get_audit_client
+from ..core.llm_client import ZeroLlmModeEnabled, get_audit_client
 from ..models.models import (
     AuditIssue,
     AuditSkill,
@@ -84,6 +85,7 @@ _ERROR_CODE_MESSAGES = {
     "invalid_output": "LLM 输出不符合 issue_candidate_v1（缺少 issues 列表）",
     "all_candidates_rejected": "全部候选未通过 issue_candidate_v1 校验",
     "no_reviewable_sections": "报告无可审核章节（全部表格锚定或 section_ids 未匹配）",
+    "zero_llm_mode": "零 LLM 模式（SERVER_ZERO_LLM_MODE=true），通道 L 运行不可用",
 }
 
 # filter 占位符白名单（与 channel_l_markdown.FILTER_PLACEHOLDERS 一致）
@@ -550,6 +552,7 @@ def _resolve_skill_version(db, req: StartRunRequest) -> tuple[AuditSkill, AuditS
 async def start_run(db, req: StartRunRequest) -> AuditSkillRun:
     """写入 queued 台账行（仅此）；执行 exclusively 在 channel_l_worker（Task 8）。
 
+    - 零 LLM 模式（服务入口守卫，FR-M6）：直接拒绝，不落 queued 台账；
     - 非 pipeline trigger 先过 ondemand 开关（禁用 → ChannelLOndemandDisabled，不落行）；
     - per-report 活跃锁：lock check + queued insert 在同一事务内完成，
       先 SELECT ... FOR UPDATE 锁住报告行（PG 下串行化同报告的并发 start_run；
@@ -558,6 +561,10 @@ async def start_run(db, req: StartRunRequest) -> AuditSkillRun:
     """
     if req.trigger not in ("robot", "api", "pipeline"):
         raise ValueError(f"未知 trigger: {req.trigger}")
+    # 零 LLM 硬熔断必须显式 is True：既有测试把 settings 替换为 MagicMock 或
+    # 无 SERVER_ZERO_LLM_MODE 属性的 SimpleNamespace，隐式真值判断会误触发。
+    if getattr(settings, "SERVER_ZERO_LLM_MODE", False) is True:
+        raise ZeroLlmModeEnabled(_ERROR_CODE_MESSAGES["zero_llm_mode"])
     if req.trigger != "pipeline" and not read_ondemand_enabled(db):
         raise ChannelLOndemandDisabled(
             f"通道 L 按需运行已禁用（{ONDEMAND_FLAG_KEY}=false）"
@@ -764,6 +771,8 @@ async def run_filter_for_pipeline(
       db / report_id / 技能版本任一缺失时跳过台账写入（不影响过滤结果）；
     - 不做 per-report 活跃锁检查（pipeline 旁路）；
     - 返回与 legacy audit_pipeline._batch_llm_review（Task 5 已删除）一致的结果列表；
+    - 零 LLM 模式（FR-M6）：不进入复核循环（绝不把入口拦截吞成
+      「[未复核] LLM 复核异常」），全部候选保留，台账记 failed/zero_llm_mode；
     - 缺 LLM key / 熔断打开不使 pipeline 失败（保持今日「跳过/未复核但保留」行为），
       台账记 failed + error_code。
     """
@@ -807,6 +816,22 @@ async def run_filter_for_pipeline(
 
     meter = {"llm_calls": 0, "prompt": 0, "completion": 0}
     scope = _resolve_scope_config(version)
+
+    # 门 0：零 LLM 模式（FR-M6）—— pipeline 保持「跳过复核、全部保留」行为；
+    # 必须在进入 _review_candidates 之前拦截，任何候选都不得送 LLM。
+    # 显式 is True：mock settings 陷阱见 start_run 同款注释。
+    if getattr(settings, "SERVER_ZERO_LLM_MODE", False) is True:
+        results = [{"ai_suggestion": None, "skip": False} for _ in candidates]
+        _finish_pipeline_run(
+            db,
+            run,
+            status="failed",
+            error_code="zero_llm_mode",
+            meter=meter,
+            extra={"total": len(candidates), "truncated": False, "dropped": 0},
+            started=started,
+        )
+        return results
 
     # 门 1：缺 LLM key —— pipeline 保持今日「跳过复核、全部保留」行为
     if not getattr(settings, "LLM_API_KEY", ""):
@@ -1010,6 +1035,10 @@ async def _execute_filter_run(db, run: AuditSkillRun) -> AuditSkillRun:
             db, run, started=started, error_code=error_code, message=message
         )
 
+    # 零 LLM 模式（FR-M6）：执行入口显式终止 —— 绝不进入逐项循环，
+    # 否则入口拦截会被 _review_issue 的单项异常处理吞成 item_errors/partial。
+    if getattr(settings, "SERVER_ZERO_LLM_MODE", False) is True:
+        return _fail("zero_llm_mode", _ERROR_CODE_MESSAGES["zero_llm_mode"])
     if not getattr(settings, "LLM_API_KEY", ""):
         return _fail("llm_key_missing", _ERROR_CODE_MESSAGES["llm_key_missing"])
     if not get_audit_breaker().allow():
@@ -1564,6 +1593,12 @@ async def _execute_discover_run(db, run: AuditSkillRun) -> AuditSkillRun:
         )
         return run
 
+    # 零 LLM 模式（FR-M6）：执行入口显式终止 —— 不得落进 llm_error 异常路径。
+    if getattr(settings, "SERVER_ZERO_LLM_MODE", False) is True:
+        return _fail_run(
+            db, run, started=started,
+            error_code="zero_llm_mode", message=_ERROR_CODE_MESSAGES["zero_llm_mode"],
+        )
     if not getattr(settings, "LLM_API_KEY", ""):
         return _fail_run(
             db, run, started=started,

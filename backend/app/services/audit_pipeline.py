@@ -644,9 +644,16 @@ async def run_audit_pipeline(
             report.parsed_structure = new_parsed_structure
             db.commit()
 
+            # 零 LLM 模式（FR-M7）：Stage 2.5 / Stage 3 的 LLM 阶段整体不执行，
+            # 也不得发这两个阶段的进度与普通 scan-log 子阶段（避免「未执行却上报
+            # 完成」的虚假信号）。不引入顶层 skip 标记 —— tasks.py 会把 extra
+            # 合并进任务顶层字典，污染后续 parallel_audit。
+            zero_llm_mode = getattr(settings, "SERVER_ZERO_LLM_MODE", False) is True
+
             # ---- Stage 2.5: LLM 结构化数据提取 ----
-            update_task_progress(task_id, "llm_extraction", 0.4)
-            update_scan_log_stage(task_id, sub_stage="llm_extraction")
+            if not zero_llm_mode:
+                update_task_progress(task_id, "llm_extraction", 0.4)
+                update_scan_log_stage(task_id, sub_stage="llm_extraction")
 
             if llm_extraction_enabled:
                 try:
@@ -679,11 +686,13 @@ async def run_audit_pipeline(
             else:
                 logger.info("零 LLM 模式或 LLM_API_KEY 未配置，跳过结构化数据提取")
 
-            update_task_progress(task_id, "llm_extraction", 1.0)
+            if not zero_llm_mode:
+                update_task_progress(task_id, "llm_extraction", 1.0)
 
             # ---- Stage 3: 内容提取调度 ----
-            update_task_progress(task_id, "content_extraction", 0.45)
-            update_scan_log_stage(task_id, sub_stage="content_extraction")
+            if not zero_llm_mode:
+                update_task_progress(task_id, "content_extraction", 0.45)
+                update_scan_log_stage(task_id, sub_stage="content_extraction")
             logger.info("[Pipeline] Stage 3: 内容提取调度开始")
 
             from ..services.extraction_dispatcher import ExtractionDispatcher
@@ -720,7 +729,8 @@ async def run_audit_pipeline(
             else:
                 logger.info("[Pipeline] 零 LLM 模式，跳过 Stage 3 内容提取调度")
 
-            update_task_progress(task_id, "content_extraction", 1.0)
+            if not zero_llm_mode:
+                update_task_progress(task_id, "content_extraction", 1.0)
 
         # ---- Stage 3.5: 双子任务并行审核 ----
         update_task_progress(task_id, "parallel_audit", 0.5)

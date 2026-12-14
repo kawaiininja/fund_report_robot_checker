@@ -608,6 +608,44 @@ async def test_discover_missing_llm_key_fails(db, monkeypatch):
     assert run.result_summary["error_code"] == "llm_key_missing"
 
 
+async def test_discover_zero_llm_fails_without_llm_error(db, monkeypatch):
+    """零 LLM 模式：discover 执行入口直接 failed/zero_llm_mode，
+    不得被吞成 llm_error，零 LLM 调用、无新问题落库。"""
+    report = _make_parsed_report(db)
+    ver = _make_discover_version(db)
+    run = AuditSkillRun(
+        id=uuid.uuid4(),
+        skill_id=ver.skill_id,
+        skill_version_id=ver.id,
+        report_id=report.id,
+        trigger="api",
+        status="queued",
+        progress={"done": 0, "total": 0, "message": ""},
+        result_summary={},
+    )
+    db.add(run)
+    db.commit()
+    db.refresh(run)
+
+    monkeypatch.setattr(
+        rt, "settings", SimpleNamespace(LLM_API_KEY="test-key", SERVER_ZERO_LLM_MODE=True)
+    )
+
+    class ClientBoom:
+        async def chat_json(self, messages, **kwargs):
+            raise AssertionError("零 LLM 模式不应调用 LLM")
+
+    monkeypatch.setattr(rt, "get_audit_client", lambda: ClientBoom())
+
+    await rt._execute_discover_run(db, run)
+
+    db.refresh(run)
+    assert run.status == "failed"
+    assert run.result_summary["error_code"] == "zero_llm_mode"
+    assert run.result_summary["llm_calls"] == 0
+    assert db.query(AuditIssue).count() == 0
+
+
 # ---------------------------------------------------------------------------
 # 注入护栏加固：包裹标记转义 / 空章节包缺口
 # ---------------------------------------------------------------------------

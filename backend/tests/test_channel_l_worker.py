@@ -168,6 +168,21 @@ def test_claim_ondemand_disabled_fails_run(db):
     assert run.attempt_count == 1  # 每次失败递增
 
 
+def test_claim_zero_llm_fails_before_running(db, monkeypatch):
+    """零 LLM 模式：认领即终止（failed/zero_llm_mode），绝不写入 running 租约。"""
+    skill, ver = _make_skill(db)
+    report = _make_report(db)
+    run = _make_run(db, skill, ver, report)
+    monkeypatch.setattr(rt.settings, "SERVER_ZERO_LLM_MODE", True)
+
+    assert wk.claim_next_run(db, "worker-zero") is None
+    db.refresh(run)
+    assert run.status == "failed"
+    assert run.result_summary["error_code"] == "zero_llm_mode"
+    assert run.worker_id is None
+    assert run.lease_until is None
+
+
 # ---------------------------------------------------------------------------
 # 僵死恢复（recovery）
 # ---------------------------------------------------------------------------

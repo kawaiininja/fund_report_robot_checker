@@ -216,7 +216,11 @@ async def _run_extraction_pipeline_body(task_id: str, report_id: str) -> str | N
             structured = await asyncio.to_thread(preprocess, raw_text, report_id=report_id)
 
         update_task_progress(task_id, "info_extract", 0.35)
-        update_scan_log_stage(task_id, sub_stage="llm_extraction")
+        # 零 LLM 模式（FR-M7）：LLM 提取阶段整体不执行，不得发其 scan-log 子阶段
+        # （避免「未执行却上报完成」的虚假信号）。
+        zero_llm_mode = getattr(settings, "SERVER_ZERO_LLM_MODE", False) is True
+        if not zero_llm_mode:
+            update_scan_log_stage(task_id, sub_stage="llm_extraction")
 
         document_tree = _build_document_tree(structured.sections)
 

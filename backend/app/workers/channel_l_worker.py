@@ -112,7 +112,9 @@ def claim_next_run(
       （SQLite 无行锁，单连接测试环境等价于顺序认领）；
     - 已取消的 queued 行天然被 status 过滤跳过（不标记、不复活）；
     - 认领时复读 ondemand 开关：禁用 → 该行直接 failed / ondemand_disabled，
-      返回 None（不挂起）。
+      返回 None（不挂起）；
+    - 零 LLM 模式（SERVER_ZERO_LLM_MODE is True）：写 running 之前终止 →
+      该行直接 failed / zero_llm_mode，返回 None（预排队行不执行、不挂起）。
     """
     run = (
         db.query(AuditSkillRun)
@@ -134,6 +136,17 @@ def claim_next_run(
             run,
             "ondemand_disabled",
             f"通道 L 按需运行已禁用（{rt.ONDEMAND_FLAG_KEY}=false），认领即终止",
+        )
+        return None
+
+    # 零 LLM 模式（FR-M6）：写入 running/租约之前终止 —— 预排队行不执行、
+    # 不挂起。显式 is True：测试以 MagicMock / 缺属性 settings 替换。
+    if getattr(rt.settings, "SERVER_ZERO_LLM_MODE", False) is True:
+        _mark_failed(
+            db,
+            run,
+            "zero_llm_mode",
+            f"{rt._ERROR_CODE_MESSAGES['zero_llm_mode']}，认领即终止",
         )
         return None
 

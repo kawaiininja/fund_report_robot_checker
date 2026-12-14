@@ -11,6 +11,7 @@
 
 import uuid
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import httpx
 import pytest
@@ -101,6 +102,19 @@ def _ban_llm_and_network(monkeypatch):
     monkeypatch.setattr(httpx.AsyncClient, "send", forbidden)
     for name in ("chat", "chat_json", "chat_stream"):
         monkeypatch.setattr(LLMClient, name, forbidden, raising=False)
+
+
+def _spy_llm(monkeypatch) -> MagicMock:
+    """LLM/网络外发可计数间谍：一旦被调用即抛断言，未调用时 call_count==0。"""
+
+    async def forbidden(*args, **kwargs):
+        raise AssertionError("zero-LLM mode attempted an external call")
+
+    llm_spy = MagicMock(side_effect=forbidden)
+    monkeypatch.setattr(httpx.AsyncClient, "send", llm_spy)
+    for name in ("chat", "chat_json", "chat_stream"):
+        monkeypatch.setattr(LLMClient, name, llm_spy, raising=False)
+    return llm_spy
 
 
 @pytest.mark.parametrize("audit_only", [False, True])
@@ -455,3 +469,145 @@ async def test_zero_llm_fresh_parse_preserves_llm_extraction_artifacts(
     # 零 LLM 绝不消费旧 extracted_data 走通道 B
     assert stub_numeric_channels["u"] == 1
     assert stub_numeric_channels["b"] == 0
+
+
+# ---------------------------------------------------------------------------
+# FR-M7：零 LLM 进度信号不得虚假上报未执行的 LLM 阶段
+# ---------------------------------------------------------------------------
+
+
+async def test_zero_llm_pipeline_skips_llm_and_content_extraction_stage_signals(
+    db, monkeypatch, prepared_report, bind_pipeline_db, stub_numeric_channels
+):
+    """零 LLM 模式：不发 llm_extraction / content_extraction 进度与 scan-log
+    子阶段（不虚假上报未执行的 LLM 阶段），且零 LLM 外发。"""
+    llm_spy = _spy_llm(monkeypatch)
+    monkeypatch.setattr(audit_pipeline.settings, "SERVER_ZERO_LLM_MODE", True)
+    monkeypatch.setattr(audit_pipeline.settings, "LLM_API_KEY", "sk-nonempty")
+    prepared_report.parsed_structure = None
+    db.commit()
+
+    progress_spy = MagicMock()
+    scan_stage_spy = MagicMock()
+    # run_audit_pipeline 在函数体内从 router_tasks 按值导入 update_task_progress
+    monkeypatch.setattr(router_tasks, "update_task_progress", progress_spy)
+    # audit_pipeline 模块级按值导入 update_scan_log_stage
+    monkeypatch.setattr(audit_pipeline, "update_scan_log_stage", scan_stage_spy)
+
+    await audit_pipeline.run_audit_pipeline(
+        "task-zero-progress",
+        str(prepared_report.id),
+        str(prepared_report.sessions[0].id),
+        audit_only=False,
+    )
+
+    stage_names = [call.args[1] for call in progress_spy.call_args_list]
+    sub_stages = [call.kwargs.get("sub_stage") for call in scan_stage_spy.call_args_list]
+    assert "llm_extraction" not in stage_names
+    assert "content_extraction" not in stage_names
+    assert "llm_extraction" not in sub_stages
+    assert "content_extraction" not in sub_stages
+    # 非审计捷径（audit_only=False）确实走完了常规阶段，证明 spy 捕获到阶段信号
+    assert "doc_parse" in stage_names
+    assert "parallel_audit" in stage_names
+    assert llm_spy.call_count == 0
+
+
+async def test_zero_llm_extraction_pipeline_skips_llm_extraction_stage_signals(
+    db, monkeypatch, prepared_report, bind_pipeline_db, stub_numeric_channels
+):
+    """零 LLM 模式：extraction_pipeline 不发 llm_extraction scan-log 子阶段；
+    进度/子阶段均不含两个 LLM 阶段，且零 LLM 外发。"""
+    llm_spy = _spy_llm(monkeypatch)
+    monkeypatch.setattr(audit_pipeline.settings, "SERVER_ZERO_LLM_MODE", True)
+    monkeypatch.setattr(audit_pipeline.settings, "LLM_API_KEY", "sk-nonempty")
+
+    # extraction_pipeline 按值导入任务函数与 scan-log 更新，需在源模块命名空间替换
+    for name in ("init_task", "fail_task"):
+        monkeypatch.setattr(extraction_pipeline, name, lambda *args, **kwargs: None)
+    progress_spy = MagicMock()
+    scan_stage_spy = MagicMock()
+    audit_scan_stage_spy = MagicMock()
+    monkeypatch.setattr(extraction_pipeline, "update_task_progress", progress_spy)
+    monkeypatch.setattr(extraction_pipeline, "update_scan_log_stage", scan_stage_spy)
+    # 后续 audit_only 审核阶段同样不得发这两个子阶段
+    monkeypatch.setattr(audit_pipeline, "update_scan_log_stage", audit_scan_stage_spy)
+    monkeypatch.setattr(router_tasks, "_save", lambda *args, **kwargs: None)
+    monkeypatch.setattr(router_tasks, "_load", lambda *args, **kwargs: None)
+
+    async def fake_run_text_audit(*args, **kwargs):
+        return []
+
+    monkeypatch.setattr(text_auditor, "run_text_audit", fake_run_text_audit)
+
+    await extraction_pipeline.run_extraction_pipeline(
+        "task-extract-zero-signals", str(prepared_report.id)
+    )
+
+    stage_names = [call.args[1] for call in progress_spy.call_args_list]
+    sub_stages = [call.kwargs.get("sub_stage") for call in scan_stage_spy.call_args_list]
+    sub_stages += [
+        call.kwargs.get("sub_stage") for call in audit_scan_stage_spy.call_args_list
+    ]
+    assert "llm_extraction" not in stage_names
+    assert "content_extraction" not in stage_names
+    assert "llm_extraction" not in sub_stages
+    assert "content_extraction" not in sub_stages
+    # 提取阶段确实走完了常规信号，证明 spy 捕获到阶段
+    assert "doc_parse" in [call.kwargs.get("sub_stage") for call in scan_stage_spy.call_args_list]
+    assert "info_extract" in stage_names
+    assert llm_spy.call_count == 0
+
+
+async def test_standard_mode_emits_llm_and_content_extraction_stage_signals_in_order(
+    db, monkeypatch, prepared_report, bind_pipeline_db, stub_numeric_channels
+):
+    """标准模式对照：两个 LLM 阶段按原 0.4/0.45 → 1.0 顺序出现，
+    证明零 LLM 修复没有把阶段信号整体抹掉（避免「全部阶段消失」误绿）。"""
+    from app.services import extraction as extraction_module
+
+    prepared_report.parsed_structure = None
+    db.commit()
+
+    async def fake_extract(*args, **kwargs):
+        return SimpleNamespace(to_parsed_structure_data=lambda: {})
+
+    async def fake_dispatch(*args, **kwargs):
+        return None
+
+    async def fake_run_text_audit(*args, **kwargs):
+        return []
+
+    monkeypatch.setattr(extraction_module, "extract_structured_data", fake_extract)
+    monkeypatch.setattr(extraction_dispatcher.ExtractionDispatcher, "dispatch", fake_dispatch)
+    monkeypatch.setattr(text_auditor, "run_text_audit", fake_run_text_audit)
+    monkeypatch.setattr(audit_pipeline.settings, "SERVER_ZERO_LLM_MODE", False)
+    monkeypatch.setattr(audit_pipeline.settings, "LLM_API_KEY", "sk-nonempty")
+
+    progress_spy = MagicMock()
+    scan_stage_spy = MagicMock()
+    monkeypatch.setattr(router_tasks, "update_task_progress", progress_spy)
+    monkeypatch.setattr(audit_pipeline, "update_scan_log_stage", scan_stage_spy)
+
+    await audit_pipeline.run_audit_pipeline(
+        "task-standard-progress",
+        str(prepared_report.id),
+        str(prepared_report.sessions[0].id),
+        audit_only=False,
+    )
+
+    stage_progresses = [
+        (call.args[1], call.args[2])
+        for call in progress_spy.call_args_list
+        if call.args[1] in ("llm_extraction", "content_extraction")
+    ]
+    assert stage_progresses == [
+        ("llm_extraction", 0.4),
+        ("llm_extraction", 1.0),
+        ("content_extraction", 0.45),
+        ("content_extraction", 1.0),
+    ]
+    sub_stages = [call.kwargs.get("sub_stage") for call in scan_stage_spy.call_args_list]
+    assert "llm_extraction" in sub_stages
+    assert "content_extraction" in sub_stages
+    assert sub_stages.index("llm_extraction") < sub_stages.index("content_extraction")

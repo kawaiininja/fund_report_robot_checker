@@ -9,8 +9,9 @@
 - Per-source Scoped Diff：命中「已消除」行原位复活为「待处理」（不经
   用户状态机），人工处置状态行（``HUMAN_PRESERVED_STATUSES`` 及历史
   ``"已处理"``）保持不变，仅对待处理旧行做原子条件消除。
-- 事务边界：写入/更新 + flush → ``log_action`` → ``auto_commit`` 时
-  commit；异常 rollback；Redis 锁在 ``finally`` 中释放。
+- 事务边界（FR-M17a，锁定）：写入/更新 + flush → ``log_action`` → commit 全部
+  在同一 Redis 锁内完成（无参数可选、无调用方提前放锁的路径）；异常 rollback；
+  Redis 锁在 ``finally`` 中释放。
 """
 
 from __future__ import annotations
@@ -239,13 +240,12 @@ def write_external_issues(
     req: ExternalIssuesWriteRequest,
     ip_address: str | None = None,
     user_agent: str | None = None,
-    auto_commit: bool = False,
 ) -> ExternalIssuesWriteResult:
     """外部问题回写主入口。
 
-    ``auto_commit=True`` 时由本函数在 Redis 锁内完成
-    「写入/更新 + flush → log_action → commit」；``auto_commit=False``
-    （Phase 1b 测试/复用场景）由调用方负责提交。
+    事务边界固定在锁内：本函数完成「写入/更新 + flush → log_action → commit」，
+    Redis 锁释放必然发生在 commit 之后（FR-M17a：已删除 auto_commit 参数，
+    HTTP/MCP 调用方一律不得提前放锁后再提交）。
     """
     sections = _section_index(report)
     require_original = req.issue_source == "huaanwork_typo"
@@ -496,8 +496,9 @@ def write_external_issues(
             user_agent=user_agent,
         )
 
-        if auto_commit:
-            db.commit()
+        # 事务边界（FR-M17a）：commit 必须在同一 Redis 锁内完成 ——
+        # finally 的锁释放必然发生在 commit 之后。
+        db.commit()
     except Exception:
         db.rollback()
         raise
