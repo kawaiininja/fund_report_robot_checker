@@ -697,6 +697,9 @@ function crossReconTagTone(row: { status?: string | null; severity?: string | nu
               <div class="tc-header">
                 <span class="tag" :class="'tag-' + check.level">{{ severityLabel(check.level) }}</span>
                 <span class="issue-source-tag">{{ check.displayId }}</span>
+                <span v-if="getIssueSourceLabel(check.issueSource)" class="issue-source-tag">
+                  {{ getIssueSourceLabel(check.issueSource) }}
+                </span>
                 <span
                   v-if="isSuspectedFalsePositive(check.aiSuggestion)"
                   class="tag tag-skip"

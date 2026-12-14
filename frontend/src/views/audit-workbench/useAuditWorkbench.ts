@@ -2,7 +2,7 @@
  * 审核工作台核心逻辑 composable
  * 从 AuditWorkbenchView.vue 中抽取的可复用逻辑
  */
-import { ref, computed, onMounted, onUnmounted, nextTick, watch } from 'vue'
+import { ref, computed, onMounted, onUnmounted, nextTick, watch, inject } from 'vue'
 import type { DocNode } from '@/api/report'
 import { useRoute, useRouter } from 'vue-router'
 import { useAuditStore } from '@/stores/audit'
@@ -21,7 +21,14 @@ import {
   type UfaFieldValue,
   type UfaReconciliationResult,
 } from '@/api/report'
-import { flashIssueTarget, focusIssueHighlight, focusReconLeftItem, getIssueHighlightPos, scrollToHighlightTarget } from './highlight'
+import {
+  clearIssueHighlights,
+  flashIssueTarget,
+  focusIssueHighlight,
+  focusReconLeftItem,
+  scrollToHighlightTarget,
+  type HighlightFocusResult,
+} from './highlight'
 import { nextLeftItemIndex } from './reconLocate'
 import type { UfaReconciliationLeftItem } from '@/api/report'
 import { loadMockData } from './mockData'
@@ -55,6 +62,10 @@ export function useAuditWorkbench() {
   const router = useRouter()
   const auditStore = useAuditStore()
   const appStore = useAppStore()
+  const toast = inject('toast', null) as { warning?: (message: string) => void } | null
+  let selectIssueSeq = 0
+  let lastConsumedRouteIssueId = ''
+  let isOpeningReport = false
 
   // ---- 本地 UI 状态 ----
   const contentRef = ref<HTMLElement | null>(null)
@@ -198,6 +209,8 @@ export function useAuditWorkbench() {
       status: i.status,
       aiSuggestion: i.aiSuggestion,
       description: i.description,
+      issueSource: i.issueSource,
+      elementType: i.elementType,
     }))
   })
 
@@ -222,6 +235,8 @@ export function useAuditWorkbench() {
 
   onUnmounted(() => {
     auditStore.setRobotPanelIssueStats(null)
+    selectIssueSeq += 1
+    clearIssueHighlights(contentRef.value)
   })
 
   const reportTitle = computed(() => {
@@ -455,6 +470,8 @@ export function useAuditWorkbench() {
 
   async function openWorkbenchReport(rid: string, opts?: { asRecent?: boolean }) {
     reportId.value = rid
+    isOpeningReport = true
+    lastConsumedRouteIssueId = ''
     try {
       await loadFromBackend(rid)
       mockMode.value = false
@@ -476,7 +493,11 @@ export function useAuditWorkbench() {
       mockMode.value = true
       auditStore.setWorkbenchReportId(null)
       loadMockData(auditStore, reportId)
+    } finally {
+      isOpeningReport = false
     }
+    await nextTick()
+    consumeRouteIssueId()
   }
 
   function resolveRouteReportId(): string {
@@ -485,6 +506,15 @@ export function useAuditWorkbench() {
       (route.params.reportId as string) ||
       ''
     )
+  }
+
+  // 消费路由中的 issueId（仅接受非空字符串；同一值不重复消费）
+  function consumeRouteIssueId() {
+    const raw = route.query.issueId
+    const issueId = typeof raw === 'string' ? raw.trim() : ''
+    if (!issueId || issueId === lastConsumedRouteIssueId) return
+    lastConsumedRouteIssueId = issueId
+    void selectIssue(issueId)
   }
 
   // ---- 生命周期 ----
@@ -527,6 +557,15 @@ export function useAuditWorkbench() {
       const rid = (queryId as string) || (paramId as string) || ''
       if (!rid || rid === reportId.value) return
       await openWorkbenchReport(rid)
+    },
+  )
+
+  // 同一报告内 issueId 变化时消费；跨报告导航/报告加载期间的消费由 openWorkbenchReport 在新报告就绪后统一处理
+  watch(
+    () => route.query.issueId,
+    () => {
+      if (isOpeningReport || resolveRouteReportId() !== reportId.value) return
+      consumeRouteIssueId()
     },
   )
 
@@ -626,33 +665,32 @@ export function useAuditWorkbench() {
     }
   }
 
-  async function selectIssue(id: string) {
-    auditStore.selectIssue(id)
-    const issue = auditStore.issues.find((i) => i.id === id)
-    const highlightPos = getIssueHighlightPos(issue)
-
-    // highlightPos.nodeId 为空时 fallback 到 issue.section 作为定位锚点
-    const targetNodeId = highlightPos?.nodeId || issue?.section || ''
-    if (!targetNodeId) return
-
-    if (highlightPos?.type === 'table') {
-      viewMode.value = 'original'
+  async function selectIssue(id: string): Promise<HighlightFocusResult> {
+    const seq = ++selectIssueSeq
+    clearIssueHighlights(contentRef.value)
+    const issue = auditStore.issues.find(item => item.id === id)
+    if (!issue) {
+      if (!auditStore.issuesError) toast?.warning?.('未找到指定的问题，可能已删除或不属于当前报告')
+      return { ok: false, containerFocused: false, reason: 'issue-not-found', target: null, marks: [] }
     }
-
+    auditStore.selectIssue(id)
+    viewMode.value = 'original'
     if (!auditStore.contentHtml && reportId.value) {
       await auditStore.loadContent(reportId.value)
+      if (seq !== selectIssueSeq) return { ok: false, containerFocused: false, reason: 'superseded', target: null, marks: [] }
     }
-
     await nextTick()
-
-    if (focusIssueHighlight(contentRef.value, issue, targetNodeId).containerFocused) {
-      return
+    if (seq !== selectIssueSeq) return { ok: false, containerFocused: false, reason: 'superseded', target: null, marks: [] }
+    let result = focusIssueHighlight(contentRef.value, issue, issue.section)
+    if (!result.containerFocused) {
+      await new Promise(resolve => window.setTimeout(resolve, 120))
+      await nextTick()
+      if (seq !== selectIssueSeq) return { ok: false, containerFocused: false, reason: 'superseded', target: null, marks: [] }
+      result = focusIssueHighlight(contentRef.value, issue, issue.section)
     }
-
-    // 内容 DOM 可能尚未渲染完成，再试一次
-    window.setTimeout(() => {
-      focusIssueHighlight(contentRef.value, issue, targetNodeId)
-    }, 120)
+    if (result.reason === 'quote-not-found') toast?.warning?.('未精确定位到原句，已定位至所属章节')
+    if (result.reason === 'no-anchor') toast?.warning?.('未在原文中找到该问题所属章节')
+    return result
   }
 
   // ---- 钩稽项 → 原文定位 ----
