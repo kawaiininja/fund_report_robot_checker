@@ -19,6 +19,7 @@ from ..services import audit_pipeline
 from ..services.audit_logger import log_action
 from ..services.external_issue_writer import ConcurrentWriteError, write_external_issues
 from ..services.integration_http import IntegrationAPIRoute, integration_error, integration_ok
+from ..services.integration_service import get_task_status
 from .tasks import fail_task, init_task
 
 logger = logging.getLogger(__name__)
@@ -33,6 +34,16 @@ async def integration_health(
     return integration_ok(
         {"llm_mode": "zero_llm" if settings.SERVER_ZERO_LLM_MODE else "standard"}
     )
+
+
+@router.get("/tasks/{task_id}")
+async def integration_task_status(
+    task_id: str,
+    current_user: User = Depends(require_scope("reports:read")),
+    db: Session = Depends(get_db),
+):
+    """端点 #4：任务状态（Redis 优先，键缺失降级 AuditSession 持久化推导）。"""
+    return integration_ok(get_task_status(db, current_user, task_id))
 
 
 @router.post("/reports/{report_id}/external-issues")

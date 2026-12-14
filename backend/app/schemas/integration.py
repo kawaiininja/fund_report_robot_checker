@@ -1,8 +1,28 @@
-"""Phase 1a Task 7: 集成网关请求/响应 Schema（外部回写与集成重跑）。"""
+"""Phase 1a Task 7: 集成网关请求/响应 Schema（外部回写与集成重跑）。
+
+Phase 1b Task 1 追加端点 #4 任务状态结果 DTO。
+"""
 
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
+
+
+class IntegrationTaskStatusResult(BaseModel):
+    """端点 #4 任务状态结果（Redis 优先，AuditSession 持久化降级）。
+
+    字段契约见设计 §3.3：#4 `{task_id, report_id, state, current_stage,
+    progress_pct, issues_found, error, poll_hint_sec}`。
+    """
+
+    task_id: str
+    report_id: str
+    state: str
+    current_stage: str | None = None
+    progress_pct: int
+    issues_found: int = 0
+    error: str | None = None
+    poll_hint_sec: int = 2
 
 
 class ExternalIssuesWriteRequest(BaseModel):

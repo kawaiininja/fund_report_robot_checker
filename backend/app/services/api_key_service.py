@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import logging
 import secrets
 from datetime import datetime, timedelta, timezone
 
@@ -19,6 +20,8 @@ from sqlalchemy.orm import Session
 from ..core.rate_limiter import get_client_ip, limiter
 from ..core.rbac import ROLE_HIERARCHY
 from ..models.models import IntegrationApiKey, User
+
+logger = logging.getLogger(__name__)
 
 API_KEY_PREFIX = "haw_ak_"
 ALL_SCOPES = frozenset({
@@ -65,6 +68,17 @@ def _invalid_api_key(message: str = "API Key 无效或已失效") -> HTTPExcepti
     )
 
 
+def _log_key_rejection(reason: str, key_prefix: str) -> None:
+    """FR-M2：吊销/过期对外文案统一后，失效原因只进内部结构化日志。
+
+    只记录公开前缀（raw_key[:12]，创建响应中本就可见）与枚举原因，
+    绝不记录 raw key 或 key_hash。
+    """
+    logger.warning(
+        "集成 API Key 鉴权失败 reason=%s key_prefix=%s", reason, key_prefix
+    )
+
+
 def authenticate_api_key(
     raw_key: str,
     db: Session,
@@ -72,8 +86,9 @@ def authenticate_api_key(
 ) -> IntegrationApiKey:
     """按 §3.2 鉴权链路校验 `haw_ak_` Key；通过后限流并节流更新 last_used_at。
 
-    顺序固定：哈希查表 + compare_digest → 吊销/过期（401 INVALID_API_KEY）
-    → 关联用户停用（403 USER_INACTIVE）→ 限流 → 300s 节流写回。
+    顺序固定：哈希查表 + compare_digest → 吊销/过期（401 INVALID_API_KEY，
+    对外文案统一防 oracle）→ 关联用户停用（403 USER_INACTIVE）→ 限流 →
+    300s 节流写回。
     """
     digest = hash_api_key(raw_key)
     row = (
@@ -82,18 +97,22 @@ def authenticate_api_key(
         .first()
     )
     if row is None or not hmac.compare_digest(row.key_hash, digest):
+        _log_key_rejection("unknown", raw_key[:12])
         raise _invalid_api_key()
 
     if row.revoked_at is not None:
-        raise _invalid_api_key("API Key 已吊销")
+        _log_key_rejection("revoked", row.key_prefix)
+        raise _invalid_api_key()
 
     now = datetime.now(timezone.utc)
     expires_at = _aware_utc(row.expires_at)
     if expires_at is not None and expires_at <= now:
-        raise _invalid_api_key("API Key 已过期")
+        _log_key_rejection("expired", row.key_prefix)
+        raise _invalid_api_key()
 
     user = row.user
     if user is None:
+        _log_key_rejection("user_missing", row.key_prefix)
         raise _invalid_api_key()
     if not user.is_active:
         raise HTTPException(

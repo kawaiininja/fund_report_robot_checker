@@ -6,6 +6,7 @@
 """
 
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
@@ -16,7 +17,9 @@ from sqlalchemy.orm import sessionmaker, Session
 
 from app.core.database import Base, get_db
 from app.core.security import get_current_user
-from app.models.models import User, Fund, Report, AuditIssue, Rule, AuditSession
+from app.models.models import (
+    User, Fund, Report, AuditIssue, Rule, AuditSession, IntegrationApiKey,
+)
 from app.main import app
 
 from sqlalchemy.pool import StaticPool
@@ -242,6 +245,65 @@ def unauthenticated_client(db: Session):
     with TestClient(app, raise_server_exceptions=True) as c:
         yield c
     app.dependency_overrides.clear()
+
+
+# ---- 集成网关测试客户端（真实 get_integration_user / get_current_user 链路）----
+
+
+@dataclass
+class IntegrationTestClient:
+    client: TestClient
+    db: Session
+    user: User
+    api_key: IntegrationApiKey
+    raw_key: str
+
+    def request(self, method: str, url: str, **kwargs):
+        headers = dict(kwargs.pop("headers", {}))
+        headers.setdefault("Authorization", f"Bearer {self.raw_key}")
+        return self.client.request(method, url, headers=headers, **kwargs)
+
+    def get(self, url: str, **kwargs):
+        return self.request("GET", url, **kwargs)
+
+    def post(self, url: str, **kwargs):
+        return self.request("POST", url, **kwargs)
+
+
+@pytest.fixture
+def api_key_client(db, unauthenticated_client, monkeypatch):
+    from app.services.api_key_service import ALL_SCOPES, generate_api_key, limiter
+
+    # 只屏蔽鉴权自己的限流副作用；不得全局替换 get_redis，避免掩盖任务/幂等降级路径。
+    monkeypatch.setattr(limiter, "hit", lambda *args, **kwargs: None)
+    user = seed_user(db, username="integration-admin", role="admin", allowed_fund_codes=None)
+    raw_key, prefix, digest = generate_api_key()
+    api_key = IntegrationApiKey(
+        user_id=user.id, name="集成测试", key_prefix=prefix, key_hash=digest,
+        scopes=sorted(ALL_SCOPES), created_by=user.id,
+    )
+    db.add(api_key)
+    db.commit()
+    db.refresh(api_key)
+    return IntegrationTestClient(unauthenticated_client, db, user, api_key, raw_key)
+
+
+@pytest.fixture
+def read_only_key(db, api_key_client):
+    from app.services.api_key_service import generate_api_key
+
+    raw_key, prefix, digest = generate_api_key()
+    ro_key = IntegrationApiKey(
+        user_id=api_key_client.user.id,
+        name="只读集成测试",
+        key_prefix=prefix,
+        key_hash=digest,
+        scopes=["reports:read"],
+        created_by=api_key_client.user.id,
+    )
+    db.add(ro_key)
+    db.commit()
+    return raw_key
 
 
 # ---- Seed Helpers ----

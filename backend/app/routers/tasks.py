@@ -26,6 +26,41 @@ router = APIRouter()
 
 _KEY_PREFIX = "audit:task:"
 
+# FR-M9：report_id 回填必须是「读取最新 JSON → 仅缺失时补写 → KEEPTTL 保存」的
+# Redis 原子读改写；禁止用进入函数前的旧快照整对象覆盖并发写者的新值。
+# 返回值：-2 数据损坏 / -1 键不存在 / 0 已有归属（未写入） / 1 已回填
+_BACKFILL_REPORT_ID_LUA = """
+local key = KEYS[1]
+local report_id = ARGV[1]
+local raw = redis.call('GET', key)
+if not raw then
+    return -1
+end
+if string.sub(raw, 1, 1) ~= '{' then
+    return -2
+end
+local ok, data = pcall(cjson.decode, raw)
+if not ok or type(data) ~= 'table' then
+    return -2
+end
+local existing = data['report_id']
+if existing ~= nil and existing ~= cjson.null and existing ~= '' then
+    return 0
+end
+local body = string.sub(raw, 2)
+local patched
+if body == '}' then
+    patched = '{"report_id":' .. cjson.encode(report_id) .. '}'
+else
+    patched = '{"report_id":' .. cjson.encode(report_id) .. ',' .. body
+end
+redis.call('SET', key, patched, 'KEEPTTL')
+return 1
+"""
+
+_BACKFILL_KEY_MISSING = -1
+_BACKFILL_CORRUPT = -2
+
 
 def _key(task_id: str) -> str:
     return f"{_KEY_PREFIX}{task_id}"
@@ -143,18 +178,39 @@ async def task_events(
     return StreamingResponse(event_stream(), media_type="text/event-stream")
 
 
+def _backfill_report_id(task_id: str, report_id: str) -> int:
+    """Lua 原子回填任务归属；Redis 故障向上抛出（调用方按 best-effort 处理）。"""
+    try:
+        return int(
+            get_redis().eval(
+                _BACKFILL_REPORT_ID_LUA, 1, _key(task_id), report_id
+            )
+        )
+    except Exception as e:  # noqa: BLE001
+        logger.error("Redis 回填任务归属失败 task_id=%s err=%s", task_id, e)
+        raise
+
+
 def init_task(task_id: str, *, report_id: str | None = None) -> dict:
     """显式初始化任务条目。
 
     供 pipeline 入口调用，避免后续 fail_task / update_task_progress
     在 Redis 条目不存在时静默失效。若已存在则直接返回现有条目
-    （仅在缺少 ``report_id`` 时回填任务归属）。
+    （仅在缺少 ``report_id`` 时以 Lua 读改写 + KEEPTTL 回填任务归属，
+    绝不用旧快照覆盖并发写者的新值）。
     """
+    if report_id:
+        code = _backfill_report_id(task_id, report_id)
+        if code not in (_BACKFILL_KEY_MISSING, _BACKFILL_CORRUPT):
+            existing = _load(task_id)
+            if existing is None:
+                # Lua 已确认键存在但紧随其后的读失败：返回最小视图，不重建覆盖。
+                data = _empty_task(task_id)
+                data["report_id"] = report_id
+                return data
+            return existing
     existing = _load(task_id)
     if existing is not None:
-        if report_id and not existing.get("report_id"):
-            existing["report_id"] = report_id
-            _save(task_id, existing)
         return existing
     data = _empty_task(task_id)
     if report_id:
@@ -163,7 +219,15 @@ def init_task(task_id: str, *, report_id: str | None = None) -> dict:
     return data
 
 
-def update_task_progress(task_id: str, stage: str, progress: float, issues_found: int = 0, *, extra: dict | None = None):
+def update_task_progress(
+    task_id: str,
+    stage: str,
+    progress: float,
+    issues_found: int = 0,
+    *,
+    extra: dict | None = None,
+    report_id: str | None = None,
+):
     """更新任务进度（供 services 层调用）
 
     Args:
@@ -172,8 +236,12 @@ def update_task_progress(task_id: str, stage: str, progress: float, issues_found
         progress: 进度 0-1
         issues_found: 已发现问题数
         extra: 扩展数据（如子任务状态），合并到任务数据中
+        report_id: 可选归属；Redis 键被淘汰后由 ``_empty_task()`` 重建时补写，
+            已有归属保持不动
     """
     data = _load(task_id) or _empty_task(task_id)
+    if report_id and not data.get("report_id"):
+        data["report_id"] = report_id
     data["status"] = "running"
     data["current_stage"] = stage
     data["issues_found"] = issues_found
@@ -195,18 +263,24 @@ def update_task_progress(task_id: str, stage: str, progress: float, issues_found
     _save(task_id, data)
 
 
-def complete_task(task_id: str, issues_found: int = 0):
+def complete_task(
+    task_id: str, issues_found: int = 0, *, report_id: str | None = None
+):
     """标记任务完成"""
     data = _load(task_id) or _empty_task(task_id)
+    if report_id and not data.get("report_id"):
+        data["report_id"] = report_id
     data["status"] = "completed"
     data["issues_found"] = issues_found
     data["current_stage"] = "done"
     _save(task_id, data)
 
 
-def fail_task(task_id: str, error: str):
+def fail_task(task_id: str, error: str, *, report_id: str | None = None):
     """标记任务失败（如果条目不存在会先创建，避免静默失效）"""
     data = _load(task_id) or _empty_task(task_id)
+    if report_id and not data.get("report_id"):
+        data["report_id"] = report_id
     data["status"] = "failed"
     data["error"] = error
     _save(task_id, data)

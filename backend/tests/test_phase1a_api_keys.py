@@ -8,6 +8,7 @@
 
 import hashlib
 import json
+import logging
 import uuid
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -176,6 +177,32 @@ def test_invalid_revoked_and_expired_keys_are_invalid_api_key(db, unauthenticate
     expired = unauthenticated_client.get(HEALTH, headers=_bearer(raw_expired))
     assert expired.status_code == 401
     assert expired.json()["code"] == "INVALID_API_KEY"
+
+
+def test_revoked_and_expired_keys_share_uniform_401_and_structured_log(
+    db, unauthenticated_client, caplog
+):
+    """FR-M2：吊销/过期对外 401 完全一致；内部日志只记 key_prefix 与失效原因。"""
+    user = seed_user(db, username="uniform-invalid-key", role="reviewer")
+    raw_revoked, revoked_key = _seed_key(db, user, ["metrics:read"], revoked=True)
+    raw_expired, expired_key = _seed_key(db, user, ["metrics:read"], expires_in_days=-1)
+
+    with caplog.at_level(logging.WARNING, logger="app.services.api_key_service"):
+        revoked = unauthenticated_client.get(HEALTH, headers=_bearer(raw_revoked))
+        expired = unauthenticated_client.get(HEALTH, headers=_bearer(raw_expired))
+
+    expected = {"ok": False, "code": "INVALID_API_KEY", "error": "API Key 无效或已失效"}
+    assert revoked.status_code == 401
+    assert expired.status_code == 401
+    assert revoked.json() == expired.json() == expected
+    assert revoked.content == expired.content, "吊销/过期响应必须逐字节一致（防 oracle）"
+
+    assert f"key_prefix={revoked_key.key_prefix}" in caplog.text
+    assert f"key_prefix={expired_key.key_prefix}" in caplog.text
+    assert "reason=revoked" in caplog.text
+    assert "reason=expired" in caplog.text
+    assert raw_revoked not in caplog.text
+    assert raw_expired not in caplog.text
 
 
 def test_insufficient_scope_returns_forbidden_scope_envelope(db, unauthenticated_client):

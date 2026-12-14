@@ -5,6 +5,7 @@
 task_id == str(session.id)、收缩 allowed_fund_codes 后 FORBIDDEN_FUND、
 init_task 失败 best-effort、audit_pipeline Redis 故障回滚报告状态；
 以及 external-issues 端点 Scope 门禁、CONCURRENT_WRITE 409、审计日志脱敏。
+FR-M9：init_task 归属回填以 Lua 读改写 + KEEPTTL 保存，旧快照不得覆盖新快照。
 """
 
 import json
@@ -12,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from app.core.config import settings
 from app.core.security import create_access_token
 from app.models.models import AuditIssue, AuditLog, AuditSession, IntegrationApiKey
 from app.services import audit_pipeline, extraction_pipeline
@@ -106,31 +108,111 @@ def writer_redis_ok(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# init_task 任务归属回填（Redis 存储以 fake _load/_save 验证）
+# init_task 任务归属回填（内存 Redis 契约 + FR-M9 交错快照）
 # ---------------------------------------------------------------------------
+
+
+class _TaskStoreRedis:
+    """任务存储的最小内存 Redis（`eval` 与 `_BACKFILL_REPORT_ID_LUA` 契约同步）。
+
+    - `get`/`set(ex=...)` 覆盖 `_load`/`_save`；
+    - `eval` 模拟回填脚本：读取**最新** JSON，仅在 `report_id` 缺失时以 KEEPTTL
+      语义写入；键不存在返回 -1、数据损坏返回 -2、已有归属返回 0、已回填返回 1。
+    """
+
+    def __init__(self):
+        self.values: dict[str, str] = {}
+        self.ttls: dict[str, int | None] = {}
+
+    def _key(self, task_id: str) -> str:
+        return f"audit:task:{task_id}"
+
+    def put(self, task_id: str, data: dict, *, ttl: int | None) -> None:
+        self.values[self._key(task_id)] = json.dumps(data, ensure_ascii=False)
+        self.ttls[self._key(task_id)] = ttl
+
+    def decode(self, task_id: str) -> dict:
+        return json.loads(self.values[self._key(task_id)])
+
+    def get(self, key):
+        return self.values.get(key)
+
+    def set(self, key, value, ex=None, keepttl: bool = False):
+        self.values[key] = value
+        if keepttl:
+            self.ttls.setdefault(key, None)
+        else:
+            self.ttls[key] = ex
+        return True
+
+    def eval(self, _script, _numkeys, key, report_id):
+        raw = self.values.get(key)
+        if raw is None:
+            return -1
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            return -2
+        if not isinstance(data, dict):
+            return -2
+        if data.get("report_id"):
+            return 0
+        data["report_id"] = report_id
+        self.values[key] = json.dumps(data, ensure_ascii=False)
+        self.ttls.setdefault(key, None)
+        return 1
 
 
 def test_init_task_writes_and_backfills_report_id(monkeypatch):
     from app.routers import tasks as router_tasks
 
-    stored = {}
-    monkeypatch.setattr(router_tasks, "_load", lambda task_id: stored.get(task_id))
-    monkeypatch.setattr(
-        router_tasks, "_save", lambda task_id, data: stored.__setitem__(task_id, dict(data))
-    )
+    fake = _TaskStoreRedis()
+    monkeypatch.setattr(router_tasks, "get_redis", lambda: fake)
 
     created = router_tasks.init_task("t-1", report_id="r-1")
     assert created["report_id"] == "r-1"
-    assert stored["t-1"]["report_id"] == "r-1"
+    assert fake.decode("t-1")["report_id"] == "r-1"
+    assert fake.ttls["audit:task:t-1"] == settings.TASK_PROGRESS_TTL_SECONDS
 
-    stored["t-2"] = {"task_id": "t-2", "status": "running", "stages": []}
+    fake.put("t-2", {"task_id": "t-2", "status": "running", "stages": []}, ttl=500)
     backfilled = router_tasks.init_task("t-2", report_id="r-2")
     assert backfilled["report_id"] == "r-2"
-    assert stored["t-2"]["report_id"] == "r-2"
+    assert fake.decode("t-2")["report_id"] == "r-2"
+    assert fake.ttls["audit:task:t-2"] == 500, "回填必须 KEEPTTL，不得重置既有租约"
 
-    stored["t-3"] = {"task_id": "t-3", "report_id": "r-old"}
+    fake.put("t-3", {"task_id": "t-3", "report_id": "r-old"}, ttl=90)
     router_tasks.init_task("t-3", report_id="r-new")
-    assert stored["t-3"]["report_id"] == "r-old"
+    assert fake.decode("t-3")["report_id"] == "r-old"
+
+    ownerless = router_tasks.init_task("t-4")
+    assert "report_id" not in ownerless
+    assert fake.decode("t-4")["status"] == "running"
+
+
+def test_init_task_backfill_never_overwrites_newer_snapshot_and_keeps_ttl(monkeypatch):
+    """FR-M9：旧快照不得整对象覆盖并发写者的新快照，且 KEEPTTL 保留租约。"""
+    from app.routers import tasks as router_tasks
+
+    fake = _TaskStoreRedis()
+    monkeypatch.setattr(router_tasks, "get_redis", lambda: fake)
+    # 旧快照：进入写入前读到、缺 report_id；新快照：并发写者已补上归属与进度。
+    stale_snapshot = {"task_id": "t-race", "status": "running", "stages": []}
+    fresh_snapshot = {
+        "task_id": "t-race",
+        "report_id": "r-new",
+        "status": "running",
+        "current_stage": "doc_parse",
+        "stages": [{"name": "doc_parse", "progress": 0.5}],
+    }
+    fake.put("t-race", fresh_snapshot, ttl=1234)
+    monkeypatch.setattr(router_tasks, "_load", lambda _task_id: dict(stale_snapshot))
+
+    router_tasks.init_task("t-race", report_id="r-old")
+
+    stored = fake.decode("t-race")
+    assert stored["report_id"] == "r-new", "旧快照回填不得覆盖并发写者的新值"
+    assert stored["current_stage"] == "doc_parse"
+    assert fake.ttls["audit:task:t-race"] == 1234, "TTL 必须被 KEEPTTL 保留"
 
 
 # ---------------------------------------------------------------------------
