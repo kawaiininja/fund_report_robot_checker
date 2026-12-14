@@ -5,9 +5,10 @@ Phase 1b Task 1：端点 #4 任务状态；Task 2：端点 #2 幂等上传并异
 Task 3：端点 #5 报告列表与 #6 报告摘要；Task 4：端点 #7 章节目录/正文、
 #8 问题查询与 #9 UFA 汇总；Task 5：扩展 health（#1）并新增 #10 证据包、
 #12 每日简报与 #13 confirmed 记忆导出。禁止再注册第二条 health。
+Phase 1b Task 6：端点 #3 的重跑实现抽取到 `integration_service.trigger_audit()`
+（与 MCP `trigger_audit` 共用），本路由仅保留依赖与统一包络。
 """
 
-import logging
 from typing import Literal
 
 from fastapi import (
@@ -15,7 +16,6 @@ from fastapi import (
     Depends,
     File,
     Form,
-    HTTPException,
     Query,
     Request,
     UploadFile,
@@ -25,11 +25,9 @@ from sqlalchemy.orm import Session
 
 from ..core.data_access import require_report_access
 from ..core.database import get_db
-from ..core.security import assert_force_rerun_allowed, require_scope
-from ..models.models import AuditSession, User
+from ..core.security import require_scope
+from ..models.models import User
 from ..schemas.integration import ExternalIssuesWriteRequest, IntegrationAuditRequest
-from ..services import audit_pipeline
-from ..services.audit_logger import log_action
 from ..services.external_issue_writer import ConcurrentWriteError, write_external_issues
 from ..services.integration_http import IntegrationAPIRoute, integration_error, integration_ok
 from ..services.integration_service import (
@@ -42,12 +40,11 @@ from ..services.integration_service import (
     get_ufa_summary,
     list_reports,
     query_issues,
+    trigger_audit,
     upload_and_audit,
 )
 from ..services.memory_service import export_confirmed_memories
 from .tasks import fail_task, init_task
-
-logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/v1/integration", route_class=IntegrationAPIRoute)
 
@@ -241,84 +238,24 @@ async def integration_trigger_audit(
     current_user: User = Depends(require_scope("reports:audit")),
     db: Session = Depends(get_db),
 ):
-    """端点 #3：触发重跑纯规则审核（默认 Scoped Diff，force_rerun 仅限 rule_admin+）。"""
-    force_rerun = bool(body and body.force_rerun)
+    """端点 #3：触发重跑纯规则审核（默认 Scoped Diff，force_rerun 仅限 rule_admin+）。
 
-    # 破坏性 replace 重跑仅限 rule_admin 及以上（level >= 3）
-    assert_force_rerun_allowed(current_user, force_rerun)
-    report = require_report_access(db, current_user, report_id)
-
-    # 延续 /api/reports/{id}/audit 的冲突保护
-    if report.status == "审核中" and not force_rerun:
-        raise HTTPException(
-            status_code=409,
-            detail={"code": "AUDIT_IN_PROGRESS", "message": "审核正在进行中"},
-        )
-
-    api_key = getattr(request.state, "api_key", None)
-    session = AuditSession(report_id=report.id, operator=current_user.id)
-    db.add(session)
-    db.flush()
-    # task_id 与 AuditSession 主键绑定（Phase 1b 降级查询同一主键）
-    task_id = str(session.id)
-
-    report.status = "审核中"
-    log_action(
+    重跑逻辑位于 `integration_service.trigger_audit()`（与 MCP `trigger_audit`
+    共用）；模块级 `init_task` / `fail_task` 引用透传给服务，保留既有测试
+    对 `app.routers.integration.init_task` / `fail_task` 的 monkeypatch 锚点。
+    """
+    result = trigger_audit(
         db,
-        user_id=current_user.id,
-        action="trigger_audit",
-        target_type="report",
-        target_id=str(report.id),
-        new_value={
-            "key_prefix": api_key.key_prefix if api_key is not None else None,
-            "force_rerun": force_rerun,
-        },
+        current_user,
+        report_id,
+        force_rerun=bool(body and body.force_rerun),
+        api_key=getattr(request.state, "api_key", None),
         ip_address=request.client.host if request.client else None,
         user_agent=request.headers.get("user-agent"),
+        init_task_fn=init_task,
+        fail_task_fn=fail_task,
     )
-    db.commit()
-
-    # best-effort：Redis 暂不可用时不得在已置「审核中」后返回 500 卡死报告；
-    # pipeline 入口会以自己的 init_task(report_id=...) 兜底补写任务归属。
-    try:
-        init_task(task_id, report_id=str(report.id))
-    except Exception:  # noqa: BLE001 — Redis 故障仅告警
-        logger.warning(
-            "集成重跑 init_task 失败（Redis 暂不可用），由 pipeline 兜底 task_id=%s",
-            task_id, exc_info=True,
-        )
-
-    # 调度失败不得把报告卡死在「审核中」：best-effort 写任务失败状态后回退待审核，
-    # 再抛 500 由 IntegrationAPIRoute 包装为 SCHEDULE_FAILED 包络。
-    try:
-        audit_pipeline.schedule_audit_pipeline(
-            task_id=task_id,
-            report_id=str(report.id),
-            session_id=task_id,
-            force_rerun=force_rerun,
-        )
-    except Exception as e:  # noqa: BLE001 — 任何调度异常都必须回退状态
-        logger.error(
-            "集成重跑调度失败，回退报告状态 task_id=%s report_id=%s",
-            task_id, report.id, exc_info=True,
-        )
-        try:
-            fail_task(task_id, str(e))
-        except Exception:  # noqa: BLE001 — Redis 故障仅告警
-            logger.warning(
-                "集成重跑 fail_task 写入失败（Redis 暂不可用）task_id=%s",
-                task_id, exc_info=True,
-            )
-        report.status = "待审核"
-        db.delete(session)
-        db.commit()
-        raise HTTPException(
-            status_code=500,
-            detail={"code": "SCHEDULE_FAILED", "message": "审核任务调度失败"},
-        ) from e
-    return integration_ok(
-        {"report_id": str(report.id), "task_id": task_id, "state": "审核中"}
-    )
+    return integration_ok(result)
 
 
 @router.post("/evidence-pack")

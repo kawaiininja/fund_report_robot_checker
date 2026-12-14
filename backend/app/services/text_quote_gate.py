@@ -9,19 +9,6 @@ from dataclasses import dataclass
 QUOTE_MIN_CHARS = 8
 QUOTE_LOG_MAX_CHARS = 200
 
-# 外部回写引擎（Task 7）可落盘的拒绝原因全集。
-# ``invalid_field`` 与 ``duplicate_in_batch`` 由 Task 7 的字段/批次层产生，
-# 在本层冻结以保证枚举完整、不遗漏。
-QUOTE_REJECT_REASONS = frozenset({
-    "invalid_field",
-    "section_not_found",
-    "quote_too_short",
-    "dropped_quote_mismatch",
-    "original_missing",
-    "original_not_in_quote",
-    "duplicate_in_batch",
-})
-
 
 def normalize_quote_text(text: str) -> str:
     """Collapse Unicode whitespace to a single ASCII space and strip ends."""

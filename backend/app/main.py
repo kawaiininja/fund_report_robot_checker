@@ -30,6 +30,7 @@ from .routers import channel_l
 from .routers import memory
 from .routers import api_keys
 from .routers import integration
+from .routers import mcp_server
 
 
 @asynccontextmanager
@@ -251,6 +252,8 @@ app.include_router(channel_l.router, prefix="/api", tags=["通道L"])
 app.include_router(memory.router, prefix="/api/memory", tags=["记忆模块"])
 app.include_router(api_keys.router, prefix="/api", tags=["集成 API Key"])
 app.include_router(integration.router, prefix="/api", tags=["集成网关"])
+# MCP 位于根路径 /mcp（无 /api 前缀；/api/mcp 必须保持 404）。
+app.include_router(mcp_server.router)
 
 
 @app.get("/api/health")

@@ -7,12 +7,24 @@
 import pytest
 
 from app.services.text_quote_gate import (
-    QUOTE_REJECT_REASONS,
     normalize_quote_text,
     validate_external_issue_quote,
 )
 
 TEXT = "第一段：本基金力争稳健收益。\n第二段：过往业绩不预示未来表现。"
+
+# FR-M17b：生产代码零引用，按 YAGNI 将拒绝原因冻结集合移入唯一使用它的测试
+# （`invalid_field` 与 `duplicate_in_batch` 由字段/批次层产生，其余由 Quote Gate
+# 产生）；七种拒绝仍由下方行为测试逐一验证。
+QUOTE_REJECT_REASONS = frozenset({
+    "invalid_field",
+    "section_not_found",
+    "quote_too_short",
+    "dropped_quote_mismatch",
+    "original_missing",
+    "original_not_in_quote",
+    "duplicate_in_batch",
+})
 
 
 @pytest.mark.parametrize("section,quote,original,required,reason", [

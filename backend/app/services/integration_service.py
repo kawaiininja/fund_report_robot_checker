@@ -25,6 +25,10 @@ Phase 1b Task 4 追加端点 #7/#8/#9：`get_sections()`（目录/正文切片�
 Phase 1b Task 5 扩展端点 #1 健康字段（`build_integration_health`），并追加
 #10 确定性证据包（`get_evidence_pack`）、#12 每日简报（`get_daily_brief`）；
 #13 confirmed 记忆导出位于 `memory_service.export_confirmed_memories()`。
+
+Phase 1b Task 6 把端点 #3 的重跑逻辑从 `routers/integration.py` 抽为
+`trigger_audit()`，供 HTTP #3 与 MCP `trigger_audit` 共用（保留 FR-I3 孤儿
+session 清理与 `audit_logs` 记录）。
 """
 
 import asyncio
@@ -56,6 +60,7 @@ from ..core.data_access import (
     require_report_access,
 )
 from ..core.file_safety import ensure_upload_root, save_upload_file
+from ..core.security import assert_force_rerun_allowed
 from ..models.models import (
     AuditIssue,
     AuditSession,
@@ -69,7 +74,7 @@ from ..models.models import (
 )
 from ..routers import tasks as task_store
 from ..schemas.integration import IntegrationTaskStatusResult
-from . import integration_idempotency, integration_sections
+from . import audit_pipeline, integration_idempotency, integration_sections
 from .audit_logger import log_action
 from .audit_metrics import compute_recent_audit_quality
 from .disclosure_service import current_disclosure_window
@@ -563,6 +568,114 @@ async def upload_and_audit(
         report_type=report_type,
         period_end=period_end,
     )
+
+
+# ---------------------------------------------------------------------------
+# 端点 #3：触发重跑纯规则审核（HTTP #3 与 MCP trigger_audit 共用）
+# ---------------------------------------------------------------------------
+
+
+def trigger_audit(
+    db: Session,
+    current_user: User,
+    report_id: str | uuid.UUID,
+    *,
+    force_rerun: bool = False,
+    api_key: Any | None = None,
+    ip_address: str | None = None,
+    user_agent: str | None = None,
+    init_task_fn: Callable[..., Any] | None = None,
+    fail_task_fn: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """触发重跑纯规则审核（默认 Scoped Diff，force_rerun 仅限 rule_admin+）。
+
+    - 先做 `assert_force_rerun_allowed`（403 FORCE_RERUN_FORBIDDEN）与报告级
+      `require_report_access`（403 FORBIDDEN_FUND / 404），再做「审核中」冲突
+      保护（409 AUDIT_IN_PROGRESS）；
+    - task_id 与 AuditSession 主键绑定（Phase 1b 降级查询同一主键）；
+    - FR-I3：调度失败时回退报告状态、删除未成功调度的孤儿 AuditSession、
+      best-effort 写任务失败状态，再抛 500 SCHEDULE_FAILED，绝不残留活跃会话；
+    - `audit_logs` 记录 `trigger_audit`（key_prefix/force_rerun/ip/user_agent）；
+    - `init_task_fn` / `fail_task_fn` 缺省取 `routers.tasks` 模块属性；HTTP 路由
+      传入自身模块级引用，以保持既有 Phase 1a 测试对
+      `app.routers.integration.init_task/fail_task` 的 monkeypatch 契约。
+    """
+    # 破坏性 replace 重跑仅限 rule_admin 及以上（level >= 3）
+    assert_force_rerun_allowed(current_user, force_rerun)
+    report = require_report_access(db, current_user, report_id)
+
+    # 延续 /api/reports/{id}/audit 的冲突保护
+    if report.status == "审核中" and not force_rerun:
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "AUDIT_IN_PROGRESS", "message": "审核正在进行中"},
+        )
+
+    init_task = init_task_fn if init_task_fn is not None else task_store.init_task
+    fail_task = fail_task_fn if fail_task_fn is not None else task_store.fail_task
+
+    session = AuditSession(report_id=report.id, operator=current_user.id)
+    db.add(session)
+    db.flush()
+    # task_id 与 AuditSession 主键绑定（Phase 1b 降级查询同一主键）
+    task_id = str(session.id)
+
+    report.status = "审核中"
+    log_action(
+        db,
+        user_id=current_user.id,
+        action="trigger_audit",
+        target_type="report",
+        target_id=str(report.id),
+        new_value={
+            "key_prefix": api_key.key_prefix if api_key is not None else None,
+            "force_rerun": force_rerun,
+        },
+        ip_address=ip_address,
+        user_agent=user_agent,
+    )
+    db.commit()
+
+    # best-effort：Redis 暂不可用时不得在已置「审核中」后返回 500 卡死报告；
+    # pipeline 入口会以自己的 init_task(report_id=...) 兜底补写任务归属。
+    try:
+        init_task(task_id, report_id=str(report.id))
+    except Exception:  # noqa: BLE001 — Redis 故障仅告警
+        logger.warning(
+            "集成重跑 init_task 失败（Redis 暂不可用），由 pipeline 兜底 task_id=%s",
+            task_id, exc_info=True,
+        )
+
+    # 调度失败不得把报告卡死在「审核中」：best-effort 写任务失败状态后回退待审核，
+    # 再抛 500 由调用方（HTTP IntegrationAPIRoute / MCP isError）包装为
+    # SCHEDULE_FAILED。
+    try:
+        audit_pipeline.schedule_audit_pipeline(
+            task_id=task_id,
+            report_id=str(report.id),
+            session_id=task_id,
+            force_rerun=force_rerun,
+        )
+    except Exception as e:  # noqa: BLE001 — 任何调度异常都必须回退状态
+        logger.error(
+            "集成重跑调度失败，回退报告状态 task_id=%s report_id=%s",
+            task_id, report.id, exc_info=True,
+        )
+        try:
+            fail_task(task_id, str(e))
+        except Exception:  # noqa: BLE001 — Redis 故障仅告警
+            logger.warning(
+                "集成重跑 fail_task 写入失败（Redis 暂不可用）task_id=%s",
+                task_id, exc_info=True,
+            )
+        report.status = "待审核"
+        db.delete(session)
+        db.commit()
+        raise HTTPException(
+            status_code=500,
+            detail={"code": "SCHEDULE_FAILED", "message": "审核任务调度失败"},
+        ) from e
+    return {"report_id": str(report.id), "task_id": task_id, "state": "审核中"}
 
 
 # ---------------------------------------------------------------------------
