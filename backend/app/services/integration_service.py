@@ -38,7 +38,6 @@ from ..routers import tasks as task_store
 from ..schemas.integration import IntegrationTaskStatusResult
 from . import integration_idempotency
 from .audit_logger import log_action
-from .integration_idempotency import _BACKGROUND_TASKS  # 与单飞模块共享同一任务集合
 from .integration_urls import build_workbench_url
 from .report_helpers import parse_upload_filename
 
@@ -346,8 +345,8 @@ def schedule_extraction_pipeline(
     except BaseException:
         coro.close()
         raise
-    _BACKGROUND_TASKS.add(task)
-    task.add_done_callback(_BACKGROUND_TASKS.discard)
+    integration_idempotency._BACKGROUND_TASKS.add(task)
+    task.add_done_callback(integration_idempotency._BACKGROUND_TASKS.discard)
     return task
 
 

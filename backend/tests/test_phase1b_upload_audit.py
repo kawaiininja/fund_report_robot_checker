@@ -278,10 +278,11 @@ def test_schedule_uses_running_loop_and_keeps_strong_reference(monkeypatch):
 
     integration_service.schedule_extraction_pipeline("task-1", "report-1")
     assert len(created) == 1
-    assert task in integration_service._BACKGROUND_TASKS
+    # N-8：强引用集合仅在 integration_idempotency.py 归属，经模块属性访问。
+    assert task in integration_idempotency._BACKGROUND_TASKS
     task.add_done_callback.assert_called_once()
     created[0].close()
-    integration_service._BACKGROUND_TASKS.discard(task)
+    integration_idempotency._BACKGROUND_TASKS.discard(task)
 
 
 def test_upload_workbench_url_is_null_in_prod_without_base(
