@@ -68,6 +68,23 @@ function makeIssue(id: string): Issue {
   }
 }
 
+function makeReport(id: string): Report {
+  return {
+    id,
+    fund: null,
+    reportType: '季报',
+    periodEnd: '2026-03-31',
+    status: '待审核',
+    version: '1',
+    fileUrl: null,
+    documentTree: [{ id: `${id}-sec`, title: '章节', level: 1, pageNumber: 1, children: [] }],
+    issueSummary: { danger: 0, warning: 0, info: 0, skip: 0 },
+    handler: null,
+    createdAt: null,
+    auditVerdict: null,
+  }
+}
+
 describe('useAuditStore – loadIssues', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
@@ -160,6 +177,132 @@ describe('useAuditStore – loadIssues', () => {
 
     expect(store.error).toBeNull()
     expect(store.issuesError).toBeNull()
+  })
+})
+
+describe('useAuditStore – 加载成败与迟到响应令牌', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+  })
+
+  it('loadReport/loadContent/loadIssues 向调用方表达成败', async () => {
+    vi.mocked(getReport).mockRejectedValueOnce(Object.assign(new Error('not found'), { response: { status: 404 } }))
+    vi.mocked(getReportContent).mockRejectedValueOnce(new Error('加载正文失败'))
+    vi.mocked(getAllIssues).mockRejectedValueOnce(new Error('加载问题列表失败'))
+
+    const store = useAuditStore()
+    const reportOutcome = await store.loadReport('r1')
+    const contentOutcome = await store.loadContent('r1')
+    const issuesOutcome = await store.loadIssues('r1')
+
+    expect(reportOutcome).toMatchObject({ ok: false })
+    expect((reportOutcome as { error?: any }).error?.response?.status).toBe(404)
+    expect(contentOutcome).toMatchObject({ ok: false })
+    expect(issuesOutcome).toMatchObject({ ok: false })
+    expect(store.error).toBe('加载问题列表失败')
+    expect(store.issuesError).toBe('加载问题列表失败')
+  })
+
+  it('成功加载返回 ok:true', async () => {
+    vi.mocked(getReportContent).mockResolvedValueOnce({
+      reportId: 'r1',
+      sectionId: null,
+      contentHtml: '<p>正文</p>',
+      totalSections: 1,
+      totalChars: 2,
+    })
+    const store = useAuditStore()
+    await expect(store.loadContent('r1')).resolves.toMatchObject({ ok: true })
+    expect(store.contentHtml).toBe('<p>正文</p>')
+  })
+
+  it('新报告接管后，旧报告的迟到正文不写共享状态，也不复位 loading', async () => {
+    let releaseOldContent: (value: any) => void = () => {}
+    vi.mocked(getReportContent).mockImplementationOnce(
+      () => new Promise((resolve) => { releaseOldContent = resolve }),
+    )
+    vi.mocked(getReport).mockResolvedValueOnce(makeReport('r-new'))
+
+    const store = useAuditStore()
+    const pending = store.loadContent('r-old')
+    store.contentHtml = '<p>新报告正文</p>'
+    store.contentTotalChars = 300
+    store.contentTotalSections = 3
+    await store.loadReport('r-new')
+    store.loading = true
+
+    releaseOldContent({
+      reportId: 'r-old',
+      sectionId: null,
+      contentHtml: '<p>旧报告正文</p>',
+      totalSections: 9,
+      totalChars: 900,
+    })
+    await pending
+
+    expect(store.contentHtml).toBe('<p>新报告正文</p>')
+    expect(store.contentTotalChars).toBe(300)
+    expect(store.contentTotalSections).toBe(3)
+    expect(store.loading).toBe(true)
+  })
+
+  it('新报告接管后，旧报告的迟到报告元数据与问题列表都不写共享状态', async () => {
+    let releaseOldReport: (value: any) => void = () => {}
+    let releaseOldIssues: (value: any) => void = () => {}
+    vi.mocked(getReport)
+      .mockImplementationOnce(() => new Promise((resolve) => { releaseOldReport = resolve }))
+      .mockResolvedValueOnce(makeReport('r-new'))
+    vi.mocked(getAllIssues).mockImplementationOnce(
+      () => new Promise((resolve) => { releaseOldIssues = resolve }),
+    )
+
+    const store = useAuditStore()
+    const pendingReport = store.loadReport('r-old')
+    const pendingIssues = store.loadIssues('r-old')
+    await store.loadReport('r-new')
+    store.issues = [makeIssue('new-issue')]
+    store.issuesTotal = 1
+
+    releaseOldReport(makeReport('r-old'))
+    releaseOldIssues({ total: 1, page: 1, pageSize: 100, items: [makeIssue('old-issue')] })
+    await Promise.all([pendingReport, pendingIssues])
+
+    expect(store.report?.id).toBe('r-new')
+    expect(store.issues.map((i) => i.id)).toEqual(['new-issue'])
+    expect(store.issuesTotal).toBe(1)
+    expect(store.error).toBeNull()
+  })
+
+  it('同一报告被更新的一次加载取代后，旧加载的迟到正文不写回', async () => {
+    let releaseFirst: (value: any) => void = () => {}
+    vi.mocked(getReportContent)
+      .mockImplementationOnce(() => new Promise((resolve) => { releaseFirst = resolve }))
+      .mockResolvedValueOnce({
+        reportId: 'r1',
+        sectionId: null,
+        contentHtml: '<p>第二次正文</p>',
+        totalSections: 2,
+        totalChars: 20,
+      })
+    vi.mocked(getReport).mockResolvedValue(makeReport('r1'))
+
+    const store = useAuditStore()
+    await store.loadReport('r1')
+    const first = store.loadContent('r1')
+    await store.loadReport('r1')
+    await store.loadContent('r1')
+    releaseFirst({
+      reportId: 'r1',
+      sectionId: null,
+      contentHtml: '<p>第一次正文</p>',
+      totalSections: 1,
+      totalChars: 10,
+    })
+    await first
+
+    expect(store.contentHtml).toBe('<p>第二次正文</p>')
+    expect(store.contentTotalChars).toBe(20)
   })
 })
 

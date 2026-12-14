@@ -63,6 +63,9 @@ interface AuditStage {
 
 type ErrorSource = 'report' | 'content' | 'issues' | 'audit' | 'issue-action' | null
 
+/** 加载结果：调用方据此判断成败（错误仍按既有 setError/issuesError 语义暴露） */
+export type LoadOutcome = { ok: true } | { ok: false; error: unknown }
+
 export const useAuditStore = defineStore('audit', () => {
   // 报告数据
   const report = ref<Report | null>(null)
@@ -116,28 +119,56 @@ export const useAuditStore = defineStore('audit', () => {
 
   // ---- Actions ----
 
-  async function loadReport(reportId: string) {
+  // 报告加载令牌：loadReport 登记当前加载目标并取新令牌，同报告的更新加载也作废旧令牌。
+  // 各加载器在入口快照令牌，每个 await 之后、写共享状态之前校验，迟到响应一律丢弃。
+  let reportLoadSeq = 0
+  let activeReportId: string | null = null
+  const reportLoadTokens = new Map<string, number>()
+
+  function beginReportLoad(reportId: string): number {
+    const token = ++reportLoadSeq
+    activeReportId = reportId
+    reportLoadTokens.set(reportId, token)
+    return token
+  }
+
+  function isSupersededLoad(reportId: string, token: number | undefined): boolean {
+    if (activeReportId !== null && activeReportId !== reportId) return true
+    return reportLoadTokens.get(reportId) !== token
+  }
+
+  async function loadReport(reportId: string): Promise<LoadOutcome> {
+    const token = beginReportLoad(reportId)
+    const stale = () => isSupersededLoad(reportId, token)
     loading.value = true
     clearSharedError()
     try {
       const data = await getReport(reportId)
+      if (stale()) return { ok: true }
       report.value = data
       documentTree.value = data.documentTree
+      return { ok: true }
     } catch (e: any) {
-      setError('report', e.message || '加载报告失败')
+      if (!stale()) setError('report', e.message || '加载报告失败')
+      return { ok: false, error: e }
     } finally {
-      loading.value = false
+      if (!stale()) loading.value = false
     }
   }
 
-  async function loadContent(reportId: string, sectionId?: string) {
+  async function loadContent(reportId: string, sectionId?: string): Promise<LoadOutcome> {
+    const token = reportLoadTokens.get(reportId)
+    const stale = () => isSupersededLoad(reportId, token)
     try {
       const data = await getReportContent(reportId, sectionId)
+      if (stale()) return { ok: true }
       contentHtml.value = data.contentHtml
       contentTotalSections.value = data.totalSections
       contentTotalChars.value = data.totalChars
+      return { ok: true }
     } catch (e: any) {
-      setError('content', e.message || '加载正文失败')
+      if (!stale()) setError('content', e.message || '加载正文失败')
+      return { ok: false, error: e }
     }
   }
 
@@ -145,17 +176,24 @@ export const useAuditStore = defineStore('audit', () => {
     severity?: string
     status?: string
     sectionId?: string
-  }) {
+  }): Promise<LoadOutcome> {
+    const token = reportLoadTokens.get(reportId)
+    const stale = () => isSupersededLoad(reportId, token)
     issuesError.value = null
     if (errorSource.value === 'issues') clearSharedError()
     try {
       const data = await getAllIssues(reportId, filters ?? {})
+      if (stale()) return { ok: true }
       issues.value = data.items
       issuesTotal.value = data.total
+      return { ok: true }
     } catch (e: any) {
-      const message = e.message || '加载问题列表失败'
-      issuesError.value = message
-      setError('issues', message)
+      if (!stale()) {
+        const message = e.message || '加载问题列表失败'
+        issuesError.value = message
+        setError('issues', message)
+      }
+      return { ok: false, error: e }
     }
   }
 
@@ -497,6 +535,9 @@ export const useAuditStore = defineStore('audit', () => {
   }
 
   function resetState() {
+    reportLoadSeq = 0
+    activeReportId = null
+    reportLoadTokens.clear()
     report.value = null
     documentTree.value = []
     selectedSectionId.value = null

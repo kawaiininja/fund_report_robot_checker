@@ -23,10 +23,12 @@ import {
 } from '@/api/report'
 import {
   clearIssueHighlights,
+  findHighlightTarget,
   flashIssueTarget,
   focusIssueHighlight,
   focusReconLeftItem,
   scrollToHighlightTarget,
+  type HighlightFocusReason,
   type HighlightFocusResult,
 } from './highlight'
 import { nextLeftItemIndex } from './reconLocate'
@@ -53,6 +55,23 @@ import {
 } from './auditPanelClassification'
 
 export type RightTabKey = PanelTabKey
+
+/** selectIssue 结果：正文加载失败与「章节缺失」是不同结论，不可混用文案 */
+export type IssueSelectResult = Omit<HighlightFocusResult, 'reason'> & {
+  reason?: HighlightFocusReason | 'content-load-failed'
+}
+
+/** 加载令牌校验器：false = 本次加载已被取代，迟到响应不得写入任何共享状态 */
+type LoadGuard = () => boolean
+
+function isStale(guard?: LoadGuard): boolean {
+  return guard ? !guard() : false
+}
+
+/** store 加载器返回明确成败；失败时抛出，使 openWorkbenchReport 的 401/404/网络分支可达 */
+function assertLoaded(outcome: { ok: boolean; error?: unknown } | void) {
+  if (outcome && outcome.ok === false) throw outcome.error
+}
 
 /** 正文默认视觉倍率：工具栏显示 100% 时，实际渲染等同旧版 110% 缩放 */
 export const CONTENT_BASE_ZOOM_PERCENT = 110
@@ -365,33 +384,37 @@ export function useAuditWorkbench() {
     }),
   )
 
-  async function loadComparisonData(rid: string) {
+  async function loadComparisonData(rid: string, guard?: LoadGuard) {
     comparisonLoading.value = true
     comparisonError.value = null
     try {
       const matrix = await getReconciliationMatrix(rid)
+      if (isStale(guard)) return
       compareResults.value = matrix.map(mapMatrixRowToComparisonPanelRow)
     } catch (e: any) {
+      if (isStale(guard)) return
       comparisonError.value = e?.message || '多源比对加载失败'
     } finally {
-      comparisonLoading.value = false
+      if (!isStale(guard)) comparisonLoading.value = false
     }
   }
 
-  async function loadCurrentReconciliations(rid: string) {
+  async function loadCurrentReconciliations(rid: string, guard?: LoadGuard) {
     currentLoading.value = true
     currentError.value = null
     try {
       const ufaReconRes = await getUfaReconciliations(rid, 'current')
+      if (isStale(guard)) return
       ufaCurrentResults.value = ufaReconRes.results
     } catch (e: any) {
+      if (isStale(guard)) return
       currentError.value = e?.message || '当期比对加载失败'
     } finally {
-      currentLoading.value = false
+      if (!isStale(guard)) currentLoading.value = false
     }
   }
 
-  async function loadCrossReconciliations(rid: string) {
+  async function loadCrossReconciliations(rid: string, guard?: LoadGuard) {
     crossLoading.value = true
     crossError.value = null
     crossNoPrevious.value = false
@@ -408,52 +431,65 @@ export function useAuditWorkbench() {
           throw e
         }),
       ])
+      if (isStale(guard)) return
       ufaCrossResults.value = ufaCrossRes.results
       const ufaRows = ufaCrossRes.results.map(mapUfaCrossResultToCrossPanelRow)
       const legacyRows = legacyCross.rows.map(mapLegacyCrossRowToCrossPanelRow)
       crossResults.value = [...ufaRows, ...legacyRows]
       crossNoPrevious.value = !legacyCross.previousReportId && legacyRows.length === 0 && ufaRows.length === 0
     } catch (e: any) {
+      if (isStale(guard)) return
       crossError.value = e?.message || '跨期比对加载失败'
     } finally {
-      crossLoading.value = false
+      if (!isStale(guard)) crossLoading.value = false
     }
   }
 
   // ---- 数据加载 ----
-  async function loadReconciliationData(rid: string) {
+  async function loadReconciliationData(rid: string, guard?: LoadGuard) {
     try {
-      ufaSummary.value = await getUfaSummary(rid)
+      const summary = await getUfaSummary(rid)
+      if (isStale(guard)) return
+      ufaSummary.value = summary
     } catch {
+      if (isStale(guard)) return
       ufaSummary.value = null
     }
     try {
       const ufaRes = await getUfaFields(rid)
+      if (isStale(guard)) return
       ufaFields.value = ufaRes.fields
     } catch {
+      if (isStale(guard)) return
       ufaFields.value = []
     }
     await Promise.allSettled([
-      loadComparisonData(rid),
-      loadCurrentReconciliations(rid),
-      loadCrossReconciliations(rid),
+      loadComparisonData(rid, guard),
+      loadCurrentReconciliations(rid, guard),
+      loadCrossReconciliations(rid, guard),
     ])
   }
 
   async function retryTab(tab: RightTabKey) {
     if (!reportId.value) return
-    if (tab === 'compare') await loadComparisonData(reportId.value)
-    else if (tab === 'current') await loadCurrentReconciliations(reportId.value)
-    else if (tab === 'cross') await loadCrossReconciliations(reportId.value)
+    const openSeq = reportOpenSeq
+    const guard = () => openSeq === reportOpenSeq
+    if (tab === 'compare') await loadComparisonData(reportId.value, guard)
+    else if (tab === 'current') await loadCurrentReconciliations(reportId.value, guard)
+    else if (tab === 'cross') await loadCrossReconciliations(reportId.value, guard)
     else if (tab === 'issues' || tab === 'text') await auditStore.loadIssues(reportId.value)
   }
 
-  async function loadFromBackend(rid: string) {
-    await auditStore.loadReport(rid)
+  async function loadFromBackend(rid: string, openSeq: number) {
+    const guard = () => openSeq === reportOpenSeq
+    assertLoaded(await auditStore.loadReport(rid))
+    if (isStale(guard)) return
     syncExpandedNodes(auditStore.documentTree)
-    await auditStore.loadContent(rid)
-    await auditStore.loadIssues(rid)
-    await loadReconciliationData(rid)
+    assertLoaded(await auditStore.loadContent(rid))
+    if (isStale(guard)) return
+    assertLoaded(await auditStore.loadIssues(rid))
+    if (isStale(guard)) return
+    await loadReconciliationData(rid, guard)
   }
 
   // 文档树更新后（含审核完成 reload）自动展开全部父节点，避免目录项被折叠隐藏
@@ -470,18 +506,46 @@ export function useAuditWorkbench() {
     () => auditStore.auditRunning,
     async (running, wasRunning) => {
       if (wasRunning && !running && reportId.value && !auditStore.error) {
-        await loadReconciliationData(reportId.value)
+        const openSeq = reportOpenSeq
+        await loadReconciliationData(reportId.value, () => openSeq === reportOpenSeq)
       }
     },
   )
 
   async function openWorkbenchReport(rid: string, opts?: { asRecent?: boolean }) {
     const openSeq = ++reportOpenSeq
+    // 新报告打开即作废旧选择，并清掉上一份报告的正文/问题/勾稽结果，避免旧数据挂在新报告下
+    selectIssueSeq += 1
+    clearIssueHighlights(contentRef.value)
+    auditStore.selectedIssueId = null
+    auditStore.selectedSectionId = null
+    auditStore.contentHtml = ''
+    auditStore.contentTotalSections = 0
+    auditStore.contentTotalChars = 0
+    // 只丢弃确属其它报告的问题：无 reportId 的合成项无法归属，交由本次 loadIssues 覆盖
+    const foreignIssues = auditStore.issues.filter((issue) => issue.reportId && issue.reportId !== rid)
+    if (foreignIssues.length > 0) {
+      auditStore.issues = auditStore.issues.filter((issue) => !issue.reportId || issue.reportId === rid)
+      auditStore.issuesTotal = auditStore.issues.length
+    }
+    compareResults.value = []
+    crossResults.value = []
+    crossNoPrevious.value = false
+    ufaSummary.value = null
+    ufaFields.value = []
+    ufaCurrentResults.value = []
+    ufaCrossResults.value = []
+    comparisonLoading.value = false
+    currentLoading.value = false
+    crossLoading.value = false
+    comparisonError.value = null
+    currentError.value = null
+    crossError.value = null
     reportId.value = rid
     inFlightReportOpenSeq = openSeq
     lastConsumedRouteIssueId = ''
     try {
-      await loadFromBackend(rid)
+      await loadFromBackend(rid, openSeq)
       // 已被更新的打开取代：不再改写状态、不消费路由 issueId
       if (openSeq !== reportOpenSeq) return
       mockMode.value = false
@@ -534,14 +598,19 @@ export function useAuditWorkbench() {
   onMounted(async () => {
     let rid = resolveRouteReportId()
     let asRecent = false
+    const openSeqAtMount = reportOpenSeq
+    // Inbox 请求期间路由可能已指定报告（或已触发打开）：路由 > Inbox > localStorage 最近报告
+    const routeTookOver = () => Boolean(resolveRouteReportId()) || reportOpenSeq !== openSeqAtMount
     if (!rid) {
       try {
         const current = await getCurrentAuditingReport()
+        if (routeTookOver()) return
         rid = current.reportId || ''
         if (!rid && current.inProgressCount > 0) {
           inboxWaitingCount.value = current.inProgressCount
         }
       } catch {
+        if (routeTookOver()) return
         rid = ''
       }
     }
@@ -672,14 +741,32 @@ export function useAuditWorkbench() {
       nextTick(() => scrollToSection())
     } else if (viewMode.value === 'original' && reportId.value) {
       // 内容未加载，先加载完整文档再滚动
+      const openSeq = reportOpenSeq
       auditStore.loadContent(reportId.value).then(() => {
+        if (openSeq !== reportOpenSeq) return
         nextTick(() => scrollToSection())
       })
     }
   }
 
-  async function selectIssue(id: string): Promise<HighlightFocusResult> {
+  /** 纯 recon 问题（无表锚点、无原句、section 也不是文档锚点）在原文里无处可定位 */
+  function isAnchorlessReconIssue(issue: Issue): boolean {
+    const pos = issue.highlightPos
+    const isRecon = pos?.type === 'recon' || Boolean(pos?.recon) || Boolean(issue.reconDetail)
+    if (!isRecon || pos?.nodeId || pos?.quote) return false
+    const section = (issue.section || '').trim()
+    if (!section) return true
+    if (findHighlightTarget(contentRef.value, section)) return false
+    const inTree = (nodes: DocNode[]): boolean =>
+      nodes.some((node) => node.id === section || inTree(node.children || []))
+    return !inTree(auditStore.documentTree)
+  }
+
+  async function selectIssue(id: string): Promise<IssueSelectResult> {
     const seq = ++selectIssueSeq
+    const openSeq = reportOpenSeq
+    const isCurrent = () => seq === selectIssueSeq && openSeq === reportOpenSeq
+    const superseded: IssueSelectResult = { ok: false, containerFocused: false, reason: 'superseded', target: null, marks: [] }
     clearIssueHighlights(contentRef.value)
     const issue = auditStore.issues.find(item => item.id === id)
     if (!issue) {
@@ -687,18 +774,25 @@ export function useAuditWorkbench() {
       return { ok: false, containerFocused: false, reason: 'issue-not-found', target: null, marks: [] }
     }
     auditStore.selectIssue(id)
+    if (isAnchorlessReconIssue(issue)) {
+      return { ok: false, containerFocused: false, reason: 'no-anchor', target: null, marks: [] }
+    }
     viewMode.value = 'original'
     if (!auditStore.contentHtml && reportId.value) {
-      await auditStore.loadContent(reportId.value)
-      if (seq !== selectIssueSeq) return { ok: false, containerFocused: false, reason: 'superseded', target: null, marks: [] }
+      const outcome = await auditStore.loadContent(reportId.value)
+      if (!isCurrent()) return superseded
+      if (outcome && outcome.ok === false) {
+        toast?.warning?.('正文加载失败，无法定位原文')
+        return { ok: false, containerFocused: false, reason: 'content-load-failed', target: null, marks: [] }
+      }
     }
     await nextTick()
-    if (seq !== selectIssueSeq) return { ok: false, containerFocused: false, reason: 'superseded', target: null, marks: [] }
+    if (!isCurrent()) return superseded
     let result = focusIssueHighlight(contentRef.value, issue, issue.section)
     if (!result.containerFocused) {
       await new Promise(resolve => window.setTimeout(resolve, 120))
       await nextTick()
-      if (seq !== selectIssueSeq) return { ok: false, containerFocused: false, reason: 'superseded', target: null, marks: [] }
+      if (!isCurrent()) return superseded
       result = focusIssueHighlight(contentRef.value, issue, issue.section)
     }
     if (result.reason === 'quote-not-found') toast?.warning?.('未精确定位到原句，已定位至所属章节')
@@ -710,18 +804,23 @@ export function useAuditWorkbench() {
   const reconLocate = ref<{ key: string; items: UfaReconciliationLeftItem[]; index: number } | null>(null)
 
   async function locateLeftItem(item: UfaReconciliationLeftItem, toastFn?: any) {
+    const openSeq = reportOpenSeq
+    const isCurrent = () => openSeq === reportOpenSeq
     if (viewMode.value !== 'original') {
       viewMode.value = 'original'
     }
     if (!auditStore.contentHtml && reportId.value) {
       await auditStore.loadContent(reportId.value)
+      if (!isCurrent()) return
     }
     await nextTick()
+    if (!isCurrent()) return
     let ok = focusReconLeftItem(contentRef.value, item)
     if (!ok) {
       // 内容 DOM 可能尚未渲染完成，再试一次（对齐 selectIssue 的重试模式）
       await new Promise((resolve) => window.setTimeout(resolve, 120))
       await nextTick()
+      if (!isCurrent()) return
       ok = focusReconLeftItem(contentRef.value, item)
     }
     if (!ok) {
