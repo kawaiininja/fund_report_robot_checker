@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.services import channel_l_runtime, text_auditor
+from app.services import banned_word_service, channel_l_runtime, text_auditor
 from app.services.banned_word_service import run_banned_word_scan
 from app.services.prompt_assembler import (
     BannedWordItem,
@@ -49,6 +49,57 @@ def test_banned_word_scan_is_deterministic_and_carries_highlight():
     assert len(first[0].quote) >= 8
     assert first[0].highlight_pos["type"] == "text"
     assert first[0].highlight_pos["nodeId"] == "sec_3"
+    assert "置信度" not in first[0].description
+
+
+def test_banned_word_offsets_roundtrip_through_whitespace_heavy_source():
+    full_text = (
+        "本基金力争为投资者实现稳健\n  保本收益的目标，但任何收益均不构成承诺。"
+        "基金管理人提醒投资者，过往业绩不预示未来表现，投资需谨慎。"
+    )
+    words = (SimpleNamespace(code="保本", name="保本", content="不得承诺保本"),)
+
+    candidate = run_banned_word_scan(
+        [{"id": "sec_offsets", "full_text": full_text}], banned_words=words,
+    )[0]
+
+    start = candidate.highlight_pos["startOffset"]
+    end = candidate.highlight_pos["endOffset"]
+    assert full_text[start:end] == candidate.quote
+    assert "保本" in full_text[start:end]
+
+
+def test_banned_word_offset_guard_failure_omits_offsets(monkeypatch):
+    full_text = (
+        "本基金力争为投资者实现稳健\n  保本收益的目标，但任何收益均不构成承诺。"
+        "基金管理人提醒投资者，过往业绩不预示未来表现，投资需谨慎。"
+    )
+    normalized, _ = normalize_with_map(full_text)
+    monkeypatch.setattr(
+        banned_word_service, "normalize_with_map", lambda _text: (normalized, [0]),
+    )
+    words = (SimpleNamespace(code="保本", name="保本", content="不得承诺保本"),)
+
+    candidate = run_banned_word_scan(
+        [{"id": "sec_offsets", "full_text": full_text}], banned_words=words,
+    )[0]
+
+    assert candidate.quote
+    assert "startOffset" not in candidate.highlight_pos
+    assert "endOffset" not in candidate.highlight_pos
+
+
+@pytest.mark.parametrize("prefix_length,expected_count", [(47, 0), (48, 1)])
+def test_banned_word_scan_enforces_fifty_character_boundary(prefix_length, expected_count):
+    words = (SimpleNamespace(code="保本", name="保本", content="不得承诺保本"),)
+    full_text = "长" * prefix_length + "保本"
+    assert len(full_text.strip()) in (49, 50)
+
+    candidates = run_banned_word_scan(
+        [{"id": "sec_length", "full_text": full_text}], banned_words=words,
+    )
+
+    assert len(candidates) == expected_count
 
 
 # ---- 迁移自 test_text_auditor_snapshot.py 的禁用词用例 ----

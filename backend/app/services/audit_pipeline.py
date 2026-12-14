@@ -638,7 +638,7 @@ async def run_audit_pipeline(
             # 零 LLM 模式无法重建 LLM 提取产物：全量重解析重建 parsed_structure 时
             # 沿用既有 extracted_data / extraction_output，防止一次重跑抹掉历史提取结果。
             if settings.SERVER_ZERO_LLM_MODE and isinstance(report.parsed_structure, dict):
-                for _artifact_key in ("extracted_data", "extraction_output"):
+                for _artifact_key in ("extracted_data", "extraction_output", "extraction_warnings"):
                     if _artifact_key in report.parsed_structure:
                         new_parsed_structure[_artifact_key] = report.parsed_structure[_artifact_key]
             report.parsed_structure = new_parsed_structure

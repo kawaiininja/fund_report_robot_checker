@@ -419,6 +419,8 @@ def test_admin_create_returns_raw_key_once_and_writes_audit(db, client):
     assert log.target_id == data["id"]
     assert log.new_value["key_prefix"] == data["key_prefix"]
     assert log.new_value["scopes"] == ["reports:read", "metrics:read"]
+    assert log.new_value["channel"] == "admin"
+    assert log.new_value["target_user_id"] == str(target.id)
     assert raw_key not in json.dumps(log.new_value, ensure_ascii=False)
 
     # 列表只展示元数据，绝不回显 raw_key / key_hash
@@ -429,6 +431,44 @@ def test_admin_create_returns_raw_key_once_and_writes_audit(db, client):
     item = next(i for i in payload["items"] if i["id"] == data["id"])
     assert "raw_key" not in item
     assert "key_hash" not in item
+
+
+def test_admin_list_paginates_keys(db, client):
+    for index in range(3):
+        user = seed_user(db, username=f"page-target-{index}", role="auditor")
+        _seed_key(db, user, ["metrics:read"])
+
+    resp = client.get("/api/admin/api-keys?page=2&page_size=1")
+
+    assert resp.status_code == 200, resp.text
+    payload = resp.json()
+    assert payload["total"] == 3
+    assert payload["page"] == 2
+    assert payload["page_size"] == 1
+    assert len(payload["items"]) == 1
+
+
+def test_admin_list_eager_loads_usernames_without_n_plus_one(db, client):
+    from sqlalchemy import event
+
+    for index in range(3):
+        user = seed_user(db, username=f"eager-target-{index}", role="auditor")
+        _seed_key(db, user, ["metrics:read"])
+
+    statements = []
+
+    def capture_sql(_conn, _cursor, statement, _parameters, _context, _executemany):
+        statements.append(statement)
+
+    event.listen(db.get_bind(), "before_cursor_execute", capture_sql)
+    try:
+        resp = client.get("/api/admin/api-keys")
+    finally:
+        event.remove(db.get_bind(), "before_cursor_execute", capture_sql)
+
+    assert resp.status_code == 200, resp.text
+    selects = [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
+    assert len(selects) == 2, "列表应只执行 count 与 joinedload 两条 SELECT"
 
 
 def test_admin_create_accepts_explicit_null_and_365_days(db, client):
@@ -449,6 +489,7 @@ def test_admin_create_accepts_explicit_null_and_365_days(db, client):
     "override,expected_status,expected_code",
     [
         ({"user_id": "not-a-uuid"}, 422, None),
+        ({"name": "   "}, 422, None),
         ({"expires_in_days": True}, 422, None),
         ({"expires_in_days": 0}, 422, None),
         ({"expires_in_days": 366}, 422, None),
@@ -611,6 +652,8 @@ def test_self_service_issues_limited_key(db, reviewer_client, monkeypatch):
     log = db.query(AuditLog).filter(AuditLog.action == "create_api_key").one()
     assert log.target_type == "api_key"
     assert log.target_id == data["id"]
+    assert log.new_value["channel"] == "self_service"
+    assert log.new_value["target_user_id"] == str(me.id)
     assert raw_key not in json.dumps(log.new_value, ensure_ascii=False)
 
 
@@ -647,6 +690,15 @@ def test_self_service_rejects_invalid_expires_in_days(
     assert resp.status_code == 422
 
 
+def test_self_service_rejects_blank_name(db, reviewer_client, monkeypatch):
+    monkeypatch.setattr(settings, "ALLOW_SELF_SERVICE_API_KEYS", True)
+    resp = reviewer_client.post(
+        "/api/auth/api-keys",
+        json={"name": "\t\n", "scopes": ["metrics:read"], "expires_in_days": 30},
+    )
+    assert resp.status_code == 422
+
+
 # ---------------------------------------------------------------------------
 # build_workbench_url
 # ---------------------------------------------------------------------------
@@ -664,9 +716,24 @@ def test_build_workbench_url_uses_configured_base(monkeypatch):
 
 def test_build_workbench_url_rejects_invalid_config(monkeypatch):
     monkeypatch.setattr(settings, "APP_DEBUG", True)
-    for bad in ("ftp://workbench.example.com", "workbench.example.com", "https://"):
+    for bad in (
+        "ftp://workbench.example.com",
+        "workbench.example.com",
+        "https://",
+        "https://user:pass@workbench.example.com",
+        "https://workbench.example.com/base?x=1",
+        "https://workbench.example.com/base#fragment",
+    ):
         monkeypatch.setattr(settings, "INTEGRATION_WEB_BASE_URL", bad)
         assert build_workbench_url("r1") is None
+
+
+def test_build_workbench_url_percent_encodes_path_and_query_ids(monkeypatch):
+    monkeypatch.setattr(settings, "INTEGRATION_WEB_BASE_URL", "https://workbench.example.com")
+    monkeypatch.setattr(settings, "APP_DEBUG", False)
+    assert build_workbench_url("r/1?", "i?#/") == (
+        "https://workbench.example.com/audit/r%2F1%3F?issueId=i%3F%23%2F"
+    )
 
 
 def test_build_workbench_url_falls_back_only_in_debug(monkeypatch):

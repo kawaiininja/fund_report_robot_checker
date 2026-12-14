@@ -9,8 +9,8 @@
 import uuid
 from datetime import datetime, timedelta, timezone
 
-from fastapi import APIRouter, Depends, HTTPException, Request
-from sqlalchemy.orm import Session
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from sqlalchemy.orm import Session, joinedload
 
 from ..core.config import settings
 from ..core.database import get_db
@@ -74,6 +74,7 @@ def _issue_key(
     *,
     request: Request,
     actor: User,
+    channel: str,
     user_id: uuid.UUID,
     name: str,
     scopes: list[str],
@@ -97,7 +98,12 @@ def _issue_key(
         action="create_api_key",
         target_type="api_key",
         target_id=str(key.id),
-        new_value={"key_prefix": prefix, "scopes": scopes},
+        new_value={
+            "key_prefix": prefix,
+            "scopes": scopes,
+            "channel": channel,
+            "target_user_id": str(user_id),
+        },
         ip_address=_client_ip(request),
         user_agent=_user_agent(request),
     )
@@ -147,6 +153,7 @@ async def create_api_key_admin(
         db,
         request=request,
         actor=current_user,
+        channel="admin",
         user_id=target.id,
         name=body.name,
         scopes=scopes,
@@ -159,16 +166,22 @@ async def create_api_key_admin(
 
 @router.get("/admin/api-keys")
 async def list_api_keys_admin(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_role("admin")),
 ):
+    total = db.query(IntegrationApiKey).count()
     keys = (
         db.query(IntegrationApiKey)
-        .order_by(IntegrationApiKey.created_at.desc())
+        .options(joinedload(IntegrationApiKey.user))
+        .order_by(IntegrationApiKey.created_at.desc(), IntegrationApiKey.id.desc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
         .all()
     )
     items = [_serialize(key) for key in keys]
-    return {"total": len(items), "items": items}
+    return {"total": total, "page": page, "page_size": page_size, "items": items}
 
 
 @router.post("/admin/api-keys/{key_id}/revoke")
@@ -231,6 +244,7 @@ async def create_api_key_self_service(
         db,
         request=request,
         actor=current_user,
+        channel="self_service",
         user_id=current_user.id,
         name=body.name,
         scopes=scopes,

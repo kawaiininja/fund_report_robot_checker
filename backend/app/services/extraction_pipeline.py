@@ -255,7 +255,7 @@ async def _run_extraction_pipeline_body(task_id: str, report_id: str) -> str | N
         sections_dict = [s.model_dump() for s in structured.sections]
         report.raw_text = raw_text
         report.content_html = content_html
-        report.parsed_structure = {
+        new_parsed_structure = {
             "document_tree": document_tree,
             "sections": sections_dict,
             "total_chars": structured.metadata.get("total_chars", 0),
@@ -265,6 +265,12 @@ async def _run_extraction_pipeline_body(task_id: str, report_id: str) -> str | N
             "template_display_name": preprocessing_ctx.template.display_name,
             "section_framework": preprocessing_ctx.section_framework,
         }
+        # 零 LLM 全量重解析无法重建历史 LLM 产物，沿用原值供跨期与后续标准模式消费。
+        if settings.SERVER_ZERO_LLM_MODE and isinstance(report.parsed_structure, dict):
+            for _artifact_key in ("extracted_data", "extraction_output", "extraction_warnings"):
+                if _artifact_key in report.parsed_structure:
+                    new_parsed_structure[_artifact_key] = report.parsed_structure[_artifact_key]
+        report.parsed_structure = new_parsed_structure
         db.commit()
 
         extracted_data: dict = {}

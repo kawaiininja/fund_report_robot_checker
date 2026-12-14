@@ -126,7 +126,7 @@ def validate_external_issue_quote(
     仅降级为 ``ok=True`` 且两个偏移均为 ``None``；内容校验不在该
     try/except 内，真实编程异常不被吞掉。
     """
-    if section_full_text is None:
+    if not isinstance(section_full_text, str):
         return QuoteValidationResult(False, "section_not_found")
     if not isinstance(quote, str):
         return QuoteValidationResult(False, "invalid_field")

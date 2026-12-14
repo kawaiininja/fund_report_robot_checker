@@ -5,12 +5,16 @@
 只有包装在路由层才能保证不泄露 FastAPI 默认 `{"detail": ...}` 结构。
 """
 
+import logging
 from typing import Any
 
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from starlette.exceptions import HTTPException as StarletteHTTPException
+
+
+logger = logging.getLogger(__name__)
 
 
 def integration_ok(result: Any) -> dict[str, Any]:
@@ -59,5 +63,8 @@ class IntegrationAPIRoute(APIRoute):
                 return integration_http_error(exc)
             except RequestValidationError:
                 return integration_error(422, "INVALID_REQUEST", "请求字段或格式不正确")
+            except Exception:
+                logger.exception("集成请求出现未处理异常")
+                return integration_error(500, "INTERNAL_ERROR", "集成服务内部错误")
 
         return handle

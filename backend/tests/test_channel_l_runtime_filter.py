@@ -766,6 +766,44 @@ async def test_execute_run_ufa_bypass_and_unresolvable_not_ufa(db, llm_key, monk
     assert run.result_summary["bypassed_ufa"] == 1
 
 
+async def test_execute_run_banned_word_bypasses_quota_and_llm(db, llm_key, monkeypatch):
+    fund = seed_fund(db)
+    report = seed_report(db, fund)
+    banned = seed_issue(
+        db, report, severity="danger", title="禁用词问题", issue_source="banned_word",
+    )
+    plain = seed_issue(
+        db, report, severity="warning", title="普通文字问题", issue_source="ai_audit",
+    )
+    ver = _make_filter_version(
+        db,
+        config={
+            "scope": {"skip_ufa": True, "max_candidates": 1},
+            "llm": {"temperature": 0.1, "max_tokens": 2000, "per_item_timeout_sec": 30},
+        },
+    )
+    calls = []
+
+    async def fake_review(**kwargs):
+        calls.append(kwargs)
+        return {"confirmed": True, "reasoning": "成立", "confidence": 0.9}
+
+    monkeypatch.setattr("app.services.robot_service.call_llm_for_review", fake_review)
+    run = await rt.start_run(
+        db, rt.StartRunRequest(report_id=str(report.id), skill_id=str(ver.skill_id), trigger="api")
+    )
+    await rt._execute_filter_run(db, run)
+
+    db.refresh(banned)
+    db.refresh(plain)
+    assert [call["issue_title"] for call in calls] == ["普通文字问题"]
+    assert banned.ai_suggestion is None
+    assert plain.ai_suggestion == "[通道L复核] 成立"
+    assert run.result_summary["total"] == 2
+    assert run.result_summary["reviewed_scope"] == 1
+    assert run.result_summary["bypassed_ufa"] == 0
+
+
 # ---------------------------------------------------------------------------
 # 失败错误码
 # ---------------------------------------------------------------------------

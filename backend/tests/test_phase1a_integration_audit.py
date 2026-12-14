@@ -289,6 +289,7 @@ def test_schedule_failure_rolls_back_report_status(
     assert fail_calls, "调度失败应 best-effort 写入任务失败状态"
     db.refresh(structured_report)
     assert structured_report.status == "待审核", "调度失败后报告状态不得停留在审核中"
+    assert db.query(AuditSession).count() == 0, "未成功调度的会话不得残留为活跃任务"
 
 
 # ---------------------------------------------------------------------------
@@ -340,6 +341,32 @@ async def test_extraction_pipeline_redis_failure_returns_cleanly(
     assert result is None
     db.refresh(report)
     assert report.status == "待提取"
+
+
+def test_unexpected_integration_error_uses_internal_error_envelope():
+    from fastapi import APIRouter, FastAPI
+    from fastapi.testclient import TestClient
+
+    from app.services.integration_http import IntegrationAPIRoute
+
+    router = APIRouter(route_class=IntegrationAPIRoute)
+
+    @router.get("/unexpected-error")
+    async def unexpected_error():
+        raise RuntimeError("sensitive database detail")
+
+    app = FastAPI()
+    app.include_router(router)
+    with TestClient(app, raise_server_exceptions=False) as client:
+        resp = client.get("/unexpected-error")
+
+    assert resp.status_code == 500
+    assert resp.json() == {
+        "ok": False,
+        "code": "INTERNAL_ERROR",
+        "error": "集成服务内部错误",
+    }
+    assert "sensitive database detail" not in resp.text
 
 
 # ---------------------------------------------------------------------------

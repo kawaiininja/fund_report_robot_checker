@@ -53,6 +53,13 @@ def test_non_string_original_rejected_as_invalid_field():
     assert result.reason == "invalid_field"
 
 
+@pytest.mark.parametrize("section", [123, True, ["文本"], {"text": "文本"}])
+def test_non_string_section_is_rejected_without_raising(section):
+    result = validate_external_issue_quote(section, "本基金力争稳健收益")
+    assert result.ok is False
+    assert result.reason == "section_not_found"
+
+
 def test_external_quote_maps_newline_to_concrete_offsets():
     result = validate_external_issue_quote(
         TEXT, "第一段：本基金力争稳健收益。 第二段：过往业绩", original="稳健收益",

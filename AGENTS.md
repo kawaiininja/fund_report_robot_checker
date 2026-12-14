@@ -950,6 +950,7 @@ frontend/src/api/dictionary.ts   # 前端 API 层 + mapDictionary()
 | 3 | P2 | 没有统一的 Lint / 格式化配置 | 根目录 / `backend` / `frontend` | 无 ruff/black/ESLint/Prettier，代码风格靠人工约束 |
 | 4 | P2 | 前端版本号未对齐 | `frontend/package.json:4` | 版本为 `0.0.0`，后端无显式版本常量；建议前后端统一版本号并接入 CI 版本一致性检查 |
 | 5 | P2 | 后端无 `/uploads/*` 静态服务挂载 | `backend/app/main.py` | 仅有 `AuthorizedUploadsMiddleware` 鉴权，无 StaticFiles/路由实际提供文件；开发环境 content_html 中 `<img src="/uploads/...">` 图片 404。文件下载走 `/api/reports/{id}/download`。需要图片直出时需补 StaticFiles 挂载 |
+| 6 | P3 | 限流 Lua 缺少真实执行回归测试 | `backend/app/core/rate_limiter.py`、`backend/tests/{test_auth.py,test_phase1a_api_keys.py}` | 两个 FakeRedis 用 Python 重写逻辑而不执行传入脚本； shipped Lua 当前边界逻辑正确，但脚本退化时测试可能仍绿。2026-12-14 Owner 裁定遵守“无新增依赖、纯 Python fake”约束，不用源码文本断言冒充验证；后续专项允许 `fakeredis[lua]` 或隔离 Redis 时，补真实 Lua 的第 61 次拒绝与满桶不写入测试。 |
 
 > 历史已解决问题（Issue 状态机校验、Redis 限流降级、上传路径安全、UFA 中间层、7.3 净资产变动表修复、`legacy_engine.py` 拆分、`APP_DEBUG` 字段统一、后端 `requirements-lock.txt`、前端容器化 `frontend/Dockerfile` + prod compose `frontend` 服务、UPLOAD_DIR 迁出 /tmp + compose `uploaddata` 卷持久化）详见 git log，此处不再罗列。
 

@@ -139,6 +139,7 @@ async def integration_trigger_audit(
                 task_id, exc_info=True,
             )
         report.status = "待审核"
+        db.delete(session)
         db.commit()
         raise HTTPException(
             status_code=500,

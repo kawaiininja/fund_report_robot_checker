@@ -94,7 +94,12 @@ class Settings(BaseSettings):
     def parse_integration_bool_flags(cls, v):
         # 容忍 .env 尾随空白：先去首尾空白再小写
         if isinstance(v, str):
-            return v.strip().lower() in ("true", "1", "yes")
+            normalized = v.strip().lower()
+            if normalized in ("true", "1", "yes"):
+                return True
+            if normalized in ("false", "0", "no", "off"):
+                return False
+            raise ValueError("不是受支持的布尔值")
         return bool(v)
 
     @model_validator(mode="after")

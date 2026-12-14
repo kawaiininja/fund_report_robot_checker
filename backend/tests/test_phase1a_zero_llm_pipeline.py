@@ -366,6 +366,48 @@ async def test_zero_llm_extraction_preserves_existing_extracted_rows(
     assert prepared_report.parsed_structure["sections"]
 
 
+async def test_zero_llm_extraction_preserves_llm_extraction_artifacts(
+    db, monkeypatch, prepared_report, bind_pipeline_db, stub_numeric_channels
+):
+    """提取入口全量重解析时，同样必须保留历史 LLM JSON 产物。"""
+    old_extracted = {
+        "report_info": {"fund_code": "000312", "fund_name": "历史提取基金"},
+        "share_changes": {"total": {"opening_shares": "100", "closing_shares": "120"}},
+        "income_statement": {"operating_income": "12345"},
+    }
+    old_output = {"data_points": [{"field": "nav_growth_rate", "value": "1.23"}]}
+    old_warnings = ["缺少 class_c 财务指标数据"]
+    prepared_report.parsed_structure = {
+        "extracted_data": old_extracted,
+        "extraction_output": old_output,
+        "extraction_warnings": old_warnings,
+    }
+    db.commit()
+
+    for name in ("init_task", "update_task_progress", "fail_task"):
+        monkeypatch.setattr(extraction_pipeline, name, lambda *args, **kwargs: None)
+    monkeypatch.setattr(router_tasks, "_save", lambda *args, **kwargs: None)
+    monkeypatch.setattr(router_tasks, "_load", lambda *args, **kwargs: None)
+    monkeypatch.setattr(audit_pipeline.settings, "SERVER_ZERO_LLM_MODE", True)
+    monkeypatch.setattr(audit_pipeline.settings, "LLM_API_KEY", "sk-nonempty")
+
+    async def fake_run_text_audit(*args, **kwargs):
+        return []
+
+    monkeypatch.setattr(text_auditor, "run_text_audit", fake_run_text_audit)
+    _ban_llm_and_network(monkeypatch)
+
+    await extraction_pipeline.run_extraction_pipeline(
+        "task-extract-json-carry", str(prepared_report.id)
+    )
+
+    db.refresh(prepared_report)
+    assert prepared_report.parsed_structure["sections"]
+    assert prepared_report.parsed_structure["extracted_data"] == old_extracted
+    assert prepared_report.parsed_structure["extraction_output"] == old_output
+    assert prepared_report.parsed_structure["extraction_warnings"] == old_warnings
+
+
 async def test_zero_llm_fresh_parse_preserves_llm_extraction_artifacts(
     db, monkeypatch, prepared_report, bind_pipeline_db, stub_numeric_channels
 ):
@@ -376,10 +418,12 @@ async def test_zero_llm_fresh_parse_preserves_llm_extraction_artifacts(
         "financial_indicators": [{"name": "本期已实现收益", "amounts": "12345"}],
     }
     old_output = {"data_points": [{"field": "nav_growth_rate", "value": "1.23"}]}
+    old_warnings = ["缺少 class_c 财务指标数据"]
     # 旧 parsed_structure 只含 LLM 提取产物，无 sections / source_format
     prepared_report.parsed_structure = {
         "extracted_data": old_extracted,
         "extraction_output": old_output,
+        "extraction_warnings": old_warnings,
     }
     # 旧结构缺 source_format 时管线按 pdf 文本路径处理；正文经独立列提供（H-5）
     prepared_report.raw_text = (
@@ -407,6 +451,7 @@ async def test_zero_llm_fresh_parse_preserves_llm_extraction_artifacts(
     assert new_structure["source_format"]
     assert new_structure["extracted_data"] == old_extracted
     assert new_structure["extraction_output"] == old_output
+    assert new_structure["extraction_warnings"] == old_warnings
     # 零 LLM 绝不消费旧 extracted_data 走通道 B
     assert stub_numeric_channels["u"] == 1
     assert stub_numeric_channels["b"] == 0

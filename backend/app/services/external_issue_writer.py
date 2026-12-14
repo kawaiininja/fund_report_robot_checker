@@ -86,6 +86,7 @@ def validate_issue_fields(item):
     section_id = item.get("section_id")
     if not isinstance(section_id, str) or not section_id.strip() or len(section_id) > 100:
         return None, "section_id 必须是非空字符串且不超过 100 字符"
+    section_id = section_id.strip()
     severity = item.get("severity")
     if not isinstance(severity, str) or severity not in _SEVERITIES:
         return None, "severity 必须是 danger/warning/info 之一"
@@ -111,6 +112,8 @@ def validate_issue_fields(item):
     original = item.get("original")
     if original is not None and (not isinstance(original, str) or len(original) > 2000):
         return None, "original 必须是字符串且不超过 2000 字符"
+    if original is not None and not original.strip():
+        original = None
     confidence = item.get("confidence")
     if confidence is not None:
         # bool 是 int 子类，必须显式拒绝
@@ -304,7 +307,6 @@ def write_external_issues(
 
         pending.append({
             "index": index,
-            "raw": raw_item,
             "values": values,
             "dedupe_key": dedupe_key,
             "validation": validation,
@@ -356,18 +358,26 @@ def write_external_issues(
         preserved_handled = 0
         matched_ids: set[uuid.UUID] = set()
         created_ids: set[uuid.UUID] = set()
+        resolved_row_ids: set[uuid.UUID] = set()
         entries: list[dict] = []
 
         for entry in pending:
             values = entry["values"]
-            raw_item = entry["raw"]
             dedupe_key = entry["dedupe_key"]
             highlight_pos = _build_highlight_pos(
-                raw_item, dedupe_key, req.agent_run_ref, entry["validation"],
+                values, dedupe_key, req.agent_run_ref, entry["validation"],
             )
             description = _compose_description(values["description"], values["quote"])
             section_title = entry["section_title"]
             existing = primary_index.get(dedupe_key) or recompute_index.get(dedupe_key)
+            if existing is not None and existing.id in resolved_row_ids:
+                rejected.append({
+                    "index": entry["index"],
+                    "external_key": values["external_key"],
+                    "reason": "duplicate_in_batch",
+                    "message": "同一批次内多个条目解析为同一问题（先到先得）",
+                })
+                continue
             action = None
 
             if existing is None:
@@ -386,6 +396,11 @@ def write_external_issues(
                     element_type="text",
                 )
                 db.add(issue)
+                primary_index[dedupe_key] = issue
+                recomputed_key = compute_external_dedupe_key(
+                    values["section_id"], values["quote"], values["title"],
+                )
+                recompute_index.setdefault(recomputed_key, issue)
                 created_ids.add(issue.id)
                 created += 1
                 action = "created"
@@ -417,6 +432,7 @@ def write_external_issues(
                 action = "preserved_handled"
                 issue = existing
 
+            resolved_row_ids.add(issue.id)
             entries.append({
                 "index": entry["index"],
                 "issue": issue,
@@ -430,7 +446,7 @@ def write_external_issues(
         eliminated = 0
         if req.sync_mode == "diff" and req.scanned_section_ids:
             scanned_ids = [
-                sid for sid in req.scanned_section_ids
+                sid.strip() for sid in req.scanned_section_ids
                 if isinstance(sid, str) and sid.strip()
             ]
             if scanned_ids:

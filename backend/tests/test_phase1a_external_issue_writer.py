@@ -270,6 +270,39 @@ def test_duplicate_in_batch_keeps_first_only(db, report, reviewer):
     assert db.query(AuditIssue).filter_by(report_id=report.id, issue_source="huaanwork_typo").count() == 1
 
 
+def test_keyed_and_unkeyed_twins_update_existing_row_only_once(db, report, reviewer):
+    keyed = dict(DEFAULT_ITEM)
+    unkeyed = dict(DEFAULT_ITEM)
+    unkeyed.pop("external_key")
+    existing = _seed_matched(db, report, keyed, status="待处理")
+    existing.highlight_pos = {**existing.highlight_pos, "quote": keyed["quote"]}
+    db.commit()
+
+    result = _write(db, report, reviewer, _payload(issues=[keyed, unkeyed]))
+
+    assert result.updated == 1
+    assert result.created == 0
+    assert len(result.issues) == 1
+    assert len(result.rejected) == 1
+    assert result.rejected[0]["reason"] == "duplicate_in_batch"
+    assert db.query(AuditIssue).filter_by(report_id=report.id).count() == 1
+
+
+def test_keyed_and_unkeyed_twins_create_only_one_row(db, report, reviewer):
+    keyed = dict(DEFAULT_ITEM)
+    unkeyed = dict(DEFAULT_ITEM)
+    unkeyed.pop("external_key")
+
+    result = _write(db, report, reviewer, _payload(issues=[keyed, unkeyed]))
+
+    assert result.created == 1
+    assert result.updated == 0
+    assert len(result.issues) == 1
+    assert len(result.rejected) == 1
+    assert result.rejected[0]["reason"] == "duplicate_in_batch"
+    assert db.query(AuditIssue).filter_by(report_id=report.id).count() == 1
+
+
 @pytest.mark.parametrize("mutate", [
     pytest.param(lambda item: item.pop("section_id"), id="missing-section-id"),
     pytest.param(lambda item: item.__setitem__("section_id", 123), id="non-str-section-id"),
@@ -333,6 +366,42 @@ def test_compliance_source_allows_missing_original(db, report, reviewer):
     assert result.created == 1
     row = db.query(AuditIssue).filter_by(issue_source="huaanwork_compliance").one()
     assert row.highlight_pos["original"] is None
+
+
+def test_compliance_whitespace_original_is_normalized_to_none(db, report, reviewer):
+    item = {**DEFAULT_ITEM, "original": "   "}
+    result = _write(db, report, reviewer, _payload(issues=[item], issue_source="huaanwork_compliance"))
+    assert result.created == 1
+    row = db.query(AuditIssue).filter_by(issue_source="huaanwork_compliance").one()
+    assert row.highlight_pos["original"] is None
+
+
+def test_section_id_is_trimmed_before_matching_and_persistence(db, report, reviewer):
+    item = {**DEFAULT_ITEM, "section_id": " sec_1 "}
+    result = _write(db, report, reviewer, _payload(issues=[item]))
+    assert result.created == 1
+    assert result.rejected == []
+    row = db.query(AuditIssue).filter_by(report_id=report.id).one()
+    assert row.section == "sec_1"
+    assert row.highlight_pos["nodeId"] == "sec_1"
+
+
+def test_scanned_section_ids_are_trimmed_before_stale_elimination(db, report, reviewer):
+    stale = seed_issue(
+        db, report, issue_source="huaanwork_typo", title="旧问题",
+        description="旧问题", status="待处理",
+    )
+    stale.section = "sec_1"
+    db.commit()
+
+    result = _write(
+        db, report, reviewer,
+        _payload(scanned_section_ids=[" sec_1 "]),
+    )
+
+    assert result.eliminated == 1
+    db.refresh(stale)
+    assert stale.status == "已消除"
 
 
 # ---------------------------------------------------------------------------
