@@ -670,3 +670,31 @@ describe('useAuditStore – 审核轮询完成重载绑定当前报告', () => {
     expect(store.auditRunning).toBe(true)
   })
 })
+
+describe('useAuditStore – 审核态报告归属（auditReportId）', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+    localStorage.clear()
+  })
+
+  it('startAudit 记录审核所属报告；切换报告不改写全局审核态；resetState 清空归属', async () => {
+    vi.mocked(getReport).mockImplementation(async (rid: string) => makeReport(rid))
+    vi.mocked(triggerAudit).mockResolvedValue({ task_id: 'task-r1' })
+    vi.mocked(getTaskProgress).mockReturnValue(new Promise(() => {}))
+
+    const store = useAuditStore()
+    await store.loadReport('r1')
+    await store.startAudit('r1')
+    expect(store.auditReportId).toBe('r1')
+    expect(store.auditRunning).toBe(true)
+
+    await store.loadReport('r3')
+    expect(store.auditReportId).toBe('r1')
+    expect(store.auditRunning).toBe(true)
+
+    store.resetState()
+    expect(store.auditReportId).toBeNull()
+    expect(store.auditRunning).toBe(false)
+  })
+})

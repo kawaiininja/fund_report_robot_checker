@@ -502,6 +502,13 @@ export function useAuditWorkbench() {
     },
   )
 
+  // 全局 auditRunning 在被取代轮询下不复位（不得改写属于新报告的状态），工作台按「审核态所属报告 === 当前报告」
+  // 做报告作用域展示，否则旧报告的进行中/进度会永久禁用新报告的审核按钮。
+  const auditRunning = computed(
+    () => reportId.value !== '' && auditStore.auditRunning && auditStore.auditReportId === reportId.value,
+  )
+  const auditProgress = computed(() => (auditRunning.value ? auditStore.auditProgress : 0))
+
   watch(
     () => auditStore.auditRunning,
     async (running, wasRunning) => {
@@ -1125,6 +1132,8 @@ export function useAuditWorkbench() {
     crossLoading,
     crossNoPrevious,
     // 计算属性
+    auditRunning,
+    auditProgress,
     auditPanelModel,
     compareTabState,
     currentTabState,

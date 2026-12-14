@@ -38,6 +38,7 @@ const {
   currentFilter, filteredUfaReconciliations, textChecks, ufaSummary, ufaFields,
   comparisonError, currentError, crossError, crossNoPrevious,
   // 计算属性
+  auditRunning, auditProgress,
   auditPanelModel, compareTabState, currentTabState, crossTabState, issuesTabState, textTabState,
   issueStats, reportTitle, structuredData, flatTree, groupedUfaFields,
   // 方法
@@ -333,8 +334,8 @@ function crossReconTagTone(row: { status?: string | null; severity?: string | nu
       <div class="panel-header">
         <span>审核面板</span>
         <div class="header-btns">
-          <button class="btn btn-sm btn-primary" @click="startAudit" :disabled="auditStore.auditRunning">
-            {{ auditStore.auditRunning ? '审核中...' : '🤖 让审文审核' }}
+          <button class="btn btn-sm btn-primary" @click="startAudit" :disabled="auditRunning">
+            {{ auditRunning ? '审核中...' : '🤖 让审文审核' }}
           </button>
           <button
             class="btn btn-sm"
@@ -354,7 +355,7 @@ function crossReconTagTone(row: { status?: string | null; severity?: string | nu
             <template v-if="auditStore.issues.length > 0">
               <div>
                 发现 <strong>{{ issueStats.danger }} 个严重问题</strong>、{{ issueStats.warning }} 个警告、{{ issueStats.info }} 个提示。
-                <span v-if="auditStore.auditRunning">正在审核中... ({{ Math.round(auditStore.auditProgress * 100) }}%)</span>
+                <span v-if="auditRunning">正在审核中... ({{ Math.round(auditProgress * 100) }}%)</span>
               </div>
               <div class="robot-confidence">审文置信度：<strong>92.3%</strong></div>
               <div class="robot-thinking">

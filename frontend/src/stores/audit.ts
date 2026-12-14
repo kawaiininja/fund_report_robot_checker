@@ -85,6 +85,7 @@ export const useAuditStore = defineStore('audit', () => {
   const auditTaskId = ref<string | null>(null)
   const auditStages = ref<AuditStage[]>([])
   const auditProgress = ref(0)
+  const auditReportId = ref<string | null>(null)
 
   // 审文对话
   const robotSessionId = ref<string | null>(null)
@@ -198,6 +199,7 @@ export const useAuditStore = defineStore('audit', () => {
   }
 
   async function startAudit(reportId: string) {
+    auditReportId.value = reportId
     auditRunning.value = true
     auditProgress.value = 0
     auditStages.value = [
@@ -559,6 +561,7 @@ export const useAuditStore = defineStore('audit', () => {
     auditTaskId.value = null
     auditStages.value = []
     auditProgress.value = 0
+    auditReportId.value = null
     robotSessionId.value = null
     robotMessages.value = []
     robotPanelIssueStats.value = null
@@ -587,6 +590,7 @@ export const useAuditStore = defineStore('audit', () => {
     auditTaskId,
     auditStages,
     auditProgress,
+    auditReportId,
     robotSessionId,
     robotMessages,
     robotLoading,
