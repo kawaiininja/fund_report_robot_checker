@@ -213,4 +213,14 @@ final fix HEAD: `324fec053748538eb19b88ec4008c81e5d025be0`（修复代码+新增
 
 - 未跑真机 50 页基线 / 真 PG `FOR UPDATE` 互斥（本轮纯回归；沿用 §2/§6 既有真机回执，延 Phase 1b）。
 - 未对 Kimi 新测试做变异复跑（§6 修复波 3 测试已由独立评审 E 席变异证实非空泛）；本轮以"读逐条断言 + 全量绿"为据。
-- 集成方式待定：本支仅本地提交，**未 push / 未建 PR / 未合并**。
+- 本节记录裁定前状态；最终裁定与本地集成回执见 §7.4。
+
+### 7.4 Owner 最终裁定与本地集成（2026-12-14）
+
+- **R-4＝①本地快进合并**：先提交 `c38bba2`（`docs: register phase1a deferred review findings`），再在父分支 `feat/recon-attribution-and-robot-triage` 执行 `git merge --ff-only feat/fund-report-integration`；实际结果 `a03563a → c38bba2`，**Fast-forward**，无 merge commit。自合并基共 15 个提交；未 push、未建 PR、未发布。功能分支保留给 Phase 1b，并在本证据提交后与父分支对齐至同一 HEAD。
+- **R-5＝保留既有 LLM 抽取产物**：零 LLM 无法重建，保留 `extracted_data` / `extraction_output` / `extraction_warnings` 与 `extracted_*` 表；它们仅作历史/跨期产物，不得冒充本轮新提取，通道 B 仍强制跳过。实现沿用 `324fec0` 与 `852c77e` 的既有修复，本裁定不新增产品代码；文档仓规格 D1 已回写该边界。
+- **9 个原始 Minor＝有条件延 Phase 1b**：AGENTS.md 债 #7 与 Phase 1b Task 0 已逐项承接 FR-M2、FR-M6、FR-M7、FR-M8、FR-M9、FR-M12、FR-M13、FR-M17、FR-M19，延期不销账。FR-M6/FR-M7/FR-M17a 为 Task 0 首批；FR-M17 拆为锁边界 a 与 test-only 枚举 b；普通组在 Phase 1b 全量门禁前关闭或由 Owner 再次显式延期。FR-M17a 未关闭前禁止新增 `auto_commit=False` 生产调用方。
+- **文档纳管**：文档仓同一链路的规格、规格评审、Phase 1a/1b/2 计划与 Phase 1a 独立评审共 6 份文件一并纳管，避免相互引用断链；提交仅在文档仓本地。
+- **合并前补充门禁**：后端全量双排除（命令同 §7.2）退出码 **0**，`1839 passed, 14 skipped, 2 deselected, 4 warnings in 268.60s`；前端 `npm run test` 退出码 **0**，`38 files / 354 tests passed`。额外 `npm run build` 退出码 **2**，`vue-tsc -b` 报 3 处 TS2352 + 1 处 TS2322；本支与父分支 `frontend/` 零差异，已登记 AGENTS.md 债 #8，**不得称前端构建通过**。
+- **合并后复验（父分支 `c38bba2`）**：后端同一全量双排除命令退出码 **0**，`1839 passed, 14 skipped, 2 deselected, 4 warnings in 268.75s`；前端 `npm run test` 退出码 **0**，`38 files / 354 tests passed`。本证据提交仅改文档，不改变上述产品/测试代码树。
+- **卫生**：4 个既有知识库 PDF 删除在 switch/merge 全程保留且未暂存、未提交；`backend/.env` 未改；远端零操作。
