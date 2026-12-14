@@ -95,21 +95,65 @@ async def run_audit_with_limit(task_id: str, report_id: str, session_id: str) ->
     )
 
 
-async def run_extraction_pipeline(task_id: str, report_id: str) -> None:
+async def run_extraction_pipeline(
+    task_id: str,
+    report_id: str,
+    *,
+    session_id: str | None = None,
+    operator_id: str | None = None,
+) -> None:
     async with _extraction_semaphore:
-        session_id = await _run_extraction_pipeline_body(task_id, report_id)
-    if session_id:
-        await run_audit_with_limit(task_id, report_id, session_id)
+        # 兼容既有 2 参 fake_body monkeypatch：仅在携带幂等身份时才传关键字。
+        if session_id is not None or operator_id is not None:
+            resolved_session_id = await _run_extraction_pipeline_body(
+                task_id, report_id, session_id=session_id, operator_id=operator_id,
+            )
+        else:
+            resolved_session_id = await _run_extraction_pipeline_body(task_id, report_id)
+    if resolved_session_id:
+        await run_audit_with_limit(task_id, report_id, resolved_session_id)
+
+
+def _idempotency_owns_active_session(record, latest_session) -> bool:
+    """幂等行只在“最新审计会话 == 其 task_id”时拥有该报告的恢复权。"""
+    return (
+        record is not None
+        and latest_session is not None
+        and latest_session.id == record.task_id
+    )
+
+
+def _resolve_extraction_session(
+    db, report, *, session_id: str | None, operator_id: str | None,
+) -> AuditSession:
+    """提取末尾的单一会话解析：幂等路径复用既有 AuditSession，旧路径保持缺省建会话。"""
+    if session_id is None:
+        system_user = db.query(User).filter(User.role == "admin").first()
+        resolved_operator = (
+            uuid.UUID(operator_id) if operator_id
+            else system_user.id if system_user else uuid.uuid4()
+        )
+        session = AuditSession(report_id=report.id, operator=resolved_operator)
+        db.add(session)
+    else:
+        session = db.get(AuditSession, uuid.UUID(session_id))
+        if session is None or session.report_id != report.id:
+            raise ValueError("EXTRACTION_SESSION_MISMATCH")
+    db.commit()  # 同时持久化前面的 report.status="审核中"
+    db.refresh(session)
+    return session
 
 
 async def resume_interrupted_pipelines() -> dict[str, int]:
     """重投被进程重启打断的报告，返回各阶段重投数量。
 
-    提取/审核任务由 asyncio.create_task 排队，进程重启后全部丢失：
-    - "待提取"/"待审核"：重新跑完整提取 pipeline（会重建审核会话）
-    - "审核中"：提取已完成，用最近一次 AuditSession 只补跑审核
+    一次短批量查询（三态报告 + 每报告最新 AuditSession + 幂等行）后立即
+    db.close()；幂等归属报告只走 `schedule_idempotent_pipeline`（pending 才
+    入队，done 跳过），绝不落入旧随机 task_id 分支；每条报告让出事件循环，
+    不在 lifespan 循环内连续借锁连接。
     """
     from ..core.database import SessionLocal
+    from ..models.models import IntegrationUploadIdempotency
 
     db = SessionLocal()
     try:
@@ -118,45 +162,76 @@ async def resume_interrupted_pipelines() -> dict[str, int]:
             .filter(Report.status.in_(["待提取", "待审核", "审核中"]))
             .all()
         )
-        pending_extract = [str(r[0]) for r in rows if r[1] in ("待提取", "待审核")]
-        pending_audit = [str(r[0]) for r in rows if r[1] == "审核中"]
+        report_ids = [r[0] for r in rows]
 
-        session_by_report: dict[str, str] = {}
-        if pending_audit:
+        latest_session_by_report: dict[uuid.UUID, SimpleNamespace] = {}
+        idempotency_by_report: dict[uuid.UUID, IntegrationUploadIdempotency] = {}
+        if report_ids:
+            # 三态报告全部取最新会话（修正旧码只查 pending_audit 的范围）。
             for report_id, session_id in (
                 db.query(AuditSession.report_id, AuditSession.id)
-                .filter(AuditSession.report_id.in_([uuid.UUID(r) for r in pending_audit]))
+                .filter(AuditSession.report_id.in_(report_ids))
                 .order_by(AuditSession.started_at.desc())
                 .all()
             ):
-                session_by_report.setdefault(str(report_id), str(session_id))
+                latest_session_by_report.setdefault(
+                    report_id, SimpleNamespace(id=session_id)
+                )
+            for record in (
+                db.query(IntegrationUploadIdempotency)
+                .filter(IntegrationUploadIdempotency.report_id.in_(report_ids))
+                .all()
+            ):
+                idempotency_by_report[record.report_id] = record
     finally:
         db.close()
 
-    for report_id in pending_extract:
-        task_id = str(uuid.uuid4())
-        init_task(task_id)
-        asyncio.create_task(
-            run_extraction_pipeline(task_id=task_id, report_id=report_id)
-        )
+    extract_count = 0
+    audit_count = 0
+    for report_id, status in rows:
+        rid = str(report_id)
+        if status in ("待提取", "待审核"):
+            extract_count += 1
+        else:
+            audit_count += 1
 
-    for report_id in pending_audit:
-        task_id = str(uuid.uuid4())
-        init_task(task_id)
-        session_id = session_by_report.get(report_id)
-        if session_id:
+        record = idempotency_by_report.get(report_id)
+        latest_session = latest_session_by_report.get(report_id)
+        if record is not None and _idempotency_owns_active_session(record, latest_session):
+            # 幂等拥有的报告（pending/done、scheduled/busy）都不进旧随机 task_id 分支。
+            if record.dispatch_state == "pending":
+                from . import integration_idempotency
+
+                integration_idempotency.schedule_idempotent_pipeline(rid)
+        elif status in ("待提取", "待审核"):
+            task_id = str(uuid.uuid4())
+            init_task(task_id)
             asyncio.create_task(
-                run_audit_with_limit(task_id, report_id, session_id)
+                run_extraction_pipeline(task_id=task_id, report_id=rid)
             )
         else:
-            asyncio.create_task(
-                run_extraction_pipeline(task_id=task_id, report_id=report_id)
-            )
+            task_id = str(uuid.uuid4())
+            init_task(task_id)
+            if latest_session is not None:
+                asyncio.create_task(
+                    run_audit_with_limit(task_id, rid, str(latest_session.id))
+                )
+            else:
+                asyncio.create_task(
+                    run_extraction_pipeline(task_id=task_id, report_id=rid)
+                )
+        await asyncio.sleep(0)
 
-    return {"extract": len(pending_extract), "audit": len(pending_audit)}
+    return {"extract": extract_count, "audit": audit_count}
 
 
-async def _run_extraction_pipeline_body(task_id: str, report_id: str) -> str | None:
+async def _run_extraction_pipeline_body(
+    task_id: str,
+    report_id: str,
+    *,
+    session_id: str | None = None,
+    operator_id: str | None = None,
+) -> str | None:
     from ..core.database import SessionLocal
     from ..services.parser import parse_pdf
     from ..services.preprocessor import preprocess
@@ -314,9 +389,9 @@ async def _run_extraction_pipeline_body(task_id: str, report_id: str) -> str | N
             except Exception as e:
                 logger.error("[Extraction] 内容提取调度异常: %s", e, exc_info=True)
 
-        # 零 LLM 模式无法重建 LLM 提取产物：无新提取结果时不得重写 extracted_* 表
+        # 零 LLM 模式无法重建 LLM 提取产物：不得重写 extracted_* 表
         # （persist_extracted_data 会先删后插），否则重跑/中断会静默清空历史 LLM 提取数据。
-        if settings.SERVER_ZERO_LLM_MODE and not extracted_data:
+        if settings.SERVER_ZERO_LLM_MODE:
             logger.info(
                 "[Extraction] 零 LLM 模式且无新提取结果，保留既有 extracted_* 数据"
                 "（跳过 persist_extracted_data）report_id=%s",
@@ -337,13 +412,10 @@ async def _run_extraction_pipeline_body(task_id: str, report_id: str) -> str | N
         update_task_progress(task_id, "info_extract", 1.0)
         update_scan_log_stage(task_id, status="classifying", sub_stage="extraction_done")
 
-        system_user = db.query(User).filter(User.role == "admin").first()
-        operator_id = system_user.id if system_user else uuid.uuid4()
         report.status = "审核中"
-        session = AuditSession(report_id=report.id, operator=operator_id)
-        db.add(session)
-        db.commit()
-        db.refresh(session)
+        session = _resolve_extraction_session(
+            db, report, session_id=session_id, operator_id=operator_id,
+        )
         return str(session.id)
     except Exception as e:
         logger.error("[Extraction] 信息提取失败: %s", e, exc_info=True)

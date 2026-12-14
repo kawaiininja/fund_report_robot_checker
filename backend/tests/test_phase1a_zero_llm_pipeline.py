@@ -611,3 +611,117 @@ async def test_standard_mode_emits_llm_and_content_extraction_stage_signals_in_o
     assert "llm_extraction" in sub_stages
     assert "content_extraction" in sub_stages
     assert sub_stages.index("llm_extraction") < sub_stages.index("content_extraction")
+
+
+# ---------------------------------------------------------------------------
+# FR-M19：零 LLM 保留历史提取产物 / 标准模式空结果仍 persist 一次（对照）
+# ---------------------------------------------------------------------------
+
+
+async def test_zero_llm_extraction_rerun_keeps_historical_tables_and_json(
+    db, monkeypatch, prepared_report, bind_pipeline_db, stub_numeric_channels
+):
+    """零 LLM 重跑同时保留历史 extracted_* 表与 LLM JSON 产物（不得误删跨期数据）。"""
+    seeded = ExtractedBasicInfo(
+        id=uuid.uuid4(),
+        report_id=prepared_report.id,
+        file_path="/legacy/llm-extraction.docx",
+        file_name="legacy-llm-extraction.docx",
+        fund_code="000312",
+        fund_name="历史提取基金",
+        report_date="2025-12-31",
+        fund_type="混合型",
+        share_class="总",
+        report_type="年报",
+    )
+    db.add(seeded)
+    db.commit()
+
+    old_extracted = {
+        "report_info": {"fund_code": "000312", "fund_name": "历史提取基金"},
+        "income_statement": {"operating_income": "12345"},
+    }
+    old_output = {"data_points": [{"field": "nav_growth_rate", "value": "1.23"}]}
+    prepared_report.parsed_structure = {
+        "extracted_data": old_extracted,
+        "extraction_output": old_output,
+    }
+    db.commit()
+
+    for name in ("init_task", "update_task_progress", "fail_task"):
+        monkeypatch.setattr(extraction_pipeline, name, lambda *args, **kwargs: None)
+    monkeypatch.setattr(router_tasks, "_save", lambda *args, **kwargs: None)
+    monkeypatch.setattr(router_tasks, "_load", lambda *args, **kwargs: None)
+    monkeypatch.setattr(audit_pipeline.settings, "SERVER_ZERO_LLM_MODE", True)
+    monkeypatch.setattr(audit_pipeline.settings, "LLM_API_KEY", "sk-nonempty")
+
+    async def fake_run_text_audit(*args, **kwargs):
+        return []
+
+    monkeypatch.setattr(text_auditor, "run_text_audit", fake_run_text_audit)
+    _ban_llm_and_network(monkeypatch)
+
+    await extraction_pipeline.run_extraction_pipeline(
+        "task-zero-history", str(prepared_report.id)
+    )
+
+    rows = (
+        db.query(ExtractedBasicInfo)
+        .filter(ExtractedBasicInfo.report_id == prepared_report.id)
+        .all()
+    )
+    assert [row.id for row in rows] == [seeded.id], (
+        "零 LLM 重跑不得删除既有 extracted_* 行"
+    )
+    db.refresh(prepared_report)
+    assert prepared_report.parsed_structure["sections"]
+    assert prepared_report.parsed_structure["extracted_data"] == old_extracted
+    assert prepared_report.parsed_structure["extraction_output"] == old_output
+
+
+async def test_standard_mode_extraction_persists_once_with_empty_results(
+    db, monkeypatch, prepared_report, bind_pipeline_db, stub_numeric_channels
+):
+    """标准模式对照：即使 LLM 提取结果为空，也必须 persist_extracted_data 一次。
+
+    证明零 LLM 的跳过分支没有把标准模式的“先删后插”一并跳过（避免误清空）。
+    """
+    from app.services import extraction as extraction_module
+    from app.services import extraction_persistence
+
+    prepared_report.parsed_structure = None
+    db.commit()
+
+    async def fake_extract(*args, **kwargs):
+        return SimpleNamespace(to_parsed_structure_data=lambda: {})
+
+    async def fake_dispatch(*args, **kwargs):
+        return None
+
+    async def fake_run_text_audit(*args, **kwargs):
+        return []
+
+    monkeypatch.setattr(extraction_module, "extract_structured_data", fake_extract)
+    monkeypatch.setattr(extraction_dispatcher.ExtractionDispatcher, "dispatch", fake_dispatch)
+    monkeypatch.setattr(text_auditor, "run_text_audit", fake_run_text_audit)
+    monkeypatch.setattr(audit_pipeline.settings, "SERVER_ZERO_LLM_MODE", False)
+    monkeypatch.setattr(audit_pipeline.settings, "LLM_API_KEY", "sk-nonempty")
+
+    persist_calls = []
+    real_persist = extraction_persistence.persist_extracted_data
+
+    def spy_persist(*args, **kwargs):
+        persist_calls.append(kwargs.get("file_name"))
+        return real_persist(*args, **kwargs)
+
+    monkeypatch.setattr(extraction_persistence, "persist_extracted_data", spy_persist)
+    for name in ("init_task", "update_task_progress", "fail_task"):
+        monkeypatch.setattr(extraction_pipeline, name, lambda *args, **kwargs: None)
+    monkeypatch.setattr(router_tasks, "_save", lambda *args, **kwargs: None)
+    monkeypatch.setattr(router_tasks, "_load", lambda *args, **kwargs: None)
+
+    await extraction_pipeline.run_extraction_pipeline(
+        "task-standard-persist", str(prepared_report.id)
+    )
+
+    assert len(persist_calls) == 1

@@ -1578,3 +1578,43 @@ class IntegrationApiKey(Base):
     def __repr__(self):
         return f"<IntegrationApiKey {self.name} prefix={self.key_prefix}>"
 
+
+# ============================================================
+# 周期性基金报告数字员工 × HuaAnWork 集成（Phase 1b）
+# ============================================================
+
+
+class IntegrationUploadIdempotency(Base):
+    """集成上传幂等身份 —— 只存身份与哈希，不存文件内容或 API Key。
+
+    "正在执行" 由本表行上的 PG `FOR UPDATE NOWAIT` 行锁表示；
+    `dispatch_state` 只有 pending/done 两态（不恢复持久化 scheduled）。
+    """
+    __tablename__ = "integration_upload_idempotency"
+    __table_args__ = (
+        UniqueConstraint("user_id", "idempotency_key", name="uq_integration_upload_user_key"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id"), nullable=False, index=True
+    )
+    idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    file_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    report_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("report.id"), nullable=False, unique=True
+    )
+    task_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("audit_session.id"), nullable=False, unique=True
+    )
+    dispatch_state: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+    def __repr__(self):
+        return f"<IntegrationUploadIdempotency key={self.idempotency_key} state={self.dispatch_state}>"
+

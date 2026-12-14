@@ -1,4 +1,4 @@
-"""集成网关共享服务（Phase 1b Task 1）。
+"""集成网关共享服务（Phase 1b Task 1/2）。
 
 §1.1 统一线上字节与复合游标契约：HTTP 守卫量完整成功包络（与 Starlette
 `JSONResponse` 实际 compact 字节完全一致），MCP 文本结果沿用同一 24,576 B
@@ -7,25 +7,42 @@
 本模块同时提供端点 #4 的任务读模型 `get_task_status()`：Redis
 `audit:task:{task_id}` 优先，键缺失/Redis 不可用时降级 `AuditSession`
 持久化推导；两条路径都必须先做报告级权限校验。
+
+Phase 1b Task 2 追加端点 #2 的上传实现 `upload_and_audit_stream()` /
+`upload_and_audit()`：流式哈希 + 数据库持久幂等 + 非阻塞单飞调度
+（单飞实现本体在 `integration_idempotency.py`，本模块不复制其状态）。
 """
 
+import asyncio
 import base64
 import binascii
+import hashlib
 import json
+import logging
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
+from pathlib import Path
 from typing import Any, Callable
 
-from fastapi import HTTPException
+from fastapi import HTTPException, UploadFile
 from fastapi.responses import JSONResponse
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.services.integration_http import integration_ok
 
-from ..core.data_access import require_report_access
-from ..models.models import AuditSession, User
+from ..core.data_access import require_fund_code_access, require_report_access
+from ..core.file_safety import ensure_upload_root, save_upload_file
+from ..models.models import AuditSession, Fund, IntegrationUploadIdempotency, Report, User
 from ..routers import tasks as task_store
 from ..schemas.integration import IntegrationTaskStatusResult
+from . import integration_idempotency
+from .audit_logger import log_action
+from .integration_idempotency import _BACKGROUND_TASKS  # 与单飞模块共享同一任务集合
+from .integration_urls import build_workbench_url
+from .report_helpers import parse_upload_filename
+
+logger = logging.getLogger(__name__)
 
 MAX_PAYLOAD_BYTES = 24_576
 
@@ -189,3 +206,325 @@ def get_task_status(db: Session, user: User, task_id: str) -> dict[str, Any]:
     if task:
         return _redis_task_result(db, user, task_id, task)
     return _persisted_task_result(db, user, task_id)
+
+
+# ---------------------------------------------------------------------------
+# 端点 #2：数据库幂等上传与真实异步审核
+# ---------------------------------------------------------------------------
+
+# 1 MiB 分块流式读 + SHA-256；累计 > 50 MiB 直接 413，绝不一次性读入内存。
+_UPLOAD_CHUNK_BYTES = 1024 * 1024
+_MAX_UPLOAD_FILE_BYTES = 50 * 1024 * 1024
+_UPLOAD_MAGIC = {"pdf": b"%PDF-", "docx": b"PK\x03\x04"}
+_IDEMPOTENCY_KEY_MAX_LENGTH = 128
+
+
+def _upload_error(status_code: int, code: str, message: str) -> HTTPException:
+    return HTTPException(status_code=status_code, detail={"code": code, "message": message})
+
+
+def _remove_uploaded_file(dest: Path | None) -> None:
+    if dest is None:
+        return
+    try:
+        dest.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+async def _scan_and_hash_upload(upload: UploadFile) -> tuple[str, str]:
+    """后缀 + 魔术字节 + 1 MiB 流式大小门禁，返回 (ext, sha256 hex)。"""
+    filename = upload.filename or ""
+    ext = filename.lower().rsplit(".", 1)[-1] if "." in filename else ""
+    magic = _UPLOAD_MAGIC.get(ext)
+    if magic is None:
+        raise _upload_error(
+            415, "UNSUPPORTED_FILE_TYPE", "仅支持 .docx / .pdf 报告文件"
+        )
+
+    sha = hashlib.sha256()
+    total = 0
+    head_checked = False
+    while True:
+        chunk = await upload.read(_UPLOAD_CHUNK_BYTES)
+        if not chunk:
+            break
+        if not head_checked:
+            if not chunk.startswith(magic):
+                raise _upload_error(
+                    415, "UNSUPPORTED_FILE_TYPE",
+                    "文件内容与扩展名不匹配（魔术字节校验失败）",
+                )
+            head_checked = True
+        total += len(chunk)
+        if total > _MAX_UPLOAD_FILE_BYTES:
+            raise _upload_error(
+                413, "FILE_TOO_LARGE", "文件大小超过 50 MB 限制"
+            )
+        sha.update(chunk)
+    if not head_checked:
+        raise _upload_error(415, "UNSUPPORTED_FILE_TYPE", "文件内容为空")
+    await upload.seek(0)
+    return ext, sha.hexdigest()
+
+
+def _upload_result(
+    report: Report, task_id: uuid.UUID, *, idempotency_persisted: bool,
+) -> dict[str, Any]:
+    return {
+        "report_id": str(report.id),
+        "task_id": str(task_id),
+        "state": report.status,
+        "workbench_url": build_workbench_url(report.id),
+        "idempotency_persisted": idempotency_persisted,
+    }
+
+
+def _compensate_upload(
+    db: Session,
+    report_id: uuid.UUID,
+    session_id: uuid.UUID,
+    dest: Path | None,
+) -> None:
+    """首次建档调度失败补偿：删除本次幂等行 / 会话 / 报告与已落盘文件。
+
+    仅限首次创建请求；重试或 resume 调度失败必须保留既有行（客户端已知 ID）。
+    """
+    try:
+        db.rollback()
+        db.query(IntegrationUploadIdempotency).filter(
+            IntegrationUploadIdempotency.report_id == report_id,
+        ).delete(synchronize_session=False)
+        db.query(AuditSession).filter(
+            AuditSession.id == session_id,
+        ).delete(synchronize_session=False)
+        db.query(Report).filter(
+            Report.id == report_id,
+        ).delete(synchronize_session=False)
+        db.commit()
+    except Exception:  # noqa: BLE001 — 补偿 best-effort，失败由启动恢复接管
+        db.rollback()
+    _remove_uploaded_file(dest)
+
+
+def _schedule_singleflight_response(
+    db: Session,
+    report: Report,
+    task_id: uuid.UUID,
+    *,
+    replay: bool,
+    compensate_dest: Path | None = None,
+) -> dict[str, Any]:
+    """有幂等行的统一调度路径：同进程去重 + 跨进程行锁单飞由 idempotency 模块负责。"""
+    try:
+        integration_idempotency.schedule_idempotent_pipeline(str(report.id))
+    except Exception as exc:
+        if not replay:
+            _compensate_upload(db, report.id, task_id, compensate_dest)
+        raise _upload_error(
+            500, "SCHEDULE_FAILED", "提取任务调度失败"
+        ) from exc
+    return _upload_result(report, task_id, idempotency_persisted=True)
+
+
+def schedule_extraction_pipeline(
+    task_id: str,
+    report_id: str,
+    *,
+    session_id: str | None = None,
+    operator_id: str | None = None,
+) -> asyncio.Task[None]:
+    """仅用于无 key 上传：把提取流水线挂到当前运行的事件循环（须在 async 上下文调用）。"""
+    from .extraction_pipeline import run_extraction_pipeline
+
+    coro = run_extraction_pipeline(
+        task_id=task_id, report_id=report_id,
+        session_id=session_id, operator_id=operator_id,
+    )
+    try:
+        task = asyncio.get_running_loop().create_task(coro)
+    except BaseException:
+        coro.close()
+        raise
+    _BACKGROUND_TASKS.add(task)
+    task.add_done_callback(_BACKGROUND_TASKS.discard)
+    return task
+
+
+def _schedule_unkeyed_response(
+    db: Session,
+    user: User,
+    report: Report,
+    task_id: uuid.UUID,
+    dest: Path,
+) -> dict[str, Any]:
+    try:
+        schedule_extraction_pipeline(
+            task_id=str(task_id),
+            report_id=str(report.id),
+            session_id=str(task_id),
+            operator_id=str(user.id),
+        )
+    except Exception as exc:
+        _compensate_upload(db, report.id, task_id, dest)
+        raise _upload_error(
+            500, "SCHEDULE_FAILED", "提取任务调度失败"
+        ) from exc
+    return _upload_result(report, task_id, idempotency_persisted=False)
+
+
+async def upload_and_audit_stream(
+    db: Session,
+    user: User,
+    *,
+    upload: UploadFile,
+    idempotency_key: str | None = None,
+    fund_code: str | None = None,
+    report_type: str | None = None,
+    period_end: str | None = None,
+) -> dict[str, Any]:
+    """端点 #2 核心：流式校验/哈希 → 校验基金与期末 → 持久身份 → 单飞调度。
+
+    无 key（或空白 key）完全不查询/写入幂等表，也不以 `"None"` 作为键。
+    """
+    key = (idempotency_key or "").strip() or None
+    if key is not None and len(key) > _IDEMPOTENCY_KEY_MAX_LENGTH:
+        raise _upload_error(
+            422, "INVALID_IDEMPOTENCY_KEY", "idempotency_key 最长 128 字符"
+        )
+
+    filename = upload.filename or ""
+    parsed = parse_upload_filename(filename)
+    resolved_fund_code = fund_code or parsed.get("fund_code")
+    resolved_report_type = report_type or parsed.get("report_type")
+    resolved_period_end = period_end or parsed.get("period_end")
+
+    ext, file_sha256 = await _scan_and_hash_upload(upload)
+
+    if not resolved_fund_code:
+        raise _upload_error(
+            422, "FUND_REQUIRED", "缺少有效的 fund_code，且无法从文件名推断"
+        )
+    fund = db.query(Fund).filter(Fund.code == resolved_fund_code).first()
+    if fund is None:
+        raise _upload_error(
+            422, "FUND_REQUIRED", "缺少有效的 fund_code，且无法从文件名推断"
+        )
+    require_fund_code_access(user, fund.code)
+
+    if not resolved_report_type:
+        raise _upload_error(422, "REPORT_TYPE_REQUIRED", "缺少 report_type")
+    if not resolved_period_end:
+        raise _upload_error(
+            422, "PERIOD_END_REQUIRED", "缺少 period_end（YYYY-MM-DD）"
+        )
+    try:
+        period_date = date.fromisoformat(str(resolved_period_end))
+    except ValueError:
+        raise _upload_error(
+            422, "INVALID_PERIOD_END", "period_end 必须为 YYYY-MM-DD"
+        ) from None
+
+    # 同 key 重放：查询数据库身份（先做 require_report_access，白名单收缩即时生效）。
+    if key is not None:
+        existing = integration_idempotency.find_idempotent_upload(
+            db, user_id=user.id, key=key, file_sha256=file_sha256,
+        )
+        if existing is not None:
+            existing_report = require_report_access(db, user, str(existing.report_id))
+            return _schedule_singleflight_response(
+                db, existing_report, existing.task_id, replay=True,
+            )
+
+    stored_name = f"{uuid.uuid4()}.{ext}"
+    dest = ensure_upload_root() / stored_name
+    save_upload_file(upload, dest)
+
+    report_id = uuid.uuid4()
+    session_id = uuid.uuid4()
+    report = Report(
+        id=report_id,
+        fund_id=fund.id,
+        report_type=resolved_report_type,
+        period_end=period_date,
+        version="初稿",
+        file_url=f"/uploads/{stored_name}",
+        status="待提取",
+    )
+    session = AuditSession(id=session_id, report_id=report_id, operator=user.id)
+    db.add_all([report, session])
+    # 显式 flush 保证身份父行先于幂等行落库（幂等模型无 relationship，
+    # UOW 不保证跨 mapper 的 FK 依赖顺序）。
+    db.flush()
+    if key is not None:
+        db.add(IntegrationUploadIdempotency(
+            user_id=user.id,
+            idempotency_key=key,
+            file_sha256=file_sha256,
+            report_id=report_id,
+            task_id=session_id,
+            dispatch_state="pending",
+        ))
+    log_action(
+        db,
+        user_id=user.id,
+        action="integration_upload_and_audit",
+        target_type="report",
+        target_id=str(report_id),
+        new_value={
+            "fund_code": fund.code,
+            "report_type": resolved_report_type,
+            "period_end": str(period_date),
+            "file_format": ext,
+            "idempotency_persisted": key is not None,
+        },
+    )
+    try:
+        db.commit()
+    except IntegrityError:
+        # 并发首提竞态：回滚后按 (user_id, key) 复读并走同 hash 重放，绝不二次建档。
+        logger.warning(
+            "集成上传建账唯一冲突（按幂等键复读）report_id=%s", report_id,
+            exc_info=True,
+        )
+        db.rollback()
+        _remove_uploaded_file(dest)
+        if key is None:
+            raise _upload_error(500, "UPLOAD_FAILED", "上传失败，请重试") from None
+        existing = integration_idempotency.find_idempotent_upload(
+            db, user_id=user.id, key=key, file_sha256=file_sha256,
+        )
+        if existing is None:
+            raise _upload_error(500, "UPLOAD_FAILED", "上传失败，请重试") from None
+        existing_report = require_report_access(db, user, str(existing.report_id))
+        return _schedule_singleflight_response(
+            db, existing_report, existing.task_id, replay=True,
+        )
+
+    if key is not None:
+        return _schedule_singleflight_response(
+            db, report, session_id, replay=False, compensate_dest=dest,
+        )
+    return _schedule_unkeyed_response(db, user, report, session_id, dest)
+
+
+async def upload_and_audit(
+    db: Session,
+    user: User,
+    *,
+    upload: UploadFile,
+    idempotency_key: str | None = None,
+    fund_code: str | None = None,
+    report_type: str | None = None,
+    period_end: str | None = None,
+) -> dict[str, Any]:
+    """端点 #2 路由入口（必须 async：调度协程要挂在运行中的事件循环）。"""
+    return await upload_and_audit_stream(
+        db,
+        user,
+        upload=upload,
+        idempotency_key=idempotency_key,
+        fund_code=fund_code,
+        report_type=report_type,
+        period_end=period_end,
+    )

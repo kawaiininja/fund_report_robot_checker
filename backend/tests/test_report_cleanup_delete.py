@@ -17,10 +17,12 @@ import uuid
 
 from app.models.models import (
     AuditIssue,
+    AuditSession,
     AuditSkill,
     AuditSkillRun,
     AuditSkillVersion,
     AuditTask,
+    IntegrationUploadIdempotency,
     Report,
     RuleExecutionLog,
 )
@@ -146,3 +148,38 @@ def test_clear_all_with_skill_runs(db):
     assert kept and all(
         row.report_id is None and row.issue_id is None for row in kept
     )
+
+
+# ---------------------------------------------------------------------------
+# Phase 1b Task 2：新增 integration_upload_idempotency 对 report / audit_session
+# 的 FK 为 NO ACTION，删除顺序必须幂等行先于 AuditSession。
+# ---------------------------------------------------------------------------
+
+
+def _report_with_idempotency(db, user):
+    report = seed_report(db, seed_fund(db, code=uuid.uuid4().hex[:6]))
+    session = AuditSession(report_id=report.id, operator=user.id)
+    db.add(session)
+    db.flush()
+    db.add(IntegrationUploadIdempotency(
+        user_id=user.id, idempotency_key=uuid.uuid4().hex, file_sha256="b" * 64,
+        report_id=report.id, task_id=session.id, dispatch_state="pending",
+    ))
+    db.commit()
+    return report
+
+
+def test_delete_report_removes_idempotency_before_session(db, api_key_client):
+    from app.services.report_cleanup import delete_single_report
+    report = _report_with_idempotency(db, api_key_client.user)
+    delete_single_report(db, str(report.id), api_key_client.user)
+    assert db.get(Report, report.id) is None
+    assert db.query(IntegrationUploadIdempotency).count() == 0
+
+
+def test_clear_all_removes_idempotency_before_session(db, api_key_client):
+    from app.services.report_cleanup import clear_all_reports_and_issues
+    _report_with_idempotency(db, api_key_client.user)
+    clear_all_reports_and_issues(db, api_key_client.user)
+    assert db.query(IntegrationUploadIdempotency).count() == 0
+    assert db.query(Report).count() == 0

@@ -1,12 +1,13 @@
-"""精简版集成网关（Phase 1a 最小切片）。
+"""精简版集成网关（Phase 1a 最小切片 + Phase 1b 扩展）。
 
 Phase 1a Task 6：health；Task 7：外部回写端点 #11 与集成重跑端点 #3。
+Phase 1b Task 1：端点 #4 任务状态；Task 2：端点 #2 幂等上传并异步审核。
 Phase 1b 扩展 health 字段并新增其余端点；禁止再注册第二条 health。
 """
 
 import logging
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from sqlalchemy.orm import Session
 
 from ..core.config import settings
@@ -19,7 +20,7 @@ from ..services import audit_pipeline
 from ..services.audit_logger import log_action
 from ..services.external_issue_writer import ConcurrentWriteError, write_external_issues
 from ..services.integration_http import IntegrationAPIRoute, integration_error, integration_ok
-from ..services.integration_service import get_task_status
+from ..services.integration_service import get_task_status, upload_and_audit
 from .tasks import fail_task, init_task
 
 logger = logging.getLogger(__name__)
@@ -44,6 +45,33 @@ async def integration_task_status(
 ):
     """端点 #4：任务状态（Redis 优先，键缺失降级 AuditSession 持久化推导）。"""
     return integration_ok(get_task_status(db, current_user, task_id))
+
+
+@router.post("/reports/upload-and-audit")
+async def integration_upload_and_audit(
+    file: UploadFile = File(...),
+    idempotency_key: str | None = Form(None),
+    fund_code: str | None = Form(None),
+    report_type: str | None = Form(None),
+    period_end: str | None = Form(None),
+    current_user: User = Depends(require_scope("reports:audit")),
+    db: Session = Depends(get_db),
+):
+    """端点 #2：数据库幂等上传并触发真实异步提取 + 审核。
+
+    必须 async def：调度协程（单飞/无 key 提取）要挂在运行中的事件循环上，
+    禁止 asyncio.to_thread。
+    """
+    result = await upload_and_audit(
+        db,
+        current_user,
+        upload=file,
+        idempotency_key=idempotency_key,
+        fund_code=fund_code,
+        report_type=report_type,
+        period_end=period_end,
+    )
+    return integration_ok(result)
 
 
 @router.post("/reports/{report_id}/external-issues")

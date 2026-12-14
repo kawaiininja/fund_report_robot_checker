@@ -12,6 +12,7 @@ from ..models.models import (
     AuditSession,
     AuditSkillRun,
     AuditTask,
+    IntegrationUploadIdempotency,
     RobotChatMessage,
     ExtractedBasicInfo,
     ExtractedFinancialIndicator,
@@ -170,6 +171,12 @@ def delete_single_report(
             ExtractedShareChange.report_id == rid,
         ).delete(synchronize_session=False)
 
+        # 3.5 删除集成上传幂等行（integration_upload_idempotency 对 report /
+        #     audit_session 均为 NO ACTION 约束，必须早于第 4 步删 AuditSession）
+        db.query(IntegrationUploadIdempotency).filter(
+            IntegrationUploadIdempotency.report_id == rid,
+        ).delete(synchronize_session=False)
+
         # 4. 删除审核会话及聊天记录
         sessions = db.query(AuditSession).filter(
             AuditSession.report_id == rid,
@@ -194,8 +201,9 @@ def delete_single_report(
             {"parent_version_id": None}, synchronize_session=False,
         )
 
-        # 7. 删除报告记录
-        db.query(Report).filter(Report.id == rid).delete(synchronize_session=False)
+        # 7. 删除报告记录（默认同步策略会把身份映射中的实例标记为已删除，
+        #    调用方在 commit 后读取 report.id 时不会触发 ObjectDeletedError）
+        db.query(Report).filter(Report.id == rid).delete()
 
         log_action(
             db,
@@ -256,6 +264,8 @@ def clear_all_reports_and_issues(
 
         db.query(AuditIssue).delete(synchronize_session=False)
         db.query(AuditSkillRun).delete(synchronize_session=False)  # Channel L 台账，NO ACTION 约束
+        # 幂等行对 audit_session / report 为 NO ACTION 约束，必须先清空再删会话
+        db.query(IntegrationUploadIdempotency).delete(synchronize_session=False)
         db.query(AuditSession).delete(synchronize_session=False)
         db.query(ExtractedBasicInfo).delete(synchronize_session=False)
         db.query(ExtractedFinancialIndicator).delete(synchronize_session=False)

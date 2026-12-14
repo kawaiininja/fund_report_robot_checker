@@ -24,14 +24,18 @@ class _FakeQuery:
 
 
 class _FakeSession:
-    """按查询的模型分别返回 report 行 / audit_session 行"""
+    """按查询的模型分别返回 report 行 / audit_session 行 / 幂等行"""
 
-    def __init__(self, report_rows, session_rows):
+    def __init__(self, report_rows, session_rows, idempotency_rows=()):
         self._report_rows = report_rows
         self._session_rows = session_rows
+        self._idempotency_rows = idempotency_rows
         self.closed = False
 
     def query(self, *entities):
+        class_names = {getattr(e, "__name__", None) for e in entities}
+        if "IntegrationUploadIdempotency" in class_names:
+            return _FakeQuery(self._idempotency_rows)
         names = {getattr(e, "name", None) for e in entities}
         # db.query(Report.id, Report.status) → 两个标量列
         if "id" in names and "status" in names:
@@ -42,10 +46,10 @@ class _FakeSession:
         self.closed = True
 
 
-def _patch_db(monkeypatch, report_rows, session_rows=()):
+def _patch_db(monkeypatch, report_rows, session_rows=(), idempotency_rows=()):
     import app.core.database as database
 
-    session = _FakeSession(report_rows, session_rows)
+    session = _FakeSession(report_rows, session_rows, idempotency_rows)
     monkeypatch.setattr(database, "SessionLocal", lambda: session)
     return session
 

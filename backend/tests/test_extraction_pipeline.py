@@ -3,6 +3,7 @@
 import pytest
 from types import SimpleNamespace
 
+from app.services import extraction_pipeline
 from app.services.extraction_pipeline import _structured_from_sections
 
 
@@ -47,3 +48,57 @@ class TestStructuredFromSections:
         result = _structured_from_sections(data)
         assert isinstance(result, SimpleNamespace)
         assert isinstance(result.sections[0], SimpleNamespace)
+
+
+# ---------------------------------------------------------------------------
+# Phase 1b Task 2：run_extraction_pipeline 幂等身份透传与旧 2 参 body 兼容
+# ---------------------------------------------------------------------------
+
+
+async def test_run_extraction_pipeline_keeps_two_arg_body_compat(monkeypatch):
+    """无 session/operator 时必须仍以 2 个位置参数调用旧 body（既有 monkeypatch 契约）。"""
+    captured = {}
+
+    async def fake_body(task_id, report_id):
+        captured["call"] = (task_id, report_id)
+        return None
+
+    monkeypatch.setattr(extraction_pipeline, "_run_extraction_pipeline_body", fake_body)
+
+    await extraction_pipeline.run_extraction_pipeline("task-1", "report-1")
+
+    assert captured["call"] == ("task-1", "report-1")
+
+
+async def test_run_extraction_pipeline_forwards_singleflight_identity(monkeypatch):
+    """携带幂等身份时，body 收到 session_id/operator_id，审核复用同一会话。"""
+    captured = {}
+
+    async def fake_body(task_id, report_id, *, session_id=None, operator_id=None):
+        captured["body"] = {
+            "task_id": task_id, "report_id": report_id,
+            "session_id": session_id, "operator_id": operator_id,
+        }
+        return "session-1"
+
+    async def fake_audit(task_id, report_id, session_id, **kwargs):
+        captured["audit"] = {
+            "task_id": task_id, "report_id": report_id, "session_id": session_id,
+            "kwargs": kwargs,
+        }
+
+    monkeypatch.setattr(extraction_pipeline, "_run_extraction_pipeline_body", fake_body)
+    monkeypatch.setattr(extraction_pipeline, "run_audit_pipeline", fake_audit)
+
+    await extraction_pipeline.run_extraction_pipeline(
+        "task-1", "report-1", session_id="session-1", operator_id="operator-1"
+    )
+
+    assert captured["body"] == {
+        "task_id": "task-1", "report_id": "report-1",
+        "session_id": "session-1", "operator_id": "operator-1",
+    }
+    assert captured["audit"] == {
+        "task_id": "task-1", "report_id": "report-1", "session_id": "session-1",
+        "kwargs": {"audit_only": True},
+    }
