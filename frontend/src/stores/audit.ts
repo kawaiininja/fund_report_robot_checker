@@ -66,6 +66,9 @@ type ErrorSource = 'report' | 'content' | 'issues' | 'audit' | 'issue-action' | 
 /** 加载结果：调用方据此判断成败（错误仍按既有 setError/issuesError 语义暴露） */
 export type LoadOutcome = { ok: true } | { ok: false; error: unknown }
 
+/** 单份报告的审核终态：被取代的轮询不写共享状态，但必须留下该报告自己的结局 */
+export type AuditOutcome = { status: 'completed' | 'failed'; error: string | null }
+
 export const useAuditStore = defineStore('audit', () => {
   // 报告数据
   const report = ref<Report | null>(null)
@@ -86,6 +89,7 @@ export const useAuditStore = defineStore('audit', () => {
   const auditStages = ref<AuditStage[]>([])
   const auditProgress = ref(0)
   const auditReportId = ref<string | null>(null)
+  const auditOutcomes = ref<Record<string, AuditOutcome>>({})
 
   // 审文对话
   const robotSessionId = ref<string | null>(null)
@@ -198,8 +202,16 @@ export const useAuditStore = defineStore('audit', () => {
     }
   }
 
+  function recordAuditOutcome(reportId: string, outcome: AuditOutcome | null) {
+    const next = { ...auditOutcomes.value }
+    if (outcome) next[reportId] = outcome
+    else delete next[reportId]
+    auditOutcomes.value = next
+  }
+
   async function startAudit(reportId: string) {
     auditReportId.value = reportId
+    recordAuditOutcome(reportId, null)
     auditRunning.value = true
     auditProgress.value = 0
     auditStages.value = [
@@ -215,32 +227,40 @@ export const useAuditStore = defineStore('audit', () => {
       void useAppStore().refreshAuditingCount()
 
       // 开始轮询进度
-      _pollProgress(reportId)
+      _pollProgress(reportId, result.task_id)
     } catch (e: any) {
       setError('audit', e.message || '触发审核失败')
       auditRunning.value = false
     }
   }
 
-  async function _pollProgress(reportId: string) {
-    if (!auditTaskId.value) return
+  async function _pollProgress(reportId: string, taskId: string) {
+    if (!taskId) return
 
-    // 轮询链只允许绑定当前活动报告：以旧 rid 调 loadReport 会把旧报告重新登记为加载目标，
-    // 因此报告被取代后整条链停止，不写任何共享状态。
+    // 链在被取代后继续跑（切回本报告时才能恢复实时进度），但共享状态写入一律以「本报告仍是活动报告」为门：
+    // 以旧 rid 调 loadReport 会把旧报告重新登记为加载目标。终态按报告记录，供工作台反映该报告自己的结局。
+    // taskId 随链固定：全局 auditTaskId 是单槽，另一份报告开始审核会改写它。
     const superseded = () => activeReportId !== null && activeReportId !== reportId
 
     const poll = async () => {
-      if (superseded()) return
       try {
-        const data = await getTaskProgress(auditTaskId.value!)
+        const data = await getTaskProgress(taskId)
+        const terminal = data.status === 'completed' || data.status === 'failed'
+        if (terminal) {
+          recordAuditOutcome(reportId, {
+            status: data.status,
+            error: data.status === 'failed' ? data.error || '审核失败' : null,
+          })
+          void useAppStore().refreshAuditingCount()
+        }
         if (superseded()) return
+
         auditProgress.value = data.stages
           ? data.stages.reduce((sum: number, s: any) => sum + (s.progress || 0), 0) / data.stages.length
           : 0
 
         if (data.status === 'completed') {
           auditRunning.value = false
-          void useAppStore().refreshAuditingCount()
           await loadReport(reportId)
           if (superseded()) return
           await loadIssues(reportId)
@@ -249,7 +269,6 @@ export const useAuditStore = defineStore('audit', () => {
           return
         } else if (data.status === 'failed') {
           auditRunning.value = false
-          void useAppStore().refreshAuditingCount()
           setError('audit', data.error || '审核失败')
           return
         }
@@ -562,6 +581,7 @@ export const useAuditStore = defineStore('audit', () => {
     auditStages.value = []
     auditProgress.value = 0
     auditReportId.value = null
+    auditOutcomes.value = {}
     robotSessionId.value = null
     robotMessages.value = []
     robotPanelIssueStats.value = null
@@ -591,6 +611,7 @@ export const useAuditStore = defineStore('audit', () => {
     auditStages,
     auditProgress,
     auditReportId,
+    auditOutcomes,
     robotSessionId,
     robotMessages,
     robotLoading,

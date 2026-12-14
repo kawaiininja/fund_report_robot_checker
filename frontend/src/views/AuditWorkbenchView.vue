@@ -38,7 +38,7 @@ const {
   currentFilter, filteredUfaReconciliations, textChecks, ufaSummary, ufaFields,
   comparisonError, currentError, crossError, crossNoPrevious,
   // 计算属性
-  auditRunning, auditProgress,
+  auditRunning, auditProgress, auditError,
   auditPanelModel, compareTabState, currentTabState, crossTabState, issuesTabState, textTabState,
   issueStats, reportTitle, structuredData, flatTree, groupedUfaFields,
   // 方法
@@ -363,6 +363,7 @@ function crossReconTagTone(row: { status?: string | null; severity?: string | nu
               </div>
             </template>
             <div v-else class="conclusion-empty">暂无审核结论，点击「让审文审核」开始审核</div>
+            <div v-if="auditError" class="conclusion-audit-error">{{ auditError }}</div>
           </div>
         </div>
       </transition>
@@ -1061,6 +1062,7 @@ function crossReconTagTone(row: { status?: string | null; severity?: string | nu
   color: var(--text-main);
 }
 .conclusion-empty { color: var(--text-sub); }
+.conclusion-audit-error { color: var(--danger); }
 
 .issue-stats { display: flex; gap: 6px; padding: 0 12px 12px; border-bottom: 1px solid var(--border); margin-bottom: 0; }
 .issue-stat-item { flex: 1; text-align: center; padding: 8px; border-radius: 6px; background: var(--bg-base); }
