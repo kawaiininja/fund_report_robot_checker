@@ -95,6 +95,9 @@ dump.rdb
 
 # ===== 项目运行输出 =====
 output/
+# backend/src/fund_extractor/output/ 是被核心模块导入的源码包，不是运行产物。
+!backend/src/fund_extractor/output/
+!backend/src/fund_extractor/output/*.py
 
 # ===== Alembic 生成缓存 =====
 backend/alembic/__pycache__/
