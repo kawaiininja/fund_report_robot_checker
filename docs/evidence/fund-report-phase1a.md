@@ -167,3 +167,50 @@ final fix HEAD: `324fec053748538eb19b88ec4008c81e5d025be0`（修复代码+新增
 ```
 
 - 全量双排除（同 §3.3 命令，在 fix HEAD 复跑）：退出码 **0**，`1810 passed, 14 skipped, 2 deselected, 4 warnings in 280.91s (0:04:40)`。1810 = 原 1807 + 本轮新增 3 条；2 deselected 仍为两条已登记既有失败（未修改）。
+
+## 7. 独立评审修复波（2026-12-14）
+
+- **触发**：Owner 要求对整支做独立对抗性评审（评审稿：文档仓 `HuaAnWork-Desktop/docs/superpowers/plans/2026-12-14-fund-report-phase1a-code-review.md`，判 `With fixes` 0 Critical / 7 Important / 19 Minor）。Kimi 据评审修订，控制器独立复核后 Owner 裁定：① 提交修复波 ② FR-I7 源码包纳管 ③ 集成方式待定（**未授权 push/PR/合并**）。
+- **修复提交**：`852c77e`（`fix: address phase1a independent code review findings`，20 文件 +475/−24：产品 + 测试 + AGENTS.md 债 #6）；**FR-I7 纳管提交**：`6f73ffe`（`fix: track fund_extractor output source package`，5 文件 +676：`.gitignore` 负向模式 + `backend/src/fund_extractor/output/` 四个源码模块）。证据定稿为本独立 docs 提交（Git SHA 内容寻址，同一文件无法声明自身所在提交 SHA，沿用 §6 拆分惯例）。
+- **回归锚定**：下列回执运行于修复工作树，其内容与 `852c77e` + `6f73ffe` 合树逐字节一致（源码包测试时已在盘、彼时未跟踪，现纳管于 `6f73ffe`）；4 个既有 PDF 删除全程未暂存/未提交。
+
+### 7.1 发现处置
+
+| 编号 | 处置 |
+| --- | --- |
+| FR-I1（限流 Lua 真实执行覆盖） | **Owner 裁定延后**（AGENTS.md 债 #6：无新增依赖、纯 Python fake；不用源码文本断言冒充验证）。`test_auth.py` 未碰 |
+| FR-I2（禁用词偏移） | 已修：偏移往返 / 守卫失败省略 / 50 字边界参数化 + 置信度断言 |
+| FR-I3（孤儿 AuditSession） | 已修：`integration.py` except 分支 `db.delete(session)` + 测试 `count()==0` |
+| FR-I4（包络） | 已修：`integration_http.py` catch-all → `INTERNAL_ERROR`，测试断言不泄漏敏感 detail |
+| FR-I5（双计） | 已修：`resolved_row_ids` 去重 + 新建行登记双索引；keyed/unkeyed twin 测试 |
+| FR-I6（提取路径 JSON carry-over） | 已修：`extraction_pipeline.py` 镜像 3 键 carry-over + 提取路径 JSON 保留测试（此前缺失覆盖） |
+| FR-I7（gitignore 误忽略源码包） | 已修：负向模式 + 四源码模块纳管（`git ls-files` 由 0 → 4） |
+| Minor | 10 项已修（M1/M3/M4/M5/M10/M11/M14/M15/M16/M18）；9 项延 Phase 1b（M2/M6/M7/M8/M9/M12/M13/M17/M19，低影响/防御性/既有/死代码） |
+
+### 7.2 回归回执（控制器亲跑，`backend/` 下）
+
+- 聚焦 13 文件（全部 touched + 相邻 `test_extraction_pipeline`/`test_audit_pipeline_c_gate`/`test_persist_pipeline_issues`/`test_text_auditor_snapshot`/`test_channel_l_runtime_filter`）：
+
+```bash
+.venv/bin/python -m pytest tests/test_phase1a_api_keys.py tests/test_phase1a_api_key_model.py \
+  tests/test_phase1a_config.py tests/test_phase1a_banned_words.py tests/test_phase1a_integration_audit.py \
+  tests/test_phase1a_external_issue_writer.py tests/test_phase1a_quote_gate.py tests/test_phase1a_zero_llm_pipeline.py \
+  tests/test_channel_l_runtime_filter.py tests/test_extraction_pipeline.py tests/test_audit_pipeline_c_gate.py \
+  tests/test_persist_pipeline_issues.py tests/test_text_auditor_snapshot.py -q --tb=short
+```
+
+退出码 **0**，`241 passed, 4 warnings in 44.25s`。
+
+- 全量双排除（同 §3.3 命令）：
+
+```bash
+.venv/bin/python -m pytest -k "not test_reports_router_line_count_reduced and not test_detail_followup_without_marker_falls_through" -q --tb=short
+```
+
+退出码 **0**，`1839 passed, 14 skipped, 2 deselected, 4 warnings in 278.87s (0:04:38)`。`1810 → 1839 = +29` 新测试，**0 新增回归**；2 deselected 仍为两条已登记既有失败（未修改、未 patch）。跨切面 config bool 由"未知→False"改"未知→raise"未破坏任何套件。4 warnings 为既有项目警告（httpx/crypt/Pydantic v2 deprecation）。
+
+### 7.3 边界
+
+- 未跑真机 50 页基线 / 真 PG `FOR UPDATE` 互斥（本轮纯回归；沿用 §2/§6 既有真机回执，延 Phase 1b）。
+- 未对 Kimi 新测试做变异复跑（§6 修复波 3 测试已由独立评审 E 席变异证实非空泛）；本轮以"读逐条断言 + 全量绿"为据。
+- 集成方式待定：本支仅本地提交，**未 push / 未建 PR / 未合并**。
