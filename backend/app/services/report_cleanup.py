@@ -4,6 +4,7 @@ import logging
 
 from fastapi import HTTPException
 from sqlalchemy import or_
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from ..models.models import (
@@ -26,6 +27,7 @@ from ..models.models import (
     UFAFieldValue,
     User,
 )
+from . import integration_idempotency
 from .audit_logger import log_action
 
 logger = logging.getLogger(__name__)
@@ -94,6 +96,14 @@ def delete_single_report(
 
     report_title = f"{report.fund.code if report.fund else ''} {report.fund.name if report.fund else ''}"
     logger.info("开始删除报告: %s (id=%s)", report_title, report_id)
+
+    # 删任何子表之前先 try 报告级租约：在途流水线持锁时立即 409，绝不阻塞等待
+    # （同步删除 + 无 lock_timeout 会冻结单 worker 事件循环）。
+    lease = integration_idempotency.try_acquire_report_lease(
+        str(rid), bind=db.get_bind(),
+    )
+    if lease is None:
+        raise integration_idempotency.report_busy_error()
 
     try:
         # 0. 解除规则执行日志的外键引用（rule_execution_log 的 report_id /
@@ -172,7 +182,16 @@ def delete_single_report(
         ).delete(synchronize_session=False)
 
         # 3.5 删除集成上传幂等行（integration_upload_idempotency 对 report /
-        #     audit_session 均为 NO ACTION 约束，必须早于第 4 步删 AuditSession）
+        #     audit_session 均为 NO ACTION 约束，必须早于第 4 步删 AuditSession）。
+        #     先 FOR UPDATE NOWAIT 探锁：在途单飞持同一行锁时立即 409，绝不等待。
+        try:
+            db.query(IntegrationUploadIdempotency).filter(
+                IntegrationUploadIdempotency.report_id == rid,
+            ).with_for_update(nowait=True).all()
+        except OperationalError as exc:
+            if integration_idempotency._lock_not_available(exc):
+                raise integration_idempotency.report_busy_error() from exc
+            raise
         db.query(IntegrationUploadIdempotency).filter(
             IntegrationUploadIdempotency.report_id == rid,
         ).delete(synchronize_session=False)
@@ -230,6 +249,9 @@ def delete_single_report(
                 "issues": deleted_issues,
             },
         }
+    except HTTPException:
+        db.rollback()
+        raise
     except Exception as e:
         db.rollback()
         logger.error("删除报告失败 %s: %s", report_id, e, exc_info=True)
@@ -237,6 +259,8 @@ def delete_single_report(
             status_code=500,
             detail={"code": "DELETE_REPORT_FAILED", "message": f"删除报告失败：{e}"},
         ) from e
+    finally:
+        lease.release()
 
 
 def clear_all_reports_and_issues(

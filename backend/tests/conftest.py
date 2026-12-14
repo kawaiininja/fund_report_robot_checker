@@ -116,6 +116,18 @@ def _clean_tables():
         conn.commit()
 
 
+@pytest.fixture(autouse=True)
+def _reset_report_execution_state():
+    """报告级租约/单飞注册表是进程内状态，必须逐用例隔离，避免跨用例假 REPORT_BUSY。"""
+    from app.services import integration_idempotency
+
+    integration_idempotency._IN_FLIGHT_IDEMPOTENT_REPORTS.clear()
+    integration_idempotency._REPORT_LEASES.clear()
+    yield
+    integration_idempotency._IN_FLIGHT_IDEMPOTENT_REPORTS.clear()
+    integration_idempotency._REPORT_LEASES.clear()
+
+
 @pytest.fixture()
 def db():
     """数据库会话"""

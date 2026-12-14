@@ -45,6 +45,10 @@ class _FakeSession:
     def close(self):
         self.closed = True
 
+    def get_bind(self):
+        from tests.conftest import _test_engine
+        return _test_engine
+
 
 def _patch_db(monkeypatch, report_rows, session_rows=(), idempotency_rows=()):
     import app.core.database as database

@@ -32,6 +32,7 @@ from ..models.models import (
 from ..schemas.report import AuditRequest, ReportOut, ReportListOut, ReportContentOut, CurrentAuditingOut
 from ..schemas.issue import IssueOut, IssueListOut
 from ..routers.tasks import update_task_progress, complete_task, fail_task, init_task
+from ..services import integration_idempotency
 from ..services.audit_logger import log_action
 from ..services.audit_pipeline import run_audit_pipeline
 from ..services.export import (
@@ -586,29 +587,39 @@ async def trigger_audit(
     if r.status == "审核中" and not (body and body.force_rerun):
         raise HTTPException(status_code=409, detail={"code": "AUDIT_IN_PROGRESS", "message": "审核正在进行中"})
 
-    task_id = str(uuid.uuid4())
+    # 报告级执行租约：与集成 #3 / 幂等单飞 / 启动恢复 / 删除共用同一把锁，
+    # force_rerun 只绕过 status 门禁，绝不绕过在途执行互斥。
+    lease = integration_idempotency.acquire_execution_lease(str(r.id), bind=db.get_bind())
+    handed_off = False
+    try:
+        task_id = str(uuid.uuid4())
 
-    r.status = "审核中"
-    db.commit()
+        r.status = "审核中"
+        db.commit()
 
-    session = AuditSession(
-        report_id=r.id,
-        operator=current_user.id,
-    )
-    db.add(session)
-
-    log_action(db, user_id=current_user.id, action="trigger_audit", target_type="report",
-               target_id=str(r.id), ip_address=request.client.host if request else None)
-
-    db.commit()
-    db.refresh(session)
-
-    audit_body = body or AuditRequest()
-    if background_tasks:
-        background_tasks.add_task(
-            run_audit_pipeline, task_id, report_id, str(session.id),
-            audit_body.force_rerun, audit_body.rule_scope, audit_body.llm_review,
+        session = AuditSession(
+            report_id=r.id,
+            operator=current_user.id,
         )
+        db.add(session)
+
+        log_action(db, user_id=current_user.id, action="trigger_audit", target_type="report",
+                   target_id=str(r.id), ip_address=request.client.host if request else None)
+
+        db.commit()
+        db.refresh(session)
+
+        audit_body = body or AuditRequest()
+        if background_tasks:
+            background_tasks.add_task(
+                integration_idempotency.run_with_report_lease, lease, run_audit_pipeline,
+                task_id, report_id, str(session.id),
+                audit_body.force_rerun, audit_body.rule_scope, audit_body.llm_review,
+            )
+            handed_off = True
+    finally:
+        if not handed_off:
+            lease.release()
 
     return {
         "task_id": task_id,

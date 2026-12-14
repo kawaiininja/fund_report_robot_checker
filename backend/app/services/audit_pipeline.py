@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 
 from ..core.config import settings
 from ..models.models import AuditSession, AuditSkill, AuditSkillVersion, Report, Rule
+from . import integration_idempotency
 from .pipeline_c_l import apply_quote_gate, compose_audit_verdict, should_persist_after_review
 from .result_aggregator import persist_pipeline_issues
 from .scanner import update_scan_log_stage
@@ -1046,9 +1047,8 @@ async def run_audit_pipeline(
 
 
 # ---- 集成 / 后台重跑调度（Phase 1a Task 7）----
-# 供路由器与 Phase 1b integration_service / mcp_tools 共用；模块级集合持引用
-# 防 asyncio 对悬空 Task 的 GC 回收。
-_BACKGROUND_TASKS: set[asyncio.Task] = set()
+# 供路由器与 Phase 1b integration_service / mcp_tools 共用；强引用集合单一归属
+# 于 integration_idempotency._BACKGROUND_TASKS（N-8），本模块不再自持一份。
 
 
 def _ensure_report_not_auditing(report_id: str) -> None:
@@ -1082,17 +1082,19 @@ async def _run_scheduled_audit(
     rule_scope: str | None,
     llm_review: bool,
     audit_only: bool,
+    lease=None,
 ) -> None:
     try:
-        await run_audit_pipeline(
-            task_id,
-            report_id,
-            session_id,
-            force_rerun,
-            rule_scope,
-            llm_review,
-            audit_only,
-        )
+        async with integration_idempotency._PIPELINE_SLOT_SEMAPHORE:
+            await run_audit_pipeline(
+                task_id,
+                report_id,
+                session_id,
+                force_rerun,
+                rule_scope,
+                llm_review,
+                audit_only,
+            )
     except Exception as exc:  # noqa: BLE001 — 后台任务不得静默失败
         logger.error(
             "[Pipeline] 后台审核任务异常 task_id=%s report_id=%s err=%s",
@@ -1107,6 +1109,9 @@ async def _run_scheduled_audit(
                 "[Pipeline] 后台任务失败状态写入 Redis 失败 task_id=%s", task_id, exc_info=True,
             )
         _ensure_report_not_auditing(report_id)
+    finally:
+        if lease is not None:
+            lease.release()
 
 
 def schedule_audit_pipeline(
@@ -1118,13 +1123,16 @@ def schedule_audit_pipeline(
     rule_scope: str | None = None,
     llm_review: bool = True,
     audit_only: bool = False,
+    lease=None,
 ) -> asyncio.Task:
-    """以 asyncio.Task 调度审核流水线并返回（响应先于流水线完成返回）。"""
-    task = asyncio.get_running_loop().create_task(
+    """以 asyncio.Task 调度审核流水线并返回（响应先于流水线完成返回）。
+
+    `lease` 由请求路径取得（`acquire_execution_lease`），本协程负责释放；
+    强引用统一由 `integration_idempotency.spawn_background_task` 持有。
+    """
+    return integration_idempotency.spawn_background_task(
         _run_scheduled_audit(
-            task_id, report_id, session_id, force_rerun, rule_scope, llm_review, audit_only,
+            task_id, report_id, session_id, force_rerun, rule_scope, llm_review,
+            audit_only, lease,
         )
     )
-    _BACKGROUND_TASKS.add(task)
-    task.add_done_callback(_BACKGROUND_TASKS.discard)
-    return task

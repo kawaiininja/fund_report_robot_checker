@@ -115,12 +115,13 @@ async def run_extraction_pipeline(
 
 
 def _idempotency_owns_active_session(record, latest_session) -> bool:
-    """幂等行只在“最新审计会话 == 其 task_id”时拥有该报告的恢复权。"""
-    return (
-        record is not None
-        and latest_session is not None
-        and latest_session.id == record.task_id
-    )
+    """幂等行只在“最新审计会话 == 其 task_id”时拥有该报告的恢复权。
+
+    判定本体单一归属于 `integration_idempotency`（N-8），此处保留兼容入口。
+    """
+    from . import integration_idempotency
+
+    return integration_idempotency.idempotency_owns_active_session(record, latest_session)
 
 
 def _resolve_extraction_session(
@@ -150,10 +151,12 @@ async def resume_interrupted_pipelines() -> dict[str, int]:
     一次短批量查询（三态报告 + 每报告最新 AuditSession + 幂等行）后立即
     db.close()；幂等归属报告只走 `schedule_idempotent_pipeline`（pending 才
     入队，done 跳过），绝不落入旧随机 task_id 分支；每条报告让出事件循环，
-    不在 lifespan 循环内连续借锁连接。
+    不在 lifespan 循环内连续借锁连接。旧分支同样经统一强引用调度器 + 报告级
+    租约（try）入队，租约被占的报告直接跳过，绝不并发写同一报告。
     """
     from ..core.database import SessionLocal
     from ..models.models import IntegrationUploadIdempotency
+    from . import integration_idempotency
 
     db = SessionLocal()
     try:
@@ -167,11 +170,12 @@ async def resume_interrupted_pipelines() -> dict[str, int]:
         latest_session_by_report: dict[uuid.UUID, SimpleNamespace] = {}
         idempotency_by_report: dict[uuid.UUID, IntegrationUploadIdempotency] = {}
         if report_ids:
-            # 三态报告全部取最新会话（修正旧码只查 pending_audit 的范围）。
+            # 三态报告全部取最新会话（修正旧码只查 pending_audit 的范围）；
+            # 活跃会话优先 + 确定性 tie-breaker（started_at 是事务时间戳）。
             for report_id, session_id in (
                 db.query(AuditSession.report_id, AuditSession.id)
                 .filter(AuditSession.report_id.in_(report_ids))
-                .order_by(AuditSession.started_at.desc())
+                .order_by(*integration_idempotency.latest_session_ordering())
                 .all()
             ):
                 latest_session_by_report.setdefault(
@@ -183,6 +187,7 @@ async def resume_interrupted_pipelines() -> dict[str, int]:
                 .all()
             ):
                 idempotency_by_report[record.report_id] = record
+        bind = db.get_bind()
     finally:
         db.close()
 
@@ -200,25 +205,26 @@ async def resume_interrupted_pipelines() -> dict[str, int]:
         if record is not None and _idempotency_owns_active_session(record, latest_session):
             # 幂等拥有的报告（pending/done、scheduled/busy）都不进旧随机 task_id 分支。
             if record.dispatch_state == "pending":
-                from . import integration_idempotency
-
                 integration_idempotency.schedule_idempotent_pipeline(rid)
         elif status in ("待提取", "待审核"):
             task_id = str(uuid.uuid4())
             init_task(task_id)
-            asyncio.create_task(
-                run_extraction_pipeline(task_id=task_id, report_id=rid)
+            integration_idempotency.spawn_report_pipeline(
+                rid, run_extraction_pipeline, bind=bind,
+                kwargs={"task_id": task_id, "report_id": rid},
             )
         else:
             task_id = str(uuid.uuid4())
             init_task(task_id)
             if latest_session is not None:
-                asyncio.create_task(
-                    run_audit_with_limit(task_id, rid, str(latest_session.id))
+                integration_idempotency.spawn_report_pipeline(
+                    rid, run_audit_with_limit, bind=bind,
+                    args=(task_id, rid, str(latest_session.id)),
                 )
             else:
-                asyncio.create_task(
-                    run_extraction_pipeline(task_id=task_id, report_id=rid)
+                integration_idempotency.spawn_report_pipeline(
+                    rid, run_extraction_pipeline, bind=bind,
+                    kwargs={"task_id": task_id, "report_id": rid},
                 )
         await asyncio.sleep(0)
 

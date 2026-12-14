@@ -19,7 +19,13 @@ from unittest.mock import AsyncMock
 from app.core.llm_client import ZeroLlmModeEnabled
 from app.models.models import AuditIssue, AuditLog, AuditSession
 from app.schemas.integration import ExternalIssuesWriteRequest
-from app.services import audit_pipeline, integration_service, mcp_tools, memory_service
+from app.services import (
+    audit_pipeline,
+    integration_idempotency,
+    integration_service,
+    mcp_tools,
+    memory_service,
+)
 from app.services.mcp_tools import TOOL_REGISTRY
 from tests.conftest import seed_fund, seed_report
 
@@ -812,12 +818,18 @@ def test_trigger_audit_tool_runs_on_event_loop_and_shares_service(
         "task_id": str(session.id),
         "state": "审核中",
     }
-    assert scheduled == [{
+    assert len(scheduled) == 1
+    handed = dict(scheduled[0])
+    lease = handed.pop("lease")
+    assert handed == {
         "task_id": str(session.id),
         "report_id": str(report.id),
         "session_id": str(session.id),
         "force_rerun": False,
-    }]
+    }
+    # BE-1：请求路径取得的报告级租约必须移交给后台协程释放。
+    assert isinstance(lease, integration_idempotency.ReportLease)
+    assert lease.report_id == str(report.id)
     assert loops, "调度必须运行在事件循环上（asyncio.get_running_loop）"
     assert inited == [(str(session.id), {"report_id": str(report.id)})]
     db.refresh(report)

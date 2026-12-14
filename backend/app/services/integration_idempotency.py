@@ -1,23 +1,33 @@
 """集成上传持久幂等与提取/审核单飞执行（Phase 1b Task 2，FR-M19 / I-11 / I-12）。
 
 单一归属（plan-review N-8）：`_PIPELINE_SLOT_SEMAPHORE`、
-`_IN_FLIGHT_IDEMPOTENT_REPORTS`、`_BACKGROUND_TASKS`、本模块的 `SessionLocal`
-以及两个调度/认领函数全部定义在这里；`integration_service.py` 与
-`extraction_pipeline.py` 只通过模块属性调用，测试可 monkeypatch 本模块。
+`_IN_FLIGHT_IDEMPOTENT_REPORTS`、`_BACKGROUND_TASKS`、报告级执行租约
+（`REPORT_LEASE_NAMESPACE` / `ReportLease` / `try_acquire_report_lease` /
+`acquire_execution_lease`）、本模块的 `SessionLocal` 以及全部调度/认领函数
+都定义在这里；其它模块只通过模块属性调用，测试可 monkeypatch 本模块。
 
 契约：
 - `find_idempotent_upload`：未命中返回 None；同 key 同 hash 返回行（调用方
   自行执行 `require_report_access()`）；同 key 异 hash 抛 409
   `IDEMPOTENCY_CONFLICT`。
-- `dispatch_state` 只有 pending/done；"正在执行" 由 PG `FOR UPDATE NOWAIT`
-  行锁表示，不持久化 scheduled。
-- 单飞协程先占并发槽（同时覆盖提取与 audit_only 审核）再开锁连接，锁连接
-  峰值 ≤3；槽位耗尽时不得打开任何锁会话。
+- `dispatch_state` 只有 pending/done；"正在执行" 由报告级租约 + PG
+  `FOR UPDATE NOWAIT` 行锁表示，不持久化 scheduled。
+- 获取顺序固定：槽位 → 报告租约（try）→ 幂等行 FOR UPDATE NOWAIT。
+  **请求路径任何一步都不得阻塞等待**，取不到立即 409 `REPORT_BUSY`。
+- 租约在 PG 上是 `pg_try_advisory_lock(namespace, hashtext(report_id))`，由一条
+  专用连接持有，退出时显式 unlock。**不用报告行锁**：流水线业务会话会 UPDATE
+  `report.status`，把报告行锁持在另一条连接上会自死锁；advisory 与行锁互不干涉。
+- 非 PG（SQLite 测试）降级为**进程内** per-report 注册表 + try 语义。跨连接
+  互斥只由 `tests/test_phase1b_pg_report_lease.py` 的真实 PG 负例证明。
+- 单飞协程先占并发槽再借连接；每份在途报告占 1 条租约连接 + 1 条锁连接，
+  槽位上限 3 → 单飞锁连接峰值 ≤6；槽位耗尽时不得打开任何锁会话。
 """
 
 import asyncio
+import inspect
+import logging
 import uuid
-from typing import Literal
+from typing import Any, Callable, Literal
 
 from fastapi import HTTPException
 from sqlalchemy import text
@@ -25,7 +35,9 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from ..core.database import SessionLocal
-from ..models.models import IntegrationUploadIdempotency, Report
+from ..models.models import AuditSession, IntegrationUploadIdempotency, Report
+
+logger = logging.getLogger(__name__)
 
 ACTIVE_PIPELINE_STATUSES = {"待提取", "待审核", "审核中"}
 _PIPELINE_SLOT_SEMAPHORE = asyncio.Semaphore(3)
@@ -33,6 +45,205 @@ _IN_FLIGHT_IDEMPOTENT_REPORTS: set[str] = set()
 _BACKGROUND_TASKS: set[asyncio.Task] = set()
 
 IDEMPOTENCY_CONFLICT_MESSAGE = "相同幂等键对应了不同的文件内容"
+
+# 固定命名空间（ASCII "P1B1"），避免与其它 advisory 用途冲突。
+REPORT_LEASE_NAMESPACE = 0x50314231
+_REPORT_LEASES: set[str] = set()
+
+REPORT_BUSY_MESSAGE = "该报告正在执行提取或审核，请稍后再试"
+REPORT_SLOTS_FULL_MESSAGE = "系统执行槽位已满，请稍后再试"
+
+_LEASE_TRY_SQL = text("SELECT pg_try_advisory_lock(:ns, hashtext(:rid))")
+_LEASE_UNLOCK_SQL = text("SELECT pg_advisory_unlock(:ns, hashtext(:rid))")
+
+
+def report_busy_error(message: str = REPORT_BUSY_MESSAGE) -> HTTPException:
+    return HTTPException(
+        status_code=409, detail={"code": "REPORT_BUSY", "message": message},
+    )
+
+
+class ReportLease:
+    """报告级执行租约。`release()` 幂等；PG 侧必须显式 unlock。"""
+
+    def __init__(self, report_id: str, conn: Any | None = None):
+        self.report_id = report_id
+        self._conn = conn
+        self._released = False
+
+    def release(self) -> None:
+        if self._released:
+            return
+        self._released = True
+        if self._conn is None:
+            _REPORT_LEASES.discard(self.report_id)
+            return
+        try:
+            self._conn.execute(
+                _LEASE_UNLOCK_SQL,
+                {"ns": REPORT_LEASE_NAMESPACE, "rid": self.report_id},
+            )
+            self._conn.commit()
+        except Exception:
+            # 会话级 advisory 锁不随事务结束释放；unlock 失败必须丢弃连接，
+            # 否则锁随连接池复用泄漏，该报告将永久 REPORT_BUSY。
+            logger.warning(
+                "报告租约释放失败，丢弃连接 report_id=%s", self.report_id, exc_info=True,
+            )
+            try:
+                self._conn.invalidate()
+            except Exception:
+                logger.warning(
+                    "报告租约连接丢弃失败 report_id=%s", self.report_id, exc_info=True,
+                )
+        finally:
+            self._conn.close()
+
+
+def try_acquire_report_lease(report_id: str, *, bind: Any) -> ReportLease | None:
+    """try 语义、永不等待：取不到立即返回 None（非 PG 为进程内降级）。"""
+    rid = str(report_id)
+    if bind.dialect.name != "postgresql":
+        if rid in _REPORT_LEASES:
+            return None
+        _REPORT_LEASES.add(rid)
+        return ReportLease(rid)
+    conn = bind.connect()
+    try:
+        acquired = conn.execute(
+            _LEASE_TRY_SQL, {"ns": REPORT_LEASE_NAMESPACE, "rid": rid},
+        ).scalar()
+        # 会话级 advisory 锁跨 commit 保留；提交以结束事务，避免 idle-in-transaction。
+        conn.commit()
+    except BaseException:
+        conn.close()
+        raise
+    if not acquired:
+        conn.close()
+        return None
+    return ReportLease(rid, conn)
+
+
+def acquire_execution_lease(report_id: str, *, bind: Any) -> ReportLease:
+    """请求路径统一门禁：槽位 try → 报告租约 try；取不到立即 409，绝不等待。"""
+    # 槽位只做非阻塞准入探测（asyncio.Semaphore 无同步 try_acquire）；真正的
+    # 并发上限由后台协程的 `async with _PIPELINE_SLOT_SEMAPHORE` 强制。
+    if _PIPELINE_SLOT_SEMAPHORE.locked():
+        raise report_busy_error(REPORT_SLOTS_FULL_MESSAGE)
+    lease = try_acquire_report_lease(report_id, bind=bind)
+    if lease is None:
+        raise report_busy_error()
+    return lease
+
+
+def latest_session_ordering() -> tuple:
+    """最新会话排序：活跃会话优先 → started_at desc → id desc。
+
+    `started_at` 是 `server_default=func.now()`＝事务时间戳，同事务必同值，
+    因此必须有确定性 tie-breaker，否则并列裁决不确定。
+    """
+    return (
+        AuditSession.completed_at.is_(None).desc(),
+        AuditSession.started_at.desc(),
+        AuditSession.id.desc(),
+    )
+
+
+def idempotency_owns_active_session(record, latest_session) -> bool:
+    """幂等行只在“最新审计会话 == 其 task_id”时拥有该报告的执行/恢复权。"""
+    return (
+        record is not None
+        and latest_session is not None
+        and latest_session.id == record.task_id
+    )
+
+
+def spawn_background_task(coro) -> asyncio.Task:
+    """统一强引用调度器：所有后台流水线任务经此创建，防悬空 Task 被 GC。"""
+    try:
+        task = asyncio.get_running_loop().create_task(coro)
+    except BaseException:
+        coro.close()
+        raise
+    _BACKGROUND_TASKS.add(task)
+    task.add_done_callback(_BACKGROUND_TASKS.discard)
+    return task
+
+
+async def run_with_report_lease(lease: ReportLease, runner: Callable, *args, **kwargs) -> None:
+    """BackgroundTasks 适配：请求路径取得租约，执行完毕（含异常）后释放。"""
+    try:
+        result = runner(*args, **kwargs)
+        # runner 可能是同步 callable（BackgroundTasks 契约），只 await 真正的 awaitable。
+        if inspect.isawaitable(result):
+            await result
+    finally:
+        lease.release()
+
+
+def _consume_pipeline_exception(report_id: str, exc: BaseException) -> None:
+    """后台任务异常必须被消费：日志 + 任务失败态 + 回滚报告状态。"""
+    logger.error(
+        "[Idempotency] 后台流水线异常 report_id=%s err=%s", report_id, exc, exc_info=exc,
+    )
+    task_id = None
+    db = SessionLocal()
+    try:
+        rid = uuid.UUID(str(report_id))
+        record = (
+            db.query(IntegrationUploadIdempotency)
+            .filter(IntegrationUploadIdempotency.report_id == rid)
+            .one_or_none()
+        )
+        if record is not None:
+            task_id = str(record.task_id)
+        report = db.get(Report, rid)
+        if report is not None and report.status == "审核中":
+            report.status = "待审核"
+            db.commit()
+    except Exception:
+        logger.warning(
+            "[Idempotency] 失败态回滚报告状态失败 report_id=%s", report_id, exc_info=True,
+        )
+    finally:
+        db.close()
+    if task_id is None:
+        return
+    from ..routers.tasks import fail_task
+
+    try:
+        fail_task(task_id, str(exc))
+    except Exception:
+        logger.warning(
+            "[Idempotency] 失败状态写入 Redis 失败 task_id=%s", task_id, exc_info=True,
+        )
+
+
+def spawn_report_pipeline(
+    report_id: str, runner: Callable, *, bind: Any, args: tuple = (), kwargs: dict | None = None,
+) -> asyncio.Task:
+    """后台报告级流水线统一调度：槽位 → 租约 try → 强引用 → 异常消费。"""
+
+    async def _run() -> None:
+        async with _PIPELINE_SLOT_SEMAPHORE:
+            lease = try_acquire_report_lease(report_id, bind=bind)
+            if lease is None:
+                logger.info(
+                    "[Idempotency] 报告已有活跃执行，跳过本次后台调度 report_id=%s", report_id,
+                )
+                return
+            try:
+                result = runner(*args, **(kwargs or {}))
+                if inspect.isawaitable(result):
+                    await result
+            except asyncio.CancelledError:
+                raise
+            except BaseException as exc:
+                _consume_pipeline_exception(report_id, exc)
+            finally:
+                lease.release()
+
+    return spawn_background_task(_run())
 
 
 def find_idempotent_upload(
@@ -86,7 +297,11 @@ async def claim_and_run_idempotent_pipeline(
 ) -> Literal["ran", "busy", "done", "not_found"]:
     async with _PIPELINE_SLOT_SEMAPHORE:
         lock_db = SessionLocal()
+        lease = None
         try:
+            lease = try_acquire_report_lease(report_id, bind=lock_db.get_bind())
+            if lease is None:
+                return "busy"
             if lock_db.bind is not None and lock_db.bind.dialect.name == "postgresql":
                 # 只禁用本锁事务的 idle timeout；连接死亡仍由 PG 自动释放行锁。
                 lock_db.execute(text("SET LOCAL idle_in_transaction_session_timeout = 0"))
@@ -107,6 +322,18 @@ async def claim_and_run_idempotent_pipeline(
 
             report = lock_db.get(Report, record.report_id)
             if report.status not in ACTIVE_PIPELINE_STATUSES:
+                record.dispatch_state = "done"
+                lock_db.commit()
+                return "done"
+
+            latest_session = (
+                lock_db.query(AuditSession)
+                .filter(AuditSession.report_id == record.report_id)
+                .order_by(*latest_session_ordering())
+                .first()
+            )
+            if not idempotency_owns_active_session(record, latest_session):
+                # 已被新会话接管：旧幂等行不再拥有恢复权，绝不用旧 S1 与新 S2 并发审核。
                 record.dispatch_state = "done"
                 lock_db.commit()
                 return "done"
@@ -134,6 +361,8 @@ async def claim_and_run_idempotent_pipeline(
             lock_db.rollback()  # 连接/进程异常退出时由 DB 自动等价回滚并释放行锁。
             raise
         finally:
+            if lease is not None:
+                lease.release()
             lock_db.close()
 
 
@@ -145,17 +374,17 @@ def schedule_idempotent_pipeline(report_id: str) -> Literal["scheduled", "busy"]
     async def _run_tracked() -> None:
         try:
             await claim_and_run_idempotent_pipeline(report_id)
+        except asyncio.CancelledError:
+            raise
+        except BaseException as exc:
+            _consume_pipeline_exception(report_id, exc)
         finally:
             _IN_FLIGHT_IDEMPOTENT_REPORTS.discard(report_id)
 
     _IN_FLIGHT_IDEMPOTENT_REPORTS.add(report_id)
-    coro = _run_tracked()
     try:
-        task = asyncio.get_running_loop().create_task(coro)
+        spawn_background_task(_run_tracked())
     except BaseException:
-        coro.close()
         _IN_FLIGHT_IDEMPOTENT_REPORTS.discard(report_id)
         raise
-    _BACKGROUND_TASKS.add(task)
-    task.add_done_callback(_BACKGROUND_TASKS.discard)
     return "scheduled"

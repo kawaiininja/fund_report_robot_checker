@@ -373,22 +373,30 @@ def schedule_extraction_pipeline(
     *,
     session_id: str | None = None,
     operator_id: str | None = None,
+    lease: Any | None = None,
 ) -> asyncio.Task[None]:
-    """仅用于无 key 上传：把提取流水线挂到当前运行的事件循环（须在 async 上下文调用）。"""
+    """仅用于无 key 上传：把提取流水线挂到当前运行的事件循环（须在 async 上下文调用）。
+
+    `lease` 由请求路径取得，本协程负责释放；强引用与异常消费统一走
+    `integration_idempotency`（N-8 单一归属）。
+    """
     from .extraction_pipeline import run_extraction_pipeline
 
-    coro = run_extraction_pipeline(
-        task_id=task_id, report_id=report_id,
-        session_id=session_id, operator_id=operator_id,
-    )
-    try:
-        task = asyncio.get_running_loop().create_task(coro)
-    except BaseException:
-        coro.close()
-        raise
-    integration_idempotency._BACKGROUND_TASKS.add(task)
-    task.add_done_callback(integration_idempotency._BACKGROUND_TASKS.discard)
-    return task
+    async def _run() -> None:
+        try:
+            await run_extraction_pipeline(
+                task_id=task_id, report_id=report_id,
+                session_id=session_id, operator_id=operator_id,
+            )
+        except asyncio.CancelledError:
+            raise
+        except BaseException as exc:
+            integration_idempotency._consume_pipeline_exception(report_id, exc)
+        finally:
+            if lease is not None:
+                lease.release()
+
+    return integration_idempotency.spawn_background_task(_run())
 
 
 def _schedule_unkeyed_response(
@@ -398,14 +406,22 @@ def _schedule_unkeyed_response(
     task_id: uuid.UUID,
     dest: Path,
 ) -> dict[str, Any]:
+    lease = integration_idempotency.try_acquire_report_lease(
+        str(report.id), bind=db.get_bind(),
+    )
+    if lease is None:
+        _compensate_upload(db, report.id, task_id, dest)
+        raise integration_idempotency.report_busy_error()
     try:
         schedule_extraction_pipeline(
             task_id=str(task_id),
             report_id=str(report.id),
             session_id=str(task_id),
             operator_id=str(user.id),
+            lease=lease,
         )
     except Exception as exc:
+        lease.release()
         _compensate_upload(db, report.id, task_id, dest)
         raise _upload_error(
             500, "SCHEDULE_FAILED", "提取任务调度失败"
@@ -592,6 +608,8 @@ def trigger_audit(
     - 先做 `assert_force_rerun_allowed`（403 FORCE_RERUN_FORBIDDEN）与报告级
       `require_report_access`（403 FORBIDDEN_FUND / 404），再做「审核中」冲突
       保护（409 AUDIT_IN_PROGRESS）；
+    - 报告级执行租约门禁（409 REPORT_BUSY）：`force_rerun` 只绕过 status 门禁，
+      绝不绕过在途执行互斥；租约在改任何状态之前取得，并纳入槽位上限；
     - task_id 与 AuditSession 主键绑定（Phase 1b 降级查询同一主键）；
     - FR-I3：调度失败时回退报告状态、删除未成功调度的孤儿 AuditSession、
       best-effort 写任务失败状态，再抛 500 SCHEDULE_FAILED，绝不残留活跃会话；
@@ -614,67 +632,79 @@ def trigger_audit(
     init_task = init_task_fn if init_task_fn is not None else task_store.init_task
     fail_task = fail_task_fn if fail_task_fn is not None else task_store.fail_task
 
-    session = AuditSession(report_id=report.id, operator=current_user.id)
-    db.add(session)
-    db.flush()
-    # task_id 与 AuditSession 主键绑定（Phase 1b 降级查询同一主键）
-    task_id = str(session.id)
-
-    report.status = "审核中"
-    log_action(
-        db,
-        user_id=current_user.id,
-        action="trigger_audit",
-        target_type="report",
-        target_id=str(report.id),
-        new_value={
-            "key_prefix": api_key.key_prefix if api_key is not None else None,
-            "force_rerun": force_rerun,
-        },
-        ip_address=ip_address,
-        user_agent=user_agent,
+    # 报告级租约门禁：force_rerun 只可绕过 status 门禁，绝不绕过在途执行互斥。
+    # 必须在改任何状态之前取得，否则 409 会留下已置「审核中」的孤儿会话。
+    lease = integration_idempotency.acquire_execution_lease(
+        str(report.id), bind=db.get_bind(),
     )
-    db.commit()
-
-    # best-effort：Redis 暂不可用时不得在已置「审核中」后返回 500 卡死报告；
-    # pipeline 入口会以自己的 init_task(report_id=...) 兜底补写任务归属。
+    handed_off = False
     try:
-        init_task(task_id, report_id=str(report.id))
-    except Exception:  # noqa: BLE001 — Redis 故障仅告警
-        logger.warning(
-            "集成重跑 init_task 失败（Redis 暂不可用），由 pipeline 兜底 task_id=%s",
-            task_id, exc_info=True,
-        )
+        session = AuditSession(report_id=report.id, operator=current_user.id)
+        db.add(session)
+        db.flush()
+        # task_id 与 AuditSession 主键绑定（Phase 1b 降级查询同一主键）
+        task_id = str(session.id)
 
-    # 调度失败不得把报告卡死在「审核中」：best-effort 写任务失败状态后回退待审核，
-    # 再抛 500 由调用方（HTTP IntegrationAPIRoute / MCP isError）包装为
-    # SCHEDULE_FAILED。
-    try:
-        audit_pipeline.schedule_audit_pipeline(
-            task_id=task_id,
-            report_id=str(report.id),
-            session_id=task_id,
-            force_rerun=force_rerun,
+        report.status = "审核中"
+        log_action(
+            db,
+            user_id=current_user.id,
+            action="trigger_audit",
+            target_type="report",
+            target_id=str(report.id),
+            new_value={
+                "key_prefix": api_key.key_prefix if api_key is not None else None,
+                "force_rerun": force_rerun,
+            },
+            ip_address=ip_address,
+            user_agent=user_agent,
         )
-    except Exception as e:  # noqa: BLE001 — 任何调度异常都必须回退状态
-        logger.error(
-            "集成重跑调度失败，回退报告状态 task_id=%s report_id=%s",
-            task_id, report.id, exc_info=True,
-        )
+        db.commit()
+
+        # best-effort：Redis 暂不可用时不得在已置「审核中」后返回 500 卡死报告；
+        # pipeline 入口会以自己的 init_task(report_id=...) 兜底补写任务归属。
         try:
-            fail_task(task_id, str(e))
+            init_task(task_id, report_id=str(report.id))
         except Exception:  # noqa: BLE001 — Redis 故障仅告警
             logger.warning(
-                "集成重跑 fail_task 写入失败（Redis 暂不可用）task_id=%s",
+                "集成重跑 init_task 失败（Redis 暂不可用），由 pipeline 兜底 task_id=%s",
                 task_id, exc_info=True,
             )
-        report.status = "待审核"
-        db.delete(session)
-        db.commit()
-        raise HTTPException(
-            status_code=500,
-            detail={"code": "SCHEDULE_FAILED", "message": "审核任务调度失败"},
-        ) from e
+
+        # 调度失败不得把报告卡死在「审核中」：best-effort 写任务失败状态后回退待审核，
+        # 再抛 500 由调用方（HTTP IntegrationAPIRoute / MCP isError）包装为
+        # SCHEDULE_FAILED。
+        try:
+            audit_pipeline.schedule_audit_pipeline(
+                task_id=task_id,
+                report_id=str(report.id),
+                session_id=task_id,
+                force_rerun=force_rerun,
+                lease=lease,
+            )
+        except Exception as e:  # noqa: BLE001 — 任何调度异常都必须回退状态
+            logger.error(
+                "集成重跑调度失败，回退报告状态 task_id=%s report_id=%s",
+                task_id, report.id, exc_info=True,
+            )
+            try:
+                fail_task(task_id, str(e))
+            except Exception:  # noqa: BLE001 — Redis 故障仅告警
+                logger.warning(
+                    "集成重跑 fail_task 写入失败（Redis 暂不可用）task_id=%s",
+                    task_id, exc_info=True,
+                )
+            report.status = "待审核"
+            db.delete(session)
+            db.commit()
+            raise HTTPException(
+                status_code=500,
+                detail={"code": "SCHEDULE_FAILED", "message": "审核任务调度失败"},
+            ) from e
+        handed_off = True
+    finally:
+        if not handed_off:
+            lease.release()
     return {"report_id": str(report.id), "task_id": task_id, "state": "审核中"}
 
 

@@ -16,7 +16,7 @@ import pytest
 from app.core.config import settings
 from app.core.security import create_access_token
 from app.models.models import AuditIssue, AuditLog, AuditSession, IntegrationApiKey
-from app.services import audit_pipeline, extraction_pipeline
+from app.services import audit_pipeline, extraction_pipeline, integration_idempotency
 from app.services.api_key_service import generate_api_key
 from tests.conftest import seed_audit_session, seed_fund, seed_report, seed_user
 from tests.test_audit_pipeline_c_gate import bind_pipeline_db  # noqa: F401  复用 SessionLocal 绑定夹具
@@ -260,12 +260,18 @@ def test_level1_force_rerun_false_allowed(
         "task_id": str(session.id),
         "state": "审核中",
     }
-    assert scheduled == [{
+    assert len(scheduled) == 1
+    handed = dict(scheduled[0])
+    lease = handed.pop("lease")
+    assert handed == {
         "task_id": str(session.id),
         "report_id": str(structured_report.id),
         "session_id": str(session.id),
         "force_rerun": False,
-    }]
+    }
+    # BE-1：请求路径取得的报告级租约必须移交给后台协程释放。
+    assert isinstance(lease, integration_idempotency.ReportLease)
+    assert lease.report_id == str(structured_report.id)
     assert stub_init_task == [(str(session.id), {"report_id": str(structured_report.id)})]
 
     db.refresh(structured_report)
