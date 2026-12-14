@@ -4,6 +4,15 @@ from ..models.models import Report
 from ..schemas.report import ReportOut, IssueSummary
 from ..utils.filename_parser import DocumentClassifier
 
+# 报告类型筛选分组：兼容主链路英文代码与种子数据中文标签。
+# 放在 services 层供集成网关与 reports 路由共用（reports.py 保留同名 re-export），
+# 避免 services → routers 反向依赖。
+REPORT_TYPE_GROUPS: dict[str, list[str]] = {
+    "quarterly": ["q1", "q2", "q3", "q4", "季报"],
+    "annual": ["annual", "年报"],
+    "semi": ["semi", "半年报", "中报"],
+}
+
 
 def parse_upload_filename(filename: str) -> dict:
     """从上传文件名推断 fund_code/report_type/period_end。"""

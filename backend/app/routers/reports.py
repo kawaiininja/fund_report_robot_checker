@@ -44,6 +44,7 @@ from ..services.report_cleanup import (
     delete_single_report as _delete_single_report,
 )
 from ..services.report_helpers import (
+    REPORT_TYPE_GROUPS,  # re-export：定义已移至 services 层供集成网关共用
     make_download_url as _make_download_url,
     parse_upload_filename as _parse_upload_filename,
     report_to_out as _report_to_out,
@@ -94,12 +95,9 @@ async def delete_report(
     )
 
 
-# 报告类型筛选分组：兼容主链路英文代码与种子数据中文标签
-REPORT_TYPE_GROUPS: dict[str, list[str]] = {
-    "quarterly": ["q1", "q2", "q3", "q4", "季报"],
-    "annual": ["annual", "年报"],
-    "semi": ["semi", "半年报", "中报"],
-}
+# 报告类型筛选分组 `REPORT_TYPE_GROUPS` 已移至 `services/report_helpers.py`，
+# 本模块通过上方 import 保留同名 re-export（外部 `from app.routers.reports import
+# REPORT_TYPE_GROUPS` 继续可用）。
 
 
 @router.get("/reports", response_model=ReportListOut)

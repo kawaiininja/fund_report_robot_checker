@@ -11,6 +11,10 @@
 Phase 1b Task 2 追加端点 #2 的上传实现 `upload_and_audit_stream()` /
 `upload_and_audit()`：流式哈希 + 数据库持久幂等 + 非阻塞单飞调度
 （单飞实现本体在 `integration_idempotency.py`，本模块不复制其状态）。
+
+Phase 1b Task 3 追加端点 #5/#6：`list_reports()` 走 `filter_reports_query()`
+实时白名单 + `(created_at, id)` 复合游标 + §1.1 包络守卫；`get_report_summary()`
+第一条数据访问语句必须是 `require_report_access()`（B-1）。
 """
 
 import asyncio
@@ -19,6 +23,7 @@ import binascii
 import hashlib
 import json
 import logging
+import re
 import uuid
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -26,20 +31,36 @@ from typing import Any, Callable
 
 from fastapi import HTTPException, UploadFile
 from fastapi.responses import JSONResponse
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, contains_eager, defer, joinedload
 
 from app.services.integration_http import integration_ok
 
-from ..core.data_access import require_fund_code_access, require_report_access
+from ..core.data_access import (
+    allowed_fund_codes_for,
+    filter_reports_query,
+    require_fund_code_access,
+    require_report_access,
+)
 from ..core.file_safety import ensure_upload_root, save_upload_file
-from ..models.models import AuditSession, Fund, IntegrationUploadIdempotency, Report, User
+from ..models.models import (
+    AuditIssue,
+    AuditSession,
+    Fund,
+    IntegrationUploadIdempotency,
+    Report,
+    UFAExtractionRun,
+    UFAReconciliationResult,
+    UFAReconciliationRun,
+    User,
+)
 from ..routers import tasks as task_store
 from ..schemas.integration import IntegrationTaskStatusResult
 from . import integration_idempotency
 from .audit_logger import log_action
 from .integration_urls import build_workbench_url
-from .report_helpers import parse_upload_filename
+from .report_helpers import REPORT_TYPE_GROUPS, parse_upload_filename
 
 logger = logging.getLogger(__name__)
 
@@ -527,3 +548,275 @@ async def upload_and_audit(
         report_type=report_type,
         period_end=period_end,
     )
+
+
+# ---------------------------------------------------------------------------
+# 端点 #5/#6：报告列表与摘要
+# ---------------------------------------------------------------------------
+
+_ISSUE_LEVELS = frozenset({"danger", "warning", "info", "none"})
+# 列表 issue_counts 与 issue_level 过滤统一口径：`已消除` 不计入活跃问题。
+_ACTIVE_ISSUE_FILTER = AuditIssue.status != "已消除"
+
+
+def _empty_issue_counts() -> dict[str, int]:
+    return {"danger": 0, "warning": 0, "info": 0, "total": 0}
+
+
+def _batch_active_issue_counts(
+    db: Session, report_ids: list[uuid.UUID]
+) -> dict[str, dict[str, int]]:
+    """批量统计每份报告的活跃问题数（显式排除 `已消除`），避免 N+1。"""
+    counts = {str(rid): _empty_issue_counts() for rid in report_ids}
+    if not report_ids:
+        return counts
+    rows = (
+        db.query(
+            AuditIssue.report_id,
+            AuditIssue.severity,
+            func.count(AuditIssue.id),
+        )
+        .filter(AuditIssue.report_id.in_(report_ids), _ACTIVE_ISSUE_FILTER)
+        .group_by(AuditIssue.report_id, AuditIssue.severity)
+        .all()
+    )
+    for report_id, severity, count in rows:
+        bucket = counts.setdefault(str(report_id), _empty_issue_counts())
+        bucket[severity] = bucket.get(severity, 0) + int(count)
+        bucket["total"] += int(count)
+    return counts
+
+
+def _report_item_cursor(item: dict[str, Any]) -> str:
+    """列表项复合游标：由 (created_at, report_id) 生成，绝无 id-only 回退。
+
+    列表项保持 JSON 可序列化（`created_at` 为 ISO 字符串）才能经
+    `cap_paginated_payload` 以完整 HTTP 包络量字节；这里把字符串还原为
+    datetime 后交给 `encode_cursor`，与 SQL 侧 UTC 归一语义一致。
+    """
+    created_at = item["created_at"]
+    if isinstance(created_at, str):
+        created_at = datetime.fromisoformat(created_at)
+    return encode_cursor(created_at, item["report_id"])
+
+
+def _report_list_item(
+    report: Report, issue_counts: dict[str, int]
+) -> dict[str, Any]:
+    """端点 #5 列表项：不返回 raw_text/content_html/parsed_structure。"""
+    return {
+        "report_id": str(report.id),
+        "fund_code": report.fund.code if report.fund else None,
+        "report_type": report.report_type,
+        "period_end": report.period_end.isoformat() if report.period_end else None,
+        "status": report.status,
+        "issue_counts": issue_counts,
+        "created_at": report.created_at.isoformat() if report.created_at else None,
+        "workbench_url": build_workbench_url(report.id),
+    }
+
+
+def list_reports(
+    db: Session,
+    current_user: User,
+    *,
+    fund_code: str | None = None,
+    report_type: str | None = None,
+    period: str | None = None,
+    status: str | None = None,
+    issue_level: str | None = None,
+    limit: int = 20,
+    cursor: str | None = None,
+) -> dict[str, Any]:
+    """端点 #5：实时白名单过滤 + 复合游标分页的瘦身报告列表。
+
+    白名单外过滤沿用 `filter_reports_query()` 的空列表 200 语义（不是 403）；
+    权限收缩在每次请求实时生效。
+    """
+    limit = max(1, min(100, int(limit or 20)))
+    codes = allowed_fund_codes_for(current_user)
+    query = filter_reports_query(db.query(Report), current_user)
+    if fund_code:
+        # 关联 EXISTS 精确过滤；禁止再次 .join(Fund, ...) 造成双 JOIN。
+        query = query.filter(Report.fund.has(Fund.code == fund_code))
+    if report_type:
+        query = query.filter(
+            Report.report_type.in_(REPORT_TYPE_GROUPS.get(report_type, [report_type]))
+        )
+    if period:
+        if re.fullmatch(r"\d{4}", period):
+            query = query.filter(func.extract("year", Report.period_end) == int(period))
+        else:
+            try:
+                period_date = datetime.strptime(period, "%Y-%m-%d").date()
+            except ValueError:
+                pass  # 非法格式忽略该条件（与主列表一致）
+            else:
+                query = query.filter(Report.period_end == period_date)
+    if status:
+        statuses = [s.strip() for s in status.split(",") if s.strip()]
+        if len(statuses) == 1:
+            query = query.filter(Report.status == statuses[0])
+        elif statuses:
+            query = query.filter(Report.status.in_(statuses))
+    if issue_level in _ISSUE_LEVELS:
+        active_issue_stmt = (
+            select(AuditIssue.id)
+            .where(
+                AuditIssue.report_id == Report.id,
+                _ACTIVE_ISSUE_FILTER,
+            )
+            .correlate(Report)
+        )
+        if issue_level == "none":
+            query = query.filter(~active_issue_stmt.exists())
+        else:
+            query = query.filter(
+                active_issue_stmt.where(AuditIssue.severity == issue_level).exists()
+            )
+    cursor_filter = None
+    if cursor:
+        try:
+            cursor_dt, cursor_id = decode_cursor(cursor)
+        except ValueError:
+            raise HTTPException(
+                status_code=422,
+                detail={"code": "INVALID_CURSOR", "message": "分页游标无效"},
+            ) from None
+        # decode_cursor 已把时间归一到 UTC aware；比较前不在 SQL 中混算时区。
+        cursor_filter = or_(
+            Report.created_at < cursor_dt,
+            and_(Report.created_at == cursor_dt, Report.id < cursor_id),
+        )
+
+    # total 是筛选口径的总量，与游标位置无关（翻页时客户端看到的总数稳定）。
+    # 用 with_entities 直接 COUNT(report.id)，避免 Query.count() 的包子查询
+    # 把 raw_text/content_html/parsed_structure 大列也选进子查询。
+    total = int(query.with_entities(func.count(Report.id)).scalar() or 0)
+    if cursor_filter is not None:
+        query = query.filter(cursor_filter)
+    # N-4：非空白名单时 filter_reports_query 已 join Fund，contains_eager 复用该
+    # JOIN；None 与 [] 均未 join，必须回退 joinedload 以免笛卡尔积。
+    fund_load_opt = contains_eager(Report.fund) if codes else joinedload(Report.fund)
+    rows = (
+        query.options(
+            fund_load_opt,
+            defer(Report.raw_text),
+            defer(Report.content_html),
+            defer(Report.parsed_structure),
+        )
+        .order_by(Report.created_at.desc(), Report.id.desc())
+        .limit(limit + 1)
+        .all()
+    )
+    page_rows = rows[:limit]
+    counts_by_report = _batch_active_issue_counts(db, [row.id for row in page_rows])
+    items = [
+        _report_list_item(row, counts_by_report[str(row.id)]) for row in page_rows
+    ]
+    next_cursor = _report_item_cursor(items[-1]) if len(rows) > limit else None
+    return cap_paginated_payload(
+        items,
+        total=total,
+        next_cursor=next_cursor,
+        cursor_for=_report_item_cursor,
+    )
+
+
+def _ufa_chapter_summary(db: Session, report: Report) -> dict[str, Any]:
+    """UFA 章节摘要：最新一次提取运行的通过项章节分布（无运行时 available=False）。
+
+    锚定最新 `UFAExtractionRun`，避免多轮重跑双计历史结果。
+    """
+    extract_run = (
+        db.query(UFAExtractionRun)
+        .filter(UFAExtractionRun.report_id == report.id)
+        .order_by(UFAExtractionRun.created_at.desc())
+        .first()
+    )
+    if extract_run is None:
+        return {
+            "available": False,
+            "extract_run_id": None,
+            "rules_total": 0,
+            "rules_passed": 0,
+            "rules_failed": 0,
+            "rules_skipped": 0,
+            "chapter_distribution": [],
+        }
+    recon_runs = (
+        db.query(UFAReconciliationRun)
+        .filter(UFAReconciliationRun.extract_run_id == extract_run.id)
+        .all()
+    )
+    recon_run_ids = [run.id for run in recon_runs]
+    result_rows: list[UFAReconciliationResult] = []
+    if recon_run_ids:
+        result_rows = (
+            db.query(UFAReconciliationResult)
+            .filter(UFAReconciliationResult.run_id.in_(recon_run_ids))
+            .all()
+        )
+    from .ufa.chapter_distribution import build_passed_chapter_distribution
+
+    return {
+        "available": True,
+        "extract_run_id": str(extract_run.id),
+        "rules_total": sum(int(run.rules_total or 0) for run in recon_runs),
+        "rules_passed": sum(int(run.rules_passed or 0) for run in recon_runs),
+        "rules_failed": sum(int(run.rules_failed or 0) for run in recon_runs),
+        "rules_skipped": sum(int(run.rules_skipped or 0) for run in recon_runs),
+        "chapter_distribution": build_passed_chapter_distribution(result_rows),
+    }
+
+
+def get_report_summary(
+    db: Session, current_user: User, report_id: str | uuid.UUID
+) -> dict[str, Any]:
+    """端点 #6：报告摘要。
+
+    B-1：第一条数据访问语句之前必须是 `require_report_access()`；
+    白名单收缩后立即 403 `FORBIDDEN_FUND`，且错误包络绝不携带报告正文。
+    """
+    report = require_report_access(db, current_user, report_id)
+
+    # 单次 GROUP BY issue_source, severity, status 同时得出二维聚合与总量。
+    rows = (
+        db.query(
+            AuditIssue.issue_source,
+            AuditIssue.severity,
+            AuditIssue.status,
+            func.count(AuditIssue.id),
+        )
+        .filter(AuditIssue.report_id == report.id)
+        .group_by(
+            AuditIssue.issue_source, AuditIssue.severity, AuditIssue.status,
+        )
+        .all()
+    )
+    issues_by_source: dict[str, dict[str, int]] = {}
+    issue_counts = _empty_issue_counts()
+    for source, severity, issue_status, count in rows:
+        if issue_status == "已消除":
+            continue
+        source_key = source or "unknown"
+        by_severity = issues_by_source.setdefault(source_key, {})
+        by_severity[severity] = by_severity.get(severity, 0) + int(count)
+        issue_counts[severity] = issue_counts.get(severity, 0) + int(count)
+        issue_counts["total"] += int(count)
+
+    fund = report.fund
+    return {
+        "report_id": str(report.id),
+        "fund_code": fund.code if fund else None,
+        "fund_name": fund.name if fund else None,
+        "report_type": report.report_type,
+        "period_end": report.period_end.isoformat() if report.period_end else None,
+        "version": report.version,
+        "status": report.status,
+        "created_at": report.created_at.isoformat() if report.created_at else None,
+        "issue_counts": issue_counts,
+        "issues_by_source": issues_by_source,
+        "ufa_summary": _ufa_chapter_summary(db, report),
+        "workbench_url": build_workbench_url(report.id),
+    }

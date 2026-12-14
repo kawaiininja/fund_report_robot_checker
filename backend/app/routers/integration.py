@@ -1,13 +1,23 @@
 """精简版集成网关（Phase 1a 最小切片 + Phase 1b 扩展）。
 
 Phase 1a Task 6：health；Task 7：外部回写端点 #11 与集成重跑端点 #3。
-Phase 1b Task 1：端点 #4 任务状态；Task 2：端点 #2 幂等上传并异步审核。
+Phase 1b Task 1：端点 #4 任务状态；Task 2：端点 #2 幂等上传并异步审核；
+Task 3：端点 #5 报告列表与 #6 报告摘要。
 Phase 1b 扩展 health 字段并新增其余端点；禁止再注册第二条 health。
 """
 
 import logging
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Form,
+    HTTPException,
+    Query,
+    Request,
+    UploadFile,
+)
 from sqlalchemy.orm import Session
 
 from ..core.config import settings
@@ -20,7 +30,12 @@ from ..services import audit_pipeline
 from ..services.audit_logger import log_action
 from ..services.external_issue_writer import ConcurrentWriteError, write_external_issues
 from ..services.integration_http import IntegrationAPIRoute, integration_error, integration_ok
-from ..services.integration_service import get_task_status, upload_and_audit
+from ..services.integration_service import (
+    get_report_summary,
+    get_task_status,
+    list_reports,
+    upload_and_audit,
+)
 from .tasks import fail_task, init_task
 
 logger = logging.getLogger(__name__)
@@ -72,6 +87,47 @@ async def integration_upload_and_audit(
         period_end=period_end,
     )
     return integration_ok(result)
+
+
+@router.get("/reports")
+async def integration_list_reports(
+    fund_code: str | None = None,
+    report_type: str | None = None,
+    period: str | None = None,
+    status: str | None = None,
+    issue_level: str | None = None,
+    limit: int = Query(20, ge=1, le=100),
+    cursor: str | None = None,
+    current_user: User = Depends(require_scope("reports:read")),
+    db: Session = Depends(get_db),
+):
+    """端点 #5：报告列表（实时基金白名单 + 复合游标 + 24 KiB 包络守卫）。
+
+    白名单外过滤为空列表 200；游标解析失败为 422 `INVALID_CURSOR`。
+    """
+    return integration_ok(
+        list_reports(
+            db,
+            current_user,
+            fund_code=fund_code,
+            report_type=report_type,
+            period=period,
+            status=status,
+            issue_level=issue_level,
+            limit=limit,
+            cursor=cursor,
+        )
+    )
+
+
+@router.get("/reports/{report_id}/summary")
+async def integration_report_summary(
+    report_id: str,
+    current_user: User = Depends(require_scope("reports:read")),
+    db: Session = Depends(get_db),
+):
+    """端点 #6：报告摘要（报告级 403 先于一切；来源×严重度聚合 + UFA 章节摘要）。"""
+    return integration_ok(get_report_summary(db, current_user, report_id))
 
 
 @router.post("/reports/{report_id}/external-issues")
