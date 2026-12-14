@@ -223,9 +223,15 @@ export const useAuditStore = defineStore('audit', () => {
   async function _pollProgress(reportId: string) {
     if (!auditTaskId.value) return
 
+    // 轮询链只允许绑定当前活动报告：以旧 rid 调 loadReport 会把旧报告重新登记为加载目标，
+    // 因此报告被取代后整条链停止，不写任何共享状态。
+    const superseded = () => activeReportId !== null && activeReportId !== reportId
+
     const poll = async () => {
+      if (superseded()) return
       try {
         const data = await getTaskProgress(auditTaskId.value!)
+        if (superseded()) return
         auditProgress.value = data.stages
           ? data.stages.reduce((sum: number, s: any) => sum + (s.progress || 0), 0) / data.stages.length
           : 0
@@ -234,7 +240,9 @@ export const useAuditStore = defineStore('audit', () => {
           auditRunning.value = false
           void useAppStore().refreshAuditingCount()
           await loadReport(reportId)
+          if (superseded()) return
           await loadIssues(reportId)
+          if (superseded()) return
           await loadContent(reportId)
           return
         } else if (data.status === 'failed') {

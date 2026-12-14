@@ -82,6 +82,7 @@ import {
   getUfaReconciliations,
   getUfaSummary,
 } from '@/api/report'
+import { triggerAudit, getTaskProgress } from '@/api/report'
 import { clearIssueHighlights, focusIssueHighlight, scrollToHighlightTarget } from '../highlight'
 import { loadMockData } from '../mockData'
 import { LAST_OPENED_REPORT_KEY } from '../formatExtractLog'
@@ -597,5 +598,38 @@ describe('useAuditWorkbench 跨报告竞态（真实 store）', () => {
     expect(focusIssueHighlight).not.toHaveBeenCalled()
     expect(result.ok).toBe(false)
     expect(useAuditStore().selectedIssueId).toBe('i-recon')
+  })
+
+  it('r1 审核轮询在切到 r3 后完成：store 与 composable 都保持 r3，不以 r1 重载', async () => {
+    vi.mocked(triggerAudit).mockResolvedValue({ task_id: 'task-r1' })
+    const progress = defer<{ status: string; stages?: { progress: number }[]; error?: string }>()
+    vi.mocked(getTaskProgress).mockReturnValue(progress.promise)
+
+    routeParams.reportId = 'r1'
+    await mountWorkbench()
+    await workbench.startAudit()
+    expect(getTaskProgress).toHaveBeenCalledWith('task-r1')
+
+    routeParams.reportId = 'r3'
+    await settle()
+    const store = useAuditStore()
+    expect(store.report?.id).toBe('r3')
+    expect(workbench.reportId.value).toBe('r3')
+
+    vi.mocked(getReport).mockClear()
+    vi.mocked(getReportContent).mockClear()
+    vi.mocked(getAllIssues).mockClear()
+
+    progress.resolve({ status: 'completed', stages: [{ progress: 100 }, { progress: 100 }] })
+    await settle()
+
+    expect(workbench.reportId.value).toBe('r3')
+    expect(store.report?.id).toBe('r3')
+    expect(store.documentTree.map((n) => n.id)).toEqual(['r3-sec1'])
+    expect(store.contentHtml).toContain('r3 正文')
+    expect(store.issues.map((i) => i.id)).toEqual(['r3-issue'])
+    expect(vi.mocked(getReport).mock.calls.map(([rid]) => rid)).not.toContain('r1')
+    expect(vi.mocked(getReportContent).mock.calls.map(([rid]) => rid)).not.toContain('r1')
+    expect(vi.mocked(getAllIssues).mock.calls.map(([rid]) => rid)).not.toContain('r1')
   })
 })

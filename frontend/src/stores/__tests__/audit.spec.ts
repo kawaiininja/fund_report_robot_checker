@@ -46,6 +46,7 @@ vi.mock('@/router', () => ({
 
 import { useAuditStore } from '@/stores/audit'
 import { getAllIssues, getReport, getReportContent, getUfaSummary } from '@/api/report'
+import { triggerAudit, getTaskProgress } from '@/api/report'
 import { sendRobotMessage } from '@/api/robot'
 import type { Issue, Report } from '@/api/report'
 import { EXTRACT_LOG_PROMPT } from '@/views/audit-workbench/formatExtractLog'
@@ -535,5 +536,137 @@ describe('useAuditStore – 查看报告提取日志', () => {
     expect(getUfaReconciliations).toHaveBeenCalled()
     expect(reply).toContain('通过项章节分布')
     expect(reply).toContain('3.1 主要财务指标')
+  })
+})
+
+describe('useAuditStore – 审核轮询完成重载绑定当前报告', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+    localStorage.clear()
+  })
+
+  function deferProgress() {
+    let resolve!: (value: any) => void
+    const promise = new Promise<any>((res) => { resolve = res })
+    return { promise, resolve }
+  }
+
+  async function flushMicrotasks() {
+    await new Promise((resolve) => setTimeout(resolve, 0))
+  }
+
+  function contentPayload(rid: string, html = `<p>${rid} 正文</p>`) {
+    return { reportId: rid, sectionId: null, contentHtml: html, totalSections: 1, totalChars: 10 }
+  }
+
+  function issuesPayload(rid: string, issueId = `${rid}-issue`) {
+    return { total: 1, page: 1, pageSize: 100, items: [{ ...makeIssue(issueId), reportId: rid }] }
+  }
+
+  async function arrangeAuditOnR1() {
+    vi.mocked(getReport).mockImplementation(async (rid: string) => makeReport(rid))
+    vi.mocked(getReportContent).mockImplementation(async (rid: string) => contentPayload(rid))
+    vi.mocked(getAllIssues).mockImplementation(async (rid: string) => issuesPayload(rid))
+    vi.mocked(triggerAudit).mockResolvedValue({ task_id: 'task-r1' })
+    const progress = deferProgress()
+    vi.mocked(getTaskProgress).mockReturnValue(progress.promise)
+
+    const store = useAuditStore()
+    await store.loadReport('r1')
+    await store.loadContent('r1')
+    await store.loadIssues('r1')
+    await store.startAudit('r1')
+    return { store, progress }
+  }
+
+  async function openR3Fully(store: ReturnType<typeof useAuditStore>) {
+    await store.loadReport('r3')
+    await store.loadContent('r3')
+    await store.loadIssues('r3')
+  }
+
+  it('r1 轮询 completed 时已切到 r3：不得以 r1 重载，store 保持 r3', async () => {
+    const { store, progress } = await arrangeAuditOnR1()
+    await openR3Fully(store)
+    vi.mocked(getReport).mockClear()
+    vi.mocked(getReportContent).mockClear()
+    vi.mocked(getAllIssues).mockClear()
+
+    progress.resolve({ status: 'completed', stages: [{ progress: 100 }, { progress: 100 }] })
+    await flushMicrotasks()
+
+    expect(store.report?.id).toBe('r3')
+    expect(store.documentTree.map((n) => n.id)).toEqual(['r3-sec'])
+    expect(store.contentHtml).toBe('<p>r3 正文</p>')
+    expect(store.issues.map((i) => i.id)).toEqual(['r3-issue'])
+    expect(vi.mocked(getReport).mock.calls.map(([rid]) => rid)).not.toContain('r1')
+    expect(vi.mocked(getReportContent).mock.calls.map(([rid]) => rid)).not.toContain('r1')
+    expect(vi.mocked(getAllIssues).mock.calls.map(([rid]) => rid)).not.toContain('r1')
+    expect(store.auditProgress).toBe(0)
+    expect(store.auditRunning).toBe(true)
+    expect(store.error).toBeNull()
+  })
+
+  it('r1 轮询 failed 时已切到 r3：不污染 r3 的 error/auditRunning/auditProgress', async () => {
+    const { store, progress } = await arrangeAuditOnR1()
+    await openR3Fully(store)
+
+    progress.resolve({ status: 'failed', error: 'r1 审核失败', stages: [{ progress: 100 }] })
+    await flushMicrotasks()
+
+    expect(store.error).toBeNull()
+    expect(store.auditRunning).toBe(true)
+    expect(store.auditProgress).toBe(0)
+    expect(store.report?.id).toBe('r3')
+    expect(store.contentHtml).toBe('<p>r3 正文</p>')
+  })
+
+  it('停留在 r1：审核完成后仍自动重载 r1 的 report/issues/content', async () => {
+    const { store, progress } = await arrangeAuditOnR1()
+    vi.mocked(getReportContent).mockImplementation(async (rid: string) => contentPayload(rid, '<p>r1 审核后正文</p>'))
+    vi.mocked(getAllIssues).mockImplementation(async (rid: string) => issuesPayload(rid, 'r1-new-issue'))
+    vi.mocked(getReport).mockClear()
+    vi.mocked(getReportContent).mockClear()
+    vi.mocked(getAllIssues).mockClear()
+
+    progress.resolve({ status: 'completed', stages: [{ progress: 100 }, { progress: 100 }] })
+    await flushMicrotasks()
+
+    expect(vi.mocked(getReport).mock.calls.map(([rid]) => rid)).toContain('r1')
+    expect(vi.mocked(getReportContent).mock.calls.map(([rid]) => rid)).toContain('r1')
+    expect(vi.mocked(getAllIssues).mock.calls.map(([rid]) => rid)).toContain('r1')
+    expect(store.report?.id).toBe('r1')
+    expect(store.contentHtml).toBe('<p>r1 审核后正文</p>')
+    expect(store.issues.map((i) => i.id)).toEqual(['r1-new-issue'])
+    expect(store.auditRunning).toBe(false)
+    expect(store.auditProgress).toBe(100)
+    expect(store.error).toBeNull()
+  })
+
+  it('r3 加载在途时 r1 轮询完成：不得把 r3 的在途加载判为 superseded', async () => {
+    const { store, progress } = await arrangeAuditOnR1()
+    let releaseR3!: (value: Report) => void
+    vi.mocked(getReport).mockImplementation((rid: string) =>
+      rid === 'r3'
+        ? new Promise<Report>((resolve) => { releaseR3 = resolve })
+        : Promise.resolve(makeReport(rid)),
+    )
+    const pendingR3 = store.loadReport('r3')
+
+    progress.resolve({ status: 'completed', stages: [{ progress: 100 }] })
+    await flushMicrotasks()
+
+    releaseR3(makeReport('r3'))
+    await pendingR3
+    await store.loadContent('r3')
+    await store.loadIssues('r3')
+
+    expect(store.report?.id).toBe('r3')
+    expect(store.documentTree.map((n) => n.id)).toEqual(['r3-sec'])
+    expect(store.contentHtml).toBe('<p>r3 正文</p>')
+    expect(store.issues.map((i) => i.id)).toEqual(['r3-issue'])
+    expect(store.auditProgress).toBe(0)
+    expect(store.auditRunning).toBe(true)
   })
 })
