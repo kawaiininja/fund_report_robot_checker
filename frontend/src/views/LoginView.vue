@@ -73,7 +73,7 @@ async function handleLogin() {
 
   try {
     await appStore.login(username.value, password.value)
-    router.push(sanitizeInternalRedirect(route.query.redirect))
+    await router.push(sanitizeInternalRedirect(route.query.redirect))
   } catch (e: any) {
     const msg = e?.response?.data?.detail?.message || e?.response?.data?.detail || '登录失败，请检查用户名和密码'
     error.value = typeof msg === 'string' ? msg : '登录失败'
