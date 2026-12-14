@@ -3,8 +3,8 @@
 Phase 1a Task 6：health；Task 7：外部回写端点 #11 与集成重跑端点 #3。
 Phase 1b Task 1：端点 #4 任务状态；Task 2：端点 #2 幂等上传并异步审核；
 Task 3：端点 #5 报告列表与 #6 报告摘要；Task 4：端点 #7 章节目录/正文、
-#8 问题查询与 #9 UFA 汇总。
-Phase 1b 扩展 health 字段并新增其余端点；禁止再注册第二条 health。
+#8 问题查询与 #9 UFA 汇总；Task 5：扩展 health（#1）并新增 #10 证据包、
+#12 每日简报与 #13 confirmed 记忆导出。禁止再注册第二条 health。
 """
 
 import logging
@@ -20,9 +20,9 @@ from fastapi import (
     Request,
     UploadFile,
 )
+from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from ..core.config import settings
 from ..core.data_access import require_report_access
 from ..core.database import get_db
 from ..core.security import assert_force_rerun_allowed, require_scope
@@ -33,6 +33,9 @@ from ..services.audit_logger import log_action
 from ..services.external_issue_writer import ConcurrentWriteError, write_external_issues
 from ..services.integration_http import IntegrationAPIRoute, integration_error, integration_ok
 from ..services.integration_service import (
+    build_integration_health,
+    get_daily_brief,
+    get_evidence_pack,
     get_report_summary,
     get_sections,
     get_task_status,
@@ -41,6 +44,7 @@ from ..services.integration_service import (
     query_issues,
     upload_and_audit,
 )
+from ..services.memory_service import export_confirmed_memories
 from .tasks import fail_task, init_task
 
 logger = logging.getLogger(__name__)
@@ -48,13 +52,21 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/v1/integration", route_class=IntegrationAPIRoute)
 
 
+class EvidencePackRequest(BaseModel):
+    """端点 #10 请求体：`issue_id` 与 `rule_code` 至少提供一个（同空 422 INVALID_REQUEST）。"""
+
+    report_id: str
+    issue_id: str | None = None
+    rule_code: str | None = None
+
+
 @router.get("/health")
 async def integration_health(
     _current_user: User = Depends(require_scope("metrics:read")),
+    db: Session = Depends(get_db),
 ):
-    return integration_ok(
-        {"llm_mode": "zero_llm" if settings.SERVER_ZERO_LLM_MODE else "standard"}
-    )
+    """端点 #1：健康检查（llm_mode + UFA 规则数/修订号 + 禁用词 + 扫描器状态）。"""
+    return integration_ok(build_integration_health(db))
 
 
 @router.get("/tasks/{task_id}")
@@ -307,3 +319,38 @@ async def integration_trigger_audit(
     return integration_ok(
         {"report_id": str(report.id), "task_id": task_id, "state": "审核中"}
     )
+
+
+@router.post("/evidence-pack")
+async def integration_evidence_pack(
+    payload: EvidencePackRequest,
+    current_user: User = Depends(require_scope("evidence:read")),
+    db: Session = Depends(get_db),
+):
+    """端点 #10：确定性证据包（报告级 403 先于入参校验；24 KiB 包络守卫）。"""
+    return integration_ok(
+        get_evidence_pack(
+            db,
+            current_user,
+            report_id=payload.report_id,
+            issue_id=payload.issue_id,
+            rule_code=payload.rule_code,
+        )
+    )
+
+
+@router.get("/brief/daily")
+async def integration_daily_brief(
+    current_user: User = Depends(require_scope("metrics:read")),
+    db: Session = Depends(get_db),
+):
+    """端点 #12：每日简报（披露窗口进度 + 近 3 工作日 + 高危 Top 10 + 扫描器）。"""
+    return integration_ok(get_daily_brief(db, current_user))
+
+
+@router.get("/memory/export")
+async def integration_memory_export(
+    _current_user: User = Depends(require_scope("memory:read")),
+):
+    """端点 #13：只读导出 confirmed 工作记忆（`memory:read` 仅 rule_admin+）。"""
+    return integration_ok(export_confirmed_memories())

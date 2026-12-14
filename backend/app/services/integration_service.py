@@ -21,6 +21,10 @@ Phase 1b Task 4 追加端点 #7/#8/#9：`get_sections()`（目录/正文切片�
 第二道过滤 + `(created_at, id)` 复合游标）、`get_ufa_summary()`（锚定最新
 `UFAExtractionRun` 的确定性摘要）。三个入口的第一条数据访问同样必须是
 `require_report_access()`。
+
+Phase 1b Task 5 扩展端点 #1 健康字段（`build_integration_health`），并追加
+#10 确定性证据包（`get_evidence_pack`）、#12 每日简报（`get_daily_brief`）；
+#13 confirmed 记忆导出位于 `memory_service.export_confirmed_memories()`。
 """
 
 import asyncio
@@ -43,6 +47,7 @@ from sqlalchemy.orm import Session, contains_eager, defer, joinedload
 
 from app.services.integration_http import integration_ok
 
+from ..core.config import settings
 from ..core.data_access import (
     allowed_fund_codes_for,
     filter_issues_query,
@@ -66,7 +71,10 @@ from ..routers import tasks as task_store
 from ..schemas.integration import IntegrationTaskStatusResult
 from . import integration_idempotency, integration_sections
 from .audit_logger import log_action
+from .audit_metrics import compute_recent_audit_quality
+from .disclosure_service import current_disclosure_window
 from .integration_urls import build_workbench_url
+from .issue_triage_service import assemble_evidence_pack, assemble_recon_only_pack
 from .report_helpers import REPORT_TYPE_GROUPS, parse_upload_filename
 
 logger = logging.getLogger(__name__)
@@ -1054,3 +1062,270 @@ def get_ufa_summary(
         ],
         "chapter_distribution": build_passed_chapter_distribution(result_rows),
     }
+
+
+# ---------------------------------------------------------------------------
+# 端点 #1：健康检查（扩展字段）
+# ---------------------------------------------------------------------------
+
+_UFA_STATUS_COUNT_KEYS = (
+    "reconciliation_current",
+    "reconciliation_cross",
+    "reconciliation_audit_report",
+    "reconciliation_accounting",
+)
+_BANNED_WORD_SNAPSHOT_TYPES = ("annual", "semi", "quarterly")
+_BANNED_WORDS_FLAG_KEY = "audit_channel_banned_words_enabled"
+
+
+def _ufa_rules_count(status: dict[str, Any]) -> int:
+    """UFARulesManager.status() 四类勾稽规则数之和。
+
+    未加载态只返回 `loaded/rules_dir/builtin_rules`，四键缺省按 0 处理。
+    """
+    return sum(int(status.get(key) or 0) for key in _UFA_STATUS_COUNT_KEYS)
+
+
+def _banned_words_count(db: Session) -> int:
+    """annual/semi/quarterly 三快照按 `(code, name, content)` 去重后的禁用词总数。
+
+    必须用当前 `db` 调 `_build_snapshot()`：`get_snapshot()` 会另开
+    `SessionLocal()` 并写入全局 `_snapshot_cache`，健康检查不得产生这些副作用。
+    合并后维度为空（返回 None）时兜底内置快照。
+    """
+    from . import text_audit_config_service as config_service
+
+    seen: set[tuple[str, str, str]] = set()
+    for canonical in _BANNED_WORD_SNAPSHOT_TYPES:
+        snapshot = config_service._build_snapshot(db, canonical)
+        if snapshot is None:
+            snapshot = config_service.get_builtin_snapshot()
+        for item in snapshot.banned_words:
+            seen.add((item.code, item.name, item.content))
+    return len(seen)
+
+
+def _banned_words_enabled(db: Session) -> bool:
+    """禁用词通道开关：仅显式 `"false"` 关闭（fail-open，与 pipeline 口径一致）。"""
+    try:
+        from ..models.models import SystemConfig
+
+        row = (
+            db.query(SystemConfig)
+            .filter(SystemConfig.key == _BANNED_WORDS_FLAG_KEY)
+            .first()
+        )
+        if row is None:
+            return True
+        return (row.value or "").strip().lower() != "false"
+    except Exception:  # noqa: BLE001 — 读配置失败按默认开启（审核可用性优先）
+        logger.warning("读取禁用词通道开关失败，按默认开启处理", exc_info=True)
+        return True
+
+
+def _scanner_status() -> dict[str, bool]:
+    """扫描器配置/运行态；未配置不是停滞（configured 与 running 独立判定）。"""
+    from . import scanner as scanner_module
+
+    configured = bool((settings.SCAN_WATCH_DIR or "").strip()) or (
+        scanner_module.get_scanner() is not None
+    )
+    task = scanner_module._scan_task
+    return {"configured": configured, "running": task is not None and not task.done()}
+
+
+def build_integration_health(db: Session) -> dict[str, Any]:
+    """端点 #1：健康检查扩展字段（llm_mode + UFA/规则修订号 + 禁用词 + 扫描器）。"""
+    from .rule_version_service import get_current_ruleset_revision
+    from .ufa.rules_manager import get_ufa_rules_manager
+
+    scanner = _scanner_status()
+    return {
+        "llm_mode": "zero_llm" if settings.SERVER_ZERO_LLM_MODE else "standard",
+        "ufa_rules_count": _ufa_rules_count(get_ufa_rules_manager().status()),
+        "ruleset_revision": get_current_ruleset_revision(db),
+        "banned_words_count": _banned_words_count(db),
+        "banned_words_enabled": _banned_words_enabled(db),
+        "scanner_configured": scanner["configured"],
+        "scanner_running": scanner["running"],
+    }
+
+
+# ---------------------------------------------------------------------------
+# 端点 #10：确定性证据包
+# ---------------------------------------------------------------------------
+
+# 与 issue_triage_service 的确定性上限同源：recon_results ≤ 10、field_values ≤ 20。
+_EVIDENCE_RECON_LIMIT = 10
+_EVIDENCE_FIELD_VALUE_LIMIT = 20
+
+
+def _evidence_error(status_code: int, code: str, message: str) -> HTTPException:
+    return HTTPException(status_code=status_code, detail={"code": code, "message": message})
+
+
+def _shrink_evidence_pack(pack: dict[str, Any]) -> dict[str, Any]:
+    """24 KiB 包络守卫：优先省略无界的 `rule_version_snapshot`，再缩减
+    `field_values`/`recon_results`，最后兜底裁剪无长度上限的 issue 自由文本。
+    """
+    if integration_response_size(pack) <= MAX_PAYLOAD_BYTES:
+        return pack
+    pack["truncated"] = True
+    if pack.get("rule_version_snapshot") is not None:
+        pack["rule_version_snapshot"] = None
+        if integration_response_size(pack) <= MAX_PAYLOAD_BYTES:
+            return pack
+    for key in ("field_values", "recon_results"):
+        kept = pack[key] = list(pack.get(key) or [])
+        while kept and integration_response_size(pack) > MAX_PAYLOAD_BYTES:
+            kept.pop()
+            if key == "recon_results":
+                pack["recon_truncated"] = True
+    issue = pack.get("issue") or {}
+    for key in ("description", "diff_value", "title"):
+        text = issue.get(key) or ""
+        while text and integration_response_size(pack) > MAX_PAYLOAD_BYTES:
+            text = text[: max(0, len(text) - 256)]
+            issue[key] = text
+    return pack
+
+
+def get_evidence_pack(
+    db: Session,
+    current_user: User,
+    *,
+    report_id: str | uuid.UUID,
+    issue_id: str | None = None,
+    rule_code: str | None = None,
+) -> dict[str, Any]:
+    """端点 #10：纯确定性证据包（issue_id / rule_code 二选一，同时给 issue_id 优先）。
+
+    第一条数据访问必须是 `require_report_access()`（403 先于入参校验）；
+    同空 422 INVALID_REQUEST；issue 经 `filter_issues_query` 且限定
+    `AuditIssue.report_id == report.id`（防跨报告混查）；空结果 404
+    EVIDENCE_NOT_FOUND。响应按完整 HTTP 包络做 24,576 B 守卫。
+    """
+    report = require_report_access(db, current_user, report_id)
+    issue_id = (issue_id or "").strip() or None
+    rule_code = (rule_code or "").strip() or None
+    if issue_id is None and rule_code is None:
+        raise _evidence_error(
+            422, "INVALID_REQUEST", "issue_id 与 rule_code 至少提供一个"
+        )
+    if issue_id is not None:
+        try:
+            issue_uuid = uuid.UUID(issue_id)
+        except (ValueError, TypeError):
+            raise _evidence_error(
+                422, "INVALID_REQUEST", "issue_id 必须为 UUID"
+            ) from None
+        query = db.query(AuditIssue).filter(
+            AuditIssue.id == issue_uuid,
+            AuditIssue.report_id == report.id,
+        )
+        issue = filter_issues_query(query, current_user).first()
+        if issue is None:
+            raise _evidence_error(404, "EVIDENCE_NOT_FOUND", "问题或证据不存在")
+        pack = assemble_evidence_pack(db, issue)
+    else:
+        pack = assemble_recon_only_pack(db, report.id, [rule_code])
+        if pack is None:
+            raise _evidence_error(404, "EVIDENCE_NOT_FOUND", "未找到该规则的确定性证据")
+    # 确定性上限再收一道（assembly 已封顶；防未来改动放宽）。
+    pack["recon_results"] = list(pack.get("recon_results") or [])[:_EVIDENCE_RECON_LIMIT]
+    pack["field_values"] = list(pack.get("field_values") or [])[:_EVIDENCE_FIELD_VALUE_LIMIT]
+    pack.setdefault("truncated", False)
+    return _shrink_evidence_pack(pack)
+
+
+# ---------------------------------------------------------------------------
+# 端点 #12：每日简报
+# ---------------------------------------------------------------------------
+
+_BRIEF_TOP_RISKS_LIMIT = 10
+
+
+def _high_risk_pending_reports(
+    db: Session, user: User, limit: int = _BRIEF_TOP_RISKS_LIMIT
+) -> list[dict[str, Any]]:
+    """高危（danger）待处理报告 Top N：`filter_issues_query` 实时基金白名单过滤。
+
+    排序固定 (danger 待处理数 DESC, report_id ASC)，同数并列也确定性。
+    """
+    counts_q = db.query(
+        AuditIssue.report_id,
+        func.count(AuditIssue.id).label("danger_pending_count"),
+    ).filter(
+        AuditIssue.severity == "danger",
+        AuditIssue.status == "待处理",
+    )
+    counts_q = filter_issues_query(counts_q, user)
+    rows = (
+        counts_q.group_by(AuditIssue.report_id)
+        .order_by(func.count(AuditIssue.id).desc(), AuditIssue.report_id.asc())
+        .limit(limit)
+        .all()
+    )
+    report_ids = [row[0] for row in rows]
+    if not report_ids:
+        return []
+    reports = {
+        report.id: report
+        for report in (
+            db.query(Report)
+            .options(joinedload(Report.fund))
+            .filter(Report.id.in_(report_ids))
+            .all()
+        )
+    }
+    items: list[dict[str, Any]] = []
+    for report_id, danger_count in rows:
+        report = reports.get(report_id)
+        if report is None:
+            continue
+        items.append({
+            "report_id": str(report.id),
+            "fund_code": report.fund.code if report.fund else None,
+            "report_type": report.report_type,
+            "period_end": report.period_end.isoformat() if report.period_end else None,
+            "status": report.status,
+            "danger_pending_count": int(danger_count),
+            "workbench_url": build_workbench_url(report.id),
+        })
+    return items
+
+
+def get_daily_brief(
+    db: Session, current_user: User, *, now: datetime | None = None
+) -> dict[str, Any]:
+    """端点 #12：披露窗口工作日进度 + 近 3 工作日统计 + 高危待处理 Top 10 + 扫描器状态。
+
+    高危列表与近 3 工作日统计均按当前用户基金白名单实时过滤；超 24,576 B
+    时只缩减 Top 列表，绝不删核心状态字段。
+    """
+    moment = now or datetime.now()
+    window = current_disclosure_window(moment)
+    brief = {
+        "generated_at": moment.isoformat(timespec="seconds"),
+        "disclosure_window": {
+            "in_window": window is not None,
+            "progress_pct": window["progress_pct"] if window else 0,
+            "window_start": window["window_start"] if window else None,
+            "window_end": window["window_end"] if window else None,
+            "workdays_total": window["workdays_total"] if window else 0,
+            "workdays_elapsed": window["workdays_elapsed"] if window else 0,
+        },
+        "recent_audit_quality": compute_recent_audit_quality(
+            db, workdays=3, now=moment, user=current_user,
+        ),
+        "high_risk_pending": _high_risk_pending_reports(db, current_user),
+        "scanner": _scanner_status(),
+        "truncated": False,
+    }
+    while (
+        integration_response_size(brief) > MAX_PAYLOAD_BYTES
+        and brief["high_risk_pending"]
+    ):
+        brief["high_risk_pending"].pop()
+        brief["truncated"] = True
+    return brief

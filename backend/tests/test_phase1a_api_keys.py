@@ -221,7 +221,9 @@ def test_pure_jwt_reaches_integration_health(db, unauthenticated_client, monkeyp
     monkeypatch.setattr(settings, "SERVER_ZERO_LLM_MODE", False)
     resp = unauthenticated_client.get(HEALTH, headers=_bearer(token))
     assert resp.status_code == 200
-    assert resp.json() == {"ok": True, "result": {"llm_mode": "standard"}}
+    # Phase 1b Task 5 扩展了 health 字段（UFA/修订号/禁用词/扫描器），
+    # 本用例只钉纯 JWT 认证语义与 llm_mode；完整字段契约见 test_phase1b_health_evidence_brief.py。
+    assert resp.json()["result"]["llm_mode"] == "standard"
     monkeypatch.setattr(settings, "SERVER_ZERO_LLM_MODE", True)
     resp = unauthenticated_client.get(HEALTH, headers=_bearer(token))
     assert resp.json()["result"]["llm_mode"] == "zero_llm"

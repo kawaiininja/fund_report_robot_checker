@@ -2,13 +2,18 @@
 
 存储：docs/knowledge_base/memory/{pending,confirmed,archived}/*.md
 格式：YAML frontmatter（name/title/tags/scopes/source/created_at/confirmed_by）+ 正文。
+
+Phase 1b Task 5：新增 `export_confirmed_memories()`（端点 #13 只读导出
+confirmed 工作记忆，带内容哈希用于增量同步），并在 `propose_from_chat`
+入口最前面加零 LLM 模式硬熔断（FR-M8）。
 """
+import hashlib
 import logging
 import re
 import threading
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 import yaml
@@ -16,7 +21,7 @@ from fastapi import HTTPException
 
 from ..core.config import settings
 from ..core.database import SessionLocal
-from ..core.llm_client import get_chat_client
+from ..core.llm_client import assert_llm_mode_allowed, get_chat_client
 
 logger = logging.getLogger(__name__)
 
@@ -69,15 +74,22 @@ def _serialize(meta: dict, content: str) -> str:
     return f"---\n{fm}\n---\n\n{content.strip()}\n"
 
 
-def _parse(path: Path) -> dict:
-    text = path.read_text(encoding="utf-8")
+def _parse_frontmatter(text: str) -> tuple[dict, str]:
+    """从完整文本切出 YAML frontmatter 元数据与正文（正文已 strip）。"""
     meta: dict = {}
     body = text
     if text.startswith("---"):
         end = text.find("\n---", 3)
         if end != -1:
-            meta = yaml.safe_load(text[3:end]) or {}
+            loaded = yaml.safe_load(text[3:end]) or {}
+            meta = loaded if isinstance(loaded, dict) else {}
             body = text[end + 4:].strip()
+    return meta, body
+
+
+def _parse(path: Path) -> dict:
+    text = path.read_text(encoding="utf-8")
+    meta, body = _parse_frontmatter(text)
     mtime = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc).astimezone()
     scopes = meta.get("scopes") or list(MEMORY_SCOPES)  # 缺省/[] 视为全选
     return {
@@ -146,6 +158,63 @@ def read_memory(name: str) -> dict:
     item = _parse(p)
     item["state"] = state
     return item
+
+
+# ---------- confirmed 专用只读导出（端点 #13） ----------
+
+def _json_safe(value):
+    """把 YAML 可能产出的 datetime/date 等归一到 JSON 可序列化值。"""
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    return str(value)
+
+
+def export_confirmed_memories() -> list[dict]:
+    """端点 #13：只读导出 `confirmed/*.md`（完整原始文本 + 内容 sha256）。
+
+    安全约束：不得调用会 mkdir 的 `_memory_root()`/`_state_dir()`、`_locate()`
+    或 `read_memory()`，pending 目录即使存在同名文件也绝不读取。逐文件先跳过
+    symlink，再强制 `resolve()` 后仍在 confirmed 目录内；解析/读取异常
+    fail-closed 跳过并记 warning，绝不读取目录外内容。`content` 保留完整原始
+    frontmatter（与 Phase 2 `export-kb-corpus.mjs` 直接落盘契约一致）。
+    """
+    confirmed_dir = (settings.repo_root / _MEMORY_SUBDIR / "confirmed").resolve()
+    if not confirmed_dir.is_dir():
+        return []
+    items: list[dict] = []
+    for path in sorted(confirmed_dir.glob("*.md")):
+        if path.name == INDEX_FILENAME:
+            continue
+        if path.is_symlink():
+            logger.warning("confirmed 记忆导出跳过符号链接 name=%s", path.name)
+            continue
+        try:
+            target = path.resolve()
+            target.relative_to(confirmed_dir)
+            raw_bytes = target.read_bytes()
+            content = raw_bytes.decode("utf-8")
+            meta, _body = _parse_frontmatter(content)
+            updated_at = datetime.fromtimestamp(
+                target.stat().st_mtime, tz=timezone.utc
+            ).astimezone()
+            items.append({
+                "name": path.name,
+                "title": str(meta.get("title") or path.stem),
+                "content": content,
+                "metadata": _json_safe(meta),
+                "content_sha256": hashlib.sha256(raw_bytes).hexdigest(),
+                "updated_at": updated_at.strftime("%Y-%m-%d %H:%M"),
+            })
+        except (OSError, UnicodeDecodeError, ValueError, yaml.YAMLError) as exc:
+            logger.warning("confirmed 记忆导出跳过 name=%s: %s", path.name, exc)
+    items.sort(key=lambda item: item["name"])
+    return items
 
 
 def write_memory(state, *, title, tags, scopes, content, source, confirmed_by="") -> str:
@@ -320,7 +389,13 @@ async def _distill(material_label: str, material: str, source: dict) -> str | No
 
 async def propose_from_chat(session_id: str) -> str | None:
     """同步提炼对话会话（propose/chat 端点）。命中返回 pending 文件名。
-    LLMClientError 向上抛（端点转 502）；同会话 in-flight 抛 ProposeInFlight。"""
+    LLMClientError 向上抛（端点转 502）；同会话 in-flight 抛 ProposeInFlight。
+
+    FR-M8：零 LLM 模式硬熔断必须是第一行——先于 `_PROPOSE_LOCK`、
+    `_PROPOSE_IN_FLIGHT` 与 `SessionLocal()`，不构造 LLM、不写 pending、
+    不留下 in-flight 残留。
+    """
+    assert_llm_mode_allowed()
     from ..models.models import RobotChatMessage
     with _PROPOSE_LOCK:
         if session_id in _PROPOSE_IN_FLIGHT:

@@ -2,13 +2,18 @@
 
 口径镜像 compute_summary，仅统计窗口不同；数字由本模块确定性计算，
 LLM 仅负责把结果组织为自然语言，不参与计算。
+
+Phase 1b Task 5：新增可选 `user`。传入时按基金白名单收敛
+（AuditSession join Report 后套 `filter_reports_query`；问题查询套
+`filter_issues_query`），未传时保持原全局口径（既有调用方不回归）。
 """
 
 from datetime import datetime, timedelta
 
 from sqlalchemy.orm import Session
 
-from ..models.models import AuditIssue, AuditSession
+from ..core.data_access import filter_issues_query, filter_reports_query
+from ..models.models import AuditIssue, AuditSession, Report, User
 from .analytics_dates import _is_workday
 
 
@@ -33,23 +38,27 @@ def compute_recent_audit_quality(
     db: Session,
     workdays: int = 3,
     now: datetime | None = None,
+    user: User | None = None,
 ) -> dict:
-    """近 N 个工作日审核质量：审核量、严重度分布、自动通过率、人机一致率、危险问题处理率"""
+    """近 N 个工作日审核质量：审核量、严重度分布、自动通过率、人机一致率、危险问题处理率
+
+    `user is not None` 时底层仍只查询 AuditSession 与 AuditIssue（不查询 Report
+    根对象）：AuditSession 查询先 join Report 再套 `filter_reports_query`，
+    问题查询套 `filter_issues_query`，白名单收缩在每次调用实时生效。
+    """
     now = now or datetime.now()
     window_start, window_end, days = recent_workday_window(now, workdays)
 
-    # 窗口内完成的审核会话去重报告数
-    audited_report_ids = [
-        r[0]
-        for r in db.query(AuditSession.report_id)
-        .filter(
-            AuditSession.completed_at.isnot(None),
-            AuditSession.completed_at >= window_start,
-            AuditSession.completed_at <= window_end,
-        )
-        .distinct()
-        .all()
-    ]
+    # 窗口内完成的审核会话去重报告数（user 场景先 join Report 再按基金白名单过滤）
+    session_q = db.query(AuditSession.report_id).filter(
+        AuditSession.completed_at.isnot(None),
+        AuditSession.completed_at >= window_start,
+        AuditSession.completed_at <= window_end,
+    )
+    if user is not None:
+        session_q = session_q.join(Report, AuditSession.report_id == Report.id)
+        session_q = filter_reports_query(session_q, user)
+    audited_report_ids = [r[0] for r in session_q.distinct().all()]
     reports_audited = len(audited_report_ids)
 
     # 窗口内创建的问题按严重度计数
@@ -57,6 +66,8 @@ def compute_recent_audit_quality(
         AuditIssue.created_at >= window_start,
         AuditIssue.created_at <= window_end,
     )
+    if user is not None:
+        issue_q = filter_issues_query(issue_q, user)
     issues_total = issue_q.count()
     danger = issue_q.filter(AuditIssue.severity == "danger").count()
     warning = issue_q.filter(AuditIssue.severity == "warning").count()

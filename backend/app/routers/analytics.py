@@ -36,29 +36,11 @@ from ..services.analytics_metrics import (
     compute_summary,
     compute_trend,
 )
+# 披露窗口计算已提取到 disclosure_service；此处保留 re-export
+# （tests/test_analytics.py 与既有调用方仍从本模块导入）。
+from ..services.disclosure_service import compute_disclosure_progress  # noqa: F401
 
 router = APIRouter()
-
-
-def compute_disclosure_progress(now: datetime) -> int:
-    """信披窗口进度（工作日口径）：已过工作日 / 窗口工作日 × 100，不在窗口内返回 0"""
-    # 基金季报/半年报/年报的披露窗口（工作日）：
-    # Q1季报: 4月1日起15个工作日; 半年报: 7月1日起60个工作日;
-    # Q3季报: 10月1日起15个工作日; 年报: 1月1日起90个工作日
-    disclosure_windows = [
-        (1, 1, 90),   # 年报
-        (4, 1, 15),   # Q1季报
-        (7, 1, 60),   # 半年报
-        (10, 1, 15),  # Q3季报
-    ]
-    today = now.date()
-    for month, day, window_workdays in disclosure_windows:
-        window_start = _next_workday(datetime(now.year, month, day).date())
-        window_end = _add_workdays(window_start, window_workdays)
-        if window_start <= today <= window_end:
-            elapsed = _workdays_between(window_start, today)
-            return min(100, round(elapsed / window_workdays * 100))
-    return 0
 
 
 @router.get("/analytics/dashboard")
