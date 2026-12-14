@@ -2,11 +2,13 @@
 
 Phase 1a Task 6：health；Task 7：外部回写端点 #11 与集成重跑端点 #3。
 Phase 1b Task 1：端点 #4 任务状态；Task 2：端点 #2 幂等上传并异步审核；
-Task 3：端点 #5 报告列表与 #6 报告摘要。
+Task 3：端点 #5 报告列表与 #6 报告摘要；Task 4：端点 #7 章节目录/正文、
+#8 问题查询与 #9 UFA 汇总。
 Phase 1b 扩展 health 字段并新增其余端点；禁止再注册第二条 health。
 """
 
 import logging
+from typing import Literal
 
 from fastapi import (
     APIRouter,
@@ -32,8 +34,11 @@ from ..services.external_issue_writer import ConcurrentWriteError, write_externa
 from ..services.integration_http import IntegrationAPIRoute, integration_error, integration_ok
 from ..services.integration_service import (
     get_report_summary,
+    get_sections,
     get_task_status,
+    get_ufa_summary,
     list_reports,
+    query_issues,
     upload_and_audit,
 )
 from .tasks import fail_task, init_task
@@ -128,6 +133,66 @@ async def integration_report_summary(
 ):
     """端点 #6：报告摘要（报告级 403 先于一切；来源×严重度聚合 + UFA 章节摘要）。"""
     return integration_ok(get_report_summary(db, current_user, report_id))
+
+
+@router.get("/reports/{report_id}/sections")
+async def integration_report_sections(
+    report_id: str,
+    mode: Literal["toc", "content"] = "toc",
+    section_ids: str | None = None,
+    offset: int = Query(0, ge=0),
+    current_user: User = Depends(require_scope("reports:read")),
+    db: Session = Depends(get_db),
+):
+    """端点 #7：章节目录（mode=toc）或 24 KiB 分页正文（mode=content）。"""
+    return integration_ok(
+        get_sections(
+            db,
+            current_user,
+            report_id,
+            mode=mode,
+            section_ids=section_ids,
+            offset=offset,
+        )
+    )
+
+
+@router.get("/reports/{report_id}/issues")
+async def integration_report_issues(
+    report_id: str,
+    severity: str | None = None,
+    issue_source: str | None = None,
+    status: str | None = None,
+    section: str | None = None,
+    limit: int = Query(20, ge=1, le=100),
+    cursor: str | None = None,
+    current_user: User = Depends(require_scope("reports:read")),
+    db: Session = Depends(get_db),
+):
+    """端点 #8：问题列表（复合游标 + 深链接；报告级 403 先于过滤）。"""
+    return integration_ok(
+        query_issues(
+            db,
+            current_user,
+            report_id,
+            severity=severity,
+            issue_source=issue_source,
+            status=status,
+            section=section,
+            limit=limit,
+            cursor=cursor,
+        )
+    )
+
+
+@router.get("/reports/{report_id}/ufa-summary")
+async def integration_report_ufa_summary(
+    report_id: str,
+    current_user: User = Depends(require_scope("reports:read")),
+    db: Session = Depends(get_db),
+):
+    """端点 #9：UFA 汇总（最新一次提取运行；Top 失败规则与章节归因）。"""
+    return integration_ok(get_ufa_summary(db, current_user, report_id))
 
 
 @router.post("/reports/{report_id}/external-issues")

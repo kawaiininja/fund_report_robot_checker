@@ -141,6 +141,66 @@ def test_null_issue_source_survives_diff_and_replace(db):
     assert rows[0].status == "待处理"
 
 
+def test_null_source_payload_updates_null_row_in_place(db):
+    # FR-M13：同键且双方 issue_source is None 的历史行允许原位更新，不建重复行
+    r = _report(db)
+    row = _seed_issue(db, r, title="t1", issue_source=None, highlight_pos={"start": 1})
+    saved = persist_pipeline_issues(db, r.id, [{
+        "severity": "warning", "section": "s1", "title": "t1",
+        "description": "d1", "issue_source": None, "element_type": "data",
+        "ai_suggestion": "建议修改", "highlight_pos": {"start": 2},
+    }], mode="diff")
+    rows = db.query(AuditIssue).filter(AuditIssue.report_id == r.id).all()
+    assert len(rows) == 1
+    assert rows[0].id == row.id
+    assert saved == 1
+    assert rows[0].issue_source is None
+    assert rows[0].status == "待处理"
+    assert rows[0].element_type == "data"
+    assert rows[0].ai_suggestion == "建议修改"
+    assert rows[0].highlight_pos == {"start": 2}
+
+
+@pytest.mark.parametrize("mode", ["diff", "replace"])
+def test_foreign_source_payload_rejected_before_any_mutation(db, mode):
+    # FR-M13：非 pipeline-owned 且非 None 的入参直接 ValueError，DB 保持原样
+    r = _report(db)
+    owned = _seed_issue(db, r, title="t1", issue_source="rule")
+    with pytest.raises(ValueError):
+        persist_pipeline_issues(db, r.id, [{
+            "severity": "warning", "section": "s1", "title": "t1",
+            "description": "d1", "issue_source": "manual", "element_type": "text",
+        }], mode=mode)
+    rows = db.query(AuditIssue).filter(AuditIssue.report_id == r.id).all()
+    assert len(rows) == 1
+    assert rows[0].id == owned.id
+    assert rows[0].status == "待处理"
+    assert rows[0].issue_source == "rule"
+
+
+def test_saved_count_counts_only_actual_creates_and_updates(db):
+    r = _report(db)
+    first = persist_pipeline_issues(db, r.id, [{
+        "severity": "warning", "section": "s1", "title": "t1",
+        "description": "d1", "issue_source": "rule", "element_type": "data",
+    }], mode="diff")
+    assert first == 1  # 新建
+    second = persist_pipeline_issues(db, r.id, [{
+        "severity": "warning", "section": "s1", "title": "t1",
+        "description": "d1", "issue_source": "rule", "element_type": "data",
+    }, {
+        "severity": "danger", "section": "s2", "title": "t2",
+        "description": "d2", "issue_source": "ai_audit", "element_type": "text",
+    }], mode="diff")
+    assert second == 2  # 1 更新 + 1 新建
+    replaced = persist_pipeline_issues(db, r.id, [{
+        "severity": "info", "section": "s3", "title": "t3",
+        "description": "d3", "issue_source": "banned_word", "element_type": "text",
+    }], mode="replace")
+    assert replaced == 1  # replace 全量重建
+    assert db.query(AuditIssue).filter(AuditIssue.report_id == r.id).count() == 1
+
+
 @pytest.fixture()
 def _stub_pipeline(monkeypatch):
     """避免路由测试真实执行审核 pipeline（BackgroundTasks 在 TestClient 中同步执行）"""

@@ -15,6 +15,12 @@ Phase 1b Task 2 追加端点 #2 的上传实现 `upload_and_audit_stream()` /
 Phase 1b Task 3 追加端点 #5/#6：`list_reports()` 走 `filter_reports_query()`
 实时白名单 + `(created_at, id)` 复合游标 + §1.1 包络守卫；`get_report_summary()`
 第一条数据访问语句必须是 `require_report_access()`（B-1）。
+
+Phase 1b Task 4 追加端点 #7/#8/#9：`get_sections()`（目录/正文切片委托
+`integration_sections`）、`query_issues()`（报告级 403 → `filter_issues_query`
+第二道过滤 + `(created_at, id)` 复合游标）、`get_ufa_summary()`（锚定最新
+`UFAExtractionRun` 的确定性摘要）。三个入口的第一条数据访问同样必须是
+`require_report_access()`。
 """
 
 import asyncio
@@ -39,6 +45,7 @@ from app.services.integration_http import integration_ok
 
 from ..core.data_access import (
     allowed_fund_codes_for,
+    filter_issues_query,
     filter_reports_query,
     require_fund_code_access,
     require_report_access,
@@ -57,7 +64,7 @@ from ..models.models import (
 )
 from ..routers import tasks as task_store
 from ..schemas.integration import IntegrationTaskStatusResult
-from . import integration_idempotency
+from . import integration_idempotency, integration_sections
 from .audit_logger import log_action
 from .integration_urls import build_workbench_url
 from .report_helpers import REPORT_TYPE_GROUPS, parse_upload_filename
@@ -723,17 +730,22 @@ def list_reports(
     )
 
 
+def _latest_extract_run(db: Session, report_id: uuid.UUID) -> UFAExtractionRun | None:
+    """最新 UFA 提取运行：created_at DESC + id DESC 确定性并列裁决（同秒重跑）。"""
+    return (
+        db.query(UFAExtractionRun)
+        .filter(UFAExtractionRun.report_id == report_id)
+        .order_by(UFAExtractionRun.created_at.desc(), UFAExtractionRun.id.desc())
+        .first()
+    )
+
+
 def _ufa_chapter_summary(db: Session, report: Report) -> dict[str, Any]:
     """UFA 章节摘要：最新一次提取运行的通过项章节分布（无运行时 available=False）。
 
     锚定最新 `UFAExtractionRun`，避免多轮重跑双计历史结果。
     """
-    extract_run = (
-        db.query(UFAExtractionRun)
-        .filter(UFAExtractionRun.report_id == report.id)
-        .order_by(UFAExtractionRun.created_at.desc())
-        .first()
-    )
+    extract_run = _latest_extract_run(db, report.id)
     if extract_run is None:
         return {
             "available": False,
@@ -819,4 +831,226 @@ def get_report_summary(
         "issues_by_source": issues_by_source,
         "ufa_summary": _ufa_chapter_summary(db, report),
         "workbench_url": build_workbench_url(report.id),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 端点 #7/#8/#9：章节目录/正文、问题查询、UFA 汇总
+# ---------------------------------------------------------------------------
+
+
+def get_sections(
+    db: Session,
+    current_user: User,
+    report_id: str | uuid.UUID,
+    *,
+    mode: str = "toc",
+    section_ids: str | list[str] | None = None,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """端点 #7：目录（mode=toc）或正文切片（mode=content）。
+
+    B-1：第一条数据访问是 `require_report_access()`；白名单收缩立即 403。
+    """
+    report = require_report_access(db, current_user, report_id)
+    sections = integration_sections.report_sections(report)
+    if mode == "toc":
+        return integration_sections.build_sections_toc(sections)
+    if mode == "content":
+        return integration_sections.build_sections_content(
+            sections, section_ids=section_ids, offset=offset,
+        )
+    raise HTTPException(
+        status_code=422,
+        detail={"code": "INVALID_SECTION_MODE", "message": "mode 仅支持 toc/content"},
+    )
+
+
+def _issue_item_cursor(item: dict[str, Any]) -> str:
+    """问题项复合游标：由 (created_at, issue_id) 生成，绝无 id-only 回退。
+
+    分页项在内部暂存 `created_at` ISO 串（JSON 可序列化才能按完整包络量字节），
+    返回前剥离，避免内部字段泄露到 DTO。
+    """
+    created_at = item["created_at"]
+    if isinstance(created_at, str):
+        created_at = datetime.fromisoformat(created_at)
+    return encode_cursor(created_at, item["issue_id"])
+
+
+def _issue_dto(report: Report, issue: AuditIssue) -> dict[str, Any]:
+    """端点 #8 DTO：仅公开字段，不含 rule_id/unified_rule_id/task_id 等内部列。"""
+    return {
+        "issue_id": str(issue.id),
+        "report_id": str(issue.report_id),
+        "section": issue.section,
+        "section_title": issue.section_title,
+        "title": issue.title,
+        "severity": issue.severity,
+        "status": issue.status,
+        "issue_source": issue.issue_source,
+        "element_type": issue.element_type,
+        "description": issue.description,
+        "ai_suggestion": issue.ai_suggestion,
+        "highlight_pos": issue.highlight_pos,
+        "workbench_issue_url": build_workbench_url(report.id, issue.id),
+    }
+
+
+def query_issues(
+    db: Session,
+    current_user: User,
+    report_id: str | uuid.UUID,
+    *,
+    severity: str | None = None,
+    issue_source: str | None = None,
+    status: str | None = None,
+    section: str | None = None,
+    limit: int = 20,
+    cursor: str | None = None,
+) -> dict[str, Any]:
+    """端点 #8：报告内问题游标分页。
+
+    先做报告级 `require_report_access()`（403），再套 `filter_issues_query()`
+    第二道基金白名单过滤；`filter_issues_query` 绝不代替报告级 403。
+    """
+    report = require_report_access(db, current_user, report_id)
+    limit = max(1, min(100, int(limit or 20)))
+
+    query = db.query(AuditIssue).filter(AuditIssue.report_id == report.id)
+    query = filter_issues_query(query, current_user)
+    if severity:
+        query = query.filter(AuditIssue.severity == severity)
+    if issue_source:
+        query = query.filter(AuditIssue.issue_source == issue_source)
+    if status:
+        query = query.filter(AuditIssue.status == status)
+    if section:
+        query = query.filter(AuditIssue.section == section)
+
+    cursor_filter = None
+    if cursor:
+        try:
+            cursor_dt, cursor_id = decode_cursor(cursor)
+        except ValueError:
+            raise HTTPException(
+                status_code=422,
+                detail={"code": "INVALID_CURSOR", "message": "分页游标无效"},
+            ) from None
+        # decode_cursor 已把时间归一到 UTC aware；固定 (created_at, id) 字典序续页。
+        cursor_filter = or_(
+            AuditIssue.created_at < cursor_dt,
+            and_(AuditIssue.created_at == cursor_dt, AuditIssue.id < cursor_id),
+        )
+
+    # total 为筛选口径总量，与游标位置无关；直接 COUNT(id) 避免包子查询选择大列。
+    total = int(query.with_entities(func.count(AuditIssue.id)).scalar() or 0)
+    if cursor_filter is not None:
+        query = query.filter(cursor_filter)
+    rows = (
+        query.order_by(AuditIssue.created_at.desc(), AuditIssue.id.desc())
+        .limit(limit + 1)
+        .all()
+    )
+    items: list[dict[str, Any]] = []
+    for row in rows[:limit]:
+        item = _issue_dto(report, row)
+        item["created_at"] = (
+            row.created_at.isoformat() if row.created_at else None
+        )
+        items.append(item)
+    next_cursor = _issue_item_cursor(items[-1]) if len(rows) > limit else None
+    payload = cap_paginated_payload(
+        items,
+        total=total,
+        next_cursor=next_cursor,
+        cursor_for=_issue_item_cursor,
+    )
+    # created_at 仅用于复合游标计算，不属于公开 DTO。
+    for item in payload["items"]:
+        item.pop("created_at", None)
+    return payload
+
+
+# Top 失败规则与 `fund_extractor.reconciliation.engine._summarize` 的
+# `rules_failed` 同一口径：precision_exceeded 只保留在 status_counts。
+FAILED_RECON_STATUSES = ("failed", "evaluation_failed", "sub_table_ambiguous")
+_UFA_TOP_RULES_LIMIT = 10
+
+
+def get_ufa_summary(
+    db: Session, current_user: User, report_id: str | uuid.UUID
+) -> dict[str, Any]:
+    """端点 #9：最新一批 UFA 提取/勾稽汇总（报告级 403 先于一切）。
+
+    缺失 `UFAExtractionRun` 时返回 `available=False` 与零值统计/空列表，
+    绝不回落到历史重跑结果（不双计）。
+    """
+    report = require_report_access(db, current_user, report_id)
+    extract_run = _latest_extract_run(db, report.id)
+    if extract_run is None:
+        return {
+            "available": False,
+            "extract_run_id": None,
+            "rules_total": 0,
+            "rules_passed": 0,
+            "rules_failed": 0,
+            "rules_skipped": 0,
+            "status_counts": {},
+            "top_failed_rules": [],
+            "chapter_distribution": [],
+        }
+
+    recon_runs = (
+        db.query(UFAReconciliationRun)
+        .filter(UFAReconciliationRun.extract_run_id == extract_run.id)
+        .all()
+    )
+    recon_run_ids = [run.id for run in recon_runs]
+    status_counts: dict[str, int] = {}
+    result_rows: list[UFAReconciliationResult] = []
+    top_rows: list[tuple[str, int]] = []
+    if recon_run_ids:
+        status_counts = {
+            status: int(count)
+            for status, count in (
+                db.query(UFAReconciliationResult.status, func.count())
+                .filter(UFAReconciliationResult.run_id.in_(recon_run_ids))
+                .group_by(UFAReconciliationResult.status)
+                .all()
+            )
+        }
+        # UFAReconciliationResult 模型没有 report_id 列，只能经 run_id 外键关联。
+        result_rows = (
+            db.query(UFAReconciliationResult)
+            .filter(UFAReconciliationResult.run_id.in_(recon_run_ids))
+            .all()
+        )
+        top_rows = (
+            db.query(UFAReconciliationResult.rule_code, func.count().label("failed"))
+            .filter(
+                UFAReconciliationResult.run_id.in_(recon_run_ids),
+                UFAReconciliationResult.status.in_(FAILED_RECON_STATUSES),
+                ~UFAReconciliationResult.rule_code.ilike("UFA-EXTRACT-%"),
+            )
+            .group_by(UFAReconciliationResult.rule_code)
+            .order_by(func.count().desc(), UFAReconciliationResult.rule_code.asc())
+            .limit(_UFA_TOP_RULES_LIMIT)
+            .all()
+        )
+    from .ufa.chapter_distribution import build_passed_chapter_distribution
+
+    return {
+        "available": True,
+        "extract_run_id": str(extract_run.id),
+        "rules_total": sum(int(run.rules_total or 0) for run in recon_runs),
+        "rules_passed": sum(int(run.rules_passed or 0) for run in recon_runs),
+        "rules_failed": sum(int(run.rules_failed or 0) for run in recon_runs),
+        "rules_skipped": sum(int(run.rules_skipped or 0) for run in recon_runs),
+        "status_counts": status_counts,
+        "top_failed_rules": [
+            {"rule_code": str(rule_code or ""), "failed_count": int(count)}
+            for rule_code, count in top_rows
+        ],
+        "chapter_distribution": build_passed_chapter_distribution(result_rows),
     }
