@@ -187,6 +187,12 @@ export function mapReport(data: any): Report {
 }
 
 function mapIssue(data: any): Issue {
+  // 通道 L 只写 evidence_quote（证据定位），公开 API 不改名，此处回退映射为 quote
+  const quote = [
+    data.highlight_pos?.quote,
+    data.highlight_pos?.evidence_quote,
+    data.highlight_pos?.evidenceQuote,
+  ].find((value): value is string => typeof value === 'string')
   return {
     id: data.id,
     reportId: data.report_id,
@@ -203,7 +209,7 @@ function mapIssue(data: any): Issue {
           pageNumber: data.highlight_pos.pageNumber ?? data.highlight_pos.page_number,
           startOffset: data.highlight_pos.startOffset ?? data.highlight_pos.start_offset,
           endOffset: data.highlight_pos.endOffset ?? data.highlight_pos.end_offset,
-          quote: typeof data.highlight_pos.quote === 'string' ? data.highlight_pos.quote : undefined,
+          quote,
           externalKey: data.highlight_pos.externalKey ?? data.highlight_pos.external_key ?? undefined,
           recon: data.highlight_pos.recon
             ? {
