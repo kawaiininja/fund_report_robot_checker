@@ -645,7 +645,7 @@ export function useAuditWorkbench() {
 
     await nextTick()
 
-    if (focusIssueHighlight(contentRef.value, issue, targetNodeId)) {
+    if (focusIssueHighlight(contentRef.value, issue, targetNodeId).containerFocused) {
       return
     }
 

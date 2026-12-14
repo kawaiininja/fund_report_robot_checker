@@ -35,6 +35,21 @@ describe('sanitizeReportHtml', () => {
     const input = '<table><thead><tr><th>A</th></tr></thead><tbody><tr><td>1</td></tr></tbody></table>'
     expect(sanitizeReportHtml(input)).toBe(input)
   })
+
+  it('preserves quote highlight marks and node anchors', () => {
+    const input = '<div data-node-id="sec_1"><p>本基金<mark class="agent-quote-mark" data-issue-ids="i1">稳健</mark>保本收益</p></div>'
+    expect(sanitizeReportHtml(input)).toBe(input)
+  })
+
+  it('strips script tags and onerror handlers from report html', () => {
+    const input = '<div data-node-id="sec_1"><p>OK</p><script>alert(1)</script><img src="x" onerror="alert(1)"></div>'
+    const output = sanitizeReportHtml(input)
+    expect(output).not.toContain('<script')
+    expect(output).not.toContain('onerror')
+    expect(output).not.toContain('alert(1)')
+    expect(output).toContain('data-node-id="sec_1"')
+    expect(output).toContain('<p>OK</p>')
+  })
 })
 
 describe('sanitizeChatHtml', () => {

@@ -859,6 +859,14 @@ function crossReconTagTone(row: { status?: string | null; severity?: string | nu
 /* 搜索 + 高亮 */
 :deep(.search-highlight) { background: #FDE68A; border-radius: 2px; padding: 0 2px; }
 :deep(.search-highlight-active) { background: #F59E0B; color: white; }
+:deep(.agent-quote-mark) {
+  background: #FEF08A;
+  border-bottom: 2px solid var(--warning);
+  color: inherit;
+  padding: 0 1px;
+  border-radius: 2px;
+  cursor: pointer;
+}
 :deep(.highlight-danger) { background: #FEE2E2; border-left: 3px solid #EF4444; padding: 4px 8px; cursor: pointer; border-radius: 2px; }
 :deep(.highlight-warning) { background: #FFEDD5; border-left: 3px solid #F59E0B; padding: 4px 8px; cursor: pointer; border-radius: 2px; }
 :deep(.highlight-info) { background: #FEF3C7; border-left: 3px solid #3B82F6; padding: 4px 8px; cursor: pointer; border-radius: 2px; }

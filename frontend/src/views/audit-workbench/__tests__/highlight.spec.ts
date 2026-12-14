@@ -50,6 +50,27 @@ describe('getIssueHighlightPos', () => {
 
     expect(pos?.nodeId).toBe('table_12')
   })
+
+  it('keeps a position with an empty nodeId when a quote is present', () => {
+    const pos = normalizeHighlightPos({ type: 'text', nodeId: '', quote: '稳健保本收益' })
+
+    expect(pos).toMatchObject({ type: 'text', nodeId: '', quote: '稳健保本收益' })
+  })
+
+  it('returns null when nodeId and quote are both empty', () => {
+    expect(normalizeHighlightPos({ type: 'text', nodeId: '', quote: '' })).toBeNull()
+    expect(normalizeHighlightPos({ type: 'text', nodeId: '' })).toBeNull()
+  })
+
+  it('normalizes snake_case offsets and external key', () => {
+    const pos = normalizeHighlightPos({
+      type: 'text', node_id: 'sec_1', start_offset: 3, end_offset: 7, external_key: 'k2', quote: '稳健',
+    } as any)
+
+    expect(pos).toMatchObject({
+      nodeId: 'sec_1', startOffset: 3, endOffset: 7, externalKey: 'k2', quote: '稳健',
+    })
+  })
 })
 
 describe('scrollToHighlightTarget', () => {
@@ -67,6 +88,19 @@ describe('scrollToHighlightTarget', () => {
 
     expect(container.scrollTo).toHaveBeenCalledWith({ top: 820, behavior: 'smooth' })
   })
+
+  it('falls back to scrollTop when scrollTo is unavailable', () => {
+    const container = document.createElement('div')
+    container.getBoundingClientRect = () => ({ top: 0, left: 0, right: 800, bottom: 400, width: 800, height: 400 } as DOMRect)
+    container.scrollTop = 10
+
+    const target = document.createElement('div')
+    target.getBoundingClientRect = () => ({ top: 200, left: 0, right: 800, bottom: 240, width: 800, height: 40 } as DOMRect)
+
+    scrollToHighlightTarget(container, target, 80)
+
+    expect(container.scrollTop).toBe(130)
+  })
 })
 
 describe('focusIssueHighlight', () => {
@@ -82,9 +116,10 @@ describe('focusIssueHighlight', () => {
     container.appendChild(table)
 
     const issue = { highlightPos: { type: 'table', nodeId: 'table_12' } }
-    const focused = focusIssueHighlight(container, issue)
+    const result = focusIssueHighlight(container, issue)
 
-    expect(focused).toBe(true)
+    expect(result).toMatchObject({ ok: true, containerFocused: true, target: table })
+    expect(result.marks).toEqual([])
     expect(container.scrollTo).toHaveBeenCalled()
     expect(table.classList.contains('table-highlight-active')).toBe(true)
   })
@@ -105,6 +140,16 @@ describe('findHighlightTarget', () => {
   it('returns null when container or nodeId is missing', () => {
     expect(findHighlightTarget(null, 'table_0')).toBeNull()
     expect(findHighlightTarget(document.createElement('div'), '')).toBeNull()
+  })
+
+  it('treats nodeId as a literal attribute value rather than a selector', () => {
+    const container = document.createElement('div')
+    const table = document.createElement('table')
+    table.setAttribute('data-node-id', 'table_0')
+    container.appendChild(table)
+
+    expect(findHighlightTarget(container, 'table_0"]')).toBeNull()
+    expect(findHighlightTarget(container, 'table_0, table_0')).toBeNull()
   })
 
   it('supports end-to-end issue click highlight for table_1', () => {

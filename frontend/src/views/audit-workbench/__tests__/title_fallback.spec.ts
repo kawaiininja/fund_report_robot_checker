@@ -19,7 +19,7 @@ describe('focusIssueHighlight sectionTitle fallback', () => {
       sectionTitle: '§10 重大事件揭示',
     }
     const result = focusIssueHighlight(container, issue)
-    expect(result).toBe(true)
+    expect(result).toMatchObject({ ok: true, containerFocused: true, target: sec52, marks: [] })
   })
 
   it('falls back to sectionTitle when highlightPos is null', () => {
@@ -36,10 +36,10 @@ describe('focusIssueHighlight sectionTitle fallback', () => {
       sectionTitle: '§11 重大事件揭示',
     }
     const result = focusIssueHighlight(container, issue)
-    expect(result).toBe(true)
+    expect(result).toMatchObject({ ok: true, containerFocused: true, target: node, marks: [] })
   })
 
-  it('returns false when no match at all', () => {
+  it('returns no-anchor without container focus when no match at all', () => {
     const container = document.createElement('div')
     const node = document.createElement('div')
     node.setAttribute('data-node-id', 'sec1')
@@ -52,7 +52,7 @@ describe('focusIssueHighlight sectionTitle fallback', () => {
       sectionTitle: '不存在的章节XYZ',
     }
     const result = focusIssueHighlight(container, issue)
-    expect(result).toBe(false)
+    expect(result).toMatchObject({ ok: false, containerFocused: false, reason: 'no-anchor', target: null, marks: [] })
   })
 
   it('still uses exact nodeId match when available', () => {
@@ -68,6 +68,6 @@ describe('focusIssueHighlight sectionTitle fallback', () => {
       sectionTitle: '§10 重大事件揭示',
     }
     const result = focusIssueHighlight(container, issue)
-    expect(result).toBe(true)
+    expect(result).toMatchObject({ ok: true, containerFocused: true, target: exact, marks: [] })
   })
 })
