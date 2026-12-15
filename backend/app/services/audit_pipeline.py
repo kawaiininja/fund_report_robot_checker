@@ -1085,7 +1085,7 @@ async def _run_scheduled_audit(
     lease=None,
 ) -> None:
     try:
-        async with integration_idempotency._PIPELINE_SLOT_SEMAPHORE:
+        if lease is not None and getattr(lease, "holds_slot", False):
             await run_audit_pipeline(
                 task_id,
                 report_id,
@@ -1095,6 +1095,17 @@ async def _run_scheduled_audit(
                 llm_review,
                 audit_only,
             )
+        else:
+            async with integration_idempotency._PIPELINE_SLOT_SEMAPHORE:
+                await run_audit_pipeline(
+                    task_id,
+                    report_id,
+                    session_id,
+                    force_rerun,
+                    rule_scope,
+                    llm_review,
+                    audit_only,
+                )
     except Exception as exc:  # noqa: BLE001 — 后台任务不得静默失败
         logger.error(
             "[Pipeline] 后台审核任务异常 task_id=%s report_id=%s err=%s",

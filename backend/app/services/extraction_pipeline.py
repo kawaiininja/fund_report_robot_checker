@@ -212,6 +212,7 @@ async def resume_interrupted_pipelines() -> dict[str, int]:
             integration_idempotency.spawn_report_pipeline(
                 rid, run_extraction_pipeline, bind=bind,
                 kwargs={"task_id": task_id, "report_id": rid},
+                task_id=task_id,
             )
         else:
             task_id = str(uuid.uuid4())
@@ -220,11 +221,13 @@ async def resume_interrupted_pipelines() -> dict[str, int]:
                 integration_idempotency.spawn_report_pipeline(
                     rid, run_audit_with_limit, bind=bind,
                     args=(task_id, rid, str(latest_session.id)),
+                    task_id=task_id,
                 )
             else:
                 integration_idempotency.spawn_report_pipeline(
                     rid, run_extraction_pipeline, bind=bind,
                     kwargs={"task_id": task_id, "report_id": rid},
+                    task_id=task_id,
                 )
         await asyncio.sleep(0)
 

@@ -269,7 +269,35 @@ def clear_all_reports_and_issues(
     ip_address: str | None = None,
 ) -> dict:
     """在单个事务中原子性删除报告中心与审核工作台全部数据。"""
+    # 删任何表之前以单连接批量 try 报告租约 + 幂等行 FOR UPDATE NOWAIT：
+    # 任一报告在途 → 立即 409 REPORT_BUSY，一行都不删（防单 worker 自死锁）。
+    report_ids = [row[0] for row in db.query(Report.id).order_by(Report.id).all()]
+    leases, busy_rid = integration_idempotency.try_acquire_report_leases(
+        report_ids, bind=db.get_bind(),
+    )
+    if leases is None:
+        raise integration_idempotency.report_busy_error(
+            f"报告 {busy_rid} 正在执行提取或审核，请稍后再试"
+        )
     try:
+        idem_rids = [
+            row[0]
+            for row in db.query(IntegrationUploadIdempotency.report_id)
+            .order_by(IntegrationUploadIdempotency.report_id)
+            .all()
+        ]
+        for idem_rid in idem_rids:
+            try:
+                db.query(IntegrationUploadIdempotency).filter(
+                    IntegrationUploadIdempotency.report_id == idem_rid,
+                ).with_for_update(nowait=True).all()
+            except OperationalError as exc:
+                if integration_idempotency._lock_not_available(exc):
+                    raise integration_idempotency.report_busy_error(
+                        f"报告 {idem_rid} 正在执行提取或审核，请稍后再试"
+                    ) from exc
+                raise
+
         session_ids = [str(s.id) for s in db.query(AuditSession.id).all()]
         file_urls = [r.file_url for r in db.query(Report.file_url).all() if r.file_url]
         task_file_urls = [t.file_url for t in db.query(AuditTask.file_url).all() if t.file_url]
@@ -288,7 +316,14 @@ def clear_all_reports_and_issues(
 
         db.query(AuditIssue).delete(synchronize_session=False)
         db.query(AuditSkillRun).delete(synchronize_session=False)  # Channel L 台账，NO ACTION 约束
-        # 幂等行对 audit_session / report 为 NO ACTION 约束，必须先清空再删会话
+        # 幂等行对 audit_session / report 为 NO ACTION 约束，必须先清空再删会话；
+        # 再次 NOWAIT 防止探测后新插入并加锁的并发上传阻塞 DELETE。
+        try:
+            db.query(IntegrationUploadIdempotency).with_for_update(nowait=True).all()
+        except OperationalError as exc:
+            if integration_idempotency._lock_not_available(exc):
+                raise integration_idempotency.report_busy_error() from exc
+            raise
         db.query(IntegrationUploadIdempotency).delete(synchronize_session=False)
         db.query(AuditSession).delete(synchronize_session=False)
         db.query(ExtractedBasicInfo).delete(synchronize_session=False)
@@ -325,6 +360,9 @@ def clear_all_reports_and_issues(
                 "file_urls_cleaned": len(file_urls) + len(task_file_urls),
             },
         }
+    except HTTPException:
+        db.rollback()
+        raise
     except Exception as e:
         db.rollback()
         logger.error("清空数据失败: %s", e, exc_info=True)
@@ -332,3 +370,5 @@ def clear_all_reports_and_issues(
             status_code=500,
             detail={"code": "CLEAR_ALL_FAILED", "message": f"清空数据失败：{e}"},
         ) from e
+    finally:
+        leases.release()

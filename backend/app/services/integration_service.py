@@ -384,14 +384,23 @@ def schedule_extraction_pipeline(
 
     async def _run() -> None:
         try:
-            await run_extraction_pipeline(
-                task_id=task_id, report_id=report_id,
-                session_id=session_id, operator_id=operator_id,
-            )
+            if lease is not None and getattr(lease, "holds_slot", False):
+                await run_extraction_pipeline(
+                    task_id=task_id, report_id=report_id,
+                    session_id=session_id, operator_id=operator_id,
+                )
+            else:
+                async with integration_idempotency._PIPELINE_SLOT_SEMAPHORE:
+                    await run_extraction_pipeline(
+                        task_id=task_id, report_id=report_id,
+                        session_id=session_id, operator_id=operator_id,
+                    )
         except asyncio.CancelledError:
             raise
         except BaseException as exc:
-            integration_idempotency._consume_pipeline_exception(report_id, exc)
+            integration_idempotency._consume_pipeline_exception(
+                report_id, exc, task_id=task_id,
+            )
         finally:
             if lease is not None:
                 lease.release()
@@ -406,12 +415,13 @@ def _schedule_unkeyed_response(
     task_id: uuid.UUID,
     dest: Path,
 ) -> dict[str, Any]:
-    lease = integration_idempotency.try_acquire_report_lease(
-        str(report.id), bind=db.get_bind(),
-    )
-    if lease is None:
+    try:
+        lease = integration_idempotency.acquire_execution_lease(
+            str(report.id), bind=db.get_bind(),
+        )
+    except HTTPException:
         _compensate_upload(db, report.id, task_id, dest)
-        raise integration_idempotency.report_busy_error()
+        raise
     try:
         schedule_extraction_pipeline(
             task_id=str(task_id),

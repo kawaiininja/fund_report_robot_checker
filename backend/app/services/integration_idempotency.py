@@ -66,10 +66,25 @@ def report_busy_error(message: str = REPORT_BUSY_MESSAGE) -> HTTPException:
 class ReportLease:
     """报告级执行租约。`release()` 幂等；PG 侧必须显式 unlock。"""
 
-    def __init__(self, report_id: str, conn: Any | None = None):
+    def __init__(
+        self,
+        report_id: str,
+        conn: Any | None = None,
+        slot_sem: asyncio.Semaphore | None = None,
+    ):
         self.report_id = report_id
         self._conn = conn
+        self._slot_sem = slot_sem
         self._released = False
+
+    @property
+    def holds_slot(self) -> bool:
+        return self._slot_sem is not None
+
+    def _release_slot(self) -> None:
+        if self._slot_sem is not None:
+            sem, self._slot_sem = self._slot_sem, None
+            sem.release()
 
     def release(self) -> None:
         if self._released:
@@ -77,6 +92,7 @@ class ReportLease:
         self._released = True
         if self._conn is None:
             _REPORT_LEASES.discard(self.report_id)
+            self._release_slot()
             return
         try:
             self._conn.execute(
@@ -84,9 +100,9 @@ class ReportLease:
                 {"ns": REPORT_LEASE_NAMESPACE, "rid": self.report_id},
             )
             self._conn.commit()
-        except Exception:
-            # 会话级 advisory 锁不随事务结束释放；unlock 失败必须丢弃连接，
-            # 否则锁随连接池复用泄漏，该报告将永久 REPORT_BUSY。
+        except BaseException as exc:
+            # 会话级 advisory 锁不随事务结束释放；unlock 失败（含 BaseException）
+            # 必须丢弃连接，否则锁随连接池复用泄漏，该报告将永久 REPORT_BUSY。
             logger.warning(
                 "报告租约释放失败，丢弃连接 report_id=%s", self.report_id, exc_info=True,
             )
@@ -96,6 +112,46 @@ class ReportLease:
                 logger.warning(
                     "报告租约连接丢弃失败 report_id=%s", self.report_id, exc_info=True,
                 )
+            if not isinstance(exc, Exception):
+                raise
+        finally:
+            self._conn.close()
+            self._release_slot()
+
+
+class MultiReportLease:
+    """单连接持有的多份报告执行租约（供批量清空前置探测使用，避免耗尽连接池）。"""
+
+    def __init__(self, report_ids: list[str], conn: Any | None = None):
+        self._rids = list(report_ids)
+        self._conn = conn
+        self._released = False
+
+    def release(self) -> None:
+        if self._released:
+            return
+        self._released = True
+        if self._conn is None:
+            for rid in self._rids:
+                _REPORT_LEASES.discard(rid)
+            return
+        try:
+            for rid in self._rids:
+                self._conn.execute(
+                    _LEASE_UNLOCK_SQL,
+                    {"ns": REPORT_LEASE_NAMESPACE, "rid": rid},
+                )
+            self._conn.commit()
+        except BaseException as exc:
+            logger.warning(
+                "批量报告租约释放失败，丢弃连接 count=%d", len(self._rids), exc_info=True,
+            )
+            try:
+                self._conn.invalidate()
+            except Exception:
+                logger.warning("批量报告租约连接丢弃失败", exc_info=True)
+            if not isinstance(exc, Exception):
+                raise
         finally:
             self._conn.close()
 
@@ -109,13 +165,23 @@ def try_acquire_report_lease(report_id: str, *, bind: Any) -> ReportLease | None
         _REPORT_LEASES.add(rid)
         return ReportLease(rid)
     conn = bind.connect()
+    acquired = False
     try:
-        acquired = conn.execute(
-            _LEASE_TRY_SQL, {"ns": REPORT_LEASE_NAMESPACE, "rid": rid},
-        ).scalar()
+        acquired = bool(
+            conn.execute(
+                _LEASE_TRY_SQL, {"ns": REPORT_LEASE_NAMESPACE, "rid": rid},
+            ).scalar()
+        )
         # 会话级 advisory 锁跨 commit 保留；提交以结束事务，避免 idle-in-transaction。
         conn.commit()
     except BaseException:
+        if acquired:
+            try:
+                conn.invalidate()
+            except Exception:
+                logger.warning(
+                    "获取租约提交失败后丢弃连接失败 report_id=%s", rid, exc_info=True,
+                )
         conn.close()
         raise
     if not acquired:
@@ -124,15 +190,78 @@ def try_acquire_report_lease(report_id: str, *, bind: Any) -> ReportLease | None
     return ReportLease(rid, conn)
 
 
+def try_acquire_report_leases(
+    report_ids: list[Any] | set[Any] | tuple[Any, ...], *, bind: Any,
+) -> tuple[MultiReportLease | None, str | None]:
+    """单连接非阻塞批量 try 获取多份报告租约；任一被占立即回滚释放并返回 (None, busy_rid)。"""
+    rids = sorted({str(r) for r in report_ids})
+    if not rids:
+        return MultiReportLease([], None), None
+    if bind.dialect.name != "postgresql":
+        acquired: list[str] = []
+        for rid in rids:
+            if rid in _REPORT_LEASES:
+                for prev in acquired:
+                    _REPORT_LEASES.discard(prev)
+                return None, rid
+            _REPORT_LEASES.add(rid)
+            acquired.append(rid)
+        return MultiReportLease(acquired), None
+
+    conn = bind.connect()
+    acquired_pg: list[str] = []
+    try:
+        for rid in rids:
+            ok = bool(
+                conn.execute(
+                    _LEASE_TRY_SQL, {"ns": REPORT_LEASE_NAMESPACE, "rid": rid},
+                ).scalar()
+            )
+            if not ok:
+                for prev in acquired_pg:
+                    conn.execute(
+                        _LEASE_UNLOCK_SQL,
+                        {"ns": REPORT_LEASE_NAMESPACE, "rid": prev},
+                    )
+                conn.commit()
+                conn.close()
+                return None, rid
+            acquired_pg.append(rid)
+        conn.commit()
+        return MultiReportLease(acquired_pg, conn), None
+    except BaseException:
+        if acquired_pg:
+            try:
+                conn.invalidate()
+            except Exception:
+                logger.warning("批量获取租约异常后丢弃连接失败", exc_info=True)
+        conn.close()
+        raise
+
+
+def _try_acquire_slot() -> asyncio.Semaphore | None:
+    sem = _PIPELINE_SLOT_SEMAPHORE
+    if sem.locked():
+        return None
+    if hasattr(sem, "_value"):
+        sem._value -= 1
+    return sem
+
+
 def acquire_execution_lease(report_id: str, *, bind: Any) -> ReportLease:
-    """请求路径统一门禁：槽位 try → 报告租约 try；取不到立即 409，绝不等待。"""
-    # 槽位只做非阻塞准入探测（asyncio.Semaphore 无同步 try_acquire）；真正的
-    # 并发上限由后台协程的 `async with _PIPELINE_SLOT_SEMAPHORE` 强制。
-    if _PIPELINE_SLOT_SEMAPHORE.locked():
+    """请求路径统一门禁：原子占槽 → 报告租约 try；取不到立即 409，绝不等待。"""
+    slot = _try_acquire_slot()
+    if slot is None:
         raise report_busy_error(REPORT_SLOTS_FULL_MESSAGE)
-    lease = try_acquire_report_lease(report_id, bind=bind)
+    try:
+        lease = try_acquire_report_lease(report_id, bind=bind)
+    except BaseException:
+        slot.release()
+        raise
     if lease is None:
+        slot.release()
         raise report_busy_error()
+    lease._slot_sem = slot
     return lease
 
 
@@ -171,32 +300,40 @@ def spawn_background_task(coro) -> asyncio.Task:
 
 
 async def run_with_report_lease(lease: ReportLease, runner: Callable, *args, **kwargs) -> None:
-    """BackgroundTasks 适配：请求路径取得租约，执行完毕（含异常）后释放。"""
+    """BackgroundTasks 适配：请求路径取得槽位与租约，执行完毕（含异常）后释放。"""
     try:
-        result = runner(*args, **kwargs)
-        # runner 可能是同步 callable（BackgroundTasks 契约），只 await 真正的 awaitable。
-        if inspect.isawaitable(result):
-            await result
+        if lease.holds_slot:
+            result = runner(*args, **kwargs)
+            if inspect.isawaitable(result):
+                await result
+        else:
+            async with _PIPELINE_SLOT_SEMAPHORE:
+                result = runner(*args, **kwargs)
+                if inspect.isawaitable(result):
+                    await result
     finally:
         lease.release()
 
 
-def _consume_pipeline_exception(report_id: str, exc: BaseException) -> None:
+def _consume_pipeline_exception(
+    report_id: str, exc: BaseException, *, task_id: str | None = None,
+) -> None:
     """后台任务异常必须被消费：日志 + 任务失败态 + 回滚报告状态。"""
     logger.error(
         "[Idempotency] 后台流水线异常 report_id=%s err=%s", report_id, exc, exc_info=exc,
     )
-    task_id = None
+    resolved_task_id = task_id
     db = SessionLocal()
     try:
         rid = uuid.UUID(str(report_id))
-        record = (
-            db.query(IntegrationUploadIdempotency)
-            .filter(IntegrationUploadIdempotency.report_id == rid)
-            .one_or_none()
-        )
-        if record is not None:
-            task_id = str(record.task_id)
+        if resolved_task_id is None:
+            record = (
+                db.query(IntegrationUploadIdempotency)
+                .filter(IntegrationUploadIdempotency.report_id == rid)
+                .one_or_none()
+            )
+            if record is not None:
+                resolved_task_id = str(record.task_id)
         report = db.get(Report, rid)
         if report is not None and report.status == "审核中":
             report.status = "待审核"
@@ -207,20 +344,26 @@ def _consume_pipeline_exception(report_id: str, exc: BaseException) -> None:
         )
     finally:
         db.close()
-    if task_id is None:
+    if resolved_task_id is None:
         return
     from ..routers.tasks import fail_task
 
     try:
-        fail_task(task_id, str(exc))
+        fail_task(resolved_task_id, str(exc))
     except Exception:
         logger.warning(
-            "[Idempotency] 失败状态写入 Redis 失败 task_id=%s", task_id, exc_info=True,
+            "[Idempotency] 失败状态写入 Redis 失败 task_id=%s", resolved_task_id, exc_info=True,
         )
 
 
 def spawn_report_pipeline(
-    report_id: str, runner: Callable, *, bind: Any, args: tuple = (), kwargs: dict | None = None,
+    report_id: str,
+    runner: Callable,
+    *,
+    bind: Any,
+    args: tuple = (),
+    kwargs: dict | None = None,
+    task_id: str | None = None,
 ) -> asyncio.Task:
     """后台报告级流水线统一调度：槽位 → 租约 try → 强引用 → 异常消费。"""
 
@@ -239,7 +382,7 @@ def spawn_report_pipeline(
             except asyncio.CancelledError:
                 raise
             except BaseException as exc:
-                _consume_pipeline_exception(report_id, exc)
+                _consume_pipeline_exception(report_id, exc, task_id=task_id)
             finally:
                 lease.release()
 

@@ -119,11 +119,14 @@ def _clean_tables():
 @pytest.fixture(autouse=True)
 def _reset_report_execution_state():
     """报告级租约/单飞注册表是进程内状态，必须逐用例隔离，避免跨用例假 REPORT_BUSY。"""
+    import asyncio
     from app.services import integration_idempotency
 
+    integration_idempotency._PIPELINE_SLOT_SEMAPHORE = asyncio.Semaphore(3)
     integration_idempotency._IN_FLIGHT_IDEMPOTENT_REPORTS.clear()
     integration_idempotency._REPORT_LEASES.clear()
     yield
+    integration_idempotency._PIPELINE_SLOT_SEMAPHORE = asyncio.Semaphore(3)
     integration_idempotency._IN_FLIGHT_IDEMPOTENT_REPORTS.clear()
     integration_idempotency._REPORT_LEASES.clear()
 

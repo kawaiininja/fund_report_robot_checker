@@ -15,15 +15,33 @@ import pytest
 from fastapi import HTTPException
 from sqlalchemy.exc import OperationalError
 
-from app.models.models import AuditSession, IntegrationUploadIdempotency, Report
+from app.models.models import (
+    AuditIssue,
+    AuditSession,
+    AuditSkillRun,
+    AuditTask,
+    ExtractedBasicInfo,
+    ExtractedFinancialIndicator,
+    ExtractedNavPerformance,
+    ExtractedPortfolio,
+    ExtractedShareChange,
+    IntegrationUploadIdempotency,
+    Report,
+    RobotChatMessage,
+    RuleExecutionLog,
+    UFAExtractionRun,
+    UFAFieldValue,
+    UFAReconciliationResult,
+    UFAReconciliationRun,
+)
 from app.services import (
     audit_pipeline,
     extraction_pipeline,
     integration_idempotency,
     integration_service,
 )
-from app.services.report_cleanup import delete_single_report
-from tests.conftest import _TestingSessionLocal, seed_fund, seed_report, seed_user
+from app.services.report_cleanup import clear_all_reports_and_issues, delete_single_report
+from tests.conftest import _TestingSessionLocal, seed_fund, seed_issue, seed_report, seed_user
 
 
 def _clear_leases():
@@ -226,3 +244,126 @@ async def test_resume_prefers_active_session_on_identical_transaction_timestamp(
     assert len(calls) == 1
     assert calls[0][1] == str(active.id)
     assert calls[0][2].get("audit_only") is True
+
+
+# --- BE-1 修复环 1/5：批量清空路径进程内负例（SQLite 降级，仅证明同进程互斥）---
+
+_CLEAR_ALL_TABLES = (
+    Report, AuditIssue, AuditSession, RobotChatMessage, AuditTask, AuditSkillRun,
+    IntegrationUploadIdempotency, RuleExecutionLog,
+    ExtractedBasicInfo, ExtractedFinancialIndicator, ExtractedNavPerformance,
+    ExtractedPortfolio, ExtractedShareChange,
+    UFAExtractionRun, UFAFieldValue, UFAReconciliationRun, UFAReconciliationResult,
+)
+
+
+def _table_counts(db):
+    return {m.__tablename__: db.query(m).count() for m in _CLEAR_ALL_TABLES}
+
+
+async def test_clear_all_conflicts_with_held_report_lease(db, monkeypatch):
+    """批量清空入口必须先 try 租约：被占则 409 REPORT_BUSY，一行都不删（逐表比对）。"""
+    from app.services import report_cleanup
+
+    monkeypatch.setattr(report_cleanup, "clear_redis_task_cache", lambda: None)
+    monkeypatch.setattr(report_cleanup, "delete_upload_files", lambda urls: None)
+    user = seed_user(db, username=f"clr-{uuid.uuid4().hex[:6]}", role="admin")
+    # 先建空闲报告、再建 busy 报告，验证途中拿到的空闲租约在 busy 中止后也会释放
+    seed_report(db, seed_fund(db, code=uuid.uuid4().hex[:6]), status="待审核")
+    report, session, record = _seed_pending_idempotent_report(db, user)
+    seed_issue(db, report)
+    before = _table_counts(db)
+
+    lease = integration_idempotency.try_acquire_report_lease(
+        str(report.id), bind=db.get_bind(),
+    )
+    assert lease is not None
+    try:
+        with pytest.raises(HTTPException) as excinfo:
+            clear_all_reports_and_issues(db, user)
+        assert excinfo.value.status_code == 409
+        assert excinfo.value.detail["code"] == "REPORT_BUSY"
+        assert str(report.id) in excinfo.value.detail["message"]
+        assert _table_counts(db) == before, "busy 时竟删了行"
+        # 探测过程中取得的租约必须已释放，只剩外部持有的那把
+        assert integration_idempotency._REPORT_LEASES == {str(report.id)}, "探测租约泄漏"
+    finally:
+        lease.release()
+
+    assert integration_idempotency._REPORT_LEASES == set()
+    result = clear_all_reports_and_issues(db, user)
+    assert result["success"] is True
+    assert db.query(Report).count() == 0
+    assert db.query(IntegrationUploadIdempotency).count() == 0
+
+
+async def test_clear_all_partial_busy_whole_409_no_partial_delete(db):
+    """多报告仅其一 busy → 整体 409，不得部分删除（先建空闲再建 busy）。"""
+    user = seed_user(db, username=f"clrm-{uuid.uuid4().hex[:6]}", role="admin")
+    idle_report = seed_report(db, seed_fund(db, code=uuid.uuid4().hex[:6]), status="待审核")
+    seed_issue(db, idle_report)
+    busy_report, busy_session, busy_record = _seed_pending_idempotent_report(db, user)
+    before = _table_counts(db)
+
+    lease = integration_idempotency.try_acquire_report_lease(
+        str(busy_report.id), bind=db.get_bind(),
+    )
+    assert lease is not None
+    try:
+        with pytest.raises(HTTPException) as excinfo:
+            clear_all_reports_and_issues(db, user)
+        assert excinfo.value.status_code == 409
+        assert excinfo.value.detail["code"] == "REPORT_BUSY"
+        assert str(busy_report.id) in excinfo.value.detail["message"]
+        assert _table_counts(db) == before, "部分删除：busy 报告挡住时不得删任何表"
+        assert db.get(Report, busy_report.id) is not None
+        assert db.get(Report, idle_report.id) is not None
+        assert integration_idempotency._REPORT_LEASES == {str(busy_report.id)}
+    finally:
+        lease.release()
+
+
+async def test_acquire_execution_lease_reserves_slots_across_concurrent_distinct_reports(db, monkeypatch):
+    """请求路径必须原子占槽：连续 3 份不同报告通过后，第 4 份立即 409 REPORT_BUSY。"""
+    monkeypatch.setattr(integration_idempotency, "_PIPELINE_SLOT_SEMAPHORE", asyncio.Semaphore(3))
+    leases = [
+        integration_idempotency.acquire_execution_lease(str(uuid.uuid4()), bind=db.get_bind())
+        for _ in range(3)
+    ]
+    try:
+        assert integration_idempotency._PIPELINE_SLOT_SEMAPHORE.locked() is True
+        with pytest.raises(HTTPException) as excinfo:
+            integration_idempotency.acquire_execution_lease(str(uuid.uuid4()), bind=db.get_bind())
+        assert excinfo.value.status_code == 409
+        assert excinfo.value.detail["code"] == "REPORT_BUSY"
+    finally:
+        for lease in leases:
+            lease.release()
+    assert integration_idempotency._PIPELINE_SLOT_SEMAPHORE.locked() is False
+
+
+async def test_unkeyed_background_crash_reports_explicit_task_id(db, monkeypatch):
+    """无幂等行的后台流水线异常时，_consume_pipeline_exception 必须向 fail_task 传递真实 task_id。"""
+    user = seed_user(db, username=f"unkey-{uuid.uuid4().hex[:6]}", role="admin")
+    report = seed_report(db, seed_fund(db, code=uuid.uuid4().hex[:6]), status="待提取")
+    task_id = str(uuid.uuid4())
+    failed = []
+    monkeypatch.setattr(
+        "app.routers.tasks.fail_task",
+        lambda tid, err, **kw: failed.append((tid, err)),
+    )
+
+    async def boom_extract(**kwargs):
+        raise RuntimeError("unkeyed crash")
+
+    monkeypatch.setattr("app.services.extraction_pipeline.run_extraction_pipeline", boom_extract)
+
+    lease = integration_idempotency.acquire_execution_lease(str(report.id), bind=db.get_bind())
+    task = integration_service.schedule_extraction_pipeline(
+        task_id=task_id, report_id=str(report.id), session_id=task_id,
+        operator_id=str(user.id), lease=lease,
+    )
+    await asyncio.wait({task}, timeout=5)
+    assert task.done() and task.exception() is None
+    assert failed and failed[0][0] == task_id
+    assert "unkeyed crash" in failed[0][1]
