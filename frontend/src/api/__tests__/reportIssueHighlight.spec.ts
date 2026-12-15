@@ -72,6 +72,9 @@ it('keeps an explicit quote over evidence_quote and ignores non-string evidence'
 
   mockChannelLIssue({ evidence_quote: 42 })
   expect((await getAllIssues('r1')).items[0].highlightPos?.quote).toBeUndefined()
+
+  mockChannelLIssue({ quote: '   ', evidence_quote: '空白 quote 时回退证据原句' })
+  expect((await getAllIssues('r1')).items[0].highlightPos?.quote).toBe('空白 quote 时回退证据原句')
 })
 
 it('highlights the channel L evidence sentence in the report body', async () => {

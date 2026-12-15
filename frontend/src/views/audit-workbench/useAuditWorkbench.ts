@@ -485,9 +485,13 @@ export function useAuditWorkbench() {
     assertLoaded(await auditStore.loadReport(rid))
     if (isStale(guard)) return
     syncExpandedNodes(auditStore.documentTree)
-    assertLoaded(await auditStore.loadContent(rid))
+    const contentOutcome = await auditStore.loadContent(rid)
     if (isStale(guard)) return
-    assertLoaded(await auditStore.loadIssues(rid))
+    if (contentOutcome && contentOutcome.ok === false) {
+      const status = (contentOutcome.error as any)?.response?.status
+      if (status !== 409) assertLoaded(contentOutcome)
+    }
+    await auditStore.loadIssues(rid)
     if (isStale(guard)) return
     await loadReconciliationData(rid, guard)
   }

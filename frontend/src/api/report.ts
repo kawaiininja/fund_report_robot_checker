@@ -192,7 +192,7 @@ function mapIssue(data: any): Issue {
     data.highlight_pos?.quote,
     data.highlight_pos?.evidence_quote,
     data.highlight_pos?.evidenceQuote,
-  ].find((value): value is string => typeof value === 'string')
+  ].find((value): value is string => typeof value === 'string' && value.trim().length > 0)
   return {
     id: data.id,
     reportId: data.report_id,

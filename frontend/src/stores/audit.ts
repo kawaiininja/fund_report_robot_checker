@@ -129,6 +129,7 @@ export const useAuditStore = defineStore('audit', () => {
   let reportLoadSeq = 0
   let activeReportId: string | null = null
   const reportLoadTokens = new Map<string, number>()
+  let pollGeneration = 0
 
   function beginReportLoad(reportId: string): number {
     const token = ++reportLoadSeq
@@ -172,7 +173,9 @@ export const useAuditStore = defineStore('audit', () => {
       contentTotalChars.value = data.totalChars
       return { ok: true }
     } catch (e: any) {
-      if (!stale()) setError('content', e.message || '加载正文失败')
+      if (!stale() && e?.response?.status !== 409) {
+        setError('content', e.message || '加载正文失败')
+      }
       return { ok: false, error: e }
     }
   }
@@ -210,6 +213,7 @@ export const useAuditStore = defineStore('audit', () => {
   }
 
   async function startAudit(reportId: string) {
+    const gen = pollGeneration
     auditReportId.value = reportId
     recordAuditOutcome(reportId, null)
     auditRunning.value = true
@@ -223,18 +227,20 @@ export const useAuditStore = defineStore('audit', () => {
 
     try {
       const result = await triggerAudit(reportId)
+      if (gen !== pollGeneration) return
       auditTaskId.value = result.task_id
       void useAppStore().refreshAuditingCount()
 
       // 开始轮询进度
-      _pollProgress(reportId, result.task_id)
+      _pollProgress(reportId, result.task_id, gen)
     } catch (e: any) {
+      if (gen !== pollGeneration || auditReportId.value !== reportId) return
       setError('audit', e.message || '触发审核失败')
       auditRunning.value = false
     }
   }
 
-  async function _pollProgress(reportId: string, taskId: string) {
+  async function _pollProgress(reportId: string, taskId: string, gen = pollGeneration) {
     if (!taskId) return
 
     // 链在被取代后继续跑（切回本报告时才能恢复实时进度），但共享状态写入一律以「本报告仍是活动报告」为门：
@@ -243,8 +249,10 @@ export const useAuditStore = defineStore('audit', () => {
     const superseded = () => activeReportId !== null && activeReportId !== reportId
 
     const poll = async () => {
+      if (gen !== pollGeneration) return
       try {
         const data = await getTaskProgress(taskId)
+        if (gen !== pollGeneration) return
         const terminal = data.status === 'completed' || data.status === 'failed'
         if (terminal) {
           recordAuditOutcome(reportId, {
@@ -253,18 +261,22 @@ export const useAuditStore = defineStore('audit', () => {
           })
           void useAppStore().refreshAuditingCount()
         }
-        if (superseded()) return
+        if (superseded()) {
+          if (!terminal && gen === pollGeneration) setTimeout(poll, 3000)
+          return
+        }
 
-        auditProgress.value = data.stages
-          ? data.stages.reduce((sum: number, s: any) => sum + (s.progress || 0), 0) / data.stages.length
-          : 0
+        auditProgress.value =
+          data.stages && data.stages.length > 0
+            ? data.stages.reduce((sum: number, s: any) => sum + (s.progress || 0), 0) / data.stages.length
+            : 0
 
         if (data.status === 'completed') {
           auditRunning.value = false
           await loadReport(reportId)
-          if (superseded()) return
+          if (gen !== pollGeneration || superseded()) return
           await loadIssues(reportId)
-          if (superseded()) return
+          if (gen !== pollGeneration || superseded()) return
           await loadContent(reportId)
           return
         } else if (data.status === 'failed') {
@@ -274,9 +286,9 @@ export const useAuditStore = defineStore('audit', () => {
         }
 
         // 继续轮询
-        setTimeout(poll, 3000)
+        if (gen === pollGeneration) setTimeout(poll, 3000)
       } catch {
-        setTimeout(poll, 5000)
+        if (gen === pollGeneration) setTimeout(poll, 5000)
       }
     }
 
@@ -564,6 +576,7 @@ export const useAuditStore = defineStore('audit', () => {
   }
 
   function resetState() {
+    pollGeneration += 1
     reportLoadSeq = 0
     activeReportId = null
     reportLoadTokens.clear()

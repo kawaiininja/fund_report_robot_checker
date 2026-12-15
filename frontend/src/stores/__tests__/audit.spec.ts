@@ -912,4 +912,85 @@ describe('useAuditStore – 被取代轮询的终态记录与续跑', () => {
     store.resetState()
     expect(store.auditOutcomes).toEqual({})
   })
+
+  it('停留在 r3 时 r1 收到 running tick 仍续约轮询，完成后仍记录 r1 终态', async () => {
+    vi.useFakeTimers()
+    try {
+      mockReportApis()
+      const calls: ReturnType<typeof deferProgress>[] = []
+      vi.mocked(getTaskProgress).mockImplementation(() => {
+        const d = deferProgress()
+        calls.push(d)
+        return d.promise
+      })
+
+      const store = useAuditStore()
+      await store.loadReport('r1')
+      await store.startAudit('r1')
+      expect(calls).toHaveLength(1)
+
+      await openR3Fully(store)
+      // 在 r3 期间解析 r1 的第 1 次 running tick（此时 superseded() === true）
+      calls[0].resolve({ status: 'running', stages: [{ progress: 0.4 }] })
+      await vi.advanceTimersByTimeAsync(1)
+      expect(store.auditProgress).toBe(0)
+
+      // 停留在 r3 超过 3s，旧链必须继续轮询而不是在首个 running tick 死亡
+      await vi.advanceTimersByTimeAsync(3000)
+      expect(calls).toHaveLength(2)
+
+      calls[1].resolve({ status: 'completed', stages: [{ progress: 1 }] })
+      await vi.advanceTimersByTimeAsync(1)
+      expect(store.auditOutcomes?.['r1']).toEqual({ status: 'completed', error: null })
+      expect(store.report?.id).toBe('r3')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('resetState 终止待调度与异常重试轮询定时器，防止僵尸轮询写回', async () => {
+    vi.useFakeTimers()
+    try {
+      mockReportApis()
+      const calls: ReturnType<typeof deferProgress>[] = []
+      vi.mocked(getTaskProgress).mockImplementation(() => {
+        const d = deferProgress()
+        calls.push(d)
+        return d.promise
+      })
+
+      const store = useAuditStore()
+      await store.loadReport('r1')
+      await store.startAudit('r1')
+      expect(calls).toHaveLength(1)
+
+      // 场景 A：正常 running 后调度 3000ms 定时器，期间 resetState
+      calls[0].resolve({ status: 'running', stages: [{ progress: 0.5 }] })
+      await vi.advanceTimersByTimeAsync(1)
+      store.resetState()
+      await vi.advanceTimersByTimeAsync(5000)
+      expect(calls).toHaveLength(1)
+
+      // 场景 B：轮询抛错走 5000ms 重试定时器，期间 resetState
+      vi.mocked(getTaskProgress).mockRejectedValueOnce(new Error('network error'))
+      await store.loadReport('r2')
+      await store.startAudit('r2')
+      await vi.advanceTimersByTimeAsync(1)
+      expect(calls).toHaveLength(1) // rejected 走 once，未进入 calls
+      const countBeforeReset = vi.mocked(getTaskProgress).mock.calls.length
+      store.resetState()
+      await vi.advanceTimersByTimeAsync(6000)
+      expect(vi.mocked(getTaskProgress).mock.calls.length).toBe(countBeforeReset)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('stages 为空数组时 auditProgress 保持 0 而非 NaN', async () => {
+    const { store, progress } = await arrangeAuditOnR1()
+    progress.resolve({ status: 'running', stages: [] })
+    await flushMicrotasks()
+    expect(Number.isNaN(store.auditProgress)).toBe(false)
+    expect(store.auditProgress).toBe(0)
+  })
 })

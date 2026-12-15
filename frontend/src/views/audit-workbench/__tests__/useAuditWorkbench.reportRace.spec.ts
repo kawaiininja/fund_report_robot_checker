@@ -632,4 +632,36 @@ describe('useAuditWorkbench 跨报告竞态（真实 store）', () => {
     expect(vi.mocked(getReportContent).mock.calls.map(([rid]) => rid)).not.toContain('r1')
     expect(vi.mocked(getAllIssues).mock.calls.map(([rid]) => rid)).not.toContain('r1')
   })
+
+  it('未解析报告 getReportContent 返回 409 时保留真实报告元信息，不坠入离线演示模式', async () => {
+    vi.mocked(getReportContent).mockRejectedValue(
+      Object.assign(new Error('Request failed with status code 409'), {
+        response: { status: 409, data: { detail: { code: 'REPORT_NOT_PARSED' } } },
+      }),
+    )
+
+    routeParams.reportId = 'r1'
+    await mountWorkbench()
+
+    const store = useAuditStore()
+    expect(workbench.mockMode.value).toBe(false)
+    expect(workbench.loadError.value).toBe('')
+    expect(loadMockData).not.toHaveBeenCalled()
+    expect(store.report?.id).toBe('r1')
+    expect(store.issues.map((i) => i.id)).toEqual(['r1-issue'])
+  })
+
+  it('getAllIssues 失败时保留已加载真实报告与正文，暴露问题列表错误态供单页重试', async () => {
+    vi.mocked(getAllIssues).mockRejectedValue(new Error('问题接口超时'))
+
+    routeParams.reportId = 'r1'
+    await mountWorkbench()
+
+    const store = useAuditStore()
+    expect(workbench.mockMode.value).toBe(false)
+    expect(loadMockData).not.toHaveBeenCalled()
+    expect(store.report?.id).toBe('r1')
+    expect(store.contentHtml).toContain('r1 正文')
+    expect(store.issuesError).toBe('问题接口超时')
+  })
 })
