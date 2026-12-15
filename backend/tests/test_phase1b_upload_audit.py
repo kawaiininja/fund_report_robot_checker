@@ -13,6 +13,7 @@
 - `_idempotency_owns_active_session` 不认领后续新审核会话。
 """
 
+from datetime import datetime, timezone
 from io import BytesIO
 import asyncio
 import uuid
@@ -467,3 +468,221 @@ def test_idempotency_resume_ownership_does_not_capture_newer_audit(
     )
     assert extraction_pipeline._idempotency_owns_active_session(record, original) is True
     assert extraction_pipeline._idempotency_owns_active_session(record, newer) is False
+
+
+# ---------------------------------------------------------------------------
+# BE-2（P1B-I4）：report_type 落盘前校验 + 全异常文件路径零残留
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("bad_type", ["global", "default", "bogus_type", "x" * 21, "年" * 40])
+def test_upload_rejects_invalid_or_overlong_report_type_before_disk_write(
+    db, api_key_client, uploaded_docx, scheduled_pipelines, tmp_path, monkeypatch, bad_type,
+):
+    from app.core import file_safety
+
+    upload_dir = tmp_path / "uploads"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(file_safety, "UPLOAD_ROOT", upload_dir)
+    seed_fund(db, code="000001")
+
+    resp = upload(
+        api_key_client,
+        uploaded_docx,
+        extra={"report_type": bad_type, "period_end": "2026-12-31"},
+    )
+    assert resp.status_code == 422
+    assert resp.json()["code"] == "INVALID_REPORT_TYPE"
+    assert list(upload_dir.iterdir()) == []
+    assert db.query(Report).count() == 0
+
+    # MCP 侧同样拦截超长/非法 report_type 且不落盘
+    import base64
+
+    mcp_resp = api_key_client.post(
+        "/mcp",
+        json={
+            "jsonrpc": "2.0",
+            "id": 42,
+            "method": "tools/call",
+            "params": {
+                "name": "upload_and_audit",
+                "arguments": {
+                    "filename": "000001_report.docx",
+                    "content_base64": base64.b64encode(uploaded_docx).decode("ascii"),
+                    "fund_code": "000001",
+                    "report_type": bad_type,
+                    "period_end": "2026-12-31",
+                },
+            },
+        },
+    )
+    assert mcp_resp.status_code == 200
+    body = mcp_resp.json()
+    if "error" in body:
+        assert body["error"]["data"]["code"] == "INVALID_PARAMS"
+    else:
+        assert body["result"]["isError"] is True
+        assert __import__("json").loads(body["result"]["content"][0]["text"])["code"] == "INVALID_REPORT_TYPE"
+    assert list(upload_dir.iterdir()) == []
+
+
+@pytest.mark.parametrize("raw_type", ["annual", "年报", "semi", "半年报", "中报", "q1", "q2", "q3", "q4", "季报", "一季报"])
+def test_upload_accepts_valid_report_types_and_preserves_original_value(
+    db, api_key_client, uploaded_docx, scheduled_pipelines, tmp_path, monkeypatch, raw_type,
+):
+    from app.core import file_safety
+
+    upload_dir = tmp_path / "uploads"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(file_safety, "UPLOAD_ROOT", upload_dir)
+    seed_fund(db, code="000001")
+
+    resp = upload(
+        api_key_client,
+        uploaded_docx,
+        key=None,
+        extra={"report_type": raw_type, "period_end": "2026-12-31"},
+    )
+    assert resp.status_code == 200
+    saved = db.query(Report).one()
+    assert saved.report_type == raw_type
+
+
+@pytest.mark.parametrize("stage", ["flush_data_error", "log_action", "commit_operational_error"])
+def test_upload_cleans_up_disk_file_on_all_db_and_audit_failures(
+    db, api_key_client, uploaded_docx, scheduled_pipelines, tmp_path, monkeypatch, stage,
+):
+    from sqlalchemy.exc import DataError, OperationalError
+    from app.core import file_safety
+
+    upload_dir = tmp_path / "uploads"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(file_safety, "UPLOAD_ROOT", upload_dir)
+    seed_fund(db, code="000001")
+
+    if stage == "flush_data_error":
+        monkeypatch.setattr(
+            db, "flush",
+            lambda *a, **k: (_ for _ in ()).throw(DataError("INSERT", {}, Exception("value too long"))),
+        )
+    elif stage == "log_action":
+        monkeypatch.setattr(
+            integration_service, "log_action",
+            lambda *a, **k: (_ for _ in ()).throw(RuntimeError("audit log down")),
+        )
+    elif stage == "commit_operational_error":
+        # 先预热 last_used_at，避免 require_scope -> _touch_last_used() 的认证提交在写盘前提前触发失败
+        api_key_client.api_key.last_used_at = datetime.now(timezone.utc)
+        db.commit()
+        monkeypatch.setattr(
+            db, "commit",
+            lambda *a, **k: (_ for _ in ()).throw(OperationalError("COMMIT", {}, Exception("deadlock"))),
+        )
+
+    resp = upload(api_key_client, uploaded_docx)
+    assert resp.status_code == 500
+    assert list(upload_dir.iterdir()) == [], f"{stage} 遗留了孤儿文件: {list(upload_dir.iterdir())}"
+    assert db.query(Report).count() == 0
+    assert db.query(AuditSession).count() == 0
+    assert db.query(IntegrationUploadIdempotency).count() == 0
+
+
+def test_save_upload_file_cleans_partial_file_on_oserror(tmp_path):
+    from fastapi import UploadFile
+    from app.core.file_safety import save_upload_file
+
+    class _PartialBoomStream(BytesIO):
+        def __init__(self, first_chunk: bytes):
+            super().__init__(first_chunk)
+            self._reads = 0
+
+        def read(self, size: int = -1) -> bytes:
+            self._reads += 1
+            if self._reads == 1:
+                return super().read(size)
+            raise OSError("disk full")
+
+    dest = tmp_path / "uploads" / "partial.docx"
+    upload_obj = UploadFile(file=_PartialBoomStream(b"PK\x03\x04" + b"x" * 1024), filename="a.docx")
+    with pytest.raises(OSError, match="disk full"):
+        save_upload_file(upload_obj, dest)
+    assert not dest.exists(), "写盘中途 OSError 不得留下截断残文件"
+
+
+def test_legacy_upload_route_validates_report_type_and_cleans_up_on_commit_error(
+    db, client, uploaded_docx, tmp_path, monkeypatch,
+):
+    from sqlalchemy.exc import OperationalError
+    from app.core import file_safety
+
+    upload_dir = tmp_path / "uploads"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(file_safety, "UPLOAD_ROOT", upload_dir)
+    seed_fund(db, code="000001")
+
+    bad = client.post(
+        "/api/reports/upload",
+        files={"file": ("000001_年度报告.docx", uploaded_docx, DOCX_MIME)},
+        data={"report_type": "x" * 40, "period_end": "2026-12-31"},
+    )
+    assert bad.status_code == 422
+    assert bad.json()["detail"]["code"] == "INVALID_REPORT_TYPE"
+    assert list(upload_dir.iterdir()) == []
+
+    monkeypatch.setattr(
+        db, "commit",
+        lambda *a, **k: (_ for _ in ()).throw(OperationalError("COMMIT", {}, Exception("db down"))),
+    )
+    with pytest.raises(OperationalError):
+        client.post(
+            "/api/reports/upload",
+            files={"file": ("000001_年度报告.docx", uploaded_docx, DOCX_MIME)},
+            data={"report_type": "年报", "period_end": "2026-12-31"},
+        )
+    assert list(upload_dir.iterdir()) == [], "老上传端点失败不得留下孤儿文件"
+    assert db.query(Report).count() == 0
+
+
+def test_integrity_error_replay_keeps_existing_identity_and_leaves_no_new_file(
+    db, api_key_client, uploaded_docx, scheduled_pipelines, tmp_path, monkeypatch,
+):
+    """IntegrityError 唯一冲突重放语义不回归，且本次临时落盘文件必须被删除。"""
+    from sqlalchemy.exc import IntegrityError
+    from app.core import file_safety
+
+    upload_dir = tmp_path / "uploads"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(file_safety, "UPLOAD_ROOT", upload_dir)
+    seed_fund(db, code="000001")
+
+    first = upload(api_key_client, uploaded_docx)
+    assert first.status_code == 200
+    saved_files_after_first = list(upload_dir.iterdir())
+    assert len(saved_files_after_first) == 1
+
+    real_find = integration_idempotency.find_idempotent_upload
+    find_calls = {"n": 0}
+
+    def find_miss_then_hit(*args, **kwargs):
+        find_calls["n"] += 1
+        if find_calls["n"] == 1:
+            return None
+        return real_find(*args, **kwargs)
+
+    monkeypatch.setattr(integration_idempotency, "find_idempotent_upload", find_miss_then_hit)
+    real_commit = db.commit
+    commit_calls = {"n": 0}
+
+    def commit_once_conflict():
+        commit_calls["n"] += 1
+        if commit_calls["n"] == 1:
+            raise IntegrityError("INSERT", {}, Exception("uq_integration_upload_user_key"))
+        return real_commit()
+
+    monkeypatch.setattr(db, "commit", commit_once_conflict)
+    replayed = upload(api_key_client, uploaded_docx)
+    assert replayed.status_code == 200
+    assert replayed.json()["result"] == first.json()["result"]
+    assert list(upload_dir.iterdir()) == saved_files_after_first
+    assert db.query(Report).count() == 1

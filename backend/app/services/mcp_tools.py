@@ -424,7 +424,7 @@ TOOL_REGISTRY: dict[str, McpToolSpec] = {
                     "description": "文件内容的 Base64 编码（解码后 ≤ 50 MiB）",
                 },
                 "fund_code": {"type": "string", "description": "基金代码（缺省从文件名推断）"},
-                "report_type": {"type": "string", "description": "报告类型（缺省从文件名推断）"},
+                "report_type": {"type": "string", "maxLength": 20, "description": "报告类型（缺省从文件名推断）"},
                 "period_end": {
                     "type": "string",
                     "description": "报告期末 YYYY-MM-DD（缺省从文件名推断）",

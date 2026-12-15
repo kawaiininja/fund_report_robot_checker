@@ -111,11 +111,12 @@ def validate_extension(filename: str) -> str:
 
 
 def save_upload_file(upload: UploadFile, dest: Path) -> int:
-    """流式拷贝，超过单文件大小上限抛 413。返回写入字节数。"""
+    """流式拷贝，超过单文件大小上限抛 413。写盘中途异常清理半截残文件。"""
     max_bytes = settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024
     chunk_size = 1024 * 1024
     total = 0
     exceeded = False
+    succeeded = False
 
     dest.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -129,12 +130,15 @@ def save_upload_file(upload: UploadFile, dest: Path) -> int:
                     exceeded = True
                     break
                 out.write(chunk)
+        if not exceeded:
+            succeeded = True
     finally:
-        if exceeded:
+        if not succeeded:
             try:
                 dest.unlink(missing_ok=True)
             except OSError:
                 pass
+        if exceeded:
             raise HTTPException(
                 status_code=413,
                 detail=f"文件大小超过 {settings.MAX_UPLOAD_SIZE_MB} MB 限制",

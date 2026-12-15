@@ -80,7 +80,11 @@ from .audit_metrics import compute_recent_audit_quality
 from .disclosure_service import current_disclosure_window
 from .integration_urls import build_workbench_url
 from .issue_triage_service import assemble_evidence_pack, assemble_recon_only_pack
-from .report_helpers import REPORT_TYPE_GROUPS, parse_upload_filename
+from .report_helpers import (
+    REPORT_TYPE_GROUPS,
+    parse_upload_filename,
+    validate_upload_report_type,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -480,6 +484,14 @@ async def upload_and_audit_stream(
 
     if not resolved_report_type:
         raise _upload_error(422, "REPORT_TYPE_REQUIRED", "缺少 report_type")
+    try:
+        resolved_report_type = validate_upload_report_type(resolved_report_type)
+    except ValueError:
+        raise _upload_error(
+            422,
+            "INVALID_REPORT_TYPE",
+            "不支持的 report_type（支持 annual/semi/quarterly/q1-q4/年报/半年报/中报/季报/一~四季报，最长 20 字符）",
+        ) from None
     if not resolved_period_end:
         raise _upload_error(
             422, "PERIOD_END_REQUIRED", "缺少 period_end（YYYY-MM-DD）"
@@ -508,44 +520,44 @@ async def upload_and_audit_stream(
 
     report_id = uuid.uuid4()
     session_id = uuid.uuid4()
-    report = Report(
-        id=report_id,
-        fund_id=fund.id,
-        report_type=resolved_report_type,
-        period_end=period_date,
-        version="初稿",
-        file_url=f"/uploads/{stored_name}",
-        status="待提取",
-    )
-    session = AuditSession(id=session_id, report_id=report_id, operator=user.id)
-    db.add_all([report, session])
-    # 显式 flush 保证身份父行先于幂等行落库（幂等模型无 relationship，
-    # UOW 不保证跨 mapper 的 FK 依赖顺序）。
-    db.flush()
-    if key is not None:
-        db.add(IntegrationUploadIdempotency(
-            user_id=user.id,
-            idempotency_key=key,
-            file_sha256=file_sha256,
-            report_id=report_id,
-            task_id=session_id,
-            dispatch_state="pending",
-        ))
-    log_action(
-        db,
-        user_id=user.id,
-        action="integration_upload_and_audit",
-        target_type="report",
-        target_id=str(report_id),
-        new_value={
-            "fund_code": fund.code,
-            "report_type": resolved_report_type,
-            "period_end": str(period_date),
-            "file_format": ext,
-            "idempotency_persisted": key is not None,
-        },
-    )
     try:
+        report = Report(
+            id=report_id,
+            fund_id=fund.id,
+            report_type=resolved_report_type,
+            period_end=period_date,
+            version="初稿",
+            file_url=f"/uploads/{stored_name}",
+            status="待提取",
+        )
+        session = AuditSession(id=session_id, report_id=report_id, operator=user.id)
+        db.add_all([report, session])
+        # 显式 flush 保证身份父行先于幂等行落库（幂等模型无 relationship，
+        # UOW 不保证跨 mapper 的 FK 依赖顺序）。
+        db.flush()
+        if key is not None:
+            db.add(IntegrationUploadIdempotency(
+                user_id=user.id,
+                idempotency_key=key,
+                file_sha256=file_sha256,
+                report_id=report_id,
+                task_id=session_id,
+                dispatch_state="pending",
+            ))
+        log_action(
+            db,
+            user_id=user.id,
+            action="integration_upload_and_audit",
+            target_type="report",
+            target_id=str(report_id),
+            new_value={
+                "fund_code": fund.code,
+                "report_type": resolved_report_type,
+                "period_end": str(period_date),
+                "file_format": ext,
+                "idempotency_persisted": key is not None,
+            },
+        )
         db.commit()
     except IntegrityError:
         # 并发首提竞态：回滚后按 (user_id, key) 复读并走同 hash 重放，绝不二次建档。
@@ -566,6 +578,10 @@ async def upload_and_audit_stream(
         return _schedule_singleflight_response(
             db, existing_report, existing.task_id, replay=True,
         )
+    except BaseException:
+        db.rollback()
+        _remove_uploaded_file(dest)
+        raise
 
     if key is not None:
         return _schedule_singleflight_response(

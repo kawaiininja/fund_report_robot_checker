@@ -49,6 +49,7 @@ from ..services.report_helpers import (
     make_download_url as _make_download_url,
     parse_upload_filename as _parse_upload_filename,
     report_to_out as _report_to_out,
+    validate_upload_report_type as _validate_upload_report_type,
 )
 from ..utils.filename_parser import extract_html_section
 
@@ -498,6 +499,13 @@ async def upload_report(
             status_code=422,
             detail={"code": "REPORT_TYPE_REQUIRED", "message": "缺少 report_type（annual/semi/q1-q4）"},
         )
+    try:
+        report_type = _validate_upload_report_type(report_type)
+    except ValueError:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "INVALID_REPORT_TYPE", "message": "不支持的 report_type"},
+        ) from None
     if not period_end:
         raise HTTPException(
             status_code=422,
@@ -534,20 +542,28 @@ async def upload_report(
     dest = ensure_upload_root() / stored_name
     save_upload_file(file, dest)
 
-    report = Report(
-        fund_id=fund.id,
-        report_type=report_type,
-        period_end=period_end,
-        version="初稿",
-        file_url=f"/uploads/{stored_name}",
-        status="待审核",
-    )
-    db.add(report)
+    try:
+        report = Report(
+            fund_id=fund.id,
+            report_type=report_type,
+            period_end=period_end,
+            version="初稿",
+            file_url=f"/uploads/{stored_name}",
+            status="待审核",
+        )
+        db.add(report)
 
-    log_action(db, user_id=current_user.id, action="upload_report", target_type="report",
-               target_id=str(report.id), new_value={"fund_id": str(fund.id), "report_type": report_type, "file_format": ext})
+        log_action(db, user_id=current_user.id, action="upload_report", target_type="report",
+                   target_id=str(report.id), new_value={"fund_id": str(fund.id), "report_type": report_type, "file_format": ext})
 
-    db.commit()
+        db.commit()
+    except BaseException:
+        db.rollback()
+        try:
+            dest.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     db.refresh(report)
 
     return {

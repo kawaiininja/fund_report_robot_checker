@@ -3,6 +3,9 @@
 from ..models.models import Report
 from ..schemas.report import ReportOut, IssueSummary
 from ..utils.filename_parser import DocumentClassifier
+from .text_audit_config_service import normalize_report_type
+
+REPORT_TYPE_MAX_LENGTH = 20
 
 # 报告类型筛选分组：兼容主链路英文代码与种子数据中文标签。
 # 放在 services 层供集成网关与 reports 路由共用（reports.py 保留同名 re-export），
@@ -24,6 +27,16 @@ def parse_upload_filename(filename: str) -> dict:
         "report_type": classification.get("report_type"),
         "period_end": classification.get("period_end"),
     }
+
+
+def validate_upload_report_type(raw: str | None) -> str:
+    """校验上传接口 report_type：受支持别名、非 global/default、且不超过库列上限 20。"""
+    text = (raw or "").strip()
+    if not text or len(text) > REPORT_TYPE_MAX_LENGTH:
+        raise ValueError("不支持的 report_type")
+    if normalize_report_type(text, strict=True) == "":
+        raise ValueError("不支持的 report_type")
+    return text
 
 
 def make_download_url(report_id) -> str:
