@@ -27,10 +27,11 @@ import asyncio
 import inspect
 import logging
 import uuid
+from datetime import datetime, timezone
 from typing import Any, Callable, Literal
 
 from fastapi import HTTPException
-from sqlalchemy import text
+from sqlalchemy import and_, text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
@@ -43,6 +44,68 @@ ACTIVE_PIPELINE_STATUSES = {"待提取", "待审核", "审核中"}
 _PIPELINE_SLOT_SEMAPHORE = asyncio.Semaphore(3)
 _IN_FLIGHT_IDEMPOTENT_REPORTS: set[str] = set()
 _BACKGROUND_TASKS: set[asyncio.Task] = set()
+_TRANSIENT_RETRY_MAX_ATTEMPTS = 2
+_TRANSIENT_RETRY_BACKOFF_SECONDS = (0.5, 1.5)
+_MAX_PIPELINE_ERROR_CHARS = 4000
+
+
+def is_transient_pipeline_error(exc: BaseException) -> bool:
+    """仅对瞬时数据库/网络超时异常重试，文件缺失或逻辑异常直接判永久失败。"""
+    return isinstance(exc, (OperationalError, TimeoutError, ConnectionError))
+
+
+def _truncate_pipeline_error(message: str | None) -> str:
+    text_val = (message or "").strip()
+    return text_val[:_MAX_PIPELINE_ERROR_CHARS] if text_val else "审核流水线执行失败"
+
+
+def record_session_pipeline_failure(
+    task_id: str | uuid.UUID | None,
+    error_message: str | None,
+    *,
+    mark_idempotency_done: bool = True,
+) -> bool:
+    """将流水线永久失败写入 AuditSession，并在需要时结束幂等行的恢复权。"""
+    if task_id is None:
+        return False
+    try:
+        tid = uuid.UUID(str(task_id))
+    except (ValueError, TypeError, AttributeError):
+        return False
+
+    err = _truncate_pipeline_error(error_message)
+    db = SessionLocal()
+    try:
+        updated = False
+        session = db.get(AuditSession, tid)
+        if session is not None and session.completed_at is None:
+            if session.pipeline_failed_at is None:
+                session.pipeline_failed_at = datetime.now(timezone.utc)
+            if not session.pipeline_error:
+                session.pipeline_error = err
+            updated = True
+        if mark_idempotency_done:
+            idem_rows = (
+                db.query(IntegrationUploadIdempotency)
+                .filter(
+                    IntegrationUploadIdempotency.task_id == tid,
+                    IntegrationUploadIdempotency.dispatch_state == "pending",
+                )
+                .update({"dispatch_state": "done"}, synchronize_session=False)
+            )
+            if idem_rows:
+                updated = True
+        if updated:
+            db.commit()
+        return updated
+    except Exception:
+        db.rollback()
+        logger.warning(
+            "[Idempotency] 持久化会话失败终态失败 task_id=%s", tid, exc_info=True,
+        )
+        return False
+    finally:
+        db.close()
 
 IDEMPOTENCY_CONFLICT_MESSAGE = "相同幂等键对应了不同的文件内容"
 
@@ -266,13 +329,16 @@ def acquire_execution_lease(report_id: str, *, bind: Any) -> ReportLease:
 
 
 def latest_session_ordering() -> tuple:
-    """最新会话排序：活跃会话优先 → started_at desc → id desc。
+    """最新会话排序：活跃未失败会话优先 → started_at desc → id desc。
 
     `started_at` 是 `server_default=func.now()`＝事务时间戳，同事务必同值，
     因此必须有确定性 tie-breaker，否则并列裁决不确定。
     """
     return (
-        AuditSession.completed_at.is_(None).desc(),
+        and_(
+            AuditSession.completed_at.is_(None),
+            AuditSession.pipeline_failed_at.is_(None),
+        ).desc(),
         AuditSession.started_at.desc(),
         AuditSession.id.desc(),
     )
@@ -346,6 +412,7 @@ def _consume_pipeline_exception(
         db.close()
     if resolved_task_id is None:
         return
+    record_session_pipeline_failure(resolved_task_id, str(exc))
     from ..routers.tasks import fail_task
 
     try:
@@ -427,11 +494,14 @@ async def _execute_claimed_pipeline(
     from .extraction_pipeline import run_audit_with_limit, run_extraction_pipeline
 
     if audit_only:
-        await run_audit_with_limit(task_id, report_id, session_id)
+        await run_audit_with_limit(
+            task_id, report_id, session_id, raise_on_error=True, persist_failure=False,
+        )
     else:
         await run_extraction_pipeline(
             task_id=task_id, report_id=report_id,
             session_id=session_id, operator_id=operator_id,
+            raise_on_error=True, persist_failure=False,
         )
 
 
@@ -481,19 +551,87 @@ async def claim_and_run_idempotent_pipeline(
                 lock_db.commit()
                 return "done"
 
-            await _execute_claimed_pipeline(
-                task_id=str(record.task_id),
-                report_id=str(record.report_id),
-                session_id=str(record.task_id),
-                operator_id=str(record.user_id),
-                audit_only=report.status == "审核中",
-            )
-            lock_db.expire(report)
-            fresh_report = lock_db.get(Report, record.report_id)
-            record.dispatch_state = (
-                "done" if fresh_report and fresh_report.status not in ACTIVE_PIPELINE_STATUSES else "pending"
-            )
-            lock_db.commit()
+            record_pk = record.id
+            task_uuid = record.task_id
+            report_uuid = record.report_id
+            user_uuid = record.user_id
+            audit_only = report.status == "审核中"
+
+            for attempt in range(_TRANSIENT_RETRY_MAX_ATTEMPTS + 1):
+                if attempt > 0:
+                    backoff = _TRANSIENT_RETRY_BACKOFF_SECONDS[
+                        min(attempt - 1, len(_TRANSIENT_RETRY_BACKOFF_SECONDS) - 1)
+                    ]
+                    if backoff > 0:
+                        await asyncio.sleep(backoff)
+                    lock_db.expire_all()
+                    record = lock_db.get(IntegrationUploadIdempotency, record_pk)
+                    report = lock_db.get(Report, report_uuid)
+                    latest_session = (
+                        lock_db.query(AuditSession)
+                        .filter(AuditSession.report_id == report_uuid)
+                        .order_by(*latest_session_ordering())
+                        .first()
+                    )
+                    if (
+                        record is None
+                        or record.dispatch_state != "pending"
+                        or report is None
+                        or report.status not in ACTIVE_PIPELINE_STATUSES
+                        or not idempotency_owns_active_session(record, latest_session)
+                    ):
+                        if record is not None and record.dispatch_state != "done":
+                            record.dispatch_state = "done"
+                            lock_db.commit()
+                        return "done"
+                    audit_only = report.status == "审核中"
+
+                try:
+                    await _execute_claimed_pipeline(
+                        task_id=str(task_uuid),
+                        report_id=str(report_uuid),
+                        session_id=str(task_uuid),
+                        operator_id=str(user_uuid),
+                        audit_only=audit_only,
+                    )
+                    break
+                except Exception as exc:
+                    if is_transient_pipeline_error(exc) and attempt < _TRANSIENT_RETRY_MAX_ATTEMPTS:
+                        logger.warning(
+                            "[Idempotency] 流水线瞬时异常，租约内准备重投 report_id=%s attempt=%d err=%s",
+                            report_id, attempt + 1, exc,
+                        )
+                        continue
+                    err_msg = _truncate_pipeline_error(str(exc))
+                    lock_db.expire_all()
+                    session_row = lock_db.get(AuditSession, task_uuid)
+                    if session_row is not None and session_row.completed_at is None:
+                        if session_row.pipeline_failed_at is None:
+                            session_row.pipeline_failed_at = datetime.now(timezone.utc)
+                        if not session_row.pipeline_error:
+                            session_row.pipeline_error = err_msg
+                    record_row = lock_db.get(IntegrationUploadIdempotency, record_pk)
+                    if record_row is not None:
+                        record_row.dispatch_state = "done"
+                    lock_db.commit()
+                    from ..routers.tasks import fail_task
+
+                    try:
+                        fail_task(str(task_uuid), err_msg)
+                    except Exception:
+                        logger.warning(
+                            "[Idempotency] 失败状态写入 Redis 失败 task_id=%s", task_uuid, exc_info=True,
+                        )
+                    return "ran"
+
+            lock_db.expire_all()
+            fresh_report = lock_db.get(Report, report_uuid)
+            record = lock_db.get(IntegrationUploadIdempotency, record_pk)
+            if record is not None:
+                record.dispatch_state = (
+                    "done" if fresh_report and fresh_report.status not in ACTIVE_PIPELINE_STATUSES else "pending"
+                )
+                lock_db.commit()
             return "ran"
         except OperationalError as exc:
             lock_db.rollback()

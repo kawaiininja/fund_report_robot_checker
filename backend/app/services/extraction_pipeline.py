@@ -85,13 +85,25 @@ def _structured_from_sections(sections_data: list[dict]) -> SimpleNamespace:
     )
 
 
-async def run_audit_with_limit(task_id: str, report_id: str, session_id: str) -> None:
+async def run_audit_with_limit(
+    task_id: str,
+    report_id: str,
+    session_id: str,
+    *,
+    raise_on_error: bool = False,
+    persist_failure: bool = True,
+) -> None:
     """审核入口：与手动 POST /audit 共用 pipeline 内部的两把锁。"""
+    kwargs: dict[str, Any] = {"audit_only": True}
+    if raise_on_error:
+        kwargs["raise_on_error"] = True
+    if not persist_failure:
+        kwargs["persist_failure"] = False
     await run_audit_pipeline(
         task_id=task_id,
         report_id=report_id,
         session_id=session_id,
-        audit_only=True,
+        **kwargs,
     )
 
 
@@ -101,17 +113,34 @@ async def run_extraction_pipeline(
     *,
     session_id: str | None = None,
     operator_id: str | None = None,
+    raise_on_error: bool = False,
+    persist_failure: bool = True,
 ) -> None:
     async with _extraction_semaphore:
-        # 兼容既有 2 参 fake_body monkeypatch：仅在携带幂等身份时才传关键字。
-        if session_id is not None or operator_id is not None:
+        # 兼容既有 2 参 fake_body monkeypatch：仅在携带额外关键字时才传。
+        body_kwargs: dict[str, Any] = {}
+        if session_id is not None:
+            body_kwargs["session_id"] = session_id
+        if operator_id is not None:
+            body_kwargs["operator_id"] = operator_id
+        if raise_on_error:
+            body_kwargs["raise_on_error"] = True
+        if not persist_failure:
+            body_kwargs["persist_failure"] = False
+        if body_kwargs:
             resolved_session_id = await _run_extraction_pipeline_body(
-                task_id, report_id, session_id=session_id, operator_id=operator_id,
+                task_id, report_id, **body_kwargs,
             )
         else:
             resolved_session_id = await _run_extraction_pipeline_body(task_id, report_id)
     if resolved_session_id:
-        await run_audit_with_limit(task_id, report_id, resolved_session_id)
+        await run_audit_with_limit(
+            task_id,
+            report_id,
+            resolved_session_id,
+            raise_on_error=raise_on_error,
+            persist_failure=persist_failure,
+        )
 
 
 def _idempotency_owns_active_session(record, latest_session) -> bool:
@@ -240,6 +269,8 @@ async def _run_extraction_pipeline_body(
     *,
     session_id: str | None = None,
     operator_id: str | None = None,
+    raise_on_error: bool = False,
+    persist_failure: bool = True,
 ) -> str | None:
     from ..core.database import SessionLocal
     from ..services.parser import parse_pdf
@@ -261,15 +292,13 @@ async def _run_extraction_pipeline_body(
         db = SessionLocal()
         report = db.query(Report).filter(Report.id == report_id).first()
         if not report:
-            fail_task(task_id, "报告不存在")
-            return None
+            raise RuntimeError("报告不存在")
 
         update_task_progress(task_id, "info_extract", 0.05)
         update_scan_log_stage(task_id, sub_stage="doc_parse")
 
         if not report.file_url:
-            fail_task(task_id, "报告未关联文件")
-            return None
+            raise RuntimeError("报告未关联文件")
 
         from ..core.file_safety import safe_resolve_upload_path
 
@@ -278,8 +307,7 @@ async def _run_extraction_pipeline_body(
         except Exception:
             file_path_obj = None
         if not file_path_obj or not file_path_obj.exists():
-            fail_task(task_id, "文件不存在")
-            return None
+            raise FileNotFoundError("文件不存在")
 
         file_path_str = str(file_path_obj)
         file_type = detect_file_type(file_path_str)
@@ -430,12 +458,6 @@ async def _run_extraction_pipeline_body(
         logger.error("[Extraction] 信息提取失败: %s", e, exc_info=True)
         if db is not None:
             db.rollback()
-        try:
-            fail_task(task_id, str(e))
-        except Exception:  # noqa: BLE001 — Redis 故障仅告警
-            logger.warning(
-                "[Extraction] 失败状态写入 Redis 失败 task_id=%s", task_id, exc_info=True,
-            )
         recovery_db = SessionLocal()
         try:
             r = recovery_db.query(Report).filter(Report.id == report_id).first()
@@ -446,6 +468,20 @@ async def _run_extraction_pipeline_body(
             pass
         finally:
             recovery_db.close()
+        if persist_failure:
+            from . import integration_idempotency
+
+            integration_idempotency.record_session_pipeline_failure(
+                session_id or task_id, str(e),
+            )
+            try:
+                fail_task(task_id, str(e))
+            except Exception:  # noqa: BLE001 — Redis 故障仅告警
+                logger.warning(
+                    "[Extraction] 失败状态写入 Redis 失败 task_id=%s", task_id, exc_info=True,
+                )
+        if raise_on_error:
+            raise
         return None
     finally:
         if db is not None:

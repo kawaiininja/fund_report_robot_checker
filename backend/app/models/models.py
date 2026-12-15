@@ -228,6 +228,8 @@ class AuditSession(Base):
         DateTime(timezone=True), server_default=func.now()
     )
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    pipeline_error: Mapped[str | None] = mapped_column(Text)
+    pipeline_failed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     # Relationships
     report = relationship("Report", back_populates="sessions")

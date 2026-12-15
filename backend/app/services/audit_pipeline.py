@@ -296,6 +296,9 @@ async def run_audit_pipeline(
     rule_scope: list[str] | None = None,
     llm_review: bool = True,
     audit_only: bool = False,
+    *,
+    raise_on_error: bool = False,
+    persist_failure: bool = True,
 ) -> None:
     """后台审核 Pipeline（从 reports.py 提取）
 
@@ -357,9 +360,7 @@ async def run_audit_pipeline(
         db = SessionLocal()
         report = db.query(Report).filter(Report.id == report_id).first()
         if not report:
-            fail_task(task_id, "报告不存在")
-            _rollback_report_status()
-            return
+            raise RuntimeError("报告不存在")
 
         channel_flags = _read_channel_flags(db)
         logger.info(
@@ -1034,13 +1035,19 @@ async def run_audit_pipeline(
         logger.error(f"[Pipeline] 审核管道异常: {e}", exc_info=True)
         if db is not None:
             db.rollback()
-        try:
-            fail_task(task_id, str(e))
-        except Exception:  # noqa: BLE001 — Redis 故障仅告警
-            logger.warning(
-                "[Pipeline] 失败状态写入 Redis 失败 task_id=%s", task_id, exc_info=True,
-            )
         _rollback_report_status()
+        if persist_failure:
+            integration_idempotency.record_session_pipeline_failure(
+                session_id or task_id, str(e),
+            )
+            try:
+                fail_task(task_id, str(e))
+            except Exception:  # noqa: BLE001 — Redis 故障仅告警
+                logger.warning(
+                    "[Pipeline] 失败状态写入 Redis 失败 task_id=%s", task_id, exc_info=True,
+                )
+        if raise_on_error:
+            raise
     finally:
         if db is not None:
             db.close()
@@ -1111,6 +1118,10 @@ async def _run_scheduled_audit(
             "[Pipeline] 后台审核任务异常 task_id=%s report_id=%s err=%s",
             task_id, report_id, exc, exc_info=True,
         )
+        _ensure_report_not_auditing(report_id)
+        integration_idempotency.record_session_pipeline_failure(
+            session_id or task_id, str(exc),
+        )
         try:
             from ..routers.tasks import fail_task
 
@@ -1119,7 +1130,6 @@ async def _run_scheduled_audit(
             logger.warning(
                 "[Pipeline] 后台任务失败状态写入 Redis 失败 task_id=%s", task_id, exc_info=True,
             )
-        _ensure_report_not_auditing(report_id)
     finally:
         if lease is not None:
             lease.release()

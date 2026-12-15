@@ -193,6 +193,7 @@ def _redis_task_result(
     db: Session, user: User, task_id: str, task: dict[str, Any]
 ) -> dict[str, Any]:
     """Redis 命中路径：先确认报告归属（403/404 先于任何状态字段返回）。"""
+    session = None
     report_id = task.get("report_id")
     if not report_id:
         # Redis 键被淘汰后重建的条目可能丢失归属，按 AuditSession 主键兜底定位。
@@ -201,6 +202,23 @@ def _redis_task_result(
             raise _task_not_found()
         report_id = session.report_id
     require_report_access(db, user, report_id)
+    if session is None:
+        session = _audit_session_by_task_id(db, task_id)
+    if (
+        session is not None
+        and session.completed_at is None
+        and (session.pipeline_failed_at is not None or session.pipeline_error)
+    ):
+        return IntegrationTaskStatusResult(
+            task_id=str(task.get("task_id") or session.id),
+            report_id=str(report_id),
+            state="failed",
+            current_stage=task.get("current_stage"),
+            progress_pct=0,
+            issues_found=int(task.get("issues_found") or 0),
+            error=session.pipeline_error or task.get("error") or "审核流水线执行失败",
+            poll_hint_sec=POLL_HINT_SECONDS,
+        ).model_dump()
     return IntegrationTaskStatusResult(
         task_id=str(task.get("task_id") or task_id),
         report_id=str(report_id),
@@ -216,13 +234,19 @@ def _redis_task_result(
 def _persisted_task_result(
     db: Session, user: User, task_id: str
 ) -> dict[str, Any]:
-    """Redis 缺失降级路径：AuditSession + Report.status 推导持久化状态。"""
+    """Redis 缺失降级路径：AuditSession（含持久失败终态）+ Report.status 推导。"""
     session = _audit_session_by_task_id(db, task_id)
     if session is None:
         raise _task_not_found()
     # 先校验归属：缺失 Redis 与无权限必须分别走降级和 403，不能混为同一路径。
     report = require_report_access(db, user, session.report_id)
-    if session.completed_at is not None or report.status in _DB_COMPLETED_STATUSES:
+    error: str | None = None
+    if session.completed_at is not None:
+        state, progress_pct = "completed", 100
+    elif session.pipeline_failed_at is not None or session.pipeline_error:
+        state, progress_pct = "failed", 0
+        error = session.pipeline_error or "审核流水线执行失败"
+    elif report.status in _DB_COMPLETED_STATUSES:
         state, progress_pct = "completed", 100
     elif report.status in _DB_RUNNING_STATUSES:
         state, progress_pct = "running", 0
@@ -235,7 +259,7 @@ def _persisted_task_result(
         current_stage="done" if state == "completed" else None,
         progress_pct=progress_pct,
         issues_found=0,
-        error=None,
+        error=error,
         poll_hint_sec=POLL_HINT_SECONDS,
     ).model_dump()
 
