@@ -32,6 +32,7 @@ from ..services.external_issue_writer import ConcurrentWriteError, write_externa
 from ..services.integration_http import IntegrationAPIRoute, integration_error, integration_ok
 from ..services.integration_service import (
     build_integration_health,
+    export_confirmed_memories_page,
     get_daily_brief,
     get_evidence_pack,
     get_report_summary,
@@ -43,7 +44,6 @@ from ..services.integration_service import (
     trigger_audit,
     upload_and_audit,
 )
-from ..services.memory_service import export_confirmed_memories
 from .tasks import fail_task, init_task
 
 router = APIRouter(prefix="/v1/integration", route_class=IntegrationAPIRoute)
@@ -287,7 +287,9 @@ async def integration_daily_brief(
 
 @router.get("/memory/export")
 async def integration_memory_export(
+    limit: int = Query(20, ge=1, le=100),
+    cursor: str | None = None,
     _current_user: User = Depends(require_scope("memory:read")),
 ):
-    """端点 #13：只读导出 confirmed 工作记忆（`memory:read` 仅 rule_admin+）。"""
-    return integration_ok(export_confirmed_memories())
+    """端点 #13：只读分页导出 confirmed 工作记忆（24 KiB 包络；`memory:read` 仅 rule_admin+）。"""
+    return integration_ok(export_confirmed_memories_page(limit=limit, cursor=cursor))

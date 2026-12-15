@@ -74,7 +74,7 @@ from ..models.models import (
 )
 from ..routers import tasks as task_store
 from ..schemas.integration import IntegrationTaskStatusResult
-from . import audit_pipeline, integration_idempotency, integration_sections
+from . import audit_pipeline, integration_idempotency, integration_sections, memory_service
 from .audit_logger import log_action
 from .audit_metrics import compute_recent_audit_quality
 from .disclosure_service import current_disclosure_window
@@ -118,6 +118,27 @@ def decode_cursor(cursor: str) -> tuple[datetime, uuid.UUID]:
     try:
         created_raw, id_raw = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))
         return _utc(datetime.fromisoformat(created_raw)), uuid.UUID(id_raw)
+    except (ValueError, TypeError, UnicodeError, binascii.Error) as exc:
+        raise ValueError("INVALID_CURSOR") from exc
+
+
+def encode_memory_cursor(updated_at: str, name: str) -> str:
+    raw = compact_json_bytes([str(updated_at), str(name)])
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def decode_memory_cursor(cursor: str) -> tuple[str, str]:
+    try:
+        decoded = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))
+        if (
+            not isinstance(decoded, list)
+            or len(decoded) != 2
+            or not isinstance(decoded[0], str)
+            or not isinstance(decoded[1], str)
+            or not decoded[1]
+        ):
+            raise ValueError("INVALID_CURSOR")
+        return decoded[0], decoded[1]
     except (ValueError, TypeError, UnicodeError, binascii.Error) as exc:
         raise ValueError("INVALID_CURSOR") from exc
 
@@ -1571,3 +1592,59 @@ def get_daily_brief(
         brief["high_risk_pending"].pop()
         brief["truncated"] = True
     return brief
+
+
+# ---------------------------------------------------------------------------
+# 端点 #13：confirmed 工作记忆分页导出（HTTP #13 与 MCP 共用）
+# ---------------------------------------------------------------------------
+
+
+def export_confirmed_memories_page(
+    *,
+    limit: int = 20,
+    cursor: str | None = None,
+) -> dict[str, Any]:
+    """端点 #13：按 (updated_at, name) 升序分页导出 confirmed 记忆，受 24 KiB 守卫。"""
+    safe_limit = max(1, min(int(limit), 100))
+    # 仅在 export_confirmed_memories() 安全读取后的内存列表上切片；游标绝不触及文件系统。
+    all_items = memory_service.export_confirmed_memories()
+    total = len(all_items)
+
+    if cursor:
+        try:
+            c_updated_at, c_name = decode_memory_cursor(cursor)
+        except ValueError:
+            raise HTTPException(
+                status_code=422,
+                detail={"code": "INVALID_CURSOR", "message": "分页游标无效"},
+            ) from None
+        filtered = [
+            item for item in all_items
+            if (str(item["updated_at"]), str(item["name"])) > (c_updated_at, c_name)
+        ]
+    else:
+        filtered = all_items
+
+    page_items = filtered[:safe_limit]
+    has_more = len(filtered) > len(page_items)
+    raw_next = (
+        encode_memory_cursor(page_items[-1]["updated_at"], page_items[-1]["name"])
+        if has_more and page_items
+        else None
+    )
+    try:
+        return cap_paginated_payload(
+            page_items,
+            total=total,
+            next_cursor=raw_next,
+            cursor_for=lambda it: encode_memory_cursor(it["updated_at"], it["name"]),
+        )
+    except ValueError:
+        offending = page_items[0]["name"] if page_items else "<unknown>"
+        raise HTTPException(
+            status_code=500,
+            detail={
+                "code": "MEMORY_ITEM_TOO_LARGE",
+                "message": f"单条 confirmed 记忆超出 {MAX_PAYLOAD_BYTES} 字节上限：{offending}",
+            },
+        ) from None

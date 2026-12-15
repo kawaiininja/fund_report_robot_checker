@@ -213,7 +213,8 @@ def export_confirmed_memories() -> list[dict]:
             })
         except (OSError, UnicodeDecodeError, ValueError, yaml.YAMLError) as exc:
             logger.warning("confirmed 记忆导出跳过 name=%s: %s", path.name, exc)
-    items.sort(key=lambda item: item["name"])
+    # (updated_at, name) 复合升序全序，避免分钟粒度时间戳并列导致游标漂移
+    items.sort(key=lambda item: (item["updated_at"], item["name"]))
     return items
 
 

@@ -390,8 +390,11 @@ async def _handle_get_daily_brief(ctx: ToolContext, args: dict[str, Any]) -> dic
 async def _handle_export_confirmed_memory(
     ctx: ToolContext, args: dict[str, Any],
 ) -> dict[str, Any]:
-    items = await _call_service(memory_service.export_confirmed_memories)
-    return {"items": items}
+    return await _call_service(
+        integration_service.export_confirmed_memories_page,
+        limit=args.get("limit", 20),
+        cursor=args.get("cursor"),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -670,11 +673,16 @@ TOOL_REGISTRY: dict[str, McpToolSpec] = {
     "export_confirmed_memory": McpToolSpec(
         name="export_confirmed_memory",
         description=(
-            "端点 #13：只读导出 confirmed 工作记忆（需 memory:read，仅 "
-            "rule_admin+）；结果包装为 {items: [...]}，条目结构与端点 #13 "
-            "的数组元素一致。"
+            "端点 #13：只读分页导出 confirmed 工作记忆（需 memory:read，仅 "
+            "rule_admin+）；按 (updated_at, name) 升序稳定游标分页，单次结果 "
+            "≤ 24,576 字节。"
         ),
-        input_schema=_object_schema(),
+        input_schema=_object_schema(
+            {
+                "limit": _LIMIT_SCHEMA,
+                "cursor": {"type": "string", "description": "上一页 next_cursor"},
+            },
+        ),
         required_scope="memory:read",
         handler=_handle_export_confirmed_memory,
     ),

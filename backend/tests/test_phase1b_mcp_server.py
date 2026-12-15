@@ -953,4 +953,9 @@ def test_export_confirmed_memory_tool_returns_items(api_key_client, monkeypatch)
     })
     assert "error" not in called.json()
     assert called.json()["result"].get("isError") is not True
-    assert _parse_tool_text(called) == {"items": [item]}
+    assert _parse_tool_text(called) == {
+        "items": [item],
+        "total": 1,
+        "next_cursor": None,
+        "truncated": False,
+    }
