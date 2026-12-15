@@ -47,12 +47,14 @@ local existing = data['report_id']
 if existing ~= nil and existing ~= cjson.null and existing ~= '' then
     return 0
 end
-local body = string.sub(raw, 2)
-local patched
-if body == '}' then
-    patched = '{"report_id":' .. cjson.encode(report_id) .. '}'
-else
-    patched = '{"report_id":' .. cjson.encode(report_id) .. ',' .. body
+data['report_id'] = report_id
+local empty_stages = type(data['stages']) == 'table' and next(data['stages']) == nil
+if empty_stages then
+    data['stages'] = nil
+end
+local patched = cjson.encode(data)
+if empty_stages then
+    patched = string.sub(patched, 1, -2) .. ',"stages":[]}'
 end
 redis.call('SET', key, patched, 'KEEPTTL')
 return 1
