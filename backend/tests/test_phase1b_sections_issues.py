@@ -282,3 +282,161 @@ def test_sections_unknown_mode_rejected(api_key_client, report_with_sections):
     )
     assert response.status_code == 422
     assert response.json()["code"] == "INVALID_REQUEST"
+
+
+# ---------------------------------------------------------------------------
+# BE-2（P1B-I3）：写入侧 24 KiB 单条包络守卫 + 读取侧显式 RESPONSE_TOO_LARGE
+# ---------------------------------------------------------------------------
+
+
+def test_external_issue_write_rejects_single_item_exceeding_24kib_and_keeps_issues_readable(
+    db, api_key_client, monkeypatch,
+):
+    """合法长度上限的多字节中文外部问题序列化 >24,576 B：HTTP #11 与 MCP 写入均应进 rejected[]，
+    同批合法兄弟条目照常入库，随后 #8 limit=1 返 200 且包络 ≤24,576。"""
+    fake_redis = type("FakeRedis", (), {
+        "set": lambda *args, **kwargs: "OK",
+        "eval": lambda *args, **kwargs: 1,
+    })()
+    monkeypatch.setattr("app.services.external_issue_writer.get_redis", lambda: fake_redis)
+
+    big_quote = "汉" * 4000
+    sibling_quote = "本基金力争稳健收益，过往业绩不预示未来。"
+    report = api_key_client.db.query(
+        __import__("app.models.models", fromlist=["Report"]).Report
+    ).first()
+    if report is None:
+        report = seed_report(db, seed_fund(db, code="040101"), report_type="年报")
+    report.parsed_structure = {"sections": [{
+        "id": "sec_1",
+        "title": "管理人报告",
+        "level": 1,
+        "full_text": f"{sibling_quote}\n{big_quote}",
+    }]}
+    db.commit()
+
+    oversized_http = {
+        "external_key": "oversized-http-1",
+        "section_id": "sec_1",
+        "severity": "danger",
+        "title": "题" * 500,
+        "quote": big_quote,
+        "description": "描" * 9000,
+        "suggestion": "建" * 4000,
+    }
+    valid_http = {
+        "external_key": "valid-http-1",
+        "section_id": "sec_1",
+        "severity": "warning",
+        "title": "合法兄弟条目",
+        "quote": sibling_quote,
+        "description": "正常长度问题描述",
+    }
+
+    resp = api_key_client.post(
+        f"/api/v1/integration/reports/{report.id}/external-issues",
+        json={
+            "issue_source": "huaanwork_compliance",
+            "sync_mode": "diff",
+            "scanned_section_ids": ["sec_1"],
+            "issues": [oversized_http, valid_http],
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()["result"]
+    assert body["created"] == 1
+    assert len(body["rejected"]) == 1
+    assert body["rejected"][0]["external_key"] == "oversized-http-1"
+    assert body["rejected"][0]["reason"] == "payload_too_large"
+    assert db.query(AuditIssue).filter_by(report_id=report.id).count() == 1
+
+    # 同等超限仅靠 quote（4,000 中文字符）经 MCP 路径也必须被拒绝
+    oversized_mcp = {
+        "external_key": "oversized-mcp-quote-only",
+        "section_id": "sec_1",
+        "severity": "warning",
+        "title": "纯引用超限",
+        "quote": big_quote,
+        "description": "",
+    }
+    mcp_resp = api_key_client.post(
+        "/mcp",
+        json={
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "write_external_issues",
+                "arguments": {
+                    "report_id": str(report.id),
+                    "issue_source": "huaanwork_compliance",
+                    "sync_mode": "diff",
+                    "scanned_section_ids": ["sec_1"],
+                    "issues": [oversized_mcp],
+                },
+            },
+        },
+    )
+    assert mcp_resp.status_code == 200
+    mcp_result = __import__("json").loads(mcp_resp.json()["result"]["content"][0]["text"])
+    assert mcp_result["created"] == 0
+    assert mcp_result["rejected"][0]["reason"] == "payload_too_large"
+    assert db.query(AuditIssue).filter_by(report_id=report.id).count() == 1
+
+    # #8 limit=1 HTTP 与 MCP 均稳定 200 且 ≤ 24,576 B
+    http_issues = api_key_client.get(
+        f"/api/v1/integration/reports/{report.id}/issues?limit=1"
+    )
+    assert http_issues.status_code == 200
+    assert len(http_issues.content) <= 24_576
+    assert [i["title"] for i in http_issues.json()["result"]["items"]] == ["合法兄弟条目"]
+
+    mcp_issues = api_key_client.post(
+        "/mcp",
+        json={
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {
+                "name": "query_audit_issues",
+                "arguments": {"report_id": str(report.id), "limit": 1},
+            },
+        },
+    )
+    assert mcp_issues.status_code == 200
+    assert mcp_issues.json()["result"].get("isError") is not True
+
+
+def test_preexisting_oversized_issue_returns_explicit_response_too_large_not_internal_error(
+    db, api_key_client,
+):
+    """既有历史超限行在 #8 读取时应返回结构化 RESPONSE_TOO_LARGE（而非通用 INTERNAL_ERROR）。"""
+    report = seed_report(db, seed_fund(db, code="040102"), report_type="年报")
+    seed_issue(
+        db,
+        report,
+        issue_source="huaanwork_compliance",
+        title="历史毒丸问题",
+        description="毒" * 9000,
+    )
+    http_resp = api_key_client.get(
+        f"/api/v1/integration/reports/{report.id}/issues?limit=1"
+    )
+    assert http_resp.status_code == 500
+    assert http_resp.json()["code"] == "RESPONSE_TOO_LARGE"
+
+    mcp_resp = api_key_client.post(
+        "/mcp",
+        json={
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": {
+                "name": "query_audit_issues",
+                "arguments": {"report_id": str(report.id), "limit": 1},
+            },
+        },
+    )
+    assert mcp_resp.status_code == 200
+    assert mcp_resp.json()["result"]["isError"] is True
+    assert __import__("json").loads(mcp_resp.json()["result"]["content"][0]["text"])["code"] == "RESPONSE_TOO_LARGE"

@@ -883,12 +883,18 @@ def list_reports(
         _report_list_item(row, counts_by_report[str(row.id)]) for row in page_rows
     ]
     next_cursor = _report_item_cursor(items[-1]) if len(rows) > limit else None
-    return cap_paginated_payload(
-        items,
-        total=total,
-        next_cursor=next_cursor,
-        cursor_for=_report_item_cursor,
-    )
+    try:
+        return cap_paginated_payload(
+            items,
+            total=total,
+            next_cursor=next_cursor,
+            cursor_for=_report_item_cursor,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=500,
+            detail={"code": "RESPONSE_TOO_LARGE", "message": "单条记录超过 24,576 字节上限"},
+        ) from exc
 
 
 def _latest_extract_run(db: Session, report_id: uuid.UUID) -> UFAExtractionRun | None:
@@ -1121,12 +1127,18 @@ def query_issues(
         )
         items.append(item)
     next_cursor = _issue_item_cursor(items[-1]) if len(rows) > limit else None
-    payload = cap_paginated_payload(
-        items,
-        total=total,
-        next_cursor=next_cursor,
-        cursor_for=_issue_item_cursor,
-    )
+    try:
+        payload = cap_paginated_payload(
+            items,
+            total=total,
+            next_cursor=next_cursor,
+            cursor_for=_issue_item_cursor,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=500,
+            detail={"code": "RESPONSE_TOO_LARGE", "message": "单条记录超过 24,576 字节上限"},
+        ) from exc
     # created_at 仅用于复合游标计算，不属于公开 DTO。
     for item in payload["items"]:
         item.pop("created_at", None)

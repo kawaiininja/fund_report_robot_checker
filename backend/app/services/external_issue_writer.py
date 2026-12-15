@@ -53,6 +53,7 @@ _REJECT_MESSAGES = {
     "dropped_quote_mismatch": "quote 不是章节原文的连续子串",
     "original_missing": "huaanwork_typo 必须提供 original",
     "original_not_in_quote": "original 必须是 quote 的子串",
+    "payload_too_large": "单条问题序列化后超过 24,576 字节上限",
 }
 
 
@@ -194,6 +195,56 @@ def _build_highlight_pos(item: dict, dedupe_key: str, agent_run_ref, validation)
     return highlight_pos
 
 
+def _exceeds_single_issue_payload_limit(
+    report: Report,
+    values: dict,
+    dedupe_key: str,
+    agent_run_ref,
+    validation,
+    section_title: str | None,
+    issue_source: str,
+) -> bool:
+    """用生产 `_issue_dto` + `integration_response_size` 校验单条分页包络上限（≤24,576 B）。"""
+    from datetime import datetime, timezone
+
+    from .integration_service import (
+        MAX_PAYLOAD_BYTES,
+        _issue_dto,
+        encode_cursor,
+        integration_response_size,
+    )
+
+    probe_id = uuid.uuid4()
+    probe_issue = AuditIssue(
+        id=probe_id,
+        report_id=report.id,
+        severity=values["severity"],
+        section=values["section_id"],
+        section_title=section_title,
+        title=values["title"],
+        description=_compose_description(values["description"], values["quote"]),
+        ai_suggestion=values["suggestion"],
+        highlight_pos=_build_highlight_pos(values, dedupe_key, agent_run_ref, validation),
+        status="待处理",
+        issue_source=issue_source,
+        element_type="text",
+    )
+    dto = _issue_dto(report, probe_issue)
+    # 与 query_issues 传给 cap_paginated_payload 的实际结构对齐（含 created_at 与非空游标）
+    dto["created_at"] = "9999-12-31T23:59:59.999999+00:00"
+    worst_cursor = encode_cursor(
+        datetime(9999, 12, 31, 23, 59, 59, 999999, tzinfo=timezone.utc),
+        probe_id,
+    )
+    probe_envelope = {
+        "items": [dto],
+        "total": 1_000_000,
+        "next_cursor": worst_cursor,
+        "truncated": False,
+    }
+    return integration_response_size(probe_envelope) > MAX_PAYLOAD_BYTES
+
+
 def _row_dedupe_keys(row: AuditIssue) -> tuple[list[str], str]:
     """既有行的去重键：``highlight_pos.externalKey`` 优先，``dedupeKey`` 次之，
     ``(section|normalize(quote)|title)`` 重算键兜底。"""
@@ -295,6 +346,23 @@ def write_external_issues(
         dedupe_key = compute_external_dedupe_key(
             values["section_id"], values["quote"], values["title"], values["external_key"],
         )
+        section_title = _section_title(section)
+        if _exceeds_single_issue_payload_limit(
+            report,
+            values,
+            dedupe_key,
+            req.agent_run_ref,
+            validation,
+            section_title,
+            req.issue_source,
+        ):
+            rejected.append({
+                "index": index,
+                "external_key": values["external_key"],
+                "reason": "payload_too_large",
+                "message": _REJECT_MESSAGES["payload_too_large"],
+            })
+            continue
         if dedupe_key in seen_keys:
             rejected.append({
                 "index": index,
@@ -310,7 +378,7 @@ def write_external_issues(
             "values": values,
             "dedupe_key": dedupe_key,
             "validation": validation,
-            "section_title": _section_title(section),
+            "section_title": section_title,
         })
 
     # ---- Redis 互斥锁（冲突检测必须在 Redis 降级 try/except 之外）----
