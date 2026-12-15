@@ -59,7 +59,7 @@ from ..core.data_access import (
     require_fund_code_access,
     require_report_access,
 )
-from ..core.file_safety import ensure_upload_root, save_upload_file
+from ..core.file_safety import ensure_upload_root, max_upload_bytes, save_upload_file
 from ..core.security import assert_force_rerun_allowed
 from ..models.models import (
     AuditIssue,
@@ -256,11 +256,18 @@ def get_task_status(db: Session, user: User, task_id: str) -> dict[str, Any]:
 # 端点 #2：数据库幂等上传与真实异步审核
 # ---------------------------------------------------------------------------
 
-# 1 MiB 分块流式读 + SHA-256；累计 > 50 MiB 直接 413，绝不一次性读入内存。
+# 1 MiB 分块流式读 + SHA-256；累计 > 上限直接 413，绝不一次性读入内存。
 _UPLOAD_CHUNK_BYTES = 1024 * 1024
-_MAX_UPLOAD_FILE_BYTES = 50 * 1024 * 1024
+_DEFAULT_UPLOAD_FILE_BYTES = max_upload_bytes()
+_MAX_UPLOAD_FILE_BYTES = _DEFAULT_UPLOAD_FILE_BYTES
 _UPLOAD_MAGIC = {"pdf": b"%PDF-", "docx": b"PK\x03\x04"}
 _IDEMPOTENCY_KEY_MAX_LENGTH = 128
+
+
+def _upload_max_bytes() -> int:
+    if _MAX_UPLOAD_FILE_BYTES != _DEFAULT_UPLOAD_FILE_BYTES:
+        return _MAX_UPLOAD_FILE_BYTES
+    return max_upload_bytes()
 
 
 def _upload_error(status_code: int, code: str, message: str) -> HTTPException:
@@ -301,9 +308,9 @@ async def _scan_and_hash_upload(upload: UploadFile) -> tuple[str, str]:
                 )
             head_checked = True
         total += len(chunk)
-        if total > _MAX_UPLOAD_FILE_BYTES:
+        if total > _upload_max_bytes():
             raise _upload_error(
-                413, "FILE_TOO_LARGE", "文件大小超过 50 MB 限制"
+                413, "FILE_TOO_LARGE", "文件大小超过上传限制"
             )
         sha.update(chunk)
     if not head_checked:
@@ -1345,9 +1352,29 @@ def _evidence_error(status_code: int, code: str, message: str) -> HTTPException:
     return HTTPException(status_code=status_code, detail={"code": code, "message": message})
 
 
+def _shrink_mapping_texts(
+    pack: dict[str, Any],
+    mapping: dict[str, Any],
+    priority_keys: tuple[str, ...],
+) -> None:
+    keys: list[str] = list(priority_keys)
+    for k, v in mapping.items():
+        if k not in priority_keys and isinstance(v, str) and len(v) > 64:
+            keys.append(k)
+    for key in keys:
+        value = mapping.get(key)
+        if not isinstance(value, str) or not value:
+            continue
+        text = value
+        while text and integration_response_size(pack) > MAX_PAYLOAD_BYTES:
+            step = max(256, len(text) // 4)
+            text = text[: max(0, len(text) - step)]
+            mapping[key] = text
+
+
 def _shrink_evidence_pack(pack: dict[str, Any]) -> dict[str, Any]:
     """24 KiB 包络守卫：优先省略无界的 `rule_version_snapshot`，再缩减
-    `field_values`/`recon_results`，最后兜底裁剪无长度上限的 issue 自由文本。
+    `field_values`/`recon_results`，最后按比例裁剪 `issue`/`rule` 无上限自由文本。
     """
     if integration_response_size(pack) <= MAX_PAYLOAD_BYTES:
         return pack
@@ -1362,12 +1389,22 @@ def _shrink_evidence_pack(pack: dict[str, Any]) -> dict[str, Any]:
             kept.pop()
             if key == "recon_results":
                 pack["recon_truncated"] = True
-    issue = pack.get("issue") or {}
-    for key in ("description", "diff_value", "title"):
-        text = issue.get(key) or ""
-        while text and integration_response_size(pack) > MAX_PAYLOAD_BYTES:
-            text = text[: max(0, len(text) - 256)]
-            issue[key] = text
+    issue = pack.get("issue")
+    if isinstance(issue, dict) and integration_response_size(pack) > MAX_PAYLOAD_BYTES:
+        _shrink_mapping_texts(
+            pack,
+            issue,
+            ("description", "diff_value", "title", "section_title", "location_hint", "quote"),
+        )
+    rule = pack.get("rule")
+    if isinstance(rule, dict) and integration_response_size(pack) > MAX_PAYLOAD_BYTES:
+        _shrink_mapping_texts(
+            pack,
+            rule,
+            ("description", "engine_ref", "name", "formula", "title"),
+        )
+    if integration_response_size(pack) > MAX_PAYLOAD_BYTES:
+        raise _evidence_error(500, "RESPONSE_TOO_LARGE", "证据包超出 24,576 字节上限")
     return pack
 
 

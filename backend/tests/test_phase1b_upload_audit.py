@@ -686,3 +686,34 @@ def test_integrity_error_replay_keeps_existing_identity_and_leaves_no_new_file(
     assert replayed.json()["result"] == first.json()["result"]
     assert list(upload_dir.iterdir()) == saved_files_after_first
     assert db.query(Report).count() == 1
+
+
+# BE-2（P1B-M7）：上传大小单一配置源 + 统一 413 FILE_TOO_LARGE
+def test_upload_limit_honors_max_upload_size_mb_and_413_error_code(
+    db, api_key_client, monkeypatch,
+):
+    from fastapi import HTTPException
+    from app.services.integration_http import integration_http_error
+
+    seed_fund(db, code="000001")
+    monkeypatch.setattr(settings, "MAX_UPLOAD_SIZE_MB", 1)
+
+    over_1mb = b"%PDF-" + b"0" * (1 * 1024 * 1024 + 128)
+    resp = api_key_client.post(
+        UPLOAD_URL,
+        files={"file": ("000001_年度报告.pdf", over_1mb, "application/pdf")},
+        data={"report_type": "annual", "period_end": "2026-12-31"},
+    )
+    assert resp.status_code == 413
+    body = resp.json()
+    assert body["code"] == "FILE_TOO_LARGE"
+    assert "50 MB" not in body["error"]
+    assert "1 MB" not in body["error"]
+
+    mapped = integration_http_error(HTTPException(status_code=413, detail="too large"))
+    assert mapped.status_code == 413
+    assert __import__("json").loads(mapped.body)["code"] == "FILE_TOO_LARGE"
+
+    assert integration_service._upload_max_bytes() == 1 * 1024 * 1024
+    monkeypatch.setattr(settings, "MAX_UPLOAD_SIZE_MB", 100)
+    assert integration_service._upload_max_bytes() == 100 * 1024 * 1024

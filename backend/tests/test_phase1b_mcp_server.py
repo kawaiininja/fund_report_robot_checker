@@ -776,6 +776,41 @@ def test_upload_and_audit_rejects_invalid_base64_and_oversized(
     assert spy.await_count == 0
 
 
+def test_mcp_upload_limit_honors_max_upload_size_mb_and_413_code(
+    db, api_key_client, monkeypatch,
+):
+    from fastapi import HTTPException
+    from app.core.config import settings
+    from tests.conftest import seed_fund
+
+    seed_fund(db, code="000001")
+    monkeypatch.setattr(settings, "MAX_UPLOAD_SIZE_MB", 1)
+
+    over_1mb = base64.b64encode(b"%PDF-" + b"0" * (1 * 1024 * 1024 + 128)).decode("ascii")
+    resp = rpc(api_key_client, api_key_client.raw_key, "tools/call", {
+        "name": "upload_and_audit",
+        "arguments": {
+            "filename": "000001_annual_2026.pdf",
+            "content_base64": over_1mb,
+            "fund_code": "000001",
+            "report_type": "annual",
+            "period_end": "2026-12-31",
+        },
+    })
+    assert resp.status_code == 200
+    assert resp.json()["result"]["isError"] is True
+    parsed = _parse_tool_text(resp)
+    assert parsed["code"] == "FILE_TOO_LARGE"
+    assert "50 MB" not in parsed["error"]
+
+    code, _ = mcp_tools._sanitize_http_exception(HTTPException(status_code=413, detail="too large"))
+    assert code == "FILE_TOO_LARGE"
+
+    assert mcp_tools._effective_upload_limits()[0] == 1 * 1024 * 1024
+    monkeypatch.setattr(settings, "MAX_UPLOAD_SIZE_MB", 100)
+    assert mcp_tools._effective_upload_limits()[0] == 100 * 1024 * 1024
+
+
 def test_trigger_audit_tool_runs_on_event_loop_and_shares_service(
     db, api_key_client, monkeypatch,
 ):

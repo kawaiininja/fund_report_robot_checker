@@ -34,6 +34,11 @@ def register_allowed_dir(dir_path: Path) -> None:
         _ABSOLUTE_PATH_ALLOWLIST.append(resolved)
 
 
+def max_upload_bytes() -> int:
+    """单文件上传字节上限（单一配置源 settings.MAX_UPLOAD_SIZE_MB）。"""
+    return int(settings.MAX_UPLOAD_SIZE_MB) * 1024 * 1024
+
+
 def ensure_upload_root() -> Path:
     UPLOAD_ROOT.mkdir(parents=True, exist_ok=True)
     return UPLOAD_ROOT
@@ -112,7 +117,7 @@ def validate_extension(filename: str) -> str:
 
 def save_upload_file(upload: UploadFile, dest: Path) -> int:
     """流式拷贝，超过单文件大小上限抛 413。写盘中途异常清理半截残文件。"""
-    max_bytes = settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024
+    max_bytes = max_upload_bytes()
     chunk_size = 1024 * 1024
     total = 0
     exceeded = False
@@ -141,7 +146,7 @@ def save_upload_file(upload: UploadFile, dest: Path) -> int:
         if exceeded:
             raise HTTPException(
                 status_code=413,
-                detail=f"文件大小超过 {settings.MAX_UPLOAD_SIZE_MB} MB 限制",
+                detail={"code": "FILE_TOO_LARGE", "message": "文件大小超过上传限制"},
             )
 
     return total

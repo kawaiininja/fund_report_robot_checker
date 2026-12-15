@@ -38,6 +38,7 @@ def integration_http_error(exc: StarletteHTTPException) -> JSONResponse:
             401: "NOT_AUTHENTICATED",
             403: "FORBIDDEN",
             404: "NOT_FOUND",
+            413: "FILE_TOO_LARGE",
             429: "RATE_LIMITED",
         }
         code = default_codes.get(exc.status_code, "INTEGRATION_ERROR")

@@ -34,6 +34,7 @@ from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
 from ..core.data_access import require_report_access
+from ..core.file_safety import max_upload_bytes
 from ..core.llm_client import ZeroLlmModeEnabled
 from ..models.models import User
 from ..schemas.integration import ExternalIssuesWriteRequest
@@ -53,9 +54,25 @@ RPC_INVALID_REQUEST = -32600
 RPC_METHOD_NOT_FOUND = -32601
 RPC_INVALID_PARAMS = -32602
 
-# 与端点 #2 同一 50 MiB 文件上限：先做 Base64 文本长度预检再解码。
-_UPLOAD_MAX_BYTES = 50 * 1024 * 1024
-_UPLOAD_BASE64_MAX_CHARS = ((_UPLOAD_MAX_BYTES + 2) // 3) * 4
+# 与端点 #2 共用单一配置上限（settings.MAX_UPLOAD_SIZE_MB），保留模块常量以兼容单测替换。
+_DEFAULT_UPLOAD_MAX_BYTES = max_upload_bytes()
+_DEFAULT_UPLOAD_BASE64_MAX_CHARS = ((_DEFAULT_UPLOAD_MAX_BYTES + 2) // 3) * 4
+_UPLOAD_MAX_BYTES = _DEFAULT_UPLOAD_MAX_BYTES
+_UPLOAD_BASE64_MAX_CHARS = _DEFAULT_UPLOAD_BASE64_MAX_CHARS
+
+
+def _effective_upload_limits() -> tuple[int, int]:
+    max_bytes = (
+        _UPLOAD_MAX_BYTES
+        if _UPLOAD_MAX_BYTES != _DEFAULT_UPLOAD_MAX_BYTES
+        else max_upload_bytes()
+    )
+    max_b64 = (
+        _UPLOAD_BASE64_MAX_CHARS
+        if _UPLOAD_BASE64_MAX_CHARS != _DEFAULT_UPLOAD_BASE64_MAX_CHARS
+        else ((max_bytes + 2) // 3) * 4
+    )
+    return max_bytes, max_b64
 
 _CODE_TOKEN_RE = re.compile(r"[A-Z][A-Z0-9_]{2,63}")
 
@@ -74,7 +91,7 @@ _HTTP_STATUS_DEFAULT_CODES = {
     403: "FORBIDDEN",
     404: "NOT_FOUND",
     409: "CONFLICT",
-    413: "PAYLOAD_TOO_LARGE",
+    413: "FILE_TOO_LARGE",
     415: "UNSUPPORTED_MEDIA_TYPE",
     422: "INVALID_REQUEST",
     429: "RATE_LIMITED",
@@ -223,17 +240,18 @@ async def _handle_get_integration_health(ctx: ToolContext, args: dict[str, Any])
 
 async def _handle_upload_and_audit(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
     content_base64 = args["content_base64"]
+    max_bytes, max_b64 = _effective_upload_limits()
     # 文本长度预检先于 b64decode：超限输入不进入解码器。
-    if len(content_base64) > _UPLOAD_BASE64_MAX_CHARS:
-        raise ToolExecutionError("FILE_TOO_LARGE", "文件大小超过 50 MB 限制")
+    if len(content_base64) > max_b64:
+        raise ToolExecutionError("FILE_TOO_LARGE", "文件大小超过上传限制")
     try:
         raw_bytes = base64.b64decode(content_base64, validate=True)
     except (binascii.Error, ValueError):
         raise ToolExecutionError(
             "INVALID_CONTENT_BASE64", "content_base64 不是有效的 Base64 编码"
         ) from None
-    if len(raw_bytes) > _UPLOAD_MAX_BYTES:
-        raise ToolExecutionError("FILE_TOO_LARGE", "文件大小超过 50 MB 限制")
+    if len(raw_bytes) > max_bytes:
+        raise ToolExecutionError("FILE_TOO_LARGE", "文件大小超过上传限制")
     upload = UploadFile(file=BytesIO(raw_bytes), filename=args["filename"])
     return await _call_service(
         integration_service.upload_and_audit_stream,

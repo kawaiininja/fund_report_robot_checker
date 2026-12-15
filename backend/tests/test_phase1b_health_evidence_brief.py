@@ -467,3 +467,60 @@ def test_daily_brief_trims_top_list_not_core_fields(db, monkeypatch):
     assert brief["disclosure_window"]["progress_pct"] == 27
     assert brief["recent_audit_quality"]["window"]["workdays"]
     assert brief["scanner"] == {"configured": False, "running": False}
+
+
+@pytest.mark.parametrize("field", ["rule_description", "rule_engine_ref", "section_title"])
+def test_evidence_pack_bounds_unbounded_rule_and_section_text(
+    api_key_client, db, evidence_report, field,
+):
+    rule = UnifiedRule(
+        rule_kind="reconciliation",
+        code="G-888",
+        name="规则名",
+        description="说" * 10_000 if field == "rule_description" else "正常描述",
+        engine_ref=("ref_" * 8_000) if field == "rule_engine_ref" else "engine:ok",
+    )
+    db.add(rule)
+    db.commit()
+    db.refresh(rule)
+
+    issue = seed_issue(
+        db,
+        evidence_report,
+        issue_source="rule",
+        title="G-888 超长证据字段",
+        unified_rule_id=rule.id,
+    )
+    issue.section_title = ("章" * 10_000) if field == "section_title" else "基金概况"
+    db.commit()
+    db.refresh(issue)
+
+    http_resp = _post_evidence(api_key_client, {
+        "report_id": str(evidence_report.id),
+        "issue_id": str(issue.id),
+    })
+    assert http_resp.status_code == 200
+    result = http_resp.json()["result"]
+    assert result["truncated"] is True
+    assert integration_response_size(result) <= 24_576
+    assert len(http_resp.content) <= 24_576
+
+    mcp_resp = api_key_client.post(
+        "/mcp",
+        json={
+            "jsonrpc": "2.0",
+            "id": 91,
+            "method": "tools/call",
+            "params": {
+                "name": "get_evidence_pack",
+                "arguments": {
+                    "report_id": str(evidence_report.id),
+                    "issue_id": str(issue.id),
+                },
+            },
+        },
+    )
+    assert mcp_resp.status_code == 200
+    body = mcp_resp.json()["result"]
+    assert body.get("isError") is not True
+    assert len(body["content"][0]["text"].encode("utf-8")) <= 24_576
