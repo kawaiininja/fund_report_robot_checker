@@ -225,6 +225,8 @@ TEST_PG_DATABASE_URL=postgresql://audit:***@localhost:5432/phase1b_acceptance \
 | 前端全量单测 | `npx vitest run` | **`46 files / 484 passed, EXIT=0`** | Wave 0 对 `AGENTS.md` 债 #8 与轮询竞态回归全绿 |
 | 前端类型检查与构建 | `npm run build`（`vue-tsc -b && vite build`） | **`EXIT=0`（built in 479ms）** | `AGENTS.md` 债 #8 已验证关闭 |
 
+> **2026-12-16 合并质量评审补验（控制器亲跑）**：已在代码 HEAD `bea938b` 重跑真实 PG 4 组（`19 passed, 0 skipped, EXIT=0`）与真实 Redis Lua（`1 passed, EXIT=0`），闭合上表「未重跑专项」缺口；并复现全量双排除 `2029/33/2 EXIT=0`（容器运行态，350.40s）与前端 `46 文件 / 484 passed` + build `EXIT=0`。定向变异反证 7 组：6 组精确转红、1 组存活（claim 分支 `:774` 额外防御层，测试锁 `_consume` 路径，下游吸收）。容器停止态全量出现的 12 条失败经 base `88277c1` 隔离 worktree 对照实证为**既有环境依赖**（需活 PG + 种子数据，本支相关面零差异），非本支回归。耐久回执：[`receipts/merge-review-2026-12-16.txt`](receipts/merge-review-2026-12-16.txt)；判决与校准见文档仓评审 §十四。
+
 ### 12.3 明确延期与本次范围外项（不隐匿）
 
 1. **真实 Chromium 浏览器重验（`browser-recheck-brief.md`）**与 **独立 worktree 变异反证复验（`reverify-mutation-brief.md`）**：按 2026-12-15 用户范围确认，本轮不执行真机浏览器重跑与独立变异反证，已登记为后续延期验证项。

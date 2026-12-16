@@ -1,0 +1,56 @@
+Phase 1b 合并质量评审 — 控制器门禁与变异反证耐久回执
+日期：2026-12-16（本地时间）
+仓库：数字员工，分支 feat/fund-report-phase1b-integration-workbench
+受测代码 HEAD：bea938b（仓库 HEAD 4865463 = bea938b + 仅证据文档同步）
+归因对照 base：88277c1（Phase 1a 收口点）
+执行者：本轮合并质量评审控制器。原始日志在 /tmp（易失），以下摘要均为运行时直取 $? 落盘。
+
+1. 后端全量双排除门禁（容器停止态，更强条件）
+   cmd: ./.venv/bin/python -m pytest -k "not test_reports_router_line_count_reduced and not test_detail_followup_without_marker_falls_through" --tb=short -q
+   BE_FULL_EXIT=1 — 5 failed, 2016 passed, 34 skipped, 2 deselected, 7 errors（164.37s，完成于 21:29:28）
+   失败面（12 条）：test_recon_pass_rate_improvement.py（1 FAILED + 7 ERROR）、
+     test_ufa_rules_manager.py（3 FAILED）、test_robot_issue_triage_sse.py::TestRoutingPriority::test_report_stats_question_skips_triage（1 FAILED）
+   机制：全部为 psycopg2/redis connection refused —— 这些测试需要活 PG（含种子数据）。
+
+2. base 88277c1 归因对照（隔离 worktree /tmp/p1b-merge-base，容器停止，同一 venv，.env 只读符号链接）
+   cmd: pytest tests/test_recon_pass_rate_improvement.py tests/test_robot_issue_triage_sse.py tests/test_ufa_rules_manager.py -q
+   BASE_FILES_EXIT=1 — 5 failed, 15 passed, 7 errors（3.47s）：失败集合与 HEAD 完全一致。
+   分支触碰核查：git log 88277c1..HEAD -- rules_manager.py / 三个测试文件 / robot.py = 空（零差异）。
+   结论：既有环境依赖型测试，非 Phase 1b 回归。
+
+3. 后端全量双排除门禁（容器运行态，既定协议口径）
+   BE_FULL_UP_EXIT=0 — 2029 passed, 33 skipped, 2 deselected（350.40s，完成于 21:48:19）
+   与证据 §12.2 声称完全一致。33 skipped = 16 基线 + 17 需 TEST_PG_DATABASE_URL 的 PG 用例。
+
+4. 真实 PG 四组（仅专用库 phase1b_acceptance；容器运行态）
+   TEST_PG_DATABASE_URL=postgresql://audit:auditpwd123@localhost:5432/phase1b_acceptance \
+     pytest tests/test_phase1b_pg_singleflight.py tests/test_phase1b_pg_report_lease.py \
+            tests/test_phase1b_pg_upload_validation.py tests/test_phase1b_pg_pipeline_failure.py -q -rs
+   PG4_EXIT=0 — 19 passed, 0 skipped（3.95s）。闭合证据「bea938b 未重跑真实 PG 专项」缺口。
+
+5. 真实 Redis Lua EVAL（audit-redis 7.4.9，scratch key）
+   LUA_EXIT=0 — 1 passed（0.03s）。跑后 scan 'audit:task:test-lua-*' = 空。
+
+6. Alembic 状态（phase1b_acceptance）：current = c7e3b9a1d402 (head)。
+   bea938b 无新增迁移；db9f8f4 的往返回执继续有效。
+
+7. 前端门禁（HEAD 4865463）
+   FE_TEST_EXIT=0 — 46 files / 484 passed（完成于 21:26:50）
+   FE_BUILD_EXIT=0 — vue-tsc -b && vite build，built in 418ms
+
+8. 定向变异反证（隔离 worktree /tmp/p1b-merge-mutation @ 4865463，容器停止；每条变异跑后即还原）
+   M1  I14 tasks.py:187 DB 降级禁用            → EXIT=1，2 failed / 5 passed（test_phase1b_tasks.py）
+   M2  I15 extraction_pipeline.py:263 跳过守卫禁用 → EXIT=1，1 failed（resume 测试）
+   M3  I16 integration_idempotency.py:707 重连 SET LOCAL 删除 → EXIT=1，1 failed（reapplies_idle 测试）
+   M4  I16 claim 分支 :774 completed 守卫禁用   → EXIT=0，1 passed — 存活（测试锁的是 _consume 路径；
+       :774 为额外防御层，删除后被 fail_task completed 检查 + progress completed_at 校准吸收；登记覆盖注记）
+   M4b I16 _consume :500 completed 守卫禁用     → EXIT=1，1 failed（completed_session_never 测试）
+   M5  I11 useAuditWorkbench.ts:580 成功守卫删除 → EXIT=1，1 failed / 17 passed（reportRace.spec）
+   M6  I11 useAuditWorkbench.ts:587 失败守卫删除 → EXIT=1，1 failed / 17 passed（reportRace.spec）
+
+9. 卫生与边界
+   git diff --check fc0a2c0..4865463 → EXIT=0
+   容器 audit-postgres / audit-redis 跑后恢复 Exited (0)。
+   worktree /tmp/p1b-merge-base、/tmp/p1b-merge-mutation 已移除；仓库 HEAD 保持 4865463 未动。
+   工作树仅 4 个既有知识库 PDF 未暂存删除（未还原、未暂存、未提交）。
+   backend/.env 原文件未改（只读符号链接进临时 worktree，链接已移除）。
