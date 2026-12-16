@@ -644,3 +644,27 @@ def test_compute_external_dedupe_key_is_stable_and_normalized():
     assert first == second
     assert len(first) == 16
     assert compute_external_dedupe_key("sec_2", "本基金力争 为投资者", "标题") != first
+
+
+def test_oversized_raw_external_key_truncated_and_large_batch_capped_to_24kib(
+    db, report, reviewer,
+):
+    from app.services.integration_service import MAX_PAYLOAD_BYTES, integration_response_size
+
+    oversized_key_payload = _payload(issues=[{**DEFAULT_ITEM, "external_key": "k" * 30_000}])
+    rejected_result = _write(db, report, reviewer, oversized_key_payload)
+    assert rejected_result.created == 0
+    assert rejected_result.rejected[0]["reason"] == "invalid_field"
+    assert len(rejected_result.rejected[0]["external_key"]) == 128
+    assert integration_response_size(rejected_result.model_dump()) <= MAX_PAYLOAD_BYTES
+
+    batch_items = [
+        {**DEFAULT_ITEM, "external_key": f"batch-key-{idx:04d}", "title": f"稳健收溢-{idx}"}
+        for idx in range(150)
+    ]
+    batch_result = _write(db, report, reviewer, _payload(issues=batch_items))
+    assert batch_result.created == 150
+    assert batch_result.truncated is True
+    assert len(batch_result.issues) < 150
+    assert integration_response_size(batch_result.model_dump()) <= MAX_PAYLOAD_BYTES
+    assert db.query(AuditIssue).filter_by(report_id=report.id).count() == 150

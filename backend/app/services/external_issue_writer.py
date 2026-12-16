@@ -271,6 +271,48 @@ def _apply_external_fields(existing: AuditIssue, values: dict, description: str,
     existing.description = description
     existing.ai_suggestion = values["suggestion"]
     existing.highlight_pos = highlight_pos
+    existing.element_type = "text"
+
+
+def _cap_write_result(result: ExternalIssuesWriteResult) -> ExternalIssuesWriteResult:
+    """保证 HTTP #11 与 MCP 回写响应总包络 ≤ 24,576 B，保留准确计数。"""
+    from .integration_service import MAX_PAYLOAD_BYTES, integration_response_size
+
+    issues_list = list(result.issues)
+    rejected_list = list(result.rejected)
+    truncated = bool(result.truncated)
+
+    def _envelope_dict() -> dict:
+        return {
+            "created": result.created,
+            "updated": result.updated,
+            "reopened": result.reopened,
+            "preserved_handled": result.preserved_handled,
+            "eliminated": result.eliminated,
+            "issues": issues_list,
+            "rejected": rejected_list,
+            "truncated": truncated,
+        }
+
+    while integration_response_size(_envelope_dict()) > MAX_PAYLOAD_BYTES and (
+        issues_list or rejected_list
+    ):
+        truncated = True
+        if len(issues_list) >= len(rejected_list):
+            issues_list.pop()
+        else:
+            rejected_list.pop()
+
+    return ExternalIssuesWriteResult(
+        created=result.created,
+        updated=result.updated,
+        reopened=result.reopened,
+        preserved_handled=result.preserved_handled,
+        eliminated=result.eliminated,
+        issues=issues_list,
+        rejected=rejected_list,
+        truncated=truncated,
+    )
 
 
 def _needs_row_lock(db: Session) -> bool:
@@ -311,7 +353,7 @@ def write_external_issues(
         if error is not None:
             rejected.append({
                 "index": index,
-                "external_key": raw_external_key if isinstance(raw_external_key, str) else None,
+                "external_key": raw_external_key[:128] if isinstance(raw_external_key, str) else None,
                 "reason": "invalid_field",
                 "message": error,
             })
@@ -580,12 +622,14 @@ def write_external_issues(
                     report.id, req.issue_source, exc,
                 )
 
-    return ExternalIssuesWriteResult(
-        created=created,
-        updated=updated,
-        reopened=reopened,
-        preserved_handled=preserved_handled,
-        eliminated=int(eliminated or 0),
-        issues=issues_payload,
-        rejected=rejected,
+    return _cap_write_result(
+        ExternalIssuesWriteResult(
+            created=created,
+            updated=updated,
+            reopened=reopened,
+            preserved_handled=preserved_handled,
+            eliminated=int(eliminated or 0),
+            issues=issues_payload,
+            rejected=rejected,
+        )
     )

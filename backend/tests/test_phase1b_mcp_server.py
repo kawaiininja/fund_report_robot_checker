@@ -959,3 +959,103 @@ def test_export_confirmed_memory_tool_returns_items(api_key_client, monkeypatch)
         "next_cursor": None,
         "truncated": False,
     }
+
+
+def test_write_external_issues_http_and_mcp_stay_under_24kib_with_large_batch_and_huge_key(
+    db, api_key_client, monkeypatch,
+):
+    fake = type("FakeRedis", (), {
+        "set": lambda *args, **kwargs: "OK",
+        "eval": lambda *args, **kwargs: 1,
+    })()
+    monkeypatch.setattr("app.services.external_issue_writer.get_redis", lambda: fake)
+    fund = seed_fund(db, code="040009")
+    report = seed_report(db, fund, report_type="年报")
+    report.parsed_structure = {"sections": [{
+        "id": "sec_1", "title": "管理人报告", "level": 1, "full_text": SECTION_TEXT,
+    }]}
+    db.commit()
+
+    # 1) 超长 external_key 拒单回显截断，不击穿 24 KiB 且 MCP 不报 isError
+    huge_key_item = {
+        "external_key": "k" * 30_000,
+        "section_id": "sec_1",
+        "severity": "warning",
+        "title": "稳健收溢",
+        "quote": QUOTE,
+        "original": "收溢",
+        "description": "收益误写为收溢",
+    }
+    http_huge = api_key_client.post(
+        f"/api/v1/integration/reports/{report.id}/external-issues",
+        json={
+            "issue_source": "huaanwork_typo",
+            "sync_mode": "diff",
+            "scanned_section_ids": ["sec_1"],
+            "issues": [huge_key_item],
+        },
+    )
+    assert http_huge.status_code == 200
+    assert len(http_huge.content) <= 24_576
+    assert len(http_huge.json()["result"]["rejected"][0]["external_key"]) == 128
+
+    mcp_huge = rpc(api_key_client, api_key_client.raw_key, "tools/call", {
+        "name": "write_external_issues",
+        "arguments": {
+            "report_id": str(report.id),
+            "issue_source": "huaanwork_typo",
+            "sync_mode": "diff",
+            "scanned_section_ids": ["sec_1"],
+            "issues": [huge_key_item],
+        },
+    })
+    assert mcp_huge.status_code == 200
+    assert mcp_huge.json()["result"].get("isError") is not True
+    assert len(mcp_huge.json()["result"]["content"][0]["text"].encode("utf-8")) <= 24_576
+    assert len(json.loads(mcp_huge.json()["result"]["content"][0]["text"])["rejected"][0]["external_key"]) == 128
+
+    # 2) 150 条合法问题在 MCP 与 HTTP 下均成功落库，不因包络超限返回 isError
+    batch_issues = [
+        {
+            "external_key": f"mcp-batch-{idx:04d}",
+            "section_id": "sec_1",
+            "severity": "warning",
+            "title": f"稳健收溢-{idx}",
+            "quote": QUOTE,
+            "original": "收溢",
+            "description": "收益误写为收溢",
+        }
+        for idx in range(150)
+    ]
+    mcp_batch = rpc(api_key_client, api_key_client.raw_key, "tools/call", {
+        "name": "write_external_issues",
+        "arguments": {
+            "report_id": str(report.id),
+            "issue_source": "huaanwork_typo",
+            "sync_mode": "diff",
+            "scanned_section_ids": ["sec_1"],
+            "issues": batch_issues,
+        },
+    })
+    assert mcp_batch.status_code == 200
+    assert mcp_batch.json()["result"].get("isError") is not True
+    mcp_text = mcp_batch.json()["result"]["content"][0]["text"]
+    assert len(mcp_text.encode("utf-8")) <= 24_576
+    mcp_payload = json.loads(mcp_text)
+    assert mcp_payload["created"] == 150
+    assert mcp_payload["truncated"] is True
+    assert db.query(AuditIssue).filter_by(report_id=report.id).count() == 150
+
+    http_batch = api_key_client.post(
+        f"/api/v1/integration/reports/{report.id}/external-issues",
+        json={
+            "issue_source": "huaanwork_typo",
+            "sync_mode": "diff",
+            "scanned_section_ids": ["sec_1"],
+            "issues": batch_issues,
+        },
+    )
+    assert http_batch.status_code == 200
+    assert len(http_batch.content) <= 24_576
+    assert http_batch.json()["result"]["updated"] == 150
+    assert http_batch.json()["result"]["truncated"] is True
