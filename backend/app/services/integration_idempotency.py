@@ -449,13 +449,21 @@ def spawn_report_pipeline(
 
     async def _run() -> None:
         async with _PIPELINE_SLOT_SEMAPHORE:
-            lease = try_acquire_report_lease(report_id, bind=bind)
-            if lease is None:
-                logger.info(
-                    "[Idempotency] 报告已有活跃执行，跳过本次后台调度 report_id=%s", report_id,
-                )
-                return
+            lease = None
             try:
+                lease = try_acquire_report_lease(report_id, bind=bind)
+                if lease is None:
+                    logger.info(
+                        "[Idempotency] 报告已有活跃执行，跳过本次后台调度 report_id=%s",
+                        report_id,
+                    )
+                    if task_id:
+                        from .scanner import update_scan_log_stage
+
+                        update_scan_log_stage(
+                            task_id, status="skipped", sub_stage="lease_busy",
+                        )
+                    return
                 result = runner(*args, **(kwargs or {}))
                 if inspect.isawaitable(result):
                     await result
@@ -464,7 +472,8 @@ def spawn_report_pipeline(
             except BaseException as exc:
                 _consume_pipeline_exception(report_id, exc, task_id=task_id)
             finally:
-                lease.release()
+                if lease is not None:
+                    lease.release()
 
     return spawn_background_task(_run())
 
@@ -616,6 +625,10 @@ async def claim_and_run_idempotent_pipeline(
                         )
                         continue
                     if is_redis_pipeline_error(exc):
+                        lock_db.expire_all()
+                        report_row = lock_db.get(Report, report_uuid)
+                        if report_row is not None and report_row.status == "审核中":
+                            report_row.status = "待审核"
                         lock_db.commit()
                         logger.warning(
                             "[Idempotency] Redis 重试耗尽，保留幂等恢复权 report_id=%s",

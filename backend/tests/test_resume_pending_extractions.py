@@ -59,7 +59,7 @@ def _patch_db(monkeypatch, report_rows, session_rows=(), idempotency_rows=()):
 
 
 def _patch_pipelines(monkeypatch):
-    calls = {"extract": [], "audit": [], "init": []}
+    calls = {"extract": [], "audit": [], "init": [], "init_kwargs": []}
 
     async def fake_extract(task_id, report_id):
         calls["extract"].append((task_id, report_id))
@@ -70,7 +70,9 @@ def _patch_pipelines(monkeypatch):
     monkeypatch.setattr(extraction_pipeline, "run_extraction_pipeline", fake_extract)
     monkeypatch.setattr(extraction_pipeline, "run_audit_pipeline", fake_audit)
     monkeypatch.setattr(
-        extraction_pipeline, "init_task", lambda t: calls["init"].append(t)
+        extraction_pipeline,
+        "init_task",
+        lambda t, **_kw: (calls["init"].append(t), calls["init_kwargs"].append((t, _kw))),
     )
     return calls
 
@@ -104,10 +106,12 @@ async def test_auditing_reports_resume_audit_only_with_latest_session(monkeypatc
 
     assert resumed == {"extract": 0, "audit": 1}
     assert calls["extract"] == []
-    _, rid, sid, kwargs = calls["audit"][0]
+    tid, rid, sid, kwargs = calls["audit"][0]
+    assert tid == str(new_session)
     assert rid == str(report_id)
     assert sid == str(new_session)
     assert kwargs.get("audit_only") is True
+    assert calls["init_kwargs"][0] == (str(new_session), {"report_id": str(report_id)})
 
 
 async def test_auditing_report_without_session_falls_back_to_full_pipeline(monkeypatch):

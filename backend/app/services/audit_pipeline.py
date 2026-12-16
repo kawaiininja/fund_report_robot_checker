@@ -349,12 +349,29 @@ async def run_audit_pipeline(
 
     logger.info(f"[Pipeline] 开始审核 pipeline: report_id={report_id}, task_id={task_id}")
 
+    def _safe_init_task(*args, **kwargs) -> None:
+        try:
+            init_task(*args, **kwargs)
+        except Exception:  # noqa: BLE001 — Redis 故障不得阻塞审核主流程
+            logger.warning(
+                "[Pipeline] Redis init_task 写入失败（已忽略，继续审核）task_id=%s",
+                task_id, exc_info=True,
+            )
+
+    def _safe_update_task_progress(*args, **kwargs) -> None:
+        try:
+            update_task_progress(*args, **kwargs)
+        except Exception:  # noqa: BLE001 — Redis 故障不得阻塞审核主流程
+            logger.warning(
+                "[Pipeline] Redis 进度更新失败（已忽略，继续审核）task_id=%s",
+                task_id, exc_info=True,
+            )
+
     db = None
     try:
-        # 立即初始化任务条目（回填 report_id 归属），避免后续 fail_task 在
-        # Redis 条目未创建时静默失效；Redis 故障不得让报告卡在「审核中」，
-        # 因此 init_task / update_scan_log_stage / SessionLocal 全部放在 try 内。
-        init_task(task_id, report_id=str(report_id))
+        # 立即尝试初始化任务条目（回填 report_id 归属）；Redis 故障不得让有缓存或
+        # 可持久化会话的报告中断或卡在「审核中」。
+        _safe_init_task(task_id, report_id=str(report_id))
         update_scan_log_stage(task_id, status="validating", sub_stage="audit_init")
 
         db = SessionLocal()
@@ -404,7 +421,7 @@ async def run_audit_pipeline(
             return _cached_sections_dict
 
         if skip_extraction:
-            update_task_progress(task_id, "parallel_audit", 0.5)
+            _safe_update_task_progress(task_id, "parallel_audit", 0.5)
             logger.info("[Pipeline] audit_only: 跳过提取阶段，直接进入审文审核")
             sections_data = report.parsed_structure.get("sections", [])
             structured = SimpleNamespace(
@@ -448,7 +465,7 @@ async def run_audit_pipeline(
                     )
         else:
             # ---- Stage 1: 文件类型检测与路由 ----
-            update_task_progress(task_id, "doc_parse", 0.1)
+            _safe_update_task_progress(task_id, "doc_parse", 0.1)
             update_scan_log_stage(task_id, sub_stage="doc_parse")
             logger.info("[Pipeline] Stage 1: 文件类型检测与路由开始")
 
@@ -459,45 +476,40 @@ async def run_audit_pipeline(
                 file_type = report.parsed_structure.get("source_format", "pdf")
 
             if report.file_url:
-                try:
-                    from ..core.file_safety import safe_resolve_upload_path
-                    try:
-                        file_path_obj = safe_resolve_upload_path(report.file_url)
-                    except Exception:
-                        file_path_obj = None
+                from ..core.file_safety import safe_resolve_upload_path
 
-                    if file_path_obj and file_path_obj.exists():
-                        file_path_str = str(file_path_obj)
-                        if not report.parsed_structure:
+                try:
+                    file_path_obj = safe_resolve_upload_path(report.file_url)
+                except Exception:
+                    file_path_obj = None
+
+                if file_path_obj and file_path_obj.exists():
+                    file_path_str = str(file_path_obj)
+                    if not report.parsed_structure:
+                        try:
                             file_type = detect_file_type(file_path_str)
-                    else:
-                        # DOCX 重跑必须拿到原文件。缺文件时若靠缓存 raw_text 静默降级，
-                        # convert_docx_to_html(None) 会命中 python-docx 的空白默认模板
-                        # （Document(None) 不报错），产出空 HTML 覆盖 content_html，
-                        # 章节树同时坍塌成单节点「全文」。宁可报错也不要损坏已有解析结果。
-                        if file_type == "docx":
-                            fail_task(task_id, f"源文件已丢失，请重新上传后再审核: {report.file_url}")
-                            _rollback_report_status()
-                            return
-                        if not report.parsed_structure:
-                            fail_task(task_id, f"文件不存在: {report.file_url}")
-                            _rollback_report_status()
-                            return
-                except Exception as e:
-                    fail_task(task_id, f"文件类型检测失败: {str(e)}")
-                    _rollback_report_status()
-                    return
+                        except Exception as e:
+                            raise RuntimeError(f"文件类型检测失败: {str(e)}") from e
+                else:
+                    # DOCX 重跑必须拿到原文件。缺文件时若靠缓存 raw_text 静默降级，
+                    # convert_docx_to_html(None) 会命中 python-docx 的空白默认模板
+                    # （Document(None) 不报错），产出空 HTML 覆盖 content_html，
+                    # 章节树同时坍塌成单节点「全文」。宁可报错也不要损坏已有解析结果。
+                    if file_type == "docx":
+                        raise RuntimeError(
+                            f"源文件已丢失，请重新上传后再审核: {report.file_url}"
+                        )
+                    if not report.parsed_structure:
+                        raise RuntimeError(f"文件不存在: {report.file_url}")
 
             if not file_path_str and not report.parsed_structure:
-                fail_task(task_id, "无文件路径且无缓存数据")
-                _rollback_report_status()
-                return
+                raise RuntimeError("无文件路径且无缓存数据")
 
-            update_task_progress(task_id, "doc_parse", 1.0, 0)
+            _safe_update_task_progress(task_id, "doc_parse", 1.0, 0)
             logger.info(f"[Pipeline] Stage 1 完成: file_type={file_type}")
 
             # ---- Stage 2: 模板匹配与预处理 ----
-            update_task_progress(task_id, "preprocess", 0.2)
+            _safe_update_task_progress(task_id, "preprocess", 0.2)
             update_scan_log_stage(task_id, sub_stage="preprocess")
             logger.info("[Pipeline] Stage 2: 模板匹配与预处理开始")
 
@@ -505,9 +517,7 @@ async def run_audit_pipeline(
                 fund_type = report.fund.type if report.fund else ""
                 template = ReportTemplateRegistry.match(report.report_type, fund_type)
             except ValueError as e:
-                fail_task(task_id, f"模板匹配失败: {str(e)}")
-                _rollback_report_status()
-                return
+                raise RuntimeError(f"模板匹配失败: {str(e)}") from e
 
             data_rules_override = None
             text_audit_override = None
@@ -536,7 +546,7 @@ async def run_audit_pipeline(
                 cached_sections = report.parsed_structure.get("document_tree", [])
                 preprocessing_ctx.apply_section_matching(cached_sections)
 
-            update_task_progress(task_id, "preprocess", 1.0, 0)
+            _safe_update_task_progress(task_id, "preprocess", 1.0, 0)
             logger.info(f"[Pipeline] Stage 2 完成: template={template.template_id}({template.display_name}), "
                          f"section_map={len(preprocessing_ctx.section_map)} matched, "
                          f"missing_required={len(preprocessing_ctx.missing_required)}")
@@ -554,25 +564,23 @@ async def run_audit_pipeline(
             # DOCX 必须走 preprocess_docx：raw_text 由 section 正文拼接而成，
             # 若误用 PDF preprocess(raw_text) 会因丢失样式导致章节坍塌（仅剩 2 项）。
             if file_type == "docx" and file_path_str:
-                update_task_progress(task_id, "doc_extract", 0.25)
+                _safe_update_task_progress(task_id, "doc_extract", 0.25)
                 structured = await asyncio.to_thread(preprocess_docx, file_path_str, report_id)
                 raw_text = ""
                 for sec in structured.sections:
                     raw_text += sec.full_text + "\n"
                 _skip_preprocess = True
             elif not raw_text and file_path_str:
-                update_task_progress(task_id, "doc_extract", 0.25)
+                _safe_update_task_progress(task_id, "doc_extract", 0.25)
                 parse_result = await asyncio.to_thread(parse_pdf, file_path_str)
                 raw_text = parse_result["raw_text"]
                 _skip_preprocess = False
 
             if not raw_text and not _skip_preprocess:
-                fail_task(task_id, "无法获取文本内容")
-                _rollback_report_status()
-                return
+                raise RuntimeError("无法获取文本内容")
 
             if not _skip_preprocess:
-                update_task_progress(task_id, "doc_extract", 0.3)
+                _safe_update_task_progress(task_id, "doc_extract", 0.3)
                 logger.info("[Pipeline] Stage 2.5: PDF 5阶段预处理管道开始")
                 structured = await asyncio.to_thread(preprocess, raw_text, report_id=report_id)
                 logger.info(f"[Pipeline] Stage 2.5 完成: {len(structured.sections)} sections")
@@ -582,7 +590,7 @@ async def run_audit_pipeline(
             parsed_sections_for_match = [{"title": sec.title, "id": sec.id} for sec in structured.sections]
             preprocessing_ctx.apply_section_matching(parsed_sections_for_match)
 
-            update_task_progress(task_id, "doc_extract", 1.0, 0)
+            _safe_update_task_progress(task_id, "doc_extract", 1.0, 0)
 
             # 构建文档树（顺序无关：先建索引再挂载，避免子节点先于父节点导致层级坍塌）
             document_tree = _build_document_tree(structured.sections)
@@ -595,9 +603,9 @@ async def run_audit_pipeline(
                 )
                 if not content_html.strip():
                     # 空转换结果绝不能落库——会把已有原文覆盖为空白
-                    fail_task(task_id, "DOCX 转 HTML 结果为空，已保留原有解析数据，请检查源文件")
-                    _rollback_report_status()
-                    return
+                    raise RuntimeError(
+                        "DOCX 转 HTML 结果为空，已保留原有解析数据，请检查源文件"
+                    )
             else:
                 content_parts = []
                 for sec in structured.sections:
@@ -654,7 +662,7 @@ async def run_audit_pipeline(
 
             # ---- Stage 2.5: LLM 结构化数据提取 ----
             if not zero_llm_mode:
-                update_task_progress(task_id, "llm_extraction", 0.4)
+                _safe_update_task_progress(task_id, "llm_extraction", 0.4)
                 update_scan_log_stage(task_id, sub_stage="llm_extraction")
 
             if llm_extraction_enabled:
@@ -689,11 +697,11 @@ async def run_audit_pipeline(
                 logger.info("零 LLM 模式或 LLM_API_KEY 未配置，跳过结构化数据提取")
 
             if not zero_llm_mode:
-                update_task_progress(task_id, "llm_extraction", 1.0)
+                _safe_update_task_progress(task_id, "llm_extraction", 1.0)
 
             # ---- Stage 3: 内容提取调度 ----
             if not zero_llm_mode:
-                update_task_progress(task_id, "content_extraction", 0.45)
+                _safe_update_task_progress(task_id, "content_extraction", 0.45)
                 update_scan_log_stage(task_id, sub_stage="content_extraction")
             logger.info("[Pipeline] Stage 3: 内容提取调度开始")
 
@@ -732,10 +740,10 @@ async def run_audit_pipeline(
                 logger.info("[Pipeline] 零 LLM 模式，跳过 Stage 3 内容提取调度")
 
             if not zero_llm_mode:
-                update_task_progress(task_id, "content_extraction", 1.0)
+                _safe_update_task_progress(task_id, "content_extraction", 1.0)
 
         # ---- Stage 3.5: 双子任务并行审核 ----
-        update_task_progress(task_id, "parallel_audit", 0.5)
+        _safe_update_task_progress(task_id, "parallel_audit", 0.5)
         update_scan_log_stage(task_id, sub_stage="parallel_audit")
 
         extracted_data = None
@@ -829,8 +837,8 @@ async def run_audit_pipeline(
                 else:
                     logger.info("[Pipeline] 通道B跳过（零 LLM 模式或无结构化提取数据）")
 
-                update_task_progress(task_id, "parallel_audit", 0.7,
-                                     extra={"subtask_numeric": {"status": "completed", "issues": len(numeric_issues)}})
+                _safe_update_task_progress(task_id, "parallel_audit", 0.7,
+                                           extra={"subtask_numeric": {"status": "completed", "issues": len(numeric_issues)}})
                 return numeric_issues
 
         # --- 子任务 T: 文字类 AI 校验（通道C）---
@@ -840,14 +848,14 @@ async def run_audit_pipeline(
 
             if not channel_flags["c"] or settings.SERVER_ZERO_LLM_MODE:
                 logger.info("[Pipeline] 通道C已禁用（audit_channel_c_enabled=false 或零 LLM 模式），跳过文字类AI审核")
-                update_task_progress(task_id, "parallel_audit", 0.7,
-                                     extra={"subtask_text": {"status": "skipped", "issues": 0}})
+                _safe_update_task_progress(task_id, "parallel_audit", 0.7,
+                                           extra={"subtask_text": {"status": "skipped", "issues": 0}})
                 return text_issues
 
             if not settings.LLM_API_KEY:
                 logger.info("[Pipeline] LLM_API_KEY 未配置，跳过文字类AI审核")
-                update_task_progress(task_id, "parallel_audit", 0.7,
-                                     extra={"subtask_text": {"status": "skipped", "issues": 0}})
+                _safe_update_task_progress(task_id, "parallel_audit", 0.7,
+                                           extra={"subtask_text": {"status": "skipped", "issues": 0}})
                 return text_issues
 
             try:
@@ -878,7 +886,7 @@ async def run_audit_pipeline(
                 text_subtask_failed[0] = True
                 logger.error(f"[Pipeline] 通道C异常（不阻塞）: {e}", exc_info=True)
 
-            update_task_progress(
+            _safe_update_task_progress(
                 task_id, "parallel_audit", 0.7,
                 extra={"subtask_text": {"status": "failed" if text_subtask_failed[0] else "completed", "issues": len(text_issues)}}
             )
@@ -909,7 +917,7 @@ async def run_audit_pipeline(
         }
         issue_candidates = apply_quote_gate(issue_candidates, sections_by_id)
 
-        update_task_progress(task_id, "parallel_audit", 1.0, len(issue_candidates))
+        _safe_update_task_progress(task_id, "parallel_audit", 1.0, len(issue_candidates))
         logger.info(f"[Pipeline] Stage 3.5 完成（并行双子任务合计）: "
                      f"numeric={len(numeric_result)}, text={len(text_result)}, total={len(issue_candidates)}")
 
@@ -917,9 +925,9 @@ async def run_audit_pipeline(
         effective_llm_review = channel_flags["l"] and llm_review and not settings.SERVER_ZERO_LLM_MODE
         if not effective_llm_review:
             logger.info('[Pipeline] LLM 复核未执行（通道L未开启、请求级关闭或零 LLM 模式），跳过 LLM 复核')
-            update_task_progress(task_id, "llm_review", 1.0, extra={"skipped": True})
+            _safe_update_task_progress(task_id, "llm_review", 1.0, extra={"skipped": True})
         else:
-            update_task_progress(task_id, "llm_review", 0.8)
+            _safe_update_task_progress(task_id, "llm_review", 0.8)
         update_scan_log_stage(task_id, sub_stage="llm_review")
 
         rule_map = {r.code: r for r in db.query(Rule).all()}
@@ -950,7 +958,7 @@ async def run_audit_pipeline(
             except Exception as e:
                 llm_failed = True
                 logger.error(f"[Pipeline] LLM 复核异常（不阻塞）: {e}", exc_info=True)
-                update_task_progress(
+                _safe_update_task_progress(
                     task_id, "llm_review", 1.0,
                     extra={"subtask_llm": {"status": "failed"}, "skipped": False}
                 )

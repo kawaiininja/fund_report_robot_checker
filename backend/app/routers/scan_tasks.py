@@ -267,6 +267,10 @@ async def retry_scan_log(
                 task_id=params["task_id"],
                 report_id=params["report_id"],
             )
+            log.status = "sorted"
+            log.sub_stage = "retried"
+            log.error_message = None
+            db.commit()
             log_audit_action(
                 user_id=current_user.id,
                 action="retry_scan_log",
@@ -281,7 +285,11 @@ async def retry_scan_log(
                 "message": "重试已触发，正在处理",
             }
         else:
-            # 处理失败（_process_one_file_sync 内部已写 scan_log）
+            # 处理失败（_process_one_file_sync 内部已写新 scan_log，同时恢复原记录终态）
+            log.status = "error"
+            log.sub_stage = "retry_failed"
+            log.error_message = "重试处理失败，请检查扫描日志"
+            db.commit()
             return {
                 "id": log_id,
                 "status": "failed",

@@ -15,6 +15,26 @@ from ..routers.tasks import fail_task, init_task, update_task_progress
 from .audit_pipeline import _build_document_tree, run_audit_pipeline
 from .scanner import update_scan_log_stage
 
+
+def _safe_init_task(task_id: str, **kwargs) -> None:
+    try:
+        init_task(task_id, **kwargs)
+    except Exception:  # noqa: BLE001 — Redis 故障不得阻塞提取/恢复主流程
+        logger.warning(
+            "[Extraction] Redis init_task 写入失败（已忽略）task_id=%s",
+            task_id, exc_info=True,
+        )
+
+
+def _safe_update_task_progress(task_id: str, *args, **kwargs) -> None:
+    try:
+        update_task_progress(task_id, *args, **kwargs)
+    except Exception:  # noqa: BLE001 — Redis 故障不得阻塞提取主流程
+        logger.warning(
+            "[Extraction] Redis 进度更新失败（已忽略）task_id=%s",
+            task_id, exc_info=True,
+        )
+
 logger = logging.getLogger(__name__)
 
 _MAX_CONCURRENT_EXTRACTIONS = 3
@@ -237,22 +257,24 @@ async def resume_interrupted_pipelines() -> dict[str, int]:
                 integration_idempotency.schedule_idempotent_pipeline(rid)
         elif status in ("待提取", "待审核"):
             task_id = str(uuid.uuid4())
-            init_task(task_id)
+            _safe_init_task(task_id, report_id=rid)
             integration_idempotency.spawn_report_pipeline(
                 rid, run_extraction_pipeline, bind=bind,
                 kwargs={"task_id": task_id, "report_id": rid},
                 task_id=task_id,
             )
         else:
-            task_id = str(uuid.uuid4())
-            init_task(task_id)
             if latest_session is not None:
+                task_id = str(latest_session.id)
+                _safe_init_task(task_id, report_id=rid)
                 integration_idempotency.spawn_report_pipeline(
                     rid, run_audit_with_limit, bind=bind,
                     args=(task_id, rid, str(latest_session.id)),
                     task_id=task_id,
                 )
             else:
+                task_id = str(uuid.uuid4())
+                _safe_init_task(task_id, report_id=rid)
                 integration_idempotency.spawn_report_pipeline(
                     rid, run_extraction_pipeline, bind=bind,
                     kwargs={"task_id": task_id, "report_id": rid},
@@ -287,14 +309,14 @@ async def _run_extraction_pipeline_body(
     try:
         # Redis 故障不得让报告卡在「待提取/审核中」：init_task 与
         # update_scan_log_stage 移入 try，SessionLocal 延迟到其后创建。
-        init_task(task_id, report_id=str(report_id))
+        _safe_init_task(task_id, report_id=str(report_id))
         update_scan_log_stage(task_id, status="extracting", sub_stage="init")
         db = SessionLocal()
         report = db.query(Report).filter(Report.id == report_id).first()
         if not report:
             raise RuntimeError("报告不存在")
 
-        update_task_progress(task_id, "info_extract", 0.05)
+        _safe_update_task_progress(task_id, "info_extract", 0.05)
         update_scan_log_stage(task_id, sub_stage="doc_parse")
 
         if not report.file_url:
@@ -327,7 +349,7 @@ async def _run_extraction_pipeline_body(
             raw_text = parse_result["raw_text"]
             structured = await asyncio.to_thread(preprocess, raw_text, report_id=report_id)
 
-        update_task_progress(task_id, "info_extract", 0.35)
+        _safe_update_task_progress(task_id, "info_extract", 0.35)
         # 零 LLM 模式（FR-M7）：LLM 提取阶段整体不执行，不得发其 scan-log 子阶段
         # （避免「未执行却上报完成」的虚假信号）。
         zero_llm_mode = getattr(settings, "SERVER_ZERO_LLM_MODE", False) is True
@@ -403,10 +425,13 @@ async def _run_extraction_pipeline_body(
                 )
                 extracted_data = extraction_result.to_parsed_structure_data() or {}
                 if extracted_data:
+                    from sqlalchemy.orm.attributes import flag_modified
+
                     report.parsed_structure["extracted_data"] = extracted_data
                     warnings = validate_extraction_data(extracted_data)
                     if warnings:
                         report.parsed_structure["extraction_warnings"] = warnings
+                    flag_modified(report, "parsed_structure")
                     db.commit()
             except Exception as e:
                 logger.error("[Extraction] LLM 提取异常: %s", e, exc_info=True)
@@ -421,7 +446,10 @@ async def _run_extraction_pipeline_body(
                     llm_client=llm_for_extraction,
                 )
                 if extraction_output:
+                    from sqlalchemy.orm.attributes import flag_modified
+
                     report.parsed_structure["extraction_output"] = extraction_output.to_dict()
+                    flag_modified(report, "parsed_structure")
                     db.commit()
             except Exception as e:
                 logger.error("[Extraction] 内容提取调度异常: %s", e, exc_info=True)
@@ -446,7 +474,7 @@ async def _run_extraction_pipeline_body(
 
         report.status = "待审核"
         db.commit()
-        update_task_progress(task_id, "info_extract", 1.0)
+        _safe_update_task_progress(task_id, "info_extract", 1.0)
         update_scan_log_stage(task_id, status="classifying", sub_stage="extraction_done")
 
         report.status = "审核中"

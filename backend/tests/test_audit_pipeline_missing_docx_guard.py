@@ -37,10 +37,10 @@ class TestMissingDocxSourceGuard:
         """docx 丢失检查必须位于 parsed_structure 缓存降级判断之前（同一 else 分支内）。"""
         source = inspect.getsource(run_audit_pipeline)
         docx_guard = source.find("源文件已丢失")
-        cache_fallback = source.find('fail_task(task_id, f"文件不存在')
+        cache_fallback = source.find('raise RuntimeError(f"文件不存在:')
         assert docx_guard != -1 and cache_fallback != -1
         assert docx_guard < cache_fallback, (
-            "docx 源文件丢失的 fail_task 必须出现在通用「文件不存在」分支之前，"
+            "docx 源文件丢失检查必须出现在通用「文件不存在」分支之前，"
             "否则有缓存时仍会静默降级"
         )
 

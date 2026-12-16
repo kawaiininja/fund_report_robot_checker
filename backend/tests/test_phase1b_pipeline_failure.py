@@ -314,3 +314,46 @@ async def test_transient_error_retries_bounded_within_lease_and_respects_takeove
     assert attempts_d["n"] == 1
     db.expire_all()
     assert db.get(IntegrationUploadIdempotency, rec4.id).dispatch_state == "done"
+
+
+async def test_early_stage_missing_file_persists_session_failure_and_closes_idempotency(
+    db, api_key_client, isolated_env, monkeypatch
+):
+    """Stage 1 文件不存在早期失败必须走统一异常出口：写 session 终态、关闭幂等行并回滚状态。"""
+    report, session, rec = _seed_idempotent(
+        db, api_key_client.user, status="审核中", file_url="/uploads/nonexistent-phase1b.pdf"
+    )
+    # 模拟 Redis 完全不可用：进度写入应安全降级，不影响缺失文件错误落库
+    monkeypatch.setattr(task_store, "_save", lambda *a, **kw: (_ for _ in ()).throw(RedisConnectionError("down")))
+
+    await audit_pipeline.run_audit_pipeline(
+        task_id=str(session.id),
+        report_id=str(report.id),
+        session_id=str(session.id),
+    )
+
+    db.expire_all()
+    assert db.get(Report, report.id).status == "待审核"
+    saved_session = db.get(AuditSession, session.id)
+    assert saved_session.pipeline_failed_at is not None
+    assert "文件不存在" in (saved_session.pipeline_error or "")
+    assert db.get(IntegrationUploadIdempotency, rec.id).dispatch_state == "done"
+
+
+async def test_redis_exhaustion_rolls_back_auditing_report_status(
+    db, api_key_client, isolated_env, monkeypatch
+):
+    """Redis  retries 耗尽且报告处于 审核中 时，需回滚为 待审核 同时保留幂等恢复权。"""
+    report, session, rec = _seed_idempotent(db, api_key_client.user, status="审核中")
+
+    async def redis_down(**kwargs):
+        raise RedisConnectionError("redis down")
+
+    monkeypatch.setattr(integration_idempotency, "_execute_claimed_pipeline", redis_down)
+    res = await integration_idempotency.claim_and_run_idempotent_pipeline(str(report.id))
+    assert res == "ran"
+
+    db.expire_all()
+    assert db.get(Report, report.id).status == "待审核"
+    assert db.get(IntegrationUploadIdempotency, rec.id).dispatch_state == "pending"
+    assert db.get(AuditSession, session.id).pipeline_failed_at is None

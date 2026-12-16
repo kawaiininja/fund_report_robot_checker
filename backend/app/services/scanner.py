@@ -594,7 +594,13 @@ def _process_one_file_sync(file_info: dict) -> dict | None:
         db.refresh(report)
 
         task_id = str(uuid4())
-        init_task(task_id)
+        try:
+            init_task(task_id, report_id=str(report.id))
+        except Exception:  # noqa: BLE001 — Redis 故障不得阻塞扫描入库
+            logger.warning(
+                "[Scanner] Redis init_task 写入失败（已忽略，继续扫描入库）task_id=%s",
+                task_id, exc_info=True,
+            )
 
         _write_scan_log(
             db,

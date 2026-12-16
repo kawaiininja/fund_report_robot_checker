@@ -430,3 +430,72 @@ async def test_unkeyed_background_crash_reports_explicit_task_id(db, monkeypatch
     assert task.done() and task.exception() is None
     assert failed and failed[0][0] == task_id
     assert "unkeyed crash" in failed[0][1]
+
+
+async def test_spawn_report_pipeline_consumes_lease_acquire_error(db, monkeypatch):
+    """try_acquire_report_lease 自身抛出异常时，必须经由 _consume_pipeline_exception 消费而非泄漏。"""
+    user = seed_user(db, username=f"lease-err-{uuid.uuid4().hex[:6]}", role="admin")
+    report = seed_report(db, seed_fund(db, code=uuid.uuid4().hex[:6]), status="审核中")
+    session = AuditSession(report_id=report.id, operator=user.id)
+    db.add(session)
+    db.commit()
+
+    monkeypatch.setattr(
+        integration_idempotency,
+        "try_acquire_report_lease",
+        lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("lease connect failed")),
+    )
+    failed = []
+    monkeypatch.setattr("app.routers.tasks.fail_task", lambda tid, err, **kw: failed.append((tid, err)))
+
+    async def never_runs():
+        raise AssertionError("should not run when lease fails")
+
+    task = integration_idempotency.spawn_report_pipeline(
+        str(report.id),
+        never_runs,
+        bind=db.get_bind(),
+        task_id=str(session.id),
+    )
+    await asyncio.wait({task}, timeout=5)
+    assert task.done() and task.exception() is None
+    db.expire_all()
+    assert db.get(Report, report.id).status == "待审核"
+    assert failed and failed[0][0] == str(session.id)
+    assert "lease connect failed" in failed[0][1]
+
+
+async def test_retry_scan_log_updates_original_log_status(db, monkeypatch):
+    """retry_scan_log 成功与失败分支均必须更新原 ScanLog 状态，避免停留在 pending。"""
+    from app.routers import scan_tasks
+
+    user = seed_user(db, username=f"scanlog-{uuid.uuid4().hex[:6]}", role="admin")
+    report = seed_report(db, seed_fund(db, code=uuid.uuid4().hex[:6]), status="待提取")
+    monkeypatch.setattr(scan_tasks, "log_audit_action", lambda **kwargs: None)
+
+    log_ok = ScanLog(file_path="", file_name="ok.pdf", file_size=0, status="error", file_info_json={})
+    log_fail = ScanLog(file_path="", file_name="fail.pdf", file_size=0, status="error", file_info_json={})
+    db.add_all([log_ok, log_fail])
+    db.commit()
+
+    new_tid = str(uuid.uuid4())
+    monkeypatch.setattr(
+        "app.services.scanner._process_one_file_sync",
+        lambda _info: {"task_id": new_tid, "report_id": str(report.id)},
+    )
+    monkeypatch.setattr(
+        "app.services.scanner.spawn_scanned_pipeline",
+        lambda **kwargs: None,
+    )
+    res_ok = await scan_tasks.retry_scan_log(str(log_ok.id), db, user)
+    assert res_ok["status"] == "retrying"
+    db.expire_all()
+    assert db.get(ScanLog, log_ok.id).status == "sorted"
+    assert db.get(ScanLog, log_ok.id).sub_stage == "retried"
+
+    monkeypatch.setattr("app.services.scanner._process_one_file_sync", lambda _info: None)
+    res_fail = await scan_tasks.retry_scan_log(str(log_fail.id), db, user)
+    assert res_fail["status"] == "failed"
+    db.expire_all()
+    assert db.get(ScanLog, log_fail.id).status == "error"
+    assert db.get(ScanLog, log_fail.id).sub_stage == "retry_failed"
