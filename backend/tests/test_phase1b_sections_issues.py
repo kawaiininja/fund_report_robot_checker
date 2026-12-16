@@ -440,3 +440,34 @@ def test_preexisting_oversized_issue_returns_explicit_response_too_large_not_int
     assert mcp_resp.status_code == 200
     assert mcp_resp.json()["result"]["isError"] is True
     assert __import__("json").loads(mcp_resp.json()["result"]["content"][0]["text"])["code"] == "RESPONSE_TOO_LARGE"
+
+
+def test_sections_oversized_single_item_maps_to_response_too_large(
+    api_key_client, report_with_sections, monkeypatch
+):
+    from app.services import integration_sections
+
+    monkeypatch.setattr(
+        integration_sections,
+        "build_sections_toc",
+        lambda _secs: (_ for _ in ()).throw(ValueError("single integration response exceeds 24576 bytes")),
+    )
+    resp = api_key_client.get(f"/api/v1/integration/reports/{report_with_sections.id}/sections?mode=toc")
+    assert resp.status_code == 500
+    assert resp.json()["code"] == "RESPONSE_TOO_LARGE"
+
+    mcp_resp = api_key_client.post(
+        "/mcp",
+        json={
+            "jsonrpc": "2.0",
+            "id": 14,
+            "method": "tools/call",
+            "params": {
+                "name": "get_sections_toc",
+                "arguments": {"report_id": str(report_with_sections.id)},
+            },
+        },
+    )
+    assert mcp_resp.status_code == 200
+    assert mcp_resp.json()["result"]["isError"] is True
+    assert __import__("json").loads(mcp_resp.json()["result"]["content"][0]["text"])["code"] == "RESPONSE_TOO_LARGE"

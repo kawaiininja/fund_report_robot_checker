@@ -1059,3 +1059,28 @@ def test_write_external_issues_http_and_mcp_stay_under_24kib_with_large_batch_an
     assert len(http_batch.content) <= 24_576
     assert http_batch.json()["result"]["updated"] == 150
     assert http_batch.json()["result"]["truncated"] is True
+
+
+def test_mcp_unexpected_exception_returns_internal_error_and_invalid_id_rejected(
+    api_key_client, monkeypatch
+):
+    monkeypatch.setattr(
+        integration_service,
+        "get_daily_brief",
+        lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("unexpected secret traceback")),
+    )
+    err_resp = rpc(api_key_client, api_key_client.raw_key, "tools/call", {
+        "name": "get_daily_brief", "arguments": {},
+    })
+    assert err_resp.status_code == 200
+    assert err_resp.json()["error"]["code"] == -32603
+    assert err_resp.json()["error"]["message"] == "Internal error"
+    assert "unexpected secret traceback" not in err_resp.text
+
+    for bad_id in (True, False, [1], {"a": 1}):
+        bad = api_key_client.post(MCP_URL, json={
+            "jsonrpc": "2.0", "id": bad_id, "method": "ping",
+        })
+        assert bad.status_code == 200
+        assert bad.json()["error"]["code"] == -32600
+        assert bad.json()["id"] is None

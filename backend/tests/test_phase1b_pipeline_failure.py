@@ -357,3 +357,105 @@ async def test_redis_exhaustion_rolls_back_auditing_report_status(
     assert db.get(Report, report.id).status == "待审核"
     assert db.get(IntegrationUploadIdempotency, rec.id).dispatch_state == "pending"
     assert db.get(AuditSession, session.id).pipeline_failed_at is None
+
+
+def test_latest_session_ordering_prefers_newer_completed_over_older_abandoned(db, api_key_client):
+    """新完成的会话 S2（started_at 更新）必须排在历史上被遗弃的未完成 S1 之前。"""
+    report = seed_report(db, seed_fund(db, code=uuid.uuid4().hex[:6]), status="待复核")
+    t0 = datetime(2026, 12, 14, 9, 0, 0, tzinfo=timezone.utc)
+    s1_abandoned = AuditSession(report_id=report.id, operator=api_key_client.user.id, started_at=t0)
+    s2_completed = AuditSession(
+        report_id=report.id,
+        operator=api_key_client.user.id,
+        started_at=t0 + timedelta(minutes=10),
+        completed_at=t0 + timedelta(minutes=11),
+    )
+    db.add_all([s1_abandoned, s2_completed])
+    db.commit()
+
+    ordered = (
+        db.query(AuditSession)
+        .filter(AuditSession.report_id == report.id)
+        .order_by(*integration_idempotency.latest_session_ordering())
+        .all()
+    )
+    assert ordered[0].id == s2_completed.id
+
+
+async def test_manual_trigger_and_submit_review_close_pending_idempotency(
+    db, api_key_client, isolated_env, monkeypatch
+):
+    """手工重审与提交复核均必须关闭遗留 pending 幂等行，防旧恢复权复活。"""
+    from types import SimpleNamespace
+    from app.routers import reports as reports_router
+
+    report_1, _, rec_1 = _seed_idempotent(db, api_key_client.user, status="待审核")
+    monkeypatch.setattr(audit_pipeline, "schedule_audit_pipeline", lambda **kw: None)
+    integration_service.trigger_audit(
+        db, api_key_client.user, str(report_1.id),
+        init_task_fn=lambda *a, **k: None,
+    )
+    db.expire_all()
+    assert db.get(IntegrationUploadIdempotency, rec_1.id).dispatch_state == "done"
+
+    report_1b, _, rec_1b = _seed_idempotent(db, api_key_client.user, status="待审核")
+    await reports_router.trigger_audit(
+        report_id=str(report_1b.id),
+        request=SimpleNamespace(client=SimpleNamespace(host="127.0.0.1")),
+        background_tasks=None,
+        body=None,
+        db=db,
+        current_user=api_key_client.user,
+    )
+    db.expire_all()
+    assert db.get(IntegrationUploadIdempotency, rec_1b.id).dispatch_state == "done"
+
+    report_2, _, rec_2 = _seed_idempotent(db, api_key_client.user, status="待复核")
+    monkeypatch.setattr(reports_router, "log_action", lambda *a, **k: None)
+    await reports_router.submit_review(
+        report_id=str(report_2.id),
+        body=SimpleNamespace(reviewer="r", conclusion="通过", comment="ok"),
+        request=SimpleNamespace(client=SimpleNamespace(host="127.0.0.1")),
+        db=db,
+        current_user=api_key_client.user,
+    )
+    db.expire_all()
+    assert db.get(IntegrationUploadIdempotency, rec_2.id).dispatch_state == "done"
+
+
+async def test_claim_retry_reconnects_dropped_lock_db(db, api_key_client, isolated_env, monkeypatch):
+    """重试刷新期间 lock_db 遇到瞬时掉线 OperationalError 时，应安全重连并完成重投。"""
+    monkeypatch.setattr(integration_idempotency, "_TRANSIENT_RETRY_BACKOFF_SECONDS", (0.0,))
+    report, session, rec = _seed_idempotent(db, api_key_client.user, status="待提取")
+
+    first_session = _TestingSessionLocal()
+    orig_expire = first_session.expire_all
+    reopened = {"n": 0}
+
+    def broken_expire():
+        reopened["n"] += 1
+        if reopened["n"] == 1:
+            raise OperationalError("ROLLBACK", {}, Exception("connection closed"))
+        orig_expire()
+
+    first_session.expire_all = broken_expire
+    sessions = iter([first_session, _TestingSessionLocal()])
+    monkeypatch.setattr(integration_idempotency, "SessionLocal", lambda: next(sessions, _TestingSessionLocal()))
+
+    attempts = {"n": 0}
+
+    async def transient_then_done(**kwargs):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise OperationalError("SELECT", {}, Exception("transient deadlock"))
+        with _TestingSessionLocal() as ok_db:
+            ok_db.get(Report, report.id).status = "待复核"
+            ok_db.get(AuditSession, session.id).completed_at = datetime.now(timezone.utc)
+            ok_db.commit()
+
+    monkeypatch.setattr(integration_idempotency, "_execute_claimed_pipeline", transient_then_done)
+    assert await integration_idempotency.claim_and_run_idempotent_pipeline(str(report.id)) == "ran"
+    assert attempts["n"] == 2
+    assert reopened["n"] >= 1
+    db.expire_all()
+    assert db.get(IntegrationUploadIdempotency, rec.id).dispatch_state == "done"

@@ -196,18 +196,52 @@ def _audit_session_by_task_id(db: Session, task_id: str) -> AuditSession | None:
     return db.query(AuditSession).filter(AuditSession.id == session_uuid).first()
 
 
+_STAGE_PROGRESS_RANGES: dict[str, tuple[int, int]] = {
+    "init": (0, 5),
+    "info_extract": (5, 35),
+    "doc_parse": (5, 15),
+    "preprocess": (15, 25),
+    "doc_extract": (25, 45),
+    "llm_extraction": (45, 55),
+    "content_extraction": (55, 65),
+    "parallel_audit": (65, 88),
+    "llm_review": (88, 99),
+}
+
+
+def _bound_task_error(error: str | None) -> str | None:
+    if not error:
+        return None
+    return integration_idempotency._truncate_pipeline_error(error)
+
+
 def _task_progress_pct(task: dict[str, Any]) -> int:
-    # 标准模式成功会停在 llm_review=0.8，completed 必须固定 100。
-    if task.get("status") == "completed":
+    status = task.get("status")
+    if status == "completed":
         return 100
+    if status == "failed":
+        return 0
     stages = task.get("stages") or []
     if not stages:
         return 0
-    try:
-        progress = float(stages[-1].get("progress") or 0)
-    except (TypeError, ValueError):
-        return 0
-    return max(0, min(100, round(progress * 100)))
+    best = 0
+    for stage in stages:
+        if not isinstance(stage, dict):
+            continue
+        name = str(stage.get("name") or "")
+        try:
+            raw_p = float(stage.get("progress") or 0)
+        except (TypeError, ValueError):
+            raw_p = 0.0
+        clamped = max(0.0, min(1.0, raw_p))
+        bounds = _STAGE_PROGRESS_RANGES.get(name)
+        pct = (
+            bounds[0] + (bounds[1] - bounds[0]) * clamped
+            if bounds is not None
+            else clamped * 99
+        )
+        best = max(best, round(pct))
+    return max(0, min(99, best))
 
 
 def _redis_task_result(
@@ -225,6 +259,17 @@ def _redis_task_result(
     require_report_access(db, user, report_id)
     if session is None:
         session = _audit_session_by_task_id(db, task_id)
+    if session is not None and session.completed_at is not None:
+        return IntegrationTaskStatusResult(
+            task_id=str(task.get("task_id") or session.id),
+            report_id=str(report_id),
+            state="completed",
+            current_stage="done",
+            progress_pct=100,
+            issues_found=int(task.get("issues_found") or 0),
+            error=None,
+            poll_hint_sec=POLL_HINT_SECONDS,
+        ).model_dump()
     if (
         session is not None
         and session.completed_at is None
@@ -237,7 +282,7 @@ def _redis_task_result(
             current_stage=task.get("current_stage"),
             progress_pct=0,
             issues_found=int(task.get("issues_found") or 0),
-            error=session.pipeline_error or task.get("error") or "审核流水线执行失败",
+            error=_bound_task_error(session.pipeline_error or task.get("error") or "审核流水线执行失败"),
             poll_hint_sec=POLL_HINT_SECONDS,
         ).model_dump()
     return IntegrationTaskStatusResult(
@@ -247,7 +292,7 @@ def _redis_task_result(
         current_stage=task.get("current_stage"),
         progress_pct=_task_progress_pct(task),
         issues_found=int(task.get("issues_found") or 0),
-        error=task.get("error"),
+        error=_bound_task_error(task.get("error")),
         poll_hint_sec=POLL_HINT_SECONDS,
     ).model_dump()
 
@@ -266,7 +311,7 @@ def _persisted_task_result(
         state, progress_pct = "completed", 100
     elif session.pipeline_failed_at is not None or session.pipeline_error:
         state, progress_pct = "failed", 0
-        error = session.pipeline_error or "审核流水线执行失败"
+        error = _bound_task_error(session.pipeline_error or "审核流水线执行失败")
     elif report.status in _DB_COMPLETED_STATUSES:
         state, progress_pct = "completed", 100
     elif report.status in _DB_RUNNING_STATUSES:
@@ -475,7 +520,7 @@ def _schedule_unkeyed_response(
         lease = integration_idempotency.acquire_execution_lease(
             str(report.id), bind=db.get_bind(),
         )
-    except HTTPException:
+    except BaseException:
         _compensate_upload(db, report.id, task_id, dest)
         raise
     try:
@@ -492,6 +537,10 @@ def _schedule_unkeyed_response(
         raise _upload_error(
             500, "SCHEDULE_FAILED", "提取任务调度失败"
         ) from exc
+    except BaseException:
+        lease.release()
+        _compensate_upload(db, report.id, task_id, dest)
+        raise
     return _upload_result(report, task_id, idempotency_persisted=False)
 
 
@@ -724,6 +773,7 @@ def trigger_audit(
         task_id = str(session.id)
 
         report.status = "审核中"
+        integration_idempotency.close_pending_idempotency_for_report(db, report.id)
         log_action(
             db,
             user_id=current_user.id,
@@ -1053,7 +1103,7 @@ def get_report_summary(
         issue_counts["total"] += int(count)
 
     fund = report.fund
-    return {
+    payload: dict[str, Any] = {
         "report_id": str(report.id),
         "fund_code": fund.code if fund else None,
         "fund_name": fund.name if fund else None,
@@ -1067,6 +1117,20 @@ def get_report_summary(
         "ufa_summary": _ufa_chapter_summary(db, report),
         "workbench_url": build_workbench_url(report.id),
     }
+    ch_dist = payload["ufa_summary"].get("chapter_distribution")
+    while (
+        isinstance(ch_dist, list)
+        and ch_dist
+        and integration_response_size(payload) > MAX_PAYLOAD_BYTES
+    ):
+        ch_dist.pop()
+        payload["truncated"] = True
+    if integration_response_size(payload) > MAX_PAYLOAD_BYTES:
+        raise HTTPException(
+            status_code=500,
+            detail={"code": "RESPONSE_TOO_LARGE", "message": "报告摘要超出 24,576 字节上限"},
+        )
+    return payload
 
 
 # ---------------------------------------------------------------------------
@@ -1089,12 +1153,18 @@ def get_sections(
     """
     report = require_report_access(db, current_user, report_id)
     sections = integration_sections.report_sections(report)
-    if mode == "toc":
-        return integration_sections.build_sections_toc(sections)
-    if mode == "content":
-        return integration_sections.build_sections_content(
-            sections, section_ids=section_ids, offset=offset,
-        )
+    try:
+        if mode == "toc":
+            return integration_sections.build_sections_toc(sections)
+        if mode == "content":
+            return integration_sections.build_sections_content(
+                sections, section_ids=section_ids, offset=offset,
+            )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=500,
+            detail={"code": "RESPONSE_TOO_LARGE", "message": "单条章节响应超过 24,576 字节上限"},
+        ) from exc
     raise HTTPException(
         status_code=422,
         detail={"code": "INVALID_SECTION_MODE", "message": "mode 仅支持 toc/content"},
@@ -1281,7 +1351,7 @@ def get_ufa_summary(
         )
     from .ufa.chapter_distribution import build_passed_chapter_distribution
 
-    return {
+    payload: dict[str, Any] = {
         "available": True,
         "extract_run_id": str(extract_run.id),
         "rules_total": sum(int(run.rules_total or 0) for run in recon_runs),
@@ -1295,6 +1365,18 @@ def get_ufa_summary(
         ],
         "chapter_distribution": build_passed_chapter_distribution(result_rows),
     }
+    while payload["chapter_distribution"] and integration_response_size(payload) > MAX_PAYLOAD_BYTES:
+        payload["chapter_distribution"].pop()
+        payload["truncated"] = True
+    while payload["top_failed_rules"] and integration_response_size(payload) > MAX_PAYLOAD_BYTES:
+        payload["top_failed_rules"].pop()
+        payload["truncated"] = True
+    if integration_response_size(payload) > MAX_PAYLOAD_BYTES:
+        raise HTTPException(
+            status_code=500,
+            detail={"code": "RESPONSE_TOO_LARGE", "message": "UFA 汇总超出 24,576 字节上限"},
+        )
+    return payload
 
 
 # ---------------------------------------------------------------------------

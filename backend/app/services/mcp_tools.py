@@ -53,6 +53,7 @@ RPC_PARSE_ERROR = -32700
 RPC_INVALID_REQUEST = -32600
 RPC_METHOD_NOT_FOUND = -32601
 RPC_INVALID_PARAMS = -32602
+RPC_INTERNAL_ERROR = -32603
 
 # 与端点 #2 共用单一配置上限（settings.MAX_UPLOAD_SIZE_MB），保留模块常量以兼容单测替换。
 _DEFAULT_UPLOAD_MAX_BYTES = max_upload_bytes()
@@ -824,6 +825,9 @@ async def _handle_tools_call(
         code, message = _sanitized_business_error(exc)
         logger.warning("MCP 工具业务错误 tool=%s code=%s", name, code)
         return rpc_result(request_id, _tool_error_result(code, message))
+    except Exception:
+        logger.exception("MCP 工具未预期异常 tool=%s", name)
+        return rpc_error(request_id, RPC_INTERNAL_ERROR, "Internal error")
     return rpc_result(request_id, {"content": [{"type": "text", "text": text}]})
 
 
@@ -878,6 +882,10 @@ async def handle_jsonrpc(
     if not isinstance(message, dict):
         return rpc_error(None, RPC_INVALID_REQUEST, "Invalid Request")
     request_id = message.get("id")
+    if "id" in message and request_id is not None and (
+        isinstance(request_id, bool) or not isinstance(request_id, (str, int, float))
+    ):
+        return rpc_error(None, RPC_INVALID_REQUEST, "Invalid Request")
     if message.get("jsonrpc") != JSONRPC_VERSION:
         return rpc_error(request_id, RPC_INVALID_REQUEST, "Invalid Request")
     method = message.get("method")

@@ -611,13 +611,12 @@ async def trigger_audit(
         task_id = str(uuid.uuid4())
 
         r.status = "审核中"
-        db.commit()
-
         session = AuditSession(
             report_id=r.id,
             operator=current_user.id,
         )
         db.add(session)
+        integration_idempotency.close_pending_idempotency_for_report(db, r.id)
 
         log_action(db, user_id=current_user.id, action="trigger_audit", target_type="report",
                    target_id=str(r.id), ip_address=request.client.host if request else None)
@@ -851,6 +850,7 @@ async def submit_review(
         ip_address=request.client.host if request else None,
     )
 
+    integration_idempotency.close_pending_idempotency_for_report(db, r.id)
     db.commit()
     db.refresh(session)
     return {

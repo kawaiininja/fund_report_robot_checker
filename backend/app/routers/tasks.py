@@ -88,10 +88,14 @@ def _load(task_id: str) -> Optional[dict]:
     if not raw:
         return None
     try:
-        return json.loads(raw)
+        parsed = json.loads(raw)
     except json.JSONDecodeError:
         logger.warning("任务数据损坏 task_id=%s", task_id)
         return None
+    if not isinstance(parsed, dict):
+        logger.warning("任务数据格式非法（非 JSON 对象）task_id=%s", task_id)
+        return None
+    return parsed
 
 
 def _save(task_id: str, data: dict) -> None:
@@ -257,12 +261,18 @@ def update_task_progress(
         stages.append({"name": stage, "progress": progress})
     data["stages"] = stages
 
-    # 合并扩展数据（子任务状态等）
+    # 合并扩展数据（子任务状态等），保护核心状态字段不被覆盖
     if extra:
         for key, value in extra.items():
-            data[key] = value
+            if key not in _PROTECTED_TASK_KEYS:
+                data[key] = value
 
     _save(task_id, data)
+
+
+_PROTECTED_TASK_KEYS = frozenset({
+    "task_id", "report_id", "status", "current_stage", "stages", "issues_found", "error",
+})
 
 
 def complete_task(

@@ -342,18 +342,37 @@ def acquire_execution_lease(report_id: str, *, bind: Any) -> ReportLease:
 
 
 def latest_session_ordering() -> tuple:
-    """最新会话排序：活跃未失败会话优先 → started_at desc → id desc。
+    """最新会话排序：started_at desc → 活跃未失败会话优先 → id desc。
 
-    `started_at` 是 `server_default=func.now()`＝事务时间戳，同事务必同值，
-    因此必须有确定性 tie-breaker，否则并列裁决不确定。
+    新提交/重审的最新会话（即使已更快完成）优先于历史上被遗弃的旧活跃会话；
+    只有当 `started_at`（事务时间戳 `server_default=func.now()`）同值并列时，
+    才由活跃未失败会话优先、再按 `id desc` 确定性裁决。
     """
     return (
+        AuditSession.started_at.desc(),
         and_(
             AuditSession.completed_at.is_(None),
             AuditSession.pipeline_failed_at.is_(None),
         ).desc(),
-        AuditSession.started_at.desc(),
         AuditSession.id.desc(),
+    )
+
+
+def close_pending_idempotency_for_report(
+    db: Session, report_id: uuid.UUID | str,
+) -> int:
+    """手工触发重审或提交复核终态时，关闭同报告遗留 pending 幂等恢复权（不自行 commit）。"""
+    try:
+        rid = uuid.UUID(str(report_id))
+    except (ValueError, TypeError, AttributeError):
+        return 0
+    return (
+        db.query(IntegrationUploadIdempotency)
+        .filter(
+            IntegrationUploadIdempotency.report_id == rid,
+            IntegrationUploadIdempotency.dispatch_state == "pending",
+        )
+        .update({"dispatch_state": "done"}, synchronize_session=False)
     )
 
 
@@ -586,15 +605,42 @@ async def claim_and_run_idempotent_pipeline(
                     ]
                     if backoff > 0:
                         await asyncio.sleep(backoff)
-                    lock_db.expire_all()
-                    record = lock_db.get(IntegrationUploadIdempotency, record_pk)
-                    report = lock_db.get(Report, report_uuid)
-                    latest_session = (
-                        lock_db.query(AuditSession)
-                        .filter(AuditSession.report_id == report_uuid)
-                        .order_by(*latest_session_ordering())
-                        .first()
-                    )
+                    try:
+                        lock_db.expire_all()
+                        record = lock_db.get(IntegrationUploadIdempotency, record_pk)
+                        report = lock_db.get(Report, report_uuid)
+                        latest_session = (
+                            lock_db.query(AuditSession)
+                            .filter(AuditSession.report_id == report_uuid)
+                            .order_by(*latest_session_ordering())
+                            .first()
+                        )
+                    except OperationalError as refresh_exc:
+                        if _lock_not_available(refresh_exc):
+                            raise
+                        logger.warning(
+                            "[Idempotency] lock_db 重试刷新连接失效，正在重连 report_id=%s",
+                            report_id, exc_info=True,
+                        )
+                        try:
+                            lock_db.rollback()
+                        except Exception:
+                            pass
+                        lock_db.close()
+                        lock_db = SessionLocal()
+                        record = (
+                            lock_db.query(IntegrationUploadIdempotency)
+                            .filter(IntegrationUploadIdempotency.id == record_pk)
+                            .with_for_update(nowait=True)
+                            .one_or_none()
+                        )
+                        report = lock_db.get(Report, report_uuid)
+                        latest_session = (
+                            lock_db.query(AuditSession)
+                            .filter(AuditSession.report_id == report_uuid)
+                            .order_by(*latest_session_ordering())
+                            .first()
+                        )
                     if (
                         record is None
                         or record.dispatch_state != "pending"
@@ -675,9 +721,11 @@ async def claim_and_run_idempotent_pipeline(
             lock_db.rollback()  # 连接/进程异常退出时由 DB 自动等价回滚并释放行锁。
             raise
         finally:
-            if lease is not None:
-                lease.release()
-            lock_db.close()
+            try:
+                lock_db.close()
+            finally:
+                if lease is not None:
+                    lease.release()
 
 
 def schedule_idempotent_pipeline(report_id: str) -> Literal["scheduled", "busy"]:

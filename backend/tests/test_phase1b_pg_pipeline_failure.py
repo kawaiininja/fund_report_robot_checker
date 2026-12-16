@@ -33,6 +33,8 @@ async def test_pg_pipeline_failure_persists_and_task_status_stays_failed(pg_fact
     monkeypatch.setattr("app.core.database.SessionLocal", pg_factory)
     monkeypatch.setattr(task_store, "_load", lambda _tid: None)
     monkeypatch.setattr(task_store, "_save", lambda *_a, **_k: None)
+    redis_stub = type("RedisStub", (), {"eval": lambda self, *args: task_store._BACKFILL_KEY_MISSING})()
+    monkeypatch.setattr(task_store, "get_redis", lambda: redis_stub)
     monkeypatch.setattr(
         audit_pipeline, "_read_channel_flags",
         lambda _db: (_ for _ in ()).throw(RuntimeError("pg terminal audit failure")),

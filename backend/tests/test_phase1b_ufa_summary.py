@@ -185,3 +185,29 @@ def test_ufa_summary_same_second_tiebreak_orders_by_id_desc(db, api_key_client):
     assert expected_id == str(max(smaller_id, larger_id))
     for _ in range(2):  # 同秒并存的两种插入顺序都得到同一确定性答案
         assert _summary(api_key_client, report)["extract_run_id"] == expected_id
+
+
+def test_report_and_ufa_summary_shrink_chapter_distribution_under_24kib(
+    db, api_key_client, monkeypatch
+):
+    report = seed_report(db, seed_fund(db, code="040024"), report_type="年报")
+    extract = _seed_extract_run(db, report)
+    _seed_recon_run(db, report, extract, scope="current", total=10, passed=10, failed=0, skipped=0)
+    oversized_dist = [
+        {"chapter": f"C-{i}", "label": f"超长章节名称-{i}-" + ("章" * 40), "count": i}
+        for i in range(400)
+    ]
+    monkeypatch.setattr(
+        "app.services.ufa.chapter_distribution.build_passed_chapter_distribution",
+        lambda _rows: list(oversized_dist),
+    )
+
+    ufa_resp = api_key_client.get(f"/api/v1/integration/reports/{report.id}/ufa-summary")
+    assert ufa_resp.status_code == 200
+    assert len(ufa_resp.content) <= 24_576
+    assert ufa_resp.json()["result"]["truncated"] is True
+
+    rep_resp = api_key_client.get(f"/api/v1/integration/reports/{report.id}/summary")
+    assert rep_resp.status_code == 200
+    assert len(rep_resp.content) <= 24_576
+    assert rep_resp.json()["result"]["truncated"] is True
