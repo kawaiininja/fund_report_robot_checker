@@ -90,6 +90,7 @@ export const useAuditStore = defineStore('audit', () => {
   const auditProgress = ref(0)
   const auditReportId = ref<string | null>(null)
   const auditOutcomes = ref<Record<string, AuditOutcome>>({})
+  const auditRunningByReport = ref<Record<string, true>>({})
 
   // 审文对话
   const robotSessionId = ref<string | null>(null)
@@ -212,10 +213,19 @@ export const useAuditStore = defineStore('audit', () => {
     auditOutcomes.value = next
   }
 
+  function updateAuditRunning(reportId: string, running: boolean): boolean {
+    const next = { ...auditRunningByReport.value }
+    if (running) next[reportId] = true
+    else delete next[reportId]
+    auditRunningByReport.value = next
+    return Object.keys(next).length > 0
+  }
+
   async function startAudit(reportId: string) {
     const gen = pollGeneration
     auditReportId.value = reportId
     recordAuditOutcome(reportId, null)
+    updateAuditRunning(reportId, true)
     auditRunning.value = true
     auditProgress.value = 0
     auditStages.value = [
@@ -234,9 +244,10 @@ export const useAuditStore = defineStore('audit', () => {
       // 开始轮询进度
       _pollProgress(reportId, result.task_id, gen)
     } catch (e: any) {
-      if (gen !== pollGeneration || auditReportId.value !== reportId) return
+      if (gen !== pollGeneration) return
+      auditRunning.value = updateAuditRunning(reportId, false)
+      if (auditReportId.value !== reportId) return
       setError('audit', e.message || '触发审核失败')
-      auditRunning.value = false
     }
   }
 
@@ -254,6 +265,7 @@ export const useAuditStore = defineStore('audit', () => {
         const data = await getTaskProgress(taskId)
         if (gen !== pollGeneration) return
         const terminal = data.status === 'completed' || data.status === 'failed'
+        const anyAuditRunning = terminal ? updateAuditRunning(reportId, false) : false
         if (terminal) {
           recordAuditOutcome(reportId, {
             status: data.status,
@@ -272,7 +284,7 @@ export const useAuditStore = defineStore('audit', () => {
             : 0
 
         if (data.status === 'completed') {
-          auditRunning.value = false
+          auditRunning.value = anyAuditRunning
           await loadReport(reportId)
           if (gen !== pollGeneration || superseded()) return
           await loadIssues(reportId)
@@ -280,7 +292,7 @@ export const useAuditStore = defineStore('audit', () => {
           await loadContent(reportId)
           return
         } else if (data.status === 'failed') {
-          auditRunning.value = false
+          auditRunning.value = anyAuditRunning
           setError('audit', data.error || '审核失败')
           return
         }
@@ -595,6 +607,7 @@ export const useAuditStore = defineStore('audit', () => {
     auditProgress.value = 0
     auditReportId.value = null
     auditOutcomes.value = {}
+    auditRunningByReport.value = {}
     robotSessionId.value = null
     robotMessages.value = []
     robotPanelIssueStats.value = null
@@ -625,6 +638,7 @@ export const useAuditStore = defineStore('audit', () => {
     auditProgress,
     auditReportId,
     auditOutcomes,
+    auditRunningByReport,
     robotSessionId,
     robotMessages,
     robotLoading,

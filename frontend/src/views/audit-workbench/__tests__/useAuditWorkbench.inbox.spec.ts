@@ -57,6 +57,7 @@ const auditStore = {
   error: null,
   issuesError: null as string | null,
   auditRunning: false,
+  auditRunningByReport: {},
   auditProgress: 0,
   selectedSectionId: null,
   selectedIssueId: null,

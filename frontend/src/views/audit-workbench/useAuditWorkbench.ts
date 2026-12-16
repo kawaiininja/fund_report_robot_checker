@@ -506,17 +506,13 @@ export function useAuditWorkbench() {
     },
   )
 
-  // 全局 auditRunning 在被取代轮询下不复位（不得改写属于新报告的状态），工作台按「审核态所属报告 === 当前报告」
-  // 做报告作用域展示，否则旧报告的进行中/进度会永久禁用新报告的审核按钮。
-  // 已记录终态的报告同样不表达进行中：审核在别的报告下完成，切回后不得卡在冻结进度与禁用按钮上。
   const auditOutcome = computed(() =>
     reportId.value ? auditStore.auditOutcomes?.[reportId.value] ?? null : null,
   )
   const auditRunning = computed(
     () =>
       reportId.value !== '' &&
-      auditStore.auditRunning &&
-      auditStore.auditReportId === reportId.value &&
+      Boolean(auditStore.auditRunningByReport[reportId.value]) &&
       !auditOutcome.value,
   )
   const auditProgress = computed(() => (auditRunning.value ? auditStore.auditProgress : 0))
@@ -525,11 +521,17 @@ export function useAuditWorkbench() {
   )
 
   watch(
-    () => auditStore.auditRunning,
-    async (running, wasRunning) => {
-      if (wasRunning && !running && reportId.value && !auditStore.error) {
+    () => [reportId.value, auditOutcome.value] as const,
+    async ([rid, outcome], [previousRid, previousOutcome]) => {
+      if (
+        rid === previousRid &&
+        rid !== '' &&
+        outcome?.status === 'completed' &&
+        outcome !== previousOutcome &&
+        !auditStore.error
+      ) {
         const openSeq = reportOpenSeq
-        await loadReconciliationData(reportId.value, () => openSeq === reportOpenSeq)
+        await loadReconciliationData(rid, () => openSeq === reportOpenSeq)
       }
     },
   )

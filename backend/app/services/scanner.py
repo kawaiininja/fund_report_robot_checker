@@ -633,20 +633,30 @@ def _process_one_file_sync(file_info: dict) -> dict | None:
         db.close()
 
 
+def spawn_scanned_pipeline(*, task_id: str, report_id: str) -> asyncio.Task:
+    from ..core.database import engine
+    from ..services.extraction_pipeline import run_extraction_pipeline
+    from .integration_idempotency import spawn_report_pipeline
+
+    return spawn_report_pipeline(
+        report_id,
+        run_extraction_pipeline,
+        bind=engine,
+        kwargs={"task_id": task_id, "report_id": report_id},
+        task_id=task_id,
+    )
+
+
 async def _process_new_files(new_files: list[dict]):
     """
     处理新发现的文件：#1 读取搬运 → #2 分拣入库 → 触发 #3 信息提取 pipeline
 
     同步步骤在线程池中执行；提取/审核 pipeline 受全局并发信号量限制。
     """
-    from ..services.extraction_pipeline import run_extraction_pipeline
-
     for file_info in new_files:
         params = await asyncio.to_thread(_process_one_file_sync, file_info)
         if params:
-            asyncio.create_task(
-                run_extraction_pipeline(
-                    task_id=params["task_id"],
-                    report_id=params["report_id"],
-                )
+            spawn_scanned_pipeline(
+                task_id=params["task_id"],
+                report_id=params["report_id"],
             )

@@ -952,7 +952,7 @@ async def run_audit_pipeline(
                 logger.error(f"[Pipeline] LLM 复核异常（不阻塞）: {e}", exc_info=True)
                 update_task_progress(
                     task_id, "llm_review", 1.0,
-                    extra={"status": "failed", "skipped": False}
+                    extra={"subtask_llm": {"status": "failed"}, "skipped": False}
                 )
                 # L 复核失败：C 候选视为未复核/不通过，不应入库；非 C 候选保持原有行为
                 review_results = [None for _ in issue_candidates]

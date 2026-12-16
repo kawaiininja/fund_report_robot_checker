@@ -31,6 +31,10 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Literal
 
 from fastapi import HTTPException
+from redis.exceptions import (
+    ConnectionError as RedisConnectionError,
+    TimeoutError as RedisTimeoutError,
+)
 from sqlalchemy import and_, text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
@@ -49,9 +53,18 @@ _TRANSIENT_RETRY_BACKOFF_SECONDS = (0.5, 1.5)
 _MAX_PIPELINE_ERROR_CHARS = 4000
 
 
+def is_redis_pipeline_error(exc: BaseException) -> bool:
+    transient_types = (RedisConnectionError, RedisTimeoutError)
+    return isinstance(exc, transient_types) or (
+        isinstance(exc, RuntimeError) and isinstance(exc.__cause__, transient_types)
+    )
+
+
 def is_transient_pipeline_error(exc: BaseException) -> bool:
     """仅对瞬时数据库/网络超时异常重试，文件缺失或逻辑异常直接判永久失败。"""
-    return isinstance(exc, (OperationalError, TimeoutError, ConnectionError))
+    return is_redis_pipeline_error(exc) or isinstance(
+        exc, (OperationalError, TimeoutError, ConnectionError)
+    )
 
 
 def _truncate_pipeline_error(message: str | None) -> str:
@@ -602,6 +615,13 @@ async def claim_and_run_idempotent_pipeline(
                             report_id, attempt + 1, exc,
                         )
                         continue
+                    if is_redis_pipeline_error(exc):
+                        lock_db.commit()
+                        logger.warning(
+                            "[Idempotency] Redis 重试耗尽，保留幂等恢复权 report_id=%s",
+                            report_id,
+                        )
+                        return "ran"
                     err_msg = _truncate_pipeline_error(str(exc))
                     lock_db.expire_all()
                     session_row = lock_db.get(AuditSession, task_uuid)

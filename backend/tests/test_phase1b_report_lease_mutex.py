@@ -29,6 +29,7 @@ from app.models.models import (
     Report,
     RobotChatMessage,
     RuleExecutionLog,
+    ScanLog,
     UFAExtractionRun,
     UFAFieldValue,
     UFAReconciliationResult,
@@ -39,6 +40,7 @@ from app.services import (
     extraction_pipeline,
     integration_idempotency,
     integration_service,
+    scanner,
 )
 from app.services.report_cleanup import clear_all_reports_and_issues, delete_single_report
 from tests.conftest import _TestingSessionLocal, seed_fund, seed_issue, seed_report, seed_user
@@ -178,6 +180,67 @@ async def test_delete_report_conflicts_with_held_report_lease(db):
         lease.release()
 
     assert delete_single_report(db, str(report.id), user)["success"] is True
+
+
+@pytest.mark.parametrize("entrypoint", ["scanner", "retry"])
+async def test_scanned_pipeline_respects_held_report_lease(db, monkeypatch, entrypoint):
+    from app.core import database as core_db
+    from app.routers import scan_tasks
+
+    user = seed_user(db, username=f"scan-{uuid.uuid4().hex[:6]}", role="admin")
+    report = seed_report(db, seed_fund(db, code=uuid.uuid4().hex[:6]), status="待提取")
+    task_id = str(uuid.uuid4())
+    params = {"task_id": task_id, "report_id": str(report.id)}
+    monkeypatch.setattr(core_db, "engine", db.get_bind())
+    monkeypatch.setattr(scanner, "_process_one_file_sync", lambda _file_info: params)
+    monkeypatch.setattr(scan_tasks, "log_audit_action", lambda **kwargs: None)
+    calls = []
+
+    async def fake_extract(**kwargs):
+        calls.append(kwargs)
+
+    monkeypatch.setattr(extraction_pipeline, "run_extraction_pipeline", fake_extract)
+    log = None
+    if entrypoint == "retry":
+        log = ScanLog(
+            file_path="", file_name="retry.pdf", file_size=0, status="error",
+            file_info_json={},
+        )
+        db.add(log)
+        db.commit()
+
+    async def invoke():
+        if entrypoint == "scanner":
+            await scanner._process_new_files([{"filename": "scan.pdf"}])
+        else:
+            await scan_tasks.retry_scan_log(str(log.id), db, user)
+
+    async def drain(before):
+        tasks = set(integration_idempotency._BACKGROUND_TASKS) - before
+        if tasks:
+            await asyncio.gather(*tasks)
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+
+    lease = integration_idempotency.try_acquire_report_lease(
+        str(report.id), bind=db.get_bind(),
+    )
+    assert lease is not None
+    try:
+        before = set(integration_idempotency._BACKGROUND_TASKS)
+        await invoke()
+        await drain(before)
+        assert calls == []
+    finally:
+        lease.release()
+
+    if log is not None:
+        log.status = "error"
+        db.commit()
+    before = set(integration_idempotency._BACKGROUND_TASKS)
+    await invoke()
+    await drain(before)
+    assert calls == [{"task_id": task_id, "report_id": str(report.id)}]
 
 
 async def test_claim_marks_old_row_done_after_new_session_takeover(db, monkeypatch):

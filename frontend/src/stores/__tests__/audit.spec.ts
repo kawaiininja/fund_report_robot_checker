@@ -893,6 +893,36 @@ describe('useAuditStore – 被取代轮询的终态记录与续跑', () => {
     vi.useRealTimers()
   })
 
+  it('后启动报告先完成时，另一份仍在审核的报告保持全局 running', async () => {
+    vi.useFakeTimers()
+    try {
+      mockReportApis()
+      const calls: { taskId: string; progress: ReturnType<typeof deferProgress> }[] = []
+      vi.mocked(getTaskProgress).mockImplementation((taskId: string) => {
+        const progress = deferProgress()
+        calls.push({ taskId, progress })
+        return progress.promise
+      })
+
+      const store = useAuditStore()
+      await store.loadReport('r1')
+      await store.startAudit('r1')
+      await store.loadReport('r3')
+      vi.mocked(triggerAudit).mockResolvedValue({ task_id: 'task-r3' })
+      await store.startAudit('r3')
+      expect(calls.map((c) => c.taskId)).toEqual(['task-r1', 'task-r3'])
+
+      calls[1].progress.resolve({ status: 'completed', stages: [{ progress: 1 }] })
+      await vi.advanceTimersByTimeAsync(1)
+
+      expect(store.auditOutcomes['r3']).toEqual({ status: 'completed', error: null })
+      expect(store.auditOutcomes['r1']).toBeUndefined()
+      expect(store.auditRunning).toBe(true)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('startAudit 清除该报告既有终态；resetState 清空终态映射', async () => {
     const { store, progress } = await arrangeAuditOnR1()
     await openR3Fully(store)

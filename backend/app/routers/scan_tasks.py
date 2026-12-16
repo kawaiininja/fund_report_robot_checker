@@ -257,18 +257,15 @@ async def retry_scan_log(
     db.commit()
 
     # 重新触发处理流程
-    from ..services.scanner import _process_one_file_sync
-    from ..services.extraction_pipeline import run_extraction_pipeline
+    from ..services.scanner import _process_one_file_sync, spawn_scanned_pipeline
 
     try:
         params = await asyncio.to_thread(_process_one_file_sync, file_info)
         if params:
             # 处理成功，触发 Pipeline
-            asyncio.create_task(
-                run_extraction_pipeline(
-                    task_id=params["task_id"],
-                    report_id=params["report_id"],
-                )
+            spawn_scanned_pipeline(
+                task_id=params["task_id"],
+                report_id=params["report_id"],
             )
             log_audit_action(
                 user_id=current_user.id,

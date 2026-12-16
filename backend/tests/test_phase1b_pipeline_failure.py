@@ -7,6 +7,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from redis.exceptions import ConnectionError as RedisConnectionError, ResponseError as RedisResponseError
 from sqlalchemy.exc import OperationalError
 
 from app.models.models import AuditSession, IntegrationUploadIdempotency, Report
@@ -30,6 +31,8 @@ def isolated_env(monkeypatch):
     monkeypatch.setattr("app.core.database.SessionLocal", _TestingSessionLocal)
     monkeypatch.setattr(task_store, "_load", lambda tid: tasks_mem.get(str(tid)))
     monkeypatch.setattr(task_store, "_save", lambda tid, payload: tasks_mem.__setitem__(str(tid), dict(payload)))
+    redis_stub = type("RedisStub", (), {"eval": lambda self, *args: task_store._BACKFILL_KEY_MISSING})()
+    monkeypatch.setattr(task_store, "get_redis", lambda: redis_stub)
     monkeypatch.setattr(extraction_pipeline, "update_scan_log_stage", lambda *a, **kw: None)
     monkeypatch.setattr(audit_pipeline, "update_scan_log_stage", lambda *a, **kw: None)
     yield tasks_mem
@@ -186,6 +189,51 @@ async def test_failed_task_status_is_strictly_monotonic(db, api_key_client, isol
     s2_resp = api_key_client.get(f"/api/v1/integration/tasks/{session_2.id}")
     assert s2_resp.status_code == 200
     assert s2_resp.json()["result"]["state"] == "completed"
+
+
+def test_redis_errors_are_transient_without_classifying_arbitrary_runtime_errors():
+    assert integration_idempotency.is_transient_pipeline_error(RedisConnectionError("redis down"))
+    wrapped = RuntimeError("redis unavailable")
+    wrapped.__cause__ = RedisConnectionError("redis down")
+    assert integration_idempotency.is_transient_pipeline_error(wrapped)
+    assert not integration_idempotency.is_transient_pipeline_error(RedisResponseError("bad Lua"))
+    assert not integration_idempotency.is_transient_pipeline_error(RuntimeError("business rule failed"))
+
+
+async def test_redis_outage_stays_retryable_and_same_idempotency_key_can_recover(
+    db, api_key_client, isolated_env, monkeypatch,
+):
+    monkeypatch.setattr(integration_idempotency, "_TRANSIENT_RETRY_BACKOFF_SECONDS", (0.0, 0.0))
+    report, session, record = _seed_idempotent(db, api_key_client.user, status="待提取")
+    attempts = {"n": 0}
+
+    async def redis_down(**kwargs):
+        attempts["n"] += 1
+        raise RuntimeError("无法连接 Redis") from RedisConnectionError("redis down")
+
+    monkeypatch.setattr(integration_idempotency, "_execute_claimed_pipeline", redis_down)
+    assert await integration_idempotency.claim_and_run_idempotent_pipeline(str(report.id)) == "ran"
+    assert attempts["n"] == 1 + integration_idempotency._TRANSIENT_RETRY_MAX_ATTEMPTS
+
+    db.expire_all()
+    assert db.get(AuditSession, session.id).pipeline_failed_at is None
+    assert db.get(IntegrationUploadIdempotency, record.id).dispatch_state == "pending"
+
+    async def recovered(**kwargs):
+        attempts["n"] += 1
+        with _TestingSessionLocal() as recovered_db:
+            recovered_report = recovered_db.get(Report, report.id)
+            recovered_session = recovered_db.get(AuditSession, session.id)
+            recovered_report.status = "待复核"
+            recovered_session.completed_at = datetime.now(timezone.utc)
+            recovered_db.commit()
+
+    monkeypatch.setattr(integration_idempotency, "_execute_claimed_pipeline", recovered)
+    assert await integration_idempotency.claim_and_run_idempotent_pipeline(str(report.id)) == "ran"
+    assert attempts["n"] == 2 + integration_idempotency._TRANSIENT_RETRY_MAX_ATTEMPTS
+    db.expire_all()
+    assert db.get(IntegrationUploadIdempotency, record.id).dispatch_state == "done"
+    assert db.get(AuditSession, session.id).pipeline_failed_at is None
 
 
 async def test_transient_error_retries_bounded_within_lease_and_respects_takeover(

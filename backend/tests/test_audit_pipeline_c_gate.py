@@ -435,19 +435,28 @@ async def test_llm_filter_failure_drops_c_but_keeps_numeric(db, monkeypatch, bin
         raise RuntimeError("LLM filter failed")
 
     progress_calls = []
+    task_states = []
+    tasks_mem = {}
+    monkeypatch.setattr(router_tasks, "_load", lambda tid: tasks_mem.get(str(tid)))
+    monkeypatch.setattr(router_tasks, "_save", lambda tid, payload: tasks_mem.__setitem__(str(tid), dict(payload)))
+    redis_stub = type("RedisStub", (), {"eval": lambda self, *args: router_tasks._BACKFILL_KEY_MISSING})()
+    monkeypatch.setattr(router_tasks, "get_redis", lambda: redis_stub)
     original_update_task_progress = router_tasks.update_task_progress
 
     def capture_update_task_progress(task_id, stage, progress, *args, **kwargs):
         progress_calls.append({"stage": stage, "progress": progress, "args": args, "kwargs": kwargs})
-        return original_update_task_progress(task_id, stage, progress, *args, **kwargs)
+        result = original_update_task_progress(task_id, stage, progress, *args, **kwargs)
+        task_states.append(router_tasks._load(task_id)["status"])
+        return result
 
     monkeypatch.setattr(text_auditor, "run_text_audit", fake_run_text_audit)
     monkeypatch.setattr(router_tasks, "update_task_progress", capture_update_task_progress)
     monkeypatch.setattr(db_validator, "run_db_validation", fake_run_db_validation)
     monkeypatch.setattr(channel_l_runtime, "run_filter_for_pipeline", failing_run_filter_for_pipeline)
 
+    task_id = str(uuid.uuid4())
     await ap.run_audit_pipeline(
-        task_id=str(uuid.uuid4()),
+        task_id=task_id,
         report_id=str(report.id),
         session_id=str(session.id),
         audit_only=True,
@@ -460,9 +469,11 @@ async def test_llm_filter_failure_drops_c_but_keeps_numeric(db, monkeypatch, bin
     db.refresh(session)
     assert "LLM 复核未完成" in (session.robot_verdict or "")
 
+    assert "failed" not in task_states
+    assert tasks_mem[task_id]["status"] == "completed"
     llm_review_calls = [c for c in progress_calls if c.get("stage") == "llm_review"]
     assert any(
-        c.get("kwargs", {}).get("extra", {}).get("status") == "failed"
+        c.get("kwargs", {}).get("extra", {}).get("subtask_llm", {}).get("status") == "failed"
         for c in llm_review_calls
     )
 

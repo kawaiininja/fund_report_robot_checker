@@ -321,6 +321,54 @@ describe('useAuditWorkbench 跨报告竞态（真实 store）', () => {
     expect(store.contentHtml).not.toContain('r2 正文')
   })
 
+  it('旧打开在新报告就绪后成功：不得改写当前报告身份与最近报告键', async () => {
+    const r2Report = defer<Report>()
+    vi.mocked(getReport).mockImplementation((rid: string) =>
+      rid === 'r2' ? r2Report.promise : Promise.resolve(reportPayload(rid)),
+    )
+
+    routeParams.reportId = 'r2'
+    await mountWorkbench()
+    routeParams.reportId = 'r3'
+    await settle()
+    const store = useAuditStore()
+    expect(localStorage.getItem(LAST_OPENED_REPORT_KEY)).toBe('r3')
+    expect(store.workbenchReportId).toBe('r3')
+
+    r2Report.resolve(reportPayload('r2'))
+    await settle()
+
+    expect(workbench.reportId.value).toBe('r3')
+    expect(store.workbenchReportId).toBe('r3')
+    expect(localStorage.getItem(LAST_OPENED_REPORT_KEY)).toBe('r3')
+    expect(workbench.mockMode.value).toBe(false)
+    expect(workbench.loadError.value).toBe('')
+  })
+
+  it('旧打开在新报告就绪后失败：不得把当前报告切入离线演示', async () => {
+    const r2Report = defer<Report>()
+    vi.mocked(getReport).mockImplementation((rid: string) =>
+      rid === 'r2' ? r2Report.promise : Promise.resolve(reportPayload(rid)),
+    )
+
+    routeParams.reportId = 'r2'
+    await mountWorkbench()
+    routeParams.reportId = 'r3'
+    await settle()
+    const store = useAuditStore()
+    vi.mocked(loadMockData).mockClear()
+
+    r2Report.reject(Object.assign(new Error('HTTP 500'), { response: { status: 500 } }))
+    await settle()
+
+    expect(workbench.reportId.value).toBe('r3')
+    expect(store.workbenchReportId).toBe('r3')
+    expect(localStorage.getItem(LAST_OPENED_REPORT_KEY)).toBe('r3')
+    expect(workbench.mockMode.value).toBe(false)
+    expect(workbench.loadError.value).toBe('')
+    expect(loadMockData).not.toHaveBeenCalled()
+  })
+
   it('report 级 404 进入 catch：不写最近报告键、清除陈旧键、不保留上一份正文', async () => {
     routeParams.reportId = 'r1'
     await mountWorkbench()
@@ -631,6 +679,42 @@ describe('useAuditWorkbench 跨报告竞态（真实 store）', () => {
     expect(vi.mocked(getReport).mock.calls.map(([rid]) => rid)).not.toContain('r1')
     expect(vi.mocked(getReportContent).mock.calls.map(([rid]) => rid)).not.toContain('r1')
     expect(vi.mocked(getAllIssues).mock.calls.map(([rid]) => rid)).not.toContain('r1')
+  })
+
+  it('A、B 同时在审且 A 先完成：B 仍不可重复触发，并在 B 完成时刷新三类勾稽', async () => {
+    vi.mocked(triggerAudit).mockImplementation(async (rid: string) => ({ task_id: `task-${rid}` }))
+    const progressByTask = new Map<string, Deferred<{ status: string; stages?: { progress: number }[]; error?: string }>>()
+    vi.mocked(getTaskProgress).mockImplementation((taskId: string) => {
+      const progress = defer<{ status: string; stages?: { progress: number }[]; error?: string }>()
+      progressByTask.set(taskId, progress)
+      return progress.promise
+    })
+
+    routeParams.reportId = 'r1'
+    await mountWorkbench()
+    await workbench.startAudit()
+    routeParams.reportId = 'r2'
+    await settle()
+    await workbench.startAudit()
+    routeParams.reportId = 'r1'
+    await settle()
+
+    progressByTask.get('task-r1')!.resolve({ status: 'completed', stages: [{ progress: 1 }] })
+    await settle()
+    routeParams.reportId = 'r2'
+    await settle()
+
+    expect.soft(workbench.auditRunning.value).toBe(true)
+    vi.mocked(getReconciliationMatrix).mockClear()
+    vi.mocked(getUfaReconciliations).mockClear()
+
+    progressByTask.get('task-r2')!.resolve({ status: 'completed', stages: [{ progress: 1 }] })
+    await settle()
+
+    expect(workbench.auditRunning.value).toBe(false)
+    expect(getReconciliationMatrix).toHaveBeenCalledWith('r2')
+    expect(getUfaReconciliations).toHaveBeenCalledWith('r2', 'current')
+    expect(getUfaReconciliations).toHaveBeenCalledWith('r2', 'cross')
   })
 
   it('未解析报告 getReportContent 返回 409 时保留真实报告元信息，不坠入离线演示模式', async () => {
