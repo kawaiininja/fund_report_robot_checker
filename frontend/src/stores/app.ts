@@ -108,7 +108,10 @@ export const useAppStore = defineStore('app', () => {
     return res
   }
 
+  let initUserPromise: Promise<void> | null = null
+
   function logout() {
+    initUserPromise = null
     currentUser.value = null
     isLoggedIn.value = false
     auditingCount.value = 0
@@ -118,9 +121,13 @@ export const useAppStore = defineStore('app', () => {
 
   async function initUser() {
     const token = localStorage.getItem('access_token')
-    if (token && !currentUser.value) {
+    if (!token || currentUser.value) return
+    if (initUserPromise) return initUserPromise
+    let settled = false
+    const pending = (async () => {
       try {
         const data = await getCurrentUser()
+        if (initUserPromise !== pending) return
         currentUser.value = {
           id: data.id,
           username: data.username,
@@ -136,8 +143,17 @@ export const useAppStore = defineStore('app', () => {
         localStorage.removeItem('refresh_token')
         isLoggedIn.value = false
         auditingCount.value = 0
+      } finally {
+        settled = true
+        if (initUserPromise === pending) {
+          initUserPromise = null
+        }
       }
+    })()
+    if (!settled) {
+      initUserPromise = pending
     }
+    return pending
   }
 
   return {

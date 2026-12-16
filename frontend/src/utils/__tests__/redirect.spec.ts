@@ -12,6 +12,8 @@ describe('sanitizeInternalRedirect', () => {
     ['/%2e%2e//evil.com', '/dashboard'],
     ['/login?redirect=/audit/r1', '/dashboard'],
     ['/login/', '/dashboard'],
+    ['/LOGIN', '/dashboard'],
+    ['/Login/sub', '/dashboard'],
     [['/audit/r1', '/audit/r2'], '/dashboard'],
   ])('maps %j safely', (input, expected) => {
     expect(sanitizeInternalRedirect(input)).toBe(expected)

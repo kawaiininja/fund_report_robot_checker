@@ -8,7 +8,8 @@ export function sanitizeInternalRedirect(raw: unknown, fallback = '/dashboard'):
     const url = new URL(raw, base)
     if (url.origin !== base) return fallback
     if (!url.pathname.startsWith('/') || url.pathname.startsWith('//')) return fallback
-    if (url.pathname === '/login' || url.pathname.startsWith('/login/')) return fallback
+    const lowerPath = url.pathname.toLowerCase()
+    if (lowerPath === '/login' || lowerPath.startsWith('/login/')) return fallback
     return `${url.pathname}${url.search}${url.hash}`
   } catch {
     return fallback

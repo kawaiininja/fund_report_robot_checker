@@ -17,7 +17,7 @@ vi.mock('@/api/scanner', () => ({
 }))
 
 import { useAppStore } from '@/stores/app'
-import { login as mockLogin } from '@/api/auth'
+import { getCurrentUser as mockGetCurrentUser, login as mockLogin } from '@/api/auth'
 import { listReports as mockListReports } from '@/api/report'
 
 describe('useAppStore', () => {
@@ -136,5 +136,23 @@ describe('useAppStore', () => {
 
     expect(mockListReports).not.toHaveBeenCalled()
     expect(store.auditingCount).toBe(0)
+  })
+
+  it('concurrent initUser calls share one in-flight getCurrentUser request', async () => {
+    localStorage.setItem('access_token', 'valid-token')
+    let resolveUser!: (value: any) => void
+    vi.mocked(mockGetCurrentUser).mockImplementation(
+      () => new Promise((resolve) => { resolveUser = resolve }),
+    )
+    vi.mocked(mockListReports).mockResolvedValue({ total: 0, page: 1, pageSize: 1, items: [] })
+
+    const store = useAppStore()
+    const p1 = store.initUser()
+    const p2 = store.initUser()
+
+    expect(mockGetCurrentUser).toHaveBeenCalledTimes(1)
+    resolveUser({ id: '1', username: 'admin', display_name: 'Admin', role: 'admin' })
+    await Promise.all([p1, p2])
+    expect(store.currentUser?.role).toBe('admin')
   })
 })

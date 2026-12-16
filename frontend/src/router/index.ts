@@ -7,7 +7,9 @@ function isTokenExpired(token: string): boolean {
   try {
     const parts = token.split('.')
     if (parts.length !== 3) return true
-    const payload = JSON.parse(atob(parts[1]))
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/')
+    const padded = base64.padEnd(Math.ceil(base64.length / 4) * 4, '=')
+    const payload = JSON.parse(atob(padded))
     if (typeof payload.exp !== 'number') return true
     return payload.exp * 1000 < Date.now()
   } catch {
@@ -118,13 +120,13 @@ const router = createRouter({
 })
 
 // 路由守卫
-router.beforeEach((to, _from, next) => {
+router.beforeEach(async (to, _from, next) => {
   const token = localStorage.getItem('access_token')
 
   // 公开页面不需要登录
   if (to.meta.public) {
     // 已登录用户访问 /login 时跳转首页
-    if (to.path === '/login' && token && !isTokenExpired(token)) {
+    if ((to.name === 'Login' || to.path.toLowerCase() === '/login') && token && !isTokenExpired(token)) {
       next(sanitizeInternalRedirect(to.query.redirect))
       return
     }
@@ -152,9 +154,16 @@ router.beforeEach((to, _from, next) => {
     const ROLE_HIERARCHY: Record<string, number> = { admin: 4, rule_admin: 3, reviewer: 2, auditor: 1, fund_accountant: 1 }
     try {
       const appStore = useAppStore()
-      // 如果 initUser 尚未完成（currentUser 为 null），阻止导航
+      // 冷加载/刷新角色受保护页面时先等待 initUser 完成，避免 /admin <-> /login?redirect=/admin 死循环
       if (!appStore.currentUser) {
-        next({ path: '/login', query: { redirect: to.fullPath } })
+        await appStore.initUser()
+      }
+      if (!appStore.currentUser) {
+        if (localStorage.getItem('access_token')) {
+          next('/dashboard')
+        } else {
+          next({ path: '/login', query: { redirect: to.fullPath } })
+        }
         return
       }
       const userLevel = ROLE_HIERARCHY[appStore.currentUser.role] || 0
@@ -164,8 +173,12 @@ router.beforeEach((to, _from, next) => {
         return
       }
     } catch {
-      // store 未初始化时阻止导航
-      next({ path: '/login', query: { redirect: to.fullPath } })
+      // store 未初始化时：若仍有 token 则安全回退 /dashboard 防止与 /login 回跳成环
+      if (localStorage.getItem('access_token')) {
+        next('/dashboard')
+      } else {
+        next({ path: '/login', query: { redirect: to.fullPath } })
+      }
       return
     }
   }
