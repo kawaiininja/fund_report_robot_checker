@@ -193,7 +193,7 @@ TEST_PG_DATABASE_URL=postgresql://audit:***@localhost:5432/phase1b_acceptance \
 | FR-M17b | `dc96847` | `backend/app/services/text_quote_gate.py`（移除零引用 `QUOTE_REJECT_REASONS`）→ `backend/tests/test_phase1a_quote_gate.py:43` | `test_phase1a_quote_gate.py::{test_quote_reject_reasons_frozen_seven, test_external_quote_reject_reasons}` | YAGNI 清理测试期常量，7 项（BE-2 后扩展为 8 项写拒绝语义）仍受行为测试锁定 |
 | FR-M19 | `fa01e77` + `e12e82e` | `backend/app/services/extraction_pipeline.py:156-175, 415-445`（零 LLM 跳过 `persist_extracted_data`，简化 `if settings.SERVER_ZERO_LLM_MODE:`） | `test_phase1a_zero_llm_pipeline.py::{test_zero_llm_extraction_preserves_existing_extracted_rows, test_zero_llm_extraction_preserves_llm_extraction_artifacts, test_zero_llm_fresh_parse_preserves_llm_extraction_artifacts}` | 零 LLM 保留历史提取产物；标准模式空结果仍落库 |
 
-## 12. 复审后修复波与最终门禁回执（代码最终 HEAD：`db9f8f4`）
+## 12. 复审后修复波与最终门禁回执（代码最终 HEAD：`bea938b`）
 
 ### 12.1 本轮修复提交序列
 
@@ -205,17 +205,25 @@ TEST_PG_DATABASE_URL=postgresql://audit:***@localhost:5432/phase1b_acceptance \
 6. `2bc0004` `fix: persist terminal pipeline failures with monotonic task status and bounded retry`（BE-3 I7：新增迁移 `c7e3b9a1d402`、持久 `pipeline_error`/`pipeline_failed_at`、严格单调状态、租约内有限瞬时重试；真实 PG 验证通过）
 7. `6c596f4` `fix: rewrite task report_id Lua backfill using cjson and verify on real Redis`（BE-3 M6：实测 Redis 7.4.9 `cjson` 缺 `encode_empty_table_as_object` 后改用 `cjson.decode/encode` + `stages:[]` 保形 + `KEEPTTL`，消除 `"report_id": null` 重复键）
 8. `db9f8f4` `fix: paginate confirmed memory export with 24 KiB envelope guard`（BE-4 I8：`#13` 与 MCP 统一分页 `{items, total, next_cursor, truncated}`、`(updated_at, name)` 复合全序、24 KiB 守卫与 `MEMORY_ITEM_TOO_LARGE` 明确报错；实测当前库 N=2 原文 10,849 B HTTP / 10,828 B MCP、模拟 N=5 未分页 26,797 B HTTP / 26,776 B MCP 越限而首页 `truncated=true` 收敛为 21,526 B HTTP / 21,505 B MCP、单条 9,000 中文 27,302 B 触发 `MEMORY_ITEM_TOO_LARGE`）
+9. `376e298` `fix: close phase1b review findings I9-I13`
+10. `1d87412` `fix(frontend): prevent admin cold-load redirect loop and handle base64url jwt`
+11. `4ec8089` `fix(integration): enforce 24 KiB budget on external issue write results`
+12. `63e88bd` `fix(pipeline): unify early-return failure persistence and degrade redis progress writes`
+13. `4ac8a6a` `fix(integration): harden idempotency lifecycle, wire budgets, mcp errors, and task store`
+14. `fc0a2c0` `fix(workbench): isolate per-report audit progress and harden polling lifecycle`
+15. `bea938b` `fix: close phase1b review findings I14-I16`（P1B-I14 工作台 `task_id` 绑定会话主键、`/tasks/{id}/progress` Redis 命中/缺失双路径 `AuditSession` 终态对齐与写路径防读错覆盖；P1B-I15 启动恢复跳过已写 `pipeline_failed_at`/`pipeline_error` 的会话；P1B-I16 幂等重连重设 `idle_in_transaction_session_timeout = 0`、已完成会话绝不 `fail_task` 并以新事务收口 `done`）
 
-### 12.2 最终代码 HEAD（`db9f8f4`）全量自动化门禁结果
+### 12.2 最终代码 HEAD（`bea938b`）全量自动化门禁结果
 
 | 门禁 | 目标 / 范围 | 结果与退出码 | 说明 |
 | --- | --- | --- | --- |
-| Alembic 往返（`phase1b_acceptance`） | `upgrade head` → `downgrade a5c2d8e4f701` → `upgrade head`（`./.venv/bin/python -m alembic`） | **EXIT=0 / 0 / 0** | 覆盖迁移 `c7e3b9a1d402`；dev `auditdb` 未通过测试改动 |
-| 真实 PG 4 组门禁（`phase1b_acceptance`） | `pg_singleflight` + `pg_report_lease` + `pg_upload_validation` + `pg_pipeline_failure` | **`19 passed, 0 skipped, EXIT=0`** | 其中 `pg_singleflight` 含耐久回执 `docs/evidence/receipts/pg-singleflight-rerun.txt`（`2 passed, 0 skipped, EXIT=0`） |
-| 真实 Redis Lua EVAL（`audit-redis` 7.4.9） | `test_phase1b_redis_lua_backfill.py` | **`1 passed, 0 skipped, EXIT=0`** | 一次性键 `audit:task:test-lua-*` 测毕全清（`KEYS` 返回空） |
-| 后端全量双排除门禁 | `pytest -k "not test_reports_router_line_count_reduced and not test_detail_followup_without_marker_falls_through"` | **`2005 passed, 33 skipped, 2 deselected, EXIT=0`** | 33 skipped = 16 条基线跳过 + 17 条需 `TEST_PG_DATABASE_URL` 的 PG 用例（后者已在独立 PG 门禁 `0 skipped` 跑通） |
-| 前端全量单测 | `npx vitest run` | **`46 files / 467 passed, EXIT=0`** | Wave 0 对 `AGENTS.md` 债 #8 与轮询竞态回归全绿 |
-| 前端类型检查与构建 | `npm run build`（`vue-tsc -b && vite build`） | **`EXIT=0`（built in 438ms）** | `AGENTS.md` 债 #8 已验证关闭 |
+| Alembic 往返（`phase1b_acceptance`） | `upgrade head` → `downgrade a5c2d8e4f701` → `upgrade head`（`./.venv/bin/python -m alembic`） | **EXIT=0 / 0 / 0** | 上次实跑于 `db9f8f4`（及 `376e298` 工作树阶段）；`bea938b` 本轮未重跑真实 PG/Redis 专项 |
+| 真实 PG 4 组门禁（`phase1b_acceptance`） | `pg_singleflight` + `pg_report_lease` + `pg_upload_validation` + `pg_pipeline_failure` | **`19 passed, 0 skipped, EXIT=0`** | 上次实跑于 `db9f8f4`（及 `376e298` 工作树阶段）；`bea938b` 本轮未重跑真实 PG/Redis 专项；`pg_singleflight` 含耐久回执 `docs/evidence/receipts/pg-singleflight-rerun.txt` |
+| 真实 Redis Lua EVAL（`audit-redis` 7.4.9） | `test_phase1b_redis_lua_backfill.py` | **`1 passed, 0 skipped, EXIT=0`** | 上次实跑于 `db9f8f4`（及 `376e298` 工作树阶段）；`bea938b` 本轮未重跑真实 PG/Redis 专项 |
+| 后端全量双排除门禁 | `pytest -k "not test_reports_router_line_count_reduced and not test_detail_followup_without_marker_falls_through"` | **`2029 passed, 33 skipped, 2 deselected, EXIT=0`** | 在 `bea938b` 等价代码树上启动 `audit-postgres`/`audit-redis` 实跑，跑完已恢复 `Exited`；33 skipped = 16 条基线跳过 + 17 条需 `TEST_PG_DATABASE_URL` 的 PG 用例 |
+| 无 PG/Redis 定向回归 | `test_phase1b_{tasks,pipeline_failure,report_lease_mutex,upload_audit}` + `test_resume_pending_extractions` + `test_persist_pipeline_issues` + `test_phase1a_integration_audit` | **`119 passed, EXIT=0`** | `audit-postgres`/`audit-redis` 停止状态实跑，覆盖 I14–I16 新增 6 条回归 |
+| 前端全量单测 | `npx vitest run` | **`46 files / 484 passed, EXIT=0`** | Wave 0 对 `AGENTS.md` 债 #8 与轮询竞态回归全绿 |
+| 前端类型检查与构建 | `npm run build`（`vue-tsc -b && vite build`） | **`EXIT=0`（built in 479ms）** | `AGENTS.md` 债 #8 已验证关闭 |
 
 ### 12.3 明确延期与本次范围外项（不隐匿）
 
