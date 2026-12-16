@@ -608,14 +608,14 @@ async def trigger_audit(
     lease = integration_idempotency.acquire_execution_lease(str(r.id), bind=db.get_bind())
     handed_off = False
     try:
-        task_id = str(uuid.uuid4())
-
         r.status = "审核中"
         session = AuditSession(
             report_id=r.id,
             operator=current_user.id,
         )
         db.add(session)
+        db.flush()
+        task_id = str(session.id)
         integration_idempotency.close_pending_idempotency_for_report(db, r.id)
 
         log_action(db, user_id=current_user.id, action="trigger_audit", target_type="report",
@@ -623,12 +623,13 @@ async def trigger_audit(
 
         db.commit()
         db.refresh(session)
+        task_id = str(session.id)
 
         audit_body = body or AuditRequest()
         if background_tasks:
             background_tasks.add_task(
                 integration_idempotency.run_with_report_lease, lease, run_audit_pipeline,
-                task_id, report_id, str(session.id),
+                task_id, report_id, task_id,
                 audit_body.force_rerun, audit_body.rule_scope, audit_body.llm_review,
             )
             handed_off = True
@@ -639,7 +640,7 @@ async def trigger_audit(
     return {
         "task_id": task_id,
         "report_id": str(r.id),
-        "session_id": str(session.id),
+        "session_id": task_id,
         "status": "pending",
         "created_at": datetime.now(timezone.utc).isoformat(),
     }

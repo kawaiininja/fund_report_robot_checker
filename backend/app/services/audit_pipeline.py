@@ -1130,14 +1130,15 @@ async def _run_scheduled_audit(
         integration_idempotency.record_session_pipeline_failure(
             session_id or task_id, str(exc),
         )
-        try:
-            from ..routers.tasks import fail_task
+        if not integration_idempotency.is_session_completed(session_id or task_id):
+            try:
+                from ..routers.tasks import fail_task
 
-            fail_task(task_id, str(exc))
-        except Exception:  # noqa: BLE001 — Redis 故障仅告警
-            logger.warning(
-                "[Pipeline] 后台任务失败状态写入 Redis 失败 task_id=%s", task_id, exc_info=True,
-            )
+                fail_task(task_id, str(exc))
+            except Exception:  # noqa: BLE001 — Redis 故障仅告警
+                logger.warning(
+                    "[Pipeline] 后台任务失败状态写入 Redis 失败 task_id=%s", task_id, exc_info=True,
+                )
     finally:
         if lease is not None:
             lease.release()

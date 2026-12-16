@@ -72,6 +72,64 @@ def _truncate_pipeline_error(message: str | None) -> str:
     return text_val[:_MAX_PIPELINE_ERROR_CHARS] if text_val else "审核流水线执行失败"
 
 
+def _safe_rollback(db: Session) -> None:
+    try:
+        db.rollback()
+    except Exception:
+        pass
+
+
+def _disable_idle_in_transaction_timeout(lock_db: Session) -> None:
+    bind = None
+    if hasattr(lock_db, "get_bind"):
+        try:
+            bind = lock_db.get_bind()
+        except Exception:
+            bind = getattr(lock_db, "bind", None)
+    else:
+        bind = getattr(lock_db, "bind", None)
+    if bind is not None and bind.dialect.name == "postgresql":
+        # 只禁用本锁事务的 idle timeout；连接死亡仍由 PG 自动释放行锁。
+        lock_db.execute(text("SET LOCAL idle_in_transaction_session_timeout = 0"))
+
+
+def is_session_completed(task_id: str | uuid.UUID | None) -> bool:
+    if task_id is None:
+        return False
+    try:
+        tid = uuid.UUID(str(task_id))
+    except (ValueError, TypeError, AttributeError):
+        return False
+    db = SessionLocal()
+    try:
+        session = db.get(AuditSession, tid)
+        return session is not None and session.completed_at is not None
+    except Exception:
+        logger.warning(
+            "[Idempotency] 查询会话完成状态失败 task_id=%s", tid, exc_info=True,
+        )
+        return False
+    finally:
+        db.close()
+
+
+def _apply_final_dispatch_state(
+    db: Session,
+    record_pk: Any,
+    report_uuid: uuid.UUID,
+    task_uuid: uuid.UUID,
+) -> None:
+    fresh_report = db.get(Report, report_uuid)
+    fresh_session = db.get(AuditSession, task_uuid)
+    record = db.get(IntegrationUploadIdempotency, record_pk)
+    if record is not None:
+        completed = (fresh_session is not None and fresh_session.completed_at is not None) or (
+            fresh_report is not None and fresh_report.status not in ACTIVE_PIPELINE_STATUSES
+        )
+        record.dispatch_state = "done" if completed else "pending"
+        db.commit()
+
+
 def record_session_pipeline_failure(
     task_id: str | uuid.UUID | None,
     error_message: str | None,
@@ -432,11 +490,34 @@ def _consume_pipeline_exception(
             )
             if record is not None:
                 resolved_task_id = str(record.task_id)
+        if resolved_task_id is not None:
+            try:
+                tid = uuid.UUID(str(resolved_task_id))
+            except (ValueError, TypeError, AttributeError):
+                tid = None
+            if tid is not None:
+                session_row = db.get(AuditSession, tid)
+                if session_row is not None and session_row.completed_at is not None:
+                    (
+                        db.query(IntegrationUploadIdempotency)
+                        .filter(
+                            IntegrationUploadIdempotency.task_id == tid,
+                            IntegrationUploadIdempotency.dispatch_state == "pending",
+                        )
+                        .update({"dispatch_state": "done"}, synchronize_session=False)
+                    )
+                    db.commit()
+                    logger.warning(
+                        "[Idempotency] 会话已完成，忽略后续锁/收口异常并收口幂等状态 report_id=%s task_id=%s",
+                        report_id, resolved_task_id,
+                    )
+                    return
         report = db.get(Report, rid)
         if report is not None and report.status == "审核中":
             report.status = "待审核"
             db.commit()
     except Exception:
+        _safe_rollback(db)
         logger.warning(
             "[Idempotency] 失败态回滚报告状态失败 report_id=%s", report_id, exc_info=True,
         )
@@ -556,9 +637,7 @@ async def claim_and_run_idempotent_pipeline(
             lease = try_acquire_report_lease(report_id, bind=lock_db.get_bind())
             if lease is None:
                 return "busy"
-            if lock_db.bind is not None and lock_db.bind.dialect.name == "postgresql":
-                # 只禁用本锁事务的 idle timeout；连接死亡仍由 PG 自动释放行锁。
-                lock_db.execute(text("SET LOCAL idle_in_transaction_session_timeout = 0"))
+            _disable_idle_in_transaction_timeout(lock_db)
             record = (
                 lock_db.query(IntegrationUploadIdempotency)
                 .filter(
@@ -622,12 +701,10 @@ async def claim_and_run_idempotent_pipeline(
                             "[Idempotency] lock_db 重试刷新连接失效，正在重连 report_id=%s",
                             report_id, exc_info=True,
                         )
-                        try:
-                            lock_db.rollback()
-                        except Exception:
-                            pass
+                        _safe_rollback(lock_db)
                         lock_db.close()
                         lock_db = SessionLocal()
+                        _disable_idle_in_transaction_timeout(lock_db)
                         record = (
                             lock_db.query(IntegrationUploadIdempotency)
                             .filter(IntegrationUploadIdempotency.id == record_pk)
@@ -684,7 +761,8 @@ async def claim_and_run_idempotent_pipeline(
                     err_msg = _truncate_pipeline_error(str(exc))
                     lock_db.expire_all()
                     session_row = lock_db.get(AuditSession, task_uuid)
-                    if session_row is not None and session_row.completed_at is None:
+                    session_completed = session_row is not None and session_row.completed_at is not None
+                    if session_row is not None and not session_completed:
                         if session_row.pipeline_failed_at is None:
                             session_row.pipeline_failed_at = datetime.now(timezone.utc)
                         if not session_row.pipeline_error:
@@ -693,32 +771,41 @@ async def claim_and_run_idempotent_pipeline(
                     if record_row is not None:
                         record_row.dispatch_state = "done"
                     lock_db.commit()
-                    from ..routers.tasks import fail_task
+                    if not session_completed:
+                        from ..routers.tasks import fail_task
 
-                    try:
-                        fail_task(str(task_uuid), err_msg)
-                    except Exception:
-                        logger.warning(
-                            "[Idempotency] 失败状态写入 Redis 失败 task_id=%s", task_uuid, exc_info=True,
-                        )
+                        try:
+                            fail_task(str(task_uuid), err_msg)
+                        except Exception:
+                            logger.warning(
+                                "[Idempotency] 失败状态写入 Redis 失败 task_id=%s", task_uuid, exc_info=True,
+                            )
                     return "ran"
 
-            lock_db.expire_all()
-            fresh_report = lock_db.get(Report, report_uuid)
-            record = lock_db.get(IntegrationUploadIdempotency, record_pk)
-            if record is not None:
-                record.dispatch_state = (
-                    "done" if fresh_report and fresh_report.status not in ACTIVE_PIPELINE_STATUSES else "pending"
+            try:
+                lock_db.expire_all()
+                _apply_final_dispatch_state(lock_db, record_pk, report_uuid, task_uuid)
+            except OperationalError as finalize_exc:
+                if _lock_not_available(finalize_exc):
+                    raise
+                logger.warning(
+                    "[Idempotency] 锁会话收口提交失败，改用新事务确认终态 report_id=%s",
+                    report_id, exc_info=True,
                 )
-                lock_db.commit()
+                _safe_rollback(lock_db)
+                finalize_db = SessionLocal()
+                try:
+                    _apply_final_dispatch_state(finalize_db, record_pk, report_uuid, task_uuid)
+                finally:
+                    finalize_db.close()
             return "ran"
         except OperationalError as exc:
-            lock_db.rollback()
+            _safe_rollback(lock_db)
             if _lock_not_available(exc):
                 return "busy"
             raise
         except BaseException:
-            lock_db.rollback()  # 连接/进程异常退出时由 DB 自动等价回滚并释放行锁。
+            _safe_rollback(lock_db)  # 连接/进程异常退出时由 DB 自动等价回滚并释放行锁。
             raise
         finally:
             try:

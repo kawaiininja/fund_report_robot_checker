@@ -459,3 +459,240 @@ async def test_claim_retry_reconnects_dropped_lock_db(db, api_key_client, isolat
     assert reopened["n"] >= 1
     db.expire_all()
     assert db.get(IntegrationUploadIdempotency, rec.id).dispatch_state == "done"
+
+
+async def test_resume_interrupted_pipelines_skips_permanently_failed_sessions_and_keeps_unfailed(
+    db, api_key_client, isolated_env, monkeypatch,
+):
+    """P1B-I15：启动恢复必须跳过最新会话已写 pipeline_failed_at 的报告，同时保留未失败报告重投。"""
+    import app.core.database as core_db
+
+    monkeypatch.setattr(core_db, "SessionLocal", _TestingSessionLocal)
+    user = api_key_client.user
+    t0 = datetime(2026, 12, 16, 8, 0, 0, tzinfo=timezone.utc)
+
+    # (a) 待审核 + 最新会话已永久失败 → 跳过
+    rep_a = seed_report(db, seed_fund(db, code=uuid.uuid4().hex[:6]), status="待审核")
+    db.add(AuditSession(
+        report_id=rep_a.id, operator=user.id, started_at=t0,
+        pipeline_failed_at=t0 + timedelta(seconds=1), pipeline_error="missing file",
+    ))
+
+    # (b) 待提取 + 最新会话已永久失败 → 跳过
+    rep_b = seed_report(db, seed_fund(db, code=uuid.uuid4().hex[:6]), status="待提取")
+    db.add(AuditSession(
+        report_id=rep_b.id, operator=user.id, started_at=t0,
+        pipeline_failed_at=t0 + timedelta(seconds=1), pipeline_error="extract boom",
+    ))
+
+    # (c) 待提取 + 无会话（从未失败）→ 恢复提取
+    rep_c = seed_report(db, seed_fund(db, code=uuid.uuid4().hex[:6]), status="待提取")
+
+    # (d) 审核中 + 旧会话失败 + 新会话未失败 → 按新会话恢复审核
+    rep_d = seed_report(db, seed_fund(db, code=uuid.uuid4().hex[:6]), status="审核中")
+    old_failed = AuditSession(
+        report_id=rep_d.id, operator=user.id, started_at=t0,
+        pipeline_failed_at=t0 + timedelta(seconds=1), pipeline_error="old failure",
+    )
+    new_active = AuditSession(
+        report_id=rep_d.id, operator=user.id, started_at=t0 + timedelta(seconds=10),
+    )
+    db.add_all([old_failed, new_active])
+    db.commit()
+
+    extract_calls = []
+    audit_calls = []
+
+    async def fake_extract(task_id, report_id):
+        extract_calls.append((task_id, report_id))
+
+    async def fake_audit(task_id, report_id, session_id, **kwargs):
+        audit_calls.append((task_id, report_id, session_id, kwargs))
+
+    monkeypatch.setattr(extraction_pipeline, "run_extraction_pipeline", fake_extract)
+    monkeypatch.setattr(extraction_pipeline, "run_audit_pipeline", fake_audit)
+    monkeypatch.setattr(extraction_pipeline, "init_task", lambda *a, **k: None)
+
+    before = set(integration_idempotency._BACKGROUND_TASKS)
+    resumed = await extraction_pipeline.resume_interrupted_pipelines()
+    new_tasks = set(integration_idempotency._BACKGROUND_TASKS) - before
+    if new_tasks:
+        await asyncio.gather(*new_tasks)
+
+    assert resumed == {"extract": 1, "audit": 1}
+    assert [r for _, r in extract_calls] == [str(rep_c.id)]
+    assert [(r, s) for _, r, s, _ in audit_calls] == [(str(rep_d.id), str(new_active.id))]
+
+
+async def test_claim_retry_reconnect_reapplies_idle_in_transaction_timeout_on_postgresql(
+    db, api_key_client, isolated_env, monkeypatch,
+):
+    """P1B-I16：PG 模式下重连新开 lock_db 必须在 FOR UPDATE 前重设 idle_in_transaction_session_timeout。"""
+    monkeypatch.setattr(integration_idempotency, "_TRANSIENT_RETRY_BACKOFF_SECONDS", (0.0,))
+    report, session, rec = _seed_idempotent(db, api_key_client.user, status="待提取")
+
+    session_logs: list[list[str]] = []
+
+    class _PgBindProxy:
+        def __init__(self, real_bind):
+            self._real_bind = real_bind
+            self.dialect = type("Dialect", (), {"name": "postgresql"})()
+
+        def __getattr__(self, name):
+            return getattr(self._real_bind, name)
+
+    class _QueryProxy:
+        def __init__(self, real_query, events: list[str]):
+            self._real_query = real_query
+            self._events = events
+
+        def filter(self, *args, **kwargs):
+            return _QueryProxy(self._real_query.filter(*args, **kwargs), self._events)
+
+        def order_by(self, *args, **kwargs):
+            return _QueryProxy(self._real_query.order_by(*args, **kwargs), self._events)
+
+        def with_for_update(self, *args, **kwargs):
+            self._events.append("FOR_UPDATE")
+            return _QueryProxy(self._real_query.with_for_update(*args, **kwargs), self._events)
+
+        def __getattr__(self, name):
+            return getattr(self._real_query, name)
+
+    class _PgSessionProxy:
+        def __init__(self, real_session, *, fail_first_expire: bool):
+            self._real = real_session
+            self._fail_first_expire = fail_first_expire
+            self._expired_calls = 0
+            self.events: list[str] = []
+            session_logs.append(self.events)
+
+        @property
+        def bind(self):
+            return _PgBindProxy(self._real.bind)
+
+        def get_bind(self):
+            return _PgBindProxy(self._real.get_bind())
+
+        def execute(self, statement, *args, **kwargs):
+            if "SET LOCAL idle_in_transaction_session_timeout = 0" in str(statement):
+                self.events.append("SET_LOCAL_IDLE")
+                return None
+            return self._real.execute(statement, *args, **kwargs)
+
+        def query(self, *entities, **kwargs):
+            return _QueryProxy(self._real.query(*entities, **kwargs), self.events)
+
+        def expire_all(self):
+            self._expired_calls += 1
+            if self._fail_first_expire and self._expired_calls == 1:
+                raise OperationalError("ROLLBACK", {}, Exception("connection closed"))
+            return self._real.expire_all()
+
+        def __getattr__(self, name):
+            return getattr(self._real, name)
+
+    created = iter([
+        _PgSessionProxy(_TestingSessionLocal(), fail_first_expire=True),
+        _PgSessionProxy(_TestingSessionLocal(), fail_first_expire=False),
+    ])
+    monkeypatch.setattr(
+        integration_idempotency,
+        "SessionLocal",
+        lambda: next(created, _TestingSessionLocal()),
+    )
+    monkeypatch.setattr(
+        integration_idempotency,
+        "try_acquire_report_lease",
+        lambda rid, *, bind: integration_idempotency.ReportLease(str(rid)),
+    )
+
+    attempts = {"n": 0}
+
+    async def transient_then_done(**kwargs):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise OperationalError("SELECT", {}, Exception("transient deadlock"))
+        with _TestingSessionLocal() as ok_db:
+            ok_db.get(Report, report.id).status = "待复核"
+            ok_db.get(AuditSession, session.id).completed_at = datetime.now(timezone.utc)
+            ok_db.commit()
+
+    monkeypatch.setattr(integration_idempotency, "_execute_claimed_pipeline", transient_then_done)
+
+    assert await integration_idempotency.claim_and_run_idempotent_pipeline(str(report.id)) == "ran"
+    assert attempts["n"] == 2
+    assert len(session_logs) >= 2
+    for idx in (0, 1):
+        assert "SET_LOCAL_IDLE" in session_logs[idx]
+        assert "FOR_UPDATE" in session_logs[idx]
+        assert session_logs[idx].index("SET_LOCAL_IDLE") < session_logs[idx].index("FOR_UPDATE")
+    db.expire_all()
+    assert db.get(IntegrationUploadIdempotency, rec.id).dispatch_state == "done"
+
+
+async def test_completed_session_never_calls_fail_task_and_marks_idempotency_done_on_lock_db_commit_error(
+    db, api_key_client, isolated_env, monkeypatch,
+):
+    """P1B-I16：会话已写 completed_at 后锁会话提交失败，不得调用 fail_task，且须用新事务收口幂等 done。"""
+    fail_calls = []
+    monkeypatch.setattr(
+        task_store, "fail_task", lambda tid, err, **kw: fail_calls.append((tid, err)),
+    )
+
+    # (a) claim_and_run_idempotent_pipeline 在流水线成功落库后，原 lock_db.commit() 抛 OperationalError
+    report_a, session_a, rec_a = _seed_idempotent(db, api_key_client.user, status="待提取")
+    first_lock_db = _TestingSessionLocal()
+    orig_commit = first_lock_db.commit
+
+    def commit_timeout():
+        raise OperationalError(
+            "COMMIT", {}, Exception("terminating connection due to idle-in-transaction timeout"),
+        )
+
+    first_lock_db.commit = commit_timeout
+    sessions = iter([first_lock_db, _TestingSessionLocal()])
+    monkeypatch.setattr(
+        integration_idempotency, "SessionLocal", lambda: next(sessions, _TestingSessionLocal()),
+    )
+
+    async def pipeline_succeeds(**kwargs):
+        with _TestingSessionLocal() as ok_db:
+            ok_db.get(Report, report_a.id).status = "待复核"
+            ok_db.get(AuditSession, session_a.id).completed_at = datetime.now(timezone.utc)
+            ok_db.commit()
+        isolated_env[str(session_a.id)] = {
+            "task_id": str(session_a.id),
+            "report_id": str(report_a.id),
+            "status": "completed",
+            "current_stage": "done",
+            "stages": [],
+            "issues_found": 0,
+            "error": None,
+        }
+
+    monkeypatch.setattr(integration_idempotency, "_execute_claimed_pipeline", pipeline_succeeds)
+    outcome = await integration_idempotency.claim_and_run_idempotent_pipeline(str(report_a.id))
+    assert outcome == "ran"
+    assert fail_calls == []
+    assert isolated_env[str(session_a.id)]["status"] == "completed"
+    db.expire_all()
+    assert db.get(IntegrationUploadIdempotency, rec_a.id).dispatch_state == "done"
+    assert db.get(AuditSession, session_a.id).pipeline_failed_at is None
+    first_lock_db.commit = orig_commit
+
+    # (b) 直接触发 _consume_pipeline_exception 时，已完成会话不写 fail_task、不回滚报告、幂等收口 done
+    monkeypatch.setattr(integration_idempotency, "SessionLocal", _TestingSessionLocal)
+    report_b, session_b, rec_b = _seed_idempotent(db, api_key_client.user, status="待复核")
+    session_b.completed_at = datetime.now(timezone.utc)
+    db.commit()
+
+    integration_idempotency._consume_pipeline_exception(
+        str(report_b.id),
+        OperationalError("COMMIT", {}, Exception("connection died after completion")),
+    )
+    assert fail_calls == []
+    db.expire_all()
+    assert db.get(Report, report_b.id).status == "待复核"
+    assert db.get(IntegrationUploadIdempotency, rec_b.id).dispatch_state == "done"
+    assert db.get(AuditSession, session_b.id).pipeline_failed_at is None

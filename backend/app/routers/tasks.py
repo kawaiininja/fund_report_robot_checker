@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import json
 import logging
+import uuid
 from typing import Optional
 
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 
 from ..core.config import settings
+from ..core.data_access import require_report_access
 from ..core.database import get_db
 from ..core.redis_client import get_redis
 from ..core.security import get_current_user
@@ -63,9 +65,26 @@ return 1
 _BACKFILL_KEY_MISSING = -1
 _BACKFILL_CORRUPT = -2
 
+_DB_COMPLETED_STATUSES = frozenset({"待复核", "已完成", "审核完成"})
+_DB_RUNNING_STATUSES = frozenset({"待提取", "审核中"})
+_MAX_TASK_ERROR_CHARS = 4000
+
 
 def _key(task_id: str) -> str:
     return f"{_KEY_PREFIX}{task_id}"
+
+
+def _bound_task_error(error: Optional[str]) -> Optional[str]:
+    text_val = (error or "").strip()
+    return text_val[:_MAX_TASK_ERROR_CHARS] if text_val else None
+
+
+def _audit_session_by_task_id(db: Session, task_id: str) -> Optional[AuditSession]:
+    try:
+        session_uuid = uuid.UUID(str(task_id))
+    except (ValueError, TypeError, AttributeError):
+        return None
+    return db.query(AuditSession).filter(AuditSession.id == session_uuid).first()
 
 
 def _empty_task(task_id: str) -> dict:
@@ -79,11 +98,13 @@ def _empty_task(task_id: str) -> dict:
     }
 
 
-def _load(task_id: str) -> Optional[dict]:
+def _read_task(task_id: str, *, raise_on_error: bool) -> Optional[dict]:
     try:
         raw = get_redis().get(_key(task_id))
     except Exception as e:  # noqa: BLE001
         logger.warning("Redis 读取任务失败 task_id=%s err=%s", task_id, e)
+        if raise_on_error:
+            raise
         return None
     if not raw:
         return None
@@ -96,6 +117,19 @@ def _load(task_id: str) -> Optional[dict]:
         logger.warning("任务数据格式非法（非 JSON 对象）task_id=%s", task_id)
         return None
     return parsed
+
+
+def _load(task_id: str) -> Optional[dict]:
+    return _read_task(task_id, raise_on_error=False)
+
+
+_DEFAULT_LOAD = _load
+
+
+def _load_for_write(task_id: str) -> Optional[dict]:
+    if _load is not _DEFAULT_LOAD:
+        return _load(task_id)
+    return _read_task(task_id, raise_on_error=True)
 
 
 def _save(task_id: str, data: dict) -> None:
@@ -113,20 +147,75 @@ def _save(task_id: str, data: dict) -> None:
 @router.get("/tasks/{task_id}/progress")
 async def get_progress(
     task_id: str,
+    db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """轮询审核任务进度"""
+    """轮询审核任务进度（Redis 优先，支持 AuditSession 持久终态校准与降级）。"""
     task = _load(task_id)
-    if not task:
+    session = _audit_session_by_task_id(db, task_id)
+    report_id = (
+        (task.get("report_id") if task else None)
+        or (str(session.report_id) if session is not None else None)
+    )
+    report = (
+        require_report_access(db, current_user, report_id)
+        if report_id
+        else None
+    )
+
+    if task:
+        result = dict(task)
+        if report_id and not result.get("report_id"):
+            result["report_id"] = str(report_id)
+        if session is not None and session.completed_at is not None:
+            result["status"] = "completed"
+            result["current_stage"] = "done"
+            result["error"] = None
+            return result
+        if (
+            session is not None
+            and session.completed_at is None
+            and (session.pipeline_failed_at is not None or session.pipeline_error)
+        ):
+            result["status"] = "failed"
+            result["error"] = _bound_task_error(
+                session.pipeline_error or result.get("error") or "审核流水线执行失败"
+            )
+            return result
+        return result
+
+    if session is not None:
+        error: str | None = None
+        current_stage: str | None = None
+        if session.completed_at is not None:
+            status_val, current_stage = "completed", "done"
+        elif session.pipeline_failed_at is not None or session.pipeline_error:
+            status_val = "failed"
+            error = _bound_task_error(session.pipeline_error or "审核流水线执行失败")
+        elif report is not None and report.status in _DB_COMPLETED_STATUSES:
+            status_val, current_stage = "completed", "done"
+        elif report is not None and report.status in _DB_RUNNING_STATUSES:
+            status_val = "running"
+        else:
+            status_val = "pending"
         return {
-            "task_id": task_id,
-            "status": "pending",
-            "current_stage": None,
+            "task_id": str(session.id),
+            "report_id": str(session.report_id),
+            "status": status_val,
+            "current_stage": current_stage,
             "stages": [],
             "issues_found": 0,
-            "error": None,
+            "error": error,
         }
-    return task
+
+    return {
+        "task_id": task_id,
+        "status": "pending",
+        "current_stage": None,
+        "stages": [],
+        "issues_found": 0,
+        "error": None,
+    }
 
 
 @router.get("/tasks/pipeline")
@@ -215,7 +304,7 @@ def init_task(task_id: str, *, report_id: str | None = None) -> dict:
                 data["report_id"] = report_id
                 return data
             return existing
-    existing = _load(task_id)
+    existing = _load_for_write(task_id)
     if existing is not None:
         return existing
     data = _empty_task(task_id)
@@ -245,7 +334,10 @@ def update_task_progress(
         report_id: 可选归属；Redis 键被淘汰后由 ``_empty_task()`` 重建时补写，
             已有归属保持不动
     """
-    data = _load(task_id) or _empty_task(task_id)
+    existing = _load_for_write(task_id)
+    if existing is not None and existing.get("status") in ("completed", "failed"):
+        return
+    data = existing or _empty_task(task_id)
     if report_id and not data.get("report_id"):
         data["report_id"] = report_id
     data["status"] = "running"
@@ -279,7 +371,7 @@ def complete_task(
     task_id: str, issues_found: int = 0, *, report_id: str | None = None
 ):
     """标记任务完成"""
-    data = _load(task_id) or _empty_task(task_id)
+    data = _load_for_write(task_id) or _empty_task(task_id)
     if report_id and not data.get("report_id"):
         data["report_id"] = report_id
     data["status"] = "completed"
@@ -290,7 +382,9 @@ def complete_task(
 
 def fail_task(task_id: str, error: str, *, report_id: str | None = None):
     """标记任务失败（如果条目不存在会先创建，避免静默失效）"""
-    data = _load(task_id) or _empty_task(task_id)
+    data = _load_for_write(task_id) or _empty_task(task_id)
+    if data.get("status") == "completed":
+        return
     if report_id and not data.get("report_id"):
         data["report_id"] = report_id
     data["status"] = "failed"

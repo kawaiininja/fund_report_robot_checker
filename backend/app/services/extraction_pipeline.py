@@ -221,14 +221,28 @@ async def resume_interrupted_pipelines() -> dict[str, int]:
         if report_ids:
             # 三态报告全部取最新会话（修正旧码只查 pending_audit 的范围）；
             # 活跃会话优先 + 确定性 tie-breaker（started_at 是事务时间戳）。
-            for report_id, session_id in (
-                db.query(AuditSession.report_id, AuditSession.id)
+            for row in (
+                db.query(
+                    AuditSession.report_id,
+                    AuditSession.id,
+                    AuditSession.pipeline_failed_at,
+                    AuditSession.pipeline_error,
+                )
                 .filter(AuditSession.report_id.in_(report_ids))
                 .order_by(*integration_idempotency.latest_session_ordering())
                 .all()
             ):
+                report_id = row[0]
+                session_id = row[1]
+                pipeline_failed_at = row[2] if len(row) > 2 else None
+                pipeline_error = row[3] if len(row) > 3 else None
                 latest_session_by_report.setdefault(
-                    report_id, SimpleNamespace(id=session_id)
+                    report_id,
+                    SimpleNamespace(
+                        id=session_id,
+                        pipeline_failed_at=pipeline_failed_at,
+                        pipeline_error=pipeline_error,
+                    ),
                 )
             for record in (
                 db.query(IntegrationUploadIdempotency)
@@ -244,18 +258,29 @@ async def resume_interrupted_pipelines() -> dict[str, int]:
     audit_count = 0
     for report_id, status in rows:
         rid = str(report_id)
-        if status in ("待提取", "待审核"):
-            extract_count += 1
-        else:
-            audit_count += 1
-
         record = idempotency_by_report.get(report_id)
         latest_session = latest_session_by_report.get(report_id)
+        if (
+            latest_session is not None
+            and (latest_session.pipeline_failed_at is not None or latest_session.pipeline_error)
+        ):
+            logger.info(
+                "[Resume] 跳过已持久失败会话 report_id=%s session_id=%s",
+                rid,
+                latest_session.id,
+            )
+            continue
+
         if record is not None and _idempotency_owns_active_session(record, latest_session):
             # 幂等拥有的报告（pending/done、scheduled/busy）都不进旧随机 task_id 分支。
             if record.dispatch_state == "pending":
+                if status in ("待提取", "待审核"):
+                    extract_count += 1
+                else:
+                    audit_count += 1
                 integration_idempotency.schedule_idempotent_pipeline(rid)
         elif status in ("待提取", "待审核"):
+            extract_count += 1
             task_id = str(uuid.uuid4())
             _safe_init_task(task_id, report_id=rid)
             integration_idempotency.spawn_report_pipeline(
@@ -264,6 +289,7 @@ async def resume_interrupted_pipelines() -> dict[str, int]:
                 task_id=task_id,
             )
         else:
+            audit_count += 1
             if latest_session is not None:
                 task_id = str(latest_session.id)
                 _safe_init_task(task_id, report_id=rid)
