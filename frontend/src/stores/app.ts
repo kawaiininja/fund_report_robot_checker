@@ -124,7 +124,8 @@ export const useAppStore = defineStore('app', () => {
     if (!token || currentUser.value) return
     if (initUserPromise) return initUserPromise
     let settled = false
-    const pending = (async () => {
+    let pending: Promise<void> | null = null
+    pending = (async () => {
       try {
         const data = await getCurrentUser()
         if (initUserPromise !== pending) return

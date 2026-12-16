@@ -260,6 +260,8 @@ export function useAuditWorkbench() {
   )
 
   onUnmounted(() => {
+    reportOpenSeq += 1
+    inFlightReportOpenSeq = 0
     auditStore.setRobotPanelIssueStats(null)
     selectIssueSeq += 1
     clearIssueHighlights(contentRef.value)
@@ -515,7 +517,9 @@ export function useAuditWorkbench() {
       Boolean(auditStore.auditRunningByReport[reportId.value]) &&
       !auditOutcome.value,
   )
-  const auditProgress = computed(() => (auditRunning.value ? auditStore.auditProgress : 0))
+  const auditProgress = computed(() =>
+    auditRunning.value ? (auditStore.auditProgressByReport?.[reportId.value] ?? auditStore.auditProgress) : 0,
+  )
   const auditError = computed(() =>
     auditOutcome.value?.status === 'failed' ? auditOutcome.value.error : null,
   )
@@ -527,8 +531,7 @@ export function useAuditWorkbench() {
         rid === previousRid &&
         rid !== '' &&
         outcome?.status === 'completed' &&
-        outcome !== previousOutcome &&
-        !auditStore.error
+        outcome !== previousOutcome
       ) {
         const openSeq = reportOpenSeq
         await loadReconciliationData(rid, () => openSeq === reportOpenSeq)
@@ -541,6 +544,9 @@ export function useAuditWorkbench() {
     // 新报告打开即作废旧选择，并清掉上一份报告的正文/问题/勾稽结果，避免旧数据挂在新报告下
     selectIssueSeq += 1
     clearIssueHighlights(contentRef.value)
+    reconLocate.value = null
+    searchMatches.value = []
+    currentMatchIndex.value = -1
     auditStore.selectedIssueId = null
     auditStore.selectedSectionId = null
     auditStore.contentHtml = ''
@@ -609,11 +615,15 @@ export function useAuditWorkbench() {
     )
   }
 
-  // 消费路由中的 issueId（仅接受非空字符串；同一值不重复消费）
+  // 消费路由中的 issueId（仅接受非空字符串；同一值不重复消费；清空时复位门闩）
   function consumeRouteIssueId() {
     const raw = route.query.issueId
     const issueId = typeof raw === 'string' ? raw.trim() : ''
-    if (!issueId || issueId === lastConsumedRouteIssueId) return
+    if (!issueId) {
+      lastConsumedRouteIssueId = ''
+      return
+    }
+    if (issueId === lastConsumedRouteIssueId) return
     lastConsumedRouteIssueId = issueId
     void selectIssue(issueId)
   }
@@ -730,10 +740,13 @@ export function useAuditWorkbench() {
         el.classList.add('highlight-flash')
       }
       const tryScroll = (targetId: string): boolean => {
-        const el = contentRef.value?.querySelector(`[data-node-id="${targetId}"]`)
-        if (el) {
-          flashEl(el)
-          return true
+        const container = contentRef.value
+        if (!container) return false
+        for (const el of container.querySelectorAll('[data-node-id]')) {
+          if (el.getAttribute('data-node-id') === targetId) {
+            flashEl(el)
+            return true
+          }
         }
         return false
       }
@@ -933,18 +946,25 @@ export function useAuditWorkbench() {
   }
 
   function handleContentClick(e: MouseEvent) {
-    const target = e.target as HTMLElement
+    if (!(e.target instanceof Element)) return
+    const target = e.target
     const issueIds = target.getAttribute('data-issue-ids') || target.closest('[data-issue-ids]')?.getAttribute('data-issue-ids')
     if (issueIds) {
       const firstIssueId = issueIds.split(',')[0]
       auditStore.selectIssue(firstIssueId)
       activeRightTab.value = 'issues'
       nextTick(() => {
-        const card = document.querySelector(`.issue-card[data-issue-id="${firstIssueId}"]`)
+        let card: Element | null = null
+        for (const el of document.querySelectorAll('.issue-card[data-issue-id]')) {
+          if (el.getAttribute('data-issue-id') === firstIssueId) {
+            card = el
+            break
+          }
+        }
         if (card) {
           card.scrollIntoView({ behavior: 'smooth', block: 'center' })
           card.classList.add('issue-flash')
-          setTimeout(() => card.classList.remove('issue-flash'), 3000)
+          setTimeout(() => card?.classList.remove('issue-flash'), 3000)
         }
       })
     }

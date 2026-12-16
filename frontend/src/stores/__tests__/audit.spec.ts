@@ -1023,4 +1023,92 @@ describe('useAuditStore – 被取代轮询的终态记录与续跑', () => {
     expect(Number.isNaN(store.auditProgress)).toBe(false)
     expect(store.auditProgress).toBe(0)
   })
+
+  it('auditProgressByReport 隔离多份报告进度，且 startAudit 重入守卫与缺失 task_id 均受控收口', async () => {
+    mockReportApis()
+    vi.mocked(triggerAudit).mockImplementation(async (rid: string) =>
+      rid === 'r-missing' ? ({} as any) : { task_id: `task-${rid}` },
+    )
+    const pending: Record<string, ReturnType<typeof deferProgress>> = {}
+    vi.mocked(getTaskProgress).mockImplementation((tid: string) => {
+      pending[tid] = deferProgress()
+      return pending[tid].promise
+    })
+
+    const store = useAuditStore()
+    await store.loadReport('r1')
+    await store.startAudit('r1')
+    await store.startAudit('r1')
+    expect(vi.mocked(triggerAudit).mock.calls.filter(([rid]) => rid === 'r1')).toHaveLength(1)
+
+    pending['task-r1'].resolve({ status: 'running', stages: [{ progress: 0.6 }] })
+    await flushMicrotasks()
+    expect(store.auditProgressByReport['r1']).toBe(0.6)
+
+    await store.loadReport('r2')
+    await store.startAudit('r2')
+    expect(store.auditProgressByReport['r2']).toBe(0)
+    expect(store.auditProgressByReport['r1']).toBe(0.6)
+
+    await store.loadReport('r-missing')
+    await store.startAudit('r-missing')
+    expect(store.auditRunningByReport['r-missing']).toBeUndefined()
+    expect(store.auditOutcomes['r-missing']).toEqual({
+      status: 'failed',
+      error: '触发审核失败：未返回任务 ID',
+    })
+    expect(store.error).toBe('触发审核失败：未返回任务 ID')
+  })
+
+  it('_pollProgress 遇到 4xx 立即停止，5 次连续异常熔断，且完成后重载结束再写 completed 终态', async () => {
+    vi.useFakeTimers()
+    try {
+      mockReportApis()
+      // 1) HTTP 404 立即停止轮询
+      vi.mocked(triggerAudit).mockResolvedValueOnce({ task_id: 'task-404' } as any)
+      vi.mocked(getTaskProgress).mockRejectedValueOnce(
+        Object.assign(new Error('not found'), { response: { status: 404, data: { detail: '任务已过期' } } }),
+      )
+      const store = useAuditStore()
+      await store.loadReport('r404')
+      await store.startAudit('r404')
+      await vi.advanceTimersByTimeAsync(1)
+      await vi.advanceTimersByTimeAsync(10000)
+      expect(vi.mocked(getTaskProgress)).toHaveBeenCalledTimes(1)
+      expect(store.auditRunningByReport['r404']).toBeUndefined()
+      expect(store.auditOutcomes['r404']).toEqual({ status: 'failed', error: '任务已过期' })
+
+      // 2) 连续 5 次 5xx/网络失败后熔断
+      vi.mocked(getTaskProgress).mockReset()
+      vi.mocked(triggerAudit).mockResolvedValueOnce({ task_id: 'task-5xx' } as any)
+      vi.mocked(getTaskProgress).mockRejectedValue(new Error('gateway 502'))
+      await store.loadReport('r5xx')
+      await store.startAudit('r5xx')
+      await vi.advanceTimersByTimeAsync(1)
+      for (let i = 0; i < 6; i += 1) {
+        await vi.advanceTimersByTimeAsync(5000)
+      }
+      expect(vi.mocked(getTaskProgress)).toHaveBeenCalledTimes(5)
+      expect(store.auditRunningByReport['r5xx']).toBeUndefined()
+      expect(store.auditOutcomes['r5xx']).toEqual({ status: 'failed', error: 'gateway 502' })
+
+      // 3) completed 需等 loadReport/loadIssues/loadContent 全部完成再写入 completed outcome
+      vi.mocked(getTaskProgress).mockReset()
+      const prog = deferProgress()
+      const holdContent = deferProgress()
+      vi.mocked(triggerAudit).mockResolvedValueOnce({ task_id: 'task-post' } as any)
+      vi.mocked(getTaskProgress).mockReturnValueOnce(prog.promise)
+      await store.loadReport('rpost')
+      await store.startAudit('rpost')
+      vi.mocked(getReportContent).mockReturnValueOnce(holdContent.promise)
+      prog.resolve({ status: 'completed', stages: [{ progress: 1 }] })
+      await vi.advanceTimersByTimeAsync(1)
+      expect(store.auditOutcomes['rpost']).toBeUndefined()
+      holdContent.resolve(contentPayload('rpost'))
+      await vi.advanceTimersByTimeAsync(1)
+      expect(store.auditOutcomes['rpost']).toEqual({ status: 'completed', error: null })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

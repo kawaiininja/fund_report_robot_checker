@@ -748,4 +748,39 @@ describe('useAuditWorkbench 跨报告竞态（真实 store）', () => {
     expect(store.contentHtml).toContain('r1 正文')
     expect(store.issuesError).toBe('问题接口超时')
   })
+
+  it('auditProgress 按当前 reportId 隔离且 auditOutcome 触发勾稽刷新不受历史 store.error 阻断', async () => {
+    const progressByTask = new Map<string, Deferred<{ status: string; stages?: { progress: number }[]; error?: string }>>()
+    vi.mocked(triggerAudit).mockImplementation(async (rid: string) => ({
+      task_id: `task-${rid}`,
+      report_id: rid,
+      session_id: `ses-${rid}`,
+      status: 'pending',
+      created_at: '',
+    }))
+    vi.mocked(getTaskProgress).mockImplementation((tid: string) => {
+      const d = defer<{ status: string; stages?: { progress: number }[]; error?: string }>()
+      progressByTask.set(tid, d)
+      return d.promise
+    })
+
+    routeParams.reportId = 'r1'
+    await mountWorkbench()
+    const store = useAuditStore()
+    await workbench.startAudit()
+    progressByTask.get('task-r1')!.resolve({ status: 'running', stages: [{ progress: 0.7 }] })
+    await settle()
+    expect(workbench.auditProgress.value).toBe(0.7)
+
+    routeParams.reportId = 'r2'
+    await settle()
+    expect(workbench.auditProgress.value).toBe(0)
+
+    await workbench.startAudit()
+    store.error = '历史无关提示错误'
+    vi.mocked(getReconciliationMatrix).mockClear()
+    progressByTask.get('task-r2')!.resolve({ status: 'completed', stages: [{ progress: 1 }] })
+    await settle()
+    expect(getReconciliationMatrix).toHaveBeenCalledWith('r2')
+  })
 })

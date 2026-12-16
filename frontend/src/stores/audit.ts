@@ -91,6 +91,7 @@ export const useAuditStore = defineStore('audit', () => {
   const auditReportId = ref<string | null>(null)
   const auditOutcomes = ref<Record<string, AuditOutcome>>({})
   const auditRunningByReport = ref<Record<string, true>>({})
+  const auditProgressByReport = ref<Record<string, number>>({})
 
   // 审文对话
   const robotSessionId = ref<string | null>(null)
@@ -221,11 +222,20 @@ export const useAuditStore = defineStore('audit', () => {
     return Object.keys(next).length > 0
   }
 
+  function updateAuditProgress(reportId: string, progress: number) {
+    auditProgressByReport.value = {
+      ...auditProgressByReport.value,
+      [reportId]: progress,
+    }
+  }
+
   async function startAudit(reportId: string) {
+    if (auditRunningByReport.value[reportId]) return
     const gen = pollGeneration
     auditReportId.value = reportId
     recordAuditOutcome(reportId, null)
     updateAuditRunning(reportId, true)
+    updateAuditProgress(reportId, 0)
     auditRunning.value = true
     auditProgress.value = 0
     auditStages.value = [
@@ -238,6 +248,17 @@ export const useAuditStore = defineStore('audit', () => {
     try {
       const result = await triggerAudit(reportId)
       if (gen !== pollGeneration) return
+      if (!result?.task_id) {
+        const anyRunning = updateAuditRunning(reportId, false)
+        updateAuditProgress(reportId, 0)
+        const errMsg = '触发审核失败：未返回任务 ID'
+        recordAuditOutcome(reportId, { status: 'failed', error: errMsg })
+        auditRunning.value = anyRunning
+        if (auditReportId.value === reportId && (activeReportId === null || activeReportId === reportId)) {
+          setError('audit', errMsg)
+        }
+        return
+      }
       auditTaskId.value = result.task_id
       void useAppStore().refreshAuditingCount()
 
@@ -245,9 +266,14 @@ export const useAuditStore = defineStore('audit', () => {
       _pollProgress(reportId, result.task_id, gen)
     } catch (e: any) {
       if (gen !== pollGeneration) return
-      auditRunning.value = updateAuditRunning(reportId, false)
+      const anyRunning = updateAuditRunning(reportId, false)
+      updateAuditProgress(reportId, 0)
+      const errMsg = e?.message || '触发审核失败'
+      recordAuditOutcome(reportId, { status: 'failed', error: errMsg })
+      auditRunning.value = anyRunning
       if (auditReportId.value !== reportId) return
-      setError('audit', e.message || '触发审核失败')
+      if (activeReportId !== null && activeReportId !== reportId) return
+      setError('audit', errMsg)
     }
   }
 
@@ -258,48 +284,94 @@ export const useAuditStore = defineStore('audit', () => {
     // 以旧 rid 调 loadReport 会把旧报告重新登记为加载目标。终态按报告记录，供工作台反映该报告自己的结局。
     // taskId 随链固定：全局 auditTaskId 是单槽，另一份报告开始审核会改写它。
     const superseded = () => activeReportId !== null && activeReportId !== reportId
+    const MAX_POLL_ERRORS = 5
+    let consecutiveErrors = 0
 
     const poll = async () => {
       if (gen !== pollGeneration) return
       try {
         const data = await getTaskProgress(taskId)
         if (gen !== pollGeneration) return
+        consecutiveErrors = 0
         const terminal = data.status === 'completed' || data.status === 'failed'
         const anyAuditRunning = terminal ? updateAuditRunning(reportId, false) : false
-        if (terminal) {
-          recordAuditOutcome(reportId, {
-            status: data.status,
-            error: data.status === 'failed' ? data.error || '审核失败' : null,
-          })
-          void useAppStore().refreshAuditingCount()
-        }
-        if (superseded()) {
-          if (!terminal && gen === pollGeneration) setTimeout(poll, 3000)
-          return
-        }
-
-        auditProgress.value =
+        const stageAvg =
           data.stages && data.stages.length > 0
             ? data.stages.reduce((sum: number, s: any) => sum + (s.progress || 0), 0) / data.stages.length
             : 0
+        updateAuditProgress(
+          reportId,
+          data.status === 'completed' ? 1 : data.status === 'failed' ? 0 : stageAvg,
+        )
+
+        if (superseded()) {
+          if (terminal) {
+            recordAuditOutcome(reportId, {
+              status: data.status,
+              error: data.status === 'failed' ? data.error || '审核失败' : null,
+            })
+            void useAppStore().refreshAuditingCount()
+          } else if (gen === pollGeneration) {
+            setTimeout(poll, 3000)
+          }
+          return
+        }
+
+        auditProgress.value = stageAvg
 
         if (data.status === 'completed') {
           auditRunning.value = anyAuditRunning
           await loadReport(reportId)
-          if (gen !== pollGeneration || superseded()) return
+          if (gen !== pollGeneration) return
+          if (superseded()) {
+            recordAuditOutcome(reportId, { status: 'completed', error: null })
+            void useAppStore().refreshAuditingCount()
+            return
+          }
           await loadIssues(reportId)
-          if (gen !== pollGeneration || superseded()) return
+          if (gen !== pollGeneration) return
+          if (superseded()) {
+            recordAuditOutcome(reportId, { status: 'completed', error: null })
+            void useAppStore().refreshAuditingCount()
+            return
+          }
           await loadContent(reportId)
+          if (gen !== pollGeneration) return
+          recordAuditOutcome(reportId, { status: 'completed', error: null })
+          void useAppStore().refreshAuditingCount()
           return
         } else if (data.status === 'failed') {
           auditRunning.value = anyAuditRunning
-          setError('audit', data.error || '审核失败')
+          const errMsg = data.error || '审核失败'
+          recordAuditOutcome(reportId, { status: 'failed', error: errMsg })
+          void useAppStore().refreshAuditingCount()
+          setError('audit', errMsg)
           return
         }
 
         // 继续轮询
         if (gen === pollGeneration) setTimeout(poll, 3000)
-      } catch {
+      } catch (e: any) {
+        if (gen !== pollGeneration) return
+        const httpStatus = e?.response?.status
+        consecutiveErrors += 1
+        const isClientError = typeof httpStatus === 'number' && httpStatus >= 400 && httpStatus < 500
+        if (isClientError || consecutiveErrors >= MAX_POLL_ERRORS) {
+          const anyAuditRunning = updateAuditRunning(reportId, false)
+          updateAuditProgress(reportId, 0)
+          const rawDetail = e?.response?.data?.detail
+          const errMsg =
+            (typeof rawDetail === 'string' && rawDetail) ||
+            e?.message ||
+            '获取审核进度失败'
+          recordAuditOutcome(reportId, { status: 'failed', error: errMsg })
+          void useAppStore().refreshAuditingCount()
+          if (!superseded()) {
+            auditRunning.value = anyAuditRunning
+            setError('audit', errMsg)
+          }
+          return
+        }
         if (gen === pollGeneration) setTimeout(poll, 5000)
       }
     }
@@ -608,6 +680,7 @@ export const useAuditStore = defineStore('audit', () => {
     auditReportId.value = null
     auditOutcomes.value = {}
     auditRunningByReport.value = {}
+    auditProgressByReport.value = {}
     robotSessionId.value = null
     robotMessages.value = []
     robotPanelIssueStats.value = null
@@ -639,6 +712,7 @@ export const useAuditStore = defineStore('audit', () => {
     auditReportId,
     auditOutcomes,
     auditRunningByReport,
+    auditProgressByReport,
     robotSessionId,
     robotMessages,
     robotLoading,

@@ -59,6 +59,7 @@ const auditStore = {
   auditRunning: false,
   auditRunningByReport: {},
   auditProgress: 0,
+  auditProgressByReport: {} as Record<string, number>,
   selectedSectionId: null,
   selectedIssueId: null,
   issuesTotal: 0,
@@ -540,5 +541,35 @@ describe('useAuditWorkbench inbox logic', () => {
     expect(result).toMatchObject({ ok: false, containerFocused: false, reason: 'superseded' })
     expect(focusIssueHighlight).not.toHaveBeenCalled()
     expect(clearIssueHighlights).toHaveBeenCalled()
+  })
+
+  it('invalidates in-flight report opening on unmount, resets route issue gate on clear, and handles special IDs safely', async () => {
+    routeParams.reportId = 'r1'
+    let releaseReport: () => void = () => {}
+    mockLoadReport.mockImplementationOnce(() => new Promise<void>((resolve) => { releaseReport = resolve }))
+    const wrapper1 = await mountWorkbench()
+    await nextTick()
+    wrapper1.unmount()
+    await nextTick()
+    releaseReport()
+    await settle()
+    expect(localStorage.getItem('huaan_last_opened_report_id')).toBeNull()
+
+    routeQuery.issueId = 'issue-repeat'
+    auditStore.issues = [{ id: 'issue-repeat', section: 'sec_1', highlightPos: { nodeId: 'sec_1' } }]
+    const wrapper2 = await mountWorkbench()
+    await settle()
+    expect(auditStore.selectIssue).toHaveBeenCalledTimes(1)
+
+    routeQuery.issueId = ''
+    await settle()
+    routeQuery.issueId = 'issue-repeat'
+    await settle()
+    expect(auditStore.selectIssue).toHaveBeenCalledTimes(2)
+
+    const fakeTarget = document.createElement('span')
+    fakeTarget.setAttribute('data-issue-ids', 'issue-"special[1]')
+    expect(() => wrapper2.vm.workbench.handleContentClick({ target: fakeTarget } as unknown as MouseEvent)).not.toThrow()
+    expect(() => wrapper2.vm.workbench.handleContentClick({ target: document.createTextNode('txt') } as unknown as MouseEvent)).not.toThrow()
   })
 })
