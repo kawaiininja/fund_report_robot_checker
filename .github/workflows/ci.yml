@@ -9,9 +9,24 @@ on:
 jobs:
   backend:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: user
+          POSTGRES_PASSWORD: pass
+          POSTGRES_DB: auditdb
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U user -d auditdb"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
     env:
       JWT_SECRET: ci-test-secret-not-for-production
       APP_DEBUG: "true"
+      DATABASE_URL: postgresql://user:pass@localhost:5432/auditdb
     defaults:
       run:
         working-directory: backend
@@ -27,6 +42,8 @@ jobs:
         run: |
           pip install pip-audit
           pip-audit -r requirements-lock.txt
+      - name: Initialize database
+        run: PYTHONPATH=. python scripts/ensure_ufa_rules_db.py
       - run: pytest --tb=short -q
 
   frontend:

@@ -6,7 +6,7 @@ Primary direct dependencies (see backend/requirements-lock.txt and frontend/pack
 - FastAPI, Starlette, Uvicorn — MIT
 - SQLAlchemy, Alembic — MIT
 - Pydantic — MIT
-- python-jose — MIT
+- PyJWT — MIT
 - passlib / bcrypt — BSD / Apache-2.0
 - httpx — BSD-3-Clause
 - Redis-py — MIT

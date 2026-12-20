@@ -8,7 +8,8 @@
 
 from urllib.parse import parse_qs
 
-from jose import JWTError, jwt
+import jwt
+from jwt import PyJWTError
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from .config import settings
@@ -61,7 +62,7 @@ class AuthorizedUploadsMiddleware:
             user_id = payload.get("sub")
             token_type = payload.get("type")
             return user_id is not None and token_type == "access"
-        except JWTError:
+        except PyJWTError:
             return False
 
     @staticmethod
