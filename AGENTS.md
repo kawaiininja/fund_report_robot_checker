@@ -340,7 +340,7 @@ python scripts/run_channel_u_diagnostic.py  # 通道 U 诊断
 | 数据库 | PostgreSQL | 16（生产），SQLite in-memory（测试） |
 | 缓存 / 任务进度 | Redis | 7 |
 | 配置管理 | pydantic-settings | `>=2.0.0` |
-| 认证 | python-jose + passlib（bcrypt） | HS256 JWT |
+| 认证 | PyJWT + passlib（bcrypt） | HS256 JWT |
 | HTTP 客户端 | httpx | `>=0.27.0` |
 | PDF 解析 | pdfplumber | `>=0.11.0` |
 | Word 解析 | python-docx | `>=1.1.0` |
