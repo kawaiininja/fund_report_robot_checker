@@ -14,7 +14,6 @@ from sqlalchemy import or_, case, func as sa_func
 from sqlalchemy.orm import Session, joinedload, defer
 from pydantic import BaseModel as _PydBaseModel
 
-from ..core.config import settings
 from ..core.data_access import (
     allowed_fund_codes_for,
     filter_reports_query,
@@ -22,7 +21,6 @@ from ..core.data_access import (
     require_report_access,
 )
 from ..core.database import get_db
-from ..core.llm_client import assert_llm_mode_allowed
 from ..core.rbac import ROLE_HIERARCHY
 from ..core.security import get_current_user, require_role
 from ..models.models import (
@@ -44,6 +42,7 @@ from ..services.report_cleanup import (
     clear_all_reports_and_issues as _clear_all_reports_and_issues,
     delete_single_report as _delete_single_report,
 )
+from ..services.report_extract import extract_report_structured_data
 from ..services.report_helpers import (
     REPORT_TYPE_GROUPS,  # re-export：定义已移至 services 层供集成网关共用
     make_download_url as _make_download_url,
@@ -655,129 +654,7 @@ async def extract_report_data(
 ):
     """单独触发/重新提取报告的结构化数据"""
     r = require_report_access(db, current_user, report_id)
-
-    # 零 LLM 模式硬熔断：先于 LLM_API_KEY 判空，统一 503 ZERO_LLM_MODE_ENABLED
-    assert_llm_mode_allowed()
-
-    if not settings.LLM_API_KEY:
-        raise HTTPException(status_code=503, detail={"code": "LLM_NOT_CONFIGURED", "message": "LLM API Key 未配置"})
-
-    from ..services.extraction import (
-        extract_structured_data,
-        validate_extraction_data,
-        enrich_sections_from_html,
-    )
-
-    raw_text = ""
-    sections_dict: list[dict] = []
-
-    # 优先从独立列读取（H-5），回退到 parsed_structure 兼容旧数据
-    if r.raw_text:
-        raw_text = r.raw_text
-    elif r.parsed_structure:
-        raw_text = r.parsed_structure.get("raw_text", "")
-
-    # 优先复用已切分 sections（避免重解析导致 full_text 错位）
-    if r.parsed_structure and isinstance(r.parsed_structure.get("sections"), list):
-        sections_dict = list(r.parsed_structure["sections"])
-
-    if not sections_dict and not raw_text and r.file_url:
-        from ..core.file_safety import safe_resolve_upload_path
-        try:
-            file_path_obj = safe_resolve_upload_path(r.file_url)
-            if file_path_obj.exists():
-                from ..services.docx_parser import detect_file_type as _detect_file_type
-                from ..services.parser import parse_pdf
-                from ..services.preprocessor import preprocess
-                from ..services.docx_preprocessor import preprocess_docx
-
-                file_path_str = str(file_path_obj)
-                file_type = _detect_file_type(file_path_str)
-                if file_type == "docx":
-                    structured = preprocess_docx(file_path_str, report_id=report_id)
-                    raw_text = "\n".join(sec.full_text for sec in structured.sections)
-                else:
-                    parse_result = parse_pdf(file_path_str)
-                    raw_text = parse_result["raw_text"]
-                    structured = preprocess(raw_text, report_id=report_id)
-                sections_dict = [s.model_dump() for s in structured.sections]
-        except Exception:
-            pass
-    elif not sections_dict and raw_text and r.parsed_structure:
-        from ..services.docx_parser import detect_file_type as _detect_file_type
-        from ..services.preprocessor import preprocess
-        from ..services.docx_preprocessor import preprocess_docx
-
-        source_format = r.parsed_structure.get("source_format", "pdf")
-        if source_format == "docx" and r.file_url:
-            from ..core.file_safety import safe_resolve_upload_path
-            try:
-                file_path_obj = safe_resolve_upload_path(r.file_url)
-                if file_path_obj.exists():
-                    structured = preprocess_docx(str(file_path_obj), report_id=report_id)
-                else:
-                    structured = preprocess(raw_text, report_id=report_id)
-            except Exception:
-                structured = preprocess(raw_text, report_id=report_id)
-        else:
-            structured = preprocess(raw_text, report_id=report_id)
-        sections_dict = [s.model_dump() for s in structured.sections]
-
-    if not raw_text and not sections_dict:
-        raise HTTPException(status_code=409, detail={"code": "NO_TEXT", "message": "报告无文本内容"})
-
-    # DOCX 表格在 content_html：回填章节纯文本供 LLM 使用
-    sections_dict = enrich_sections_from_html(sections_dict, r.content_html)
-    if not raw_text and sections_dict:
-        raw_text = "\n".join(
-            (s.get("full_text") or "") for s in sections_dict[:8]
-        )
-
-    task_list = tasks.split(",") if tasks else None
-    result = await extract_structured_data(
-        sections=sections_dict,
-        raw_text=raw_text,
-        tasks=task_list,
-        report_type=r.report_type,
-    )
-
-    extracted_data = result.to_parsed_structure_data()
-    if extracted_data:
-        from sqlalchemy.orm.attributes import flag_modified
-
-        if not r.parsed_structure:
-            r.parsed_structure = {}
-        # 合并写入，避免部分任务成功时冲掉已有字段
-        merged = dict(r.parsed_structure.get("extracted_data") or {})
-        merged.update(extracted_data)
-        r.parsed_structure["extracted_data"] = merged
-
-        warnings = validate_extraction_data(merged)
-        if warnings:
-            r.parsed_structure["extraction_warnings"] = warnings
-
-        # JSONB in-place mutation won't persist without flag_modified
-        flag_modified(r, "parsed_structure")
-        db.commit()
-        extracted_data = merged
-
-    return {
-        "report_id": str(r.id),
-        "success_count": result.success_count,
-        "total_tasks": len(result.all_results),
-        "total_tokens": result.total_tokens,
-        "extracted_data": extracted_data,
-        "warnings": validate_extraction_data(extracted_data) if extracted_data else [],
-        "task_details": [
-            {
-                "task": t.task,
-                "success": t.success,
-                "error": t.error,
-                "token_usage": t.token_usage,
-            }
-            for t in result.all_results
-        ],
-    }
+    return await extract_report_structured_data(r, tasks, db)
 
 
 @router.get("/reports/{report_id}/extracted-data")

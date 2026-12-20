@@ -763,7 +763,12 @@ def test_detail_followup_without_marker_falls_through(chat_client, db):
     skill, ver = _make_skill(db)
     _seed_terminal_run_with_items(db, report, skill, ver, _current_user_id(db))
 
-    events = _post_chat(chat_client, "否决的是哪1条", report_id=str(report.id))
+    with (
+        patch("app.core.config.settings.LLM_API_KEY", ""),
+        patch("app.core.config.settings.LLM_CHAT_API_KEY", ""),
+        patch("app.routers.robot.SessionLocal", _TestingSessionLocal),
+    ):
+        events = _post_chat(chat_client, "否决的是哪1条", report_id=str(report.id))
     assert not _events_of(events, "tool_call")  # 未触发 get_channel_l_run_detail
 
 
