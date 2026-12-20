@@ -44,6 +44,7 @@ class ExternalIssuesWriteResult(BaseModel):
     updated: int = 0
     reopened: int = 0
     preserved_handled: int = 0
+    preserved_stale: int = 0
     eliminated: int = 0
     issues: list[dict[str, Any]] = Field(default_factory=list)
     rejected: list[dict[str, Any]] = Field(default_factory=list)

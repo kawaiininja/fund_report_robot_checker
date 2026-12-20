@@ -263,6 +263,36 @@ def _row_dedupe_keys(row: AuditIssue) -> tuple[list[str], str]:
     return primary_keys, recomputed
 
 
+def _stale_row_may_be_eliminated(
+    row: AuditIssue,
+    sections: dict[str, dict],
+    normalized_texts: dict[str, str],
+) -> bool:
+    """消除前复检：既有行的原文引用是否已不在当前章节正文中。
+
+    声明 ``scanned_section_ids`` 不构成消除依据——只读第一页就声明整节时，
+    未读部分的引用仍在正文里，消除即数据丢失。无法核实（缺引用、引用短于
+    ``QUOTE_MIN_CHARS``、章节已不存在或正文非字符串）一律 fail-closed 保留。
+    """
+    highlight_pos = row.highlight_pos if isinstance(row.highlight_pos, dict) else {}
+    quote = highlight_pos.get("quote")
+    if not isinstance(quote, str):
+        quote = extract_quote({"description": row.description or ""})
+    normalized_quote = normalize_quote_text(quote)
+    if len(normalized_quote) < QUOTE_MIN_CHARS:
+        return False
+    section_id = row.section or ""
+    section = sections.get(section_id)
+    if section is None:
+        return False
+    full_text = section.get("full_text")
+    if not isinstance(full_text, str):
+        return False
+    if section_id not in normalized_texts:
+        normalized_texts[section_id] = normalize_quote_text(full_text)
+    return normalized_quote not in normalized_texts[section_id]
+
+
 def _apply_external_fields(existing: AuditIssue, values: dict, description: str, highlight_pos: dict, section_title) -> None:
     existing.section = values["section_id"]
     existing.title = values["title"]
@@ -288,6 +318,7 @@ def _cap_write_result(result: ExternalIssuesWriteResult) -> ExternalIssuesWriteR
             "updated": result.updated,
             "reopened": result.reopened,
             "preserved_handled": result.preserved_handled,
+            "preserved_stale": result.preserved_stale,
             "eliminated": result.eliminated,
             "issues": issues_list,
             "rejected": rejected_list,
@@ -308,6 +339,7 @@ def _cap_write_result(result: ExternalIssuesWriteResult) -> ExternalIssuesWriteR
         updated=result.updated,
         reopened=result.reopened,
         preserved_handled=result.preserved_handled,
+        preserved_stale=result.preserved_stale,
         eliminated=result.eliminated,
         issues=issues_list,
         rejected=rejected_list,
@@ -554,6 +586,7 @@ def write_external_issues(
         db.flush()
 
         eliminated = 0
+        preserved_stale = 0
         if req.sync_mode == "diff" and req.scanned_section_ids:
             scanned_ids = [
                 sid.strip() for sid in req.scanned_section_ids
@@ -561,7 +594,7 @@ def write_external_issues(
             ]
             if scanned_ids:
                 protected_ids = matched_ids | created_ids
-                stale_query = db.query(AuditIssue.id).filter(
+                stale_query = db.query(AuditIssue).filter(
                     AuditIssue.report_id == report.id,
                     AuditIssue.issue_source == req.issue_source,
                     AuditIssue.section.in_(scanned_ids),
@@ -569,10 +602,16 @@ def write_external_issues(
                 )
                 if protected_ids:
                     stale_query = stale_query.filter(AuditIssue.id.notin_(protected_ids))
-                stale_ids = [row_id for (row_id,) in stale_query.all()]
-                if stale_ids:
+                stale_rows = stale_query.all()
+                normalized_texts: dict[str, str] = {}
+                eliminable_ids = [
+                    row.id for row in stale_rows
+                    if _stale_row_may_be_eliminated(row, sections, normalized_texts)
+                ]
+                preserved_stale = len(stale_rows) - len(eliminable_ids)
+                if eliminable_ids:
                     eliminated = db.query(AuditIssue).filter(
-                        AuditIssue.id.in_(stale_ids),
+                        AuditIssue.id.in_(eliminable_ids),
                         AuditIssue.status == "待处理",
                     ).update({"status": "已消除"}, synchronize_session=False)
 
@@ -600,6 +639,7 @@ def write_external_issues(
                 "updated": updated,
                 "reopened": reopened,
                 "preserved_handled": preserved_handled,
+                "preserved_stale": preserved_stale,
                 "eliminated": int(eliminated or 0),
             },
             ip_address=ip_address,
@@ -628,6 +668,7 @@ def write_external_issues(
             updated=updated,
             reopened=reopened,
             preserved_handled=preserved_handled,
+            preserved_stale=preserved_stale,
             eliminated=int(eliminated or 0),
             issues=issues_payload,
             rejected=rejected,

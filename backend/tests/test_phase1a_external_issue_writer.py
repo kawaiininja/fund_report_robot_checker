@@ -26,6 +26,8 @@ from tests.conftest import seed_fund, seed_issue, seed_report, seed_user
 
 SECTION_TEXT = "本基金力争为投资者实现稳健收溢的目标，过往业绩不预示未来表现。"
 QUOTE = "本基金力争为投资者实现稳健收溢的目标"
+# 已不在 SECTION_TEXT 中的引用：用于构造「确已解决、可消除」的旧行。
+RESOLVED_QUOTE = "上一版已删除的旧披露语句"
 
 DEFAULT_ITEM = {
     "external_key": "typo-sec1-001",
@@ -392,6 +394,7 @@ def test_scanned_section_ids_are_trimmed_before_stale_elimination(db, report, re
         description="旧问题", status="待处理",
     )
     stale.section = "sec_1"
+    stale.highlight_pos = {"quote": RESOLVED_QUOTE}
     db.commit()
 
     result = _write(
@@ -444,6 +447,7 @@ def test_atomic_elimination_only_touches_scanned_pending_rows(db, report, review
     stale = seed_issue(db, report, issue_source="huaanwork_typo", title="上次扫描的旧问题",
                        description="旧问题", status="待处理")
     stale.section = "sec_1"
+    stale.highlight_pos = {"quote": RESOLVED_QUOTE}
     preserved = seed_issue(db, report, issue_source="huaanwork_typo", title="人工已确认的旧问题",
                            description="人工", status="已确认")
     preserved.section = "sec_1"
@@ -480,6 +484,7 @@ def test_revived_row_is_not_eliminated_by_the_same_batch(db, report, reviewer, e
     stale = seed_issue(db, report, issue_source="huaanwork_typo", title="另一个未再检出的问题",
                        description="旧问题", status="待处理")
     stale.section = "sec_1"
+    stale.highlight_pos = {"quote": RESOLVED_QUOTE}
     db.commit()
 
     result = _write(db, report, reviewer, request_payload)
@@ -492,6 +497,71 @@ def test_revived_row_is_not_eliminated_by_the_same_batch(db, report, reviewer, e
     db.refresh(stale)
     assert eliminated_issue.status == "待处理"
     assert stale.status == "已消除"
+
+
+# ---------------------------------------------------------------------------
+# 完整性守卫：声明已扫不等于可消除
+# ---------------------------------------------------------------------------
+
+
+def _seed_stale_with_quote(db, report, quote, *, title="未再检出的旧问题", external_key="typo-sec1-stale"):
+    stale = seed_issue(
+        db, report, issue_source="huaanwork_typo", title=title,
+        description="旧问题", status="待处理",
+    )
+    stale.section = "sec_1"
+    stale.highlight_pos = {"quote": quote, "externalKey": external_key}
+    db.commit()
+    return stale
+
+
+def test_stale_row_whose_quote_is_still_in_the_section_text_is_not_eliminated(db, report, reviewer):
+    stale = _seed_stale_with_quote(db, report, QUOTE)
+
+    result = _write(db, report, reviewer, _payload())
+
+    assert result.created == 1
+    assert result.eliminated == 0
+    assert result.preserved_stale == 1
+    db.refresh(stale)
+    assert stale.status == "待处理"
+
+
+def test_stale_row_whose_quote_left_the_section_text_is_eliminated(db, report, reviewer):
+    stale = _seed_stale_with_quote(db, report, RESOLVED_QUOTE)
+
+    result = _write(db, report, reviewer, _payload())
+
+    assert result.eliminated == 1
+    assert result.preserved_stale == 0
+    db.refresh(stale)
+    assert stale.status == "已消除"
+
+
+def test_stale_row_without_a_verifiable_quote_is_preserved(db, report, reviewer):
+    stale = seed_issue(
+        db, report, issue_source="huaanwork_typo", title="无引用的旧问题",
+        description="旧问题", status="待处理",
+    )
+    stale.section = "sec_1"
+    db.commit()
+
+    result = _write(db, report, reviewer, _payload())
+
+    assert result.eliminated == 0
+    assert result.preserved_stale == 1
+    db.refresh(stale)
+    assert stale.status == "待处理"
+
+
+def test_audit_log_records_preserved_stale(db, report, reviewer):
+    _seed_stale_with_quote(db, report, QUOTE)
+
+    _write(db, report, reviewer, _payload())
+
+    log = db.query(AuditLog).filter_by(action="write_external_issues").one()
+    assert log.new_value["preserved_stale"] == 1
+    assert log.new_value["eliminated"] == 0
 
 
 # ---------------------------------------------------------------------------

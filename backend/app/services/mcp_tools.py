@@ -623,8 +623,8 @@ TOOL_REGISTRY: dict[str, McpToolSpec] = {
         name="write_external_issues",
         description=(
             "端点 #11：外部问题回写（Quote Gate + Redis 并发锁 + Per-source "
-            "Scoped Diff）。逐条字段错误进入 rejected[]；并发冲突返回 "
-            "CONCURRENT_WRITE。"
+            "Scoped Diff + 消除前完整性守卫）。逐条字段错误进入 rejected[]；并发冲突返回 "
+            "CONCURRENT_WRITE。声明已扫不等于可消除：原文引用仍在正文或无法核实的旧行保留为待处理，计入 preserved_stale。"
         ),
         input_schema=_object_schema(
             {
@@ -642,7 +642,7 @@ TOOL_REGISTRY: dict[str, McpToolSpec] = {
                 "scanned_section_ids": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "本次已扫描章节白名单",
+                    "description": "本次已扫描章节声明；消除前服务端仍复检原文引用是否已离开正文，未离开或无法核实的行保留为待处理并计入 preserved_stale",
                 },
                 "agent_run_ref": {
                     "type": "string",
